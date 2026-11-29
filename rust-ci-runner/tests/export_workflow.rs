@@ -300,7 +300,7 @@ fn check_forbidden(text: &str) -> Vec<String> {
 fn check_steps(text: &str) -> Vec<String> {
     let lines = code(text);
     let mut bad = Vec::new();
-    let Some(at) = lines.iter().position(|l| l.trim_end() == "steps:") else {
+    let Some(at) = lines.iter().position(|l| l.trim() == "steps:") else {
         return vec!["no `steps:`".to_string()];
     };
     let body = under(&lines, at);
