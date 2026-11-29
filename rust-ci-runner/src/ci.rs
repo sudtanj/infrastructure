@@ -544,7 +544,7 @@ fn run_checkout(
     };
     if a.step.is_some() {
         if !p.vault_pairs().is_empty() {
-            match manual_vault(a, &p, s, &log) {
+            match manual_vault(a, &p, s, log) {
                 Ok((vals, multi, declared)) => {
                     log.out(
                         "ci",
