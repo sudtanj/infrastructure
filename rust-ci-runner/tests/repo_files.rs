@@ -431,3 +431,79 @@ fn runner_version_is_0_7_0() {
     assert_eq!(package_version(&read("rust-ci-runner/Cargo.toml")), "0.7.0");
     assert_eq!(locked_version(&read("rust-ci-runner/Cargo.lock")), "0.7.0");
 }
+
+// ---- 011 FR-041, FR-084: the docs and the image recipe say what the runner does ----
+
+#[test]
+fn the_runner_readme_documents_the_schedule_the_vault_and_the_gate() {
+    // FR-041; phrases are the runner's own words, so a rename in the code or the README shows up here
+    let text = read("rust-ci-runner/README.md");
+    let wanted = [
+        "FACTORY_CI_SCHEDULE_TOKEN",
+        "factory-ci-schedule",
+        "schedule = true",
+        "results = [",
+        "vault = [{ domain",
+        "lowest item id",
+        "The 4 newest claims",
+        "schedule token expires in",
+        "Contents read and write, nothing else",
+        "accept_unprotected_main",
+        "main unprotected accepted",
+        "CODEOWNERS",
+        "step not allowed",
+        "vault unavailable",
+        "RUNNER_IMAGE_DIGEST",
+        "rust-ci-runner-v0.7.0",
+        "alerts/factory-ci.yaml",
+        "entry N: scheduling needs an id",
+    ];
+    let missing: Vec<&str> = wanted.into_iter().filter(|w| !text.contains(w)).collect();
+    assert!(missing.is_empty(), "README lacks: {missing:?}");
+}
+
+#[test]
+fn the_root_readme_points_at_the_schedule_docs() {
+    let text = read("README.md");
+    for w in ["rust-ci-runner/README.md", "specs/011-ci-state-queue/"] {
+        assert!(text.contains(w), "{w}");
+    }
+}
+
+#[test]
+#[ignore = "gap: FR-041 words missing from rust-ci-runner/README.md (tick latency 5 to 10 minutes and 45 minutes, slot coalescing, GitHub-hosted tick, calendar reminder 14 days before the 90-day expiry)"]
+fn the_runner_readme_has_the_remaining_fr_041_wording() {
+    let text = read("rust-ci-runner/README.md");
+    let wanted = [
+        "5 to 10 minutes",
+        "45 minutes",
+        "GitHub-hosted",
+        "calendar",
+        "three slots",
+    ];
+    let missing: Vec<&str> = wanted.into_iter().filter(|w| !text.contains(w)).collect();
+    assert!(missing.is_empty(), "README lacks: {missing:?}");
+}
+
+#[test]
+fn the_image_installs_bw_by_checksum_and_checks_it_runs() {
+    // FR-084: one pinned tarball, nodejs for it, the list script, and `bw --version` as the build check
+    let text = read("rust-ci-runner/Dockerfile");
+    assert!(
+        text.matches("ADD --checksum=sha256:").count() >= 3,
+        "two bws zips and the bw tarball"
+    );
+    for w in [
+        "@bitwarden/cli",
+        "nodejs",
+        "COPY --chmod=0755 bw-list.sh /usr/local/bin/bw-list",
+        "ln -s /opt/bw/bin/bw /usr/local/bin/bw",
+        "bw --version",
+    ] {
+        assert!(text.contains(w), "Dockerfile lacks {w}");
+    }
+    assert!(
+        std::path::Path::new(&root().join("rust-ci-runner/bw-list.sh")).is_file(),
+        "the script the Dockerfile copies"
+    );
+}

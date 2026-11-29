@@ -69,6 +69,7 @@ struct St {
     rel: Mutex<BTreeMap<String, (u64, String)>>,
     preset: Mutex<Vec<(String, String)>>,
     create_code: AtomicU16,
+    list_code: AtomicU16,
     status_get_code: AtomicU16,
     expiry: Mutex<Option<String>>,
     seq: PathBuf,
@@ -105,6 +106,7 @@ fn gh(seq: PathBuf) -> Gh {
         rel: Mutex::default(),
         preset: Mutex::default(),
         create_code: AtomicU16::new(0),
+        list_code: AtomicU16::new(0),
         status_get_code: AtomicU16::new(200),
         expiry: Mutex::default(),
         seq,
@@ -179,7 +181,10 @@ fn gh(seq: PathBuf) -> Gh {
                         .keys()
                         .map(|t| serde_json::json!({"ref": format!("refs/tags/{t}")}))
                         .collect();
-                    (200, serde_json::Value::Array(refs).to_string())
+                    match s.list_code.load(Ordering::SeqCst) {
+                        0 => (200, serde_json::Value::Array(refs).to_string()),
+                        forced => (forced, "{}".to_string()),
+                    }
                 }
                 ("DELETE", _) => (204, String::new()),
                 ("POST", p) if p.contains("/statuses/") => {
@@ -1335,4 +1340,73 @@ fn the_vault_read_writes_a_count_line_and_two_matches_take_the_lowest_id() {
         "the lowest id item is item-0"
     );
     assert!(!envs.contains(&format!("HG_USER={V_USER}")));
+}
+
+fn seed_old_claims(w: &W, n: i64) {
+    for i in 1..=n {
+        let t = ledger::tag(".", S0 - i * 86_400, 0).unwrap();
+        w.gh.set_release(&t, &ledger::body('p', S0 - i * 86_400 + 10, RUN));
+    }
+}
+
+#[test]
+fn a_sweep_list_that_fails_leaves_the_run_exit_status_and_claim_unchanged() {
+    // FR-079: `never changes the run's outcome or exit code`; nothing is deleted when the list fails
+    let w = W::new(&vault_toml());
+    seed_old_claims(&w, 6);
+    w.gh.st.list_code.store(500, Ordering::SeqCst);
+    assert_eq!(w.run(&w.sched(), &[]), 0);
+    let posts = w.gh.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(
+        (posts[0].0.as_str(), posts[0].1.as_str()),
+        (SCHED, "success")
+    );
+    let (state, _, _) = ledger::parse_body(&w.gh.rel_body(&W::tag0()).unwrap()).unwrap();
+    assert_eq!(state, 'p');
+    assert!(w.gh.reqs().iter().all(|r| r.method != "DELETE"));
+    let lines = w.gh.ci_lines();
+    assert!(lines.contains(&"claim passed".to_string()), "{lines:?}");
+    assert!(
+        !lines.iter().any(|l| l.starts_with("claim swept")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+#[ignore = "gap: FR-079 and loki-lines.md name `claim sweep failed`; ledger::sweep returns a count only and job.rs never writes the line, so the alert claim-sweep-failed cannot fire"]
+fn a_sweep_list_that_fails_writes_claim_sweep_failed() {
+    let w = W::new(&vault_toml());
+    seed_old_claims(&w, 6);
+    w.gh.st.list_code.store(500, Ordering::SeqCst);
+    assert_eq!(w.run(&w.sched(), &[]), 0);
+    let lines = w.gh.ci_lines();
+    assert!(
+        lines.contains(&"claim sweep failed".to_string()),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_sweep_never_deletes_the_claim_of_the_slot_it_just_ran() {
+    // FR-079: even when the new claim is among the oldest names (a late retry of an old slot)
+    let w = W::new(&vault_toml());
+    for i in 1..=5 {
+        let t = ledger::tag(".", S0 + i * 86_400, 0).unwrap();
+        w.gh.set_release(&t, &ledger::body('p', S0 + i * 86_400 + 10, RUN));
+    }
+    assert_eq!(w.run(&w.sched(), &[]), 0);
+    let deleted: Vec<String> =
+        w.gh.reqs()
+            .iter()
+            .filter(|r| r.method == "DELETE")
+            .map(|r| r.url.clone())
+            .collect();
+    assert!(!deleted.is_empty(), "the sweep did delete the newer surplus");
+    assert!(
+        deleted
+            .iter()
+            .all(|u| !u.contains(&W::tag0()) && !u.ends_with("/releases/501")),
+        "{deleted:?}"
+    );
 }

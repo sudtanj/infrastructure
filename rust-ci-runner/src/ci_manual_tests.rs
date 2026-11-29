@@ -942,3 +942,37 @@ fn plain_local_skips_marked_steps_and_reads_neither_vault_nor_secrets() {
     assert!(!reads.lock().unwrap().iter().any(|k| k == "HG_API"));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_manual_vault_failure_ships_its_closed_reason_and_prints_only_the_fixed_line() {
+    // loki-lines.md: `vault unavailable <reason>` from the closed list; the terminal never gets the reason
+    for (code, reason) in [
+        (11, "login"),
+        (12, "unlock"),
+        (13, "list"),
+        (14, "bw"),
+        (15, "wipe"),
+    ] {
+        let mut m = M::new(&vault_claim());
+        m.bwl_code = code;
+        assert_eq!(m.step("claim"), 1, "exit {code}");
+        let ci: Vec<String> = m
+            .hub
+            .lines()
+            .into_iter()
+            .filter(|(s, _, _)| s == "ci")
+            .map(|(_, _, l)| l)
+            .collect();
+        assert!(
+            ci.contains(&format!("vault unavailable {reason}")),
+            "exit {code}: {ci:?}"
+        );
+        assert_eq!(m.err.text(), "[runner] vault unavailable\n", "exit {code}");
+        assert_eq!(m.containers(), 0, "exit {code}");
+    }
+    let mut m = M::new(&vault_claim());
+    m.store_vault_keys = false;
+    assert_eq!(m.step("claim"), 1);
+    let ci: Vec<String> = m.hub.lines().into_iter().map(|(_, _, l)| l).collect();
+    assert!(ci.contains(&"vault unavailable key".to_string()), "{ci:?}");
+}

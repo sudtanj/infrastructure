@@ -751,3 +751,44 @@ fn the_heartbeat_counts_ledger_faults_and_backoffs() {
         .join("\n")
         .contains("schedule backoff 1"));
 }
+
+#[test]
+#[ignore = "gap: FR-071 and loki-lines.md list `schedule ignored <n>` in the plan heartbeat; plan.rs writes due, ledger unreadable, backoff, gate refused and unprotected accepted only"]
+fn the_heartbeat_counts_schedules_ignored_by_the_entry_gate() {
+    let api = fake();
+    world(&api);
+    let list = entries(&[(R, "id = 7\nsecret_branches = [\"main\", \"dev\"]")]);
+    let (o, lines) = heartbeat_opts(NOW);
+    let (_, fin) = plan_all(&api, &list, &o);
+    assert!(scheduled(&fin).is_empty());
+    let all = lines.lock().unwrap().join("\n");
+    assert!(all.contains("schedule ignored 1"), "{all}");
+    for needle in ["o/r", "entry 1", "factory-ci-schedule"] {
+        assert!(!all.contains(needle), "{needle}: {all}");
+    }
+    let api = fake();
+    world(&api);
+    let (o, lines) = heartbeat_opts(NOW);
+    plan_all(&api, &sched_entry(), &o);
+    let all = lines.lock().unwrap().join("\n");
+    assert!(!all.contains("schedule ignored"), "{all}");
+}
+
+#[test]
+fn a_gate_refused_entry_adds_no_scheduled_row_no_status_and_no_ledger_call() {
+    // AS 4.2 side effects: the push rows of the repo are unaffected, nothing is written for the schedule
+    let api = fake();
+    world_with(&api, &[("main", 1, 100)], &["."], &toml());
+    let list = entries(&[(R, "id = 7\nsecret_branches = [\"main\", \"dev\"]")]);
+    let (_, fin) = plan_all(&api, &list, &opts());
+    assert!(scheduled(&fin).is_empty());
+    assert_eq!(rows(&fin).len(), 1, "the push row still runs");
+    assert_eq!(
+        count(&api, "release "),
+        0,
+        "no ledger read: {:?}",
+        api.calls()
+    );
+    assert_eq!(count(&api, "rules "), 0);
+    assert!(api.posts().iter().all(|p| !p.context.starts_with(SCHED)));
+}
