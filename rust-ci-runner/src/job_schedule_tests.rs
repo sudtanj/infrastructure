@@ -49,6 +49,11 @@ const V_USER: &str = "alice-vault-user";
 const V_PASS: &str = "hunter2-vault-pass";
 const FIRST_USER: &str = "first-vault-user";
 
+/// A shipped line without the `run=.. sha=.. branch=.. ` prefix every line carries.
+fn unprefixed(line: &str) -> String {
+    line.splitn(4, ' ').nth(3).unwrap_or(line).to_string()
+}
+
 // ---- the fake GitHub, ledger and Loki ----
 
 #[derive(Clone, Debug)]
@@ -258,7 +263,7 @@ impl Gh {
                     continue;
                 }
                 for val in s["values"].as_array().unwrap() {
-                    out.push(val[1].as_str().unwrap().to_string());
+                    out.push(unprefixed(val[1].as_str().unwrap()));
                 }
             }
         }
@@ -1148,7 +1153,11 @@ fn intake_removes_the_six_variables_from_the_process_environment() {
         std::env::set_var(k, v);
     }
     let env = w.env_fn(&[], false);
-    let real = move |k: &str| std::env::var(k).ok().or_else(|| env(k));
+    // Only the six keys come from the process: the runner sets GITHUB_API_URL and the like itself.
+    let real = move |k: &str| match SIX.iter().any(|(n, _)| *n == k) {
+        true => std::env::var(k).ok(),
+        false => env(k),
+    };
     let code = crate::job::job(&w.sched(), &real);
     assert_eq!(code, 0);
     for (k, _) in SIX {

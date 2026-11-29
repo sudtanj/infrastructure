@@ -122,7 +122,13 @@ impl Hub {
                     out.push((
                         st["stream"]["step"].as_str().unwrap_or("").to_string(),
                         st["stream"]["stream"].as_str().unwrap_or("").to_string(),
-                        val[1].as_str().unwrap().to_string(),
+                        val[1]
+                            .as_str()
+                            .unwrap()
+                            .splitn(4, ' ')
+                            .nth(3)
+                            .unwrap_or("")
+                            .to_string(),
                     ));
                 }
             }
