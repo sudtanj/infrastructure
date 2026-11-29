@@ -11,7 +11,8 @@ other repos and posts a `factory-ci` commit status on each. The same binary runs
 
 ## How a tick works
 
-An outside scheduler dispatches `.github/workflows/factory-ci-tick.yml` in B every 5 minutes. B is public, so its
+An unset `B_PRIVATE` now means B is public, so a private watched repo fails closed (the plan refuses it) instead of being treated as allowed.
+An unset `B_PRIVATE` means B is public, so a private watched repo fails closed: the plan refuses it.
 Actions minutes are free. A private B is unsupported: an idle tick would bill about 17,000 minutes a month (A25).
 
 1. `plan` reads `.github/factory-ci-repos.toml`, lists each repo's branch tips and posts nothing for commits that
@@ -65,7 +66,7 @@ runs the pushed digest with the flags of the manual workflow: it checks `git`, `
 runs `ci` against a repo outside the watch list (it must print `[runner] repository or ref not in the watch list` and exit 1)
 and copies the binary out. Only then does the workflow move `:latest`, create the GitHub release (a rerun skips an
 existing one) and print one line in the run summary: the digest, `sha256:<64 hex>`. Set the repository variable
-`RUNNER_IMAGE_DIGEST` to it only to pin a rollback. The tick and the manual workflow follow `:latest`, which moves only after the smoke step passes.
+`RUNNER_IMAGE_DIGEST` to it only to pin a rollback. The tick and the manual workflow follow `:latest`, which moves only after the smoke step passes and never to a lower version than the one it holds.
 
 Bootstrap order for a release that changes the image: land the runner and image changes, check that the `rust-ci-runner`
 pipeline passes, push the tag, then verify the digest with `docker pull` and `docker run --entrypoint docker <image>@<digest>
@@ -73,7 +74,7 @@ pipeline passes, push the tag, then verify the digest with `docker pull` and `do
 clear it to follow `:latest` again.
 
 Run the manual workflow `factory-ci-mirror-images` once for the clone and docker-in-docker images, and make the
-GHCR packages public. A tick pulls `:latest` with `docker pull`, or the pinned digest when `RUNNER_IMAGE_DIGEST` is set; a
+GHCR packages public. The `plan` job of a tick pulls `:latest` and resolves it to its digest (or uses the pinned digest when `RUNNER_IMAGE_DIGEST` is set); the item jobs pull that digest, so one tick uses one runner build. A
 malformed digest fails the tick before it touches any repo.
 
 ## The watch list
