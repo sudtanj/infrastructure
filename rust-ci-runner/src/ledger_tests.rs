@@ -408,7 +408,8 @@ fn two_stale_claims_close_the_slot_with_no_third_run() {
 fn two_racing_claims_give_exactly_one_winner() {
     // I3, SC-004: GitHub serialises the creates; the loser sees 422 and a body that is not its own
     for round in 0..40 {
-        let r = FakeReleases::new(NOW + 1000 + round);
+        // the clock is after the slot: a claim made before its slot is a forgery (FR-064)
+        let r = FakeReleases::new(NOW + round * D + 1000);
         let at = NOW + round * D;
         let (a, b) = std::thread::scope(|sc| {
             let ha = sc.spawn(|| claim(&r, &slot("p", at, RUN)).unwrap());

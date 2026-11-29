@@ -492,7 +492,7 @@ impl Claims for HttpClaims {
     }
 
     fn delete(&self, tag: &str) -> Result<(), LedgerError> {
-        let gone = |a: &Answer| matches!(a.code, 204 | 404);
+        let gone = |a: &Answer| (200..300).contains(&a.code) || a.code == 404;
         let found = self.call("GET", &format!("/releases/tags/{tag}"), None)?;
         if found.code != 404 {
             let id = serde_json::from_str::<WRelease>(&ok_or_http(found)?.body)
