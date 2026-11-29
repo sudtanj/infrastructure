@@ -1,0 +1,189 @@
+# Grafana alert rules for feature 011 (scheduled runs, the vault read). File provisioning format, import by the owner.
+# They match strings the runner emits (specs/011-ci-state-queue/contracts/loki-lines.md); no rule reads a name, a tag or a value.
+# `loki` is the uid of the Loki data source: change it on import if yours differs. Every line carries a `run= sha= branch=`
+# prefix, so each filter is a substring or a regex, never an exact line.
+# schedule-claim-failed matches "claim failed" and "claim finish failed".
+# schedule-slot-missing: 26 hours fits a daily project; for `every = "1h"` use 3h. No data is alerting.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: factory-ci-schedule
+    folder: factory-ci
+    interval: 5m
+    rules:
+      - uid: schedule-slot-missing
+        title: schedule-slot-missing
+        condition: C
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 0s
+        labels: { severity: critical }
+        annotations: { summary: "schedule-slot-missing: see rust-ci-runner/README.md, runbooks" }
+        data:
+          - refId: A
+            datasourceUid: loki
+            relativeTimeRange: { from: 3600, to: 0 }
+            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |= "claim created slot" [26h]))' }
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: lt, params: [1] } }] }
+      - uid: schedule-claim-failed
+        title: schedule-claim-failed
+        condition: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        labels: { severity: critical }
+        annotations: { summary: "schedule-claim-failed: see rust-ci-runner/README.md, runbooks" }
+        data:
+          - refId: A
+            datasourceUid: loki
+            relativeTimeRange: { from: 3600, to: 0 }
+            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |~ "claim (finish )?failed" [1h]))' }
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }] }
+      - uid: schedule-pre-claim-error
+        title: schedule-pre-claim-error
+        condition: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        labels: { severity: critical }
+        annotations: { summary: "schedule-pre-claim-error: see rust-ci-runner/README.md, runbooks" }
+        data:
+          - refId: A
+            datasourceUid: loki
+            relativeTimeRange: { from: 3600, to: 0 }
+            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |= "schedule pre-claim error" [1h]))' }
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }] }
+      - uid: vault-unavailable
+        title: vault-unavailable
+        condition: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        labels: { severity: critical }
+        annotations: { summary: "vault-unavailable: see rust-ci-runner/README.md, runbooks" }
+        data:
+          - refId: A
+            datasourceUid: loki
+            relativeTimeRange: { from: 3600, to: 0 }
+            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |= "vault unavailable" [1h]))' }
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }] }
+      - uid: vault-domain-ambiguous
+        title: vault-domain-ambiguous
+        condition: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        labels: { severity: critical }
+        annotations: { summary: "vault-domain-ambiguous: see rust-ci-runner/README.md, runbooks" }
+        data:
+          - refId: A
+            datasourceUid: loki
+            relativeTimeRange: { from: 3600, to: 0 }
+            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |= "vault domain matched" [24h]))' }
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }] }
+      - uid: claim-stale-break
+        title: claim-stale-break
+        condition: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        labels: { severity: warning }
+        annotations: { summary: "claim-stale-break: see rust-ci-runner/README.md, runbooks" }
+        data:
+          - refId: A
+            datasourceUid: loki
+            relativeTimeRange: { from: 3600, to: 0 }
+            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |= "claim stale break" [24h]))' }
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }] }
+      - uid: claim-sweep-failed
+        title: claim-sweep-failed
+        condition: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        labels: { severity: warning }
+        annotations: { summary: "claim-sweep-failed: see rust-ci-runner/README.md, runbooks" }
+        data:
+          - refId: A
+            datasourceUid: loki
+            relativeTimeRange: { from: 3600, to: 0 }
+            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |= "claim sweep failed" [24h]))' }
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }] }
+      - uid: schedule-ledger-unreadable
+        title: schedule-ledger-unreadable
+        condition: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        labels: { severity: warning }
+        annotations: { summary: "schedule-ledger-unreadable: see rust-ci-runner/README.md, runbooks" }
+        data:
+          - refId: A
+            datasourceUid: loki
+            relativeTimeRange: { from: 3600, to: 0 }
+            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |= "schedule ledger unreadable" [1h]))' }
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [2] } }] }
+      - uid: schedule-silent-exit-repeated
+        title: schedule-silent-exit-repeated
+        condition: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        labels: { severity: warning }
+        annotations: { summary: "schedule-silent-exit-repeated: see rust-ci-runner/README.md, runbooks" }
+        data:
+          - refId: A
+            datasourceUid: loki
+            relativeTimeRange: { from: 3600, to: 0 }
+            model: { refId: A, queryType: instant, expr: 'sum by (project)(count_over_time({service_name="factory-ci"} |= "schedule silent exit" [1h]))' }
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [3] } }] }
+      - uid: schedule-token-expires
+        title: schedule-token-expires
+        condition: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        labels: { severity: warning }
+        annotations: { summary: "schedule-token-expires: see rust-ci-runner/README.md, runbooks" }
+        data:
+          - refId: A
+            datasourceUid: loki
+            relativeTimeRange: { from: 3600, to: 0 }
+            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |= "schedule token expires in" [24h]))' }
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }] }
+      - uid: main-unprotected-accepted
+        title: main-unprotected-accepted
+        condition: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        labels: { severity: warning }
+        annotations: { summary: "main-unprotected-accepted: see rust-ci-runner/README.md, runbooks" }
+        data:
+          - refId: A
+            datasourceUid: loki
+            relativeTimeRange: { from: 3600, to: 0 }
+            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |= "main unprotected accepted" [24h]))' }
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }] }
