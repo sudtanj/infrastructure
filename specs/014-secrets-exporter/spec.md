@@ -133,8 +133,8 @@ Each requirement is a check for the engineer and QA. `[E]` marks an error criter
 
 ### Values
 
-- **FR-013**: THE SYSTEM SHALL read the Actions secrets from one environment variable set in exactly one step (`toJSON(secrets)`), keep only the listed names, and remove the variable from its own environment before it starts any child process. Every child starts with a cleared environment plus an allowlist (feature 008, FR-012).
-- **FR-014**: WHEN the variable is missing, empty, not a JSON object, or the runner cannot read it THE SYSTEM SHALL exit 1 with `[runner] export secrets unreadable` and write nothing. [E]
+- **FR-013**: THE SYSTEM SHALL read the Actions secrets from standard input, fed by exactly one step (`toJSON(secrets)` in that step's `env:`, piped with a shell builtin, never `-e` into the container), keep only the listed names, and read the input only after the list is known (plan decision D4). Every child starts with a cleared environment plus an allowlist (feature 008, FR-012).
+- **FR-014**: WHEN the input is missing, empty, not a JSON object, or the runner cannot read it THE SYSTEM SHALL exit 1 with `[runner] export secrets unreadable` and write nothing. [E]
 - **FR-015**: WHEN a listed name has no key in the JSON, or its value is empty THE SYSTEM SHALL count it as failed and print `[export] name P: no value`, process the other names and exit 1 at the end. It SHALL NOT write an empty value and SHALL NOT fall back to a stored value. [E]
 - **FR-016**: WHEN two JSON keys equal a listed name ignoring case THE SYSTEM SHALL count the name failed (`[export] name P: ambiguous`). [E][B]
 - **FR-017**: WHEN a value has a line under 4 characters or contains NUL THE SYSTEM SHALL count it failed (`[export] name P: too short` or `refused`). WHEN a value is over 25,000 characters it SHALL count it failed (`too long`). 25,000 passes; 25,001 fails. [E][B]
@@ -152,13 +152,13 @@ Each requirement is a check for the engineer and QA. `[E]` marks an error criter
 
 ### Timeouts and retries
 
-- **FR-026**: Each `bws` call SHALL time out after 30 seconds. The list calls SHALL retry transient failures with backoff 1, 2, 4, 8 seconds up to `FACTORY_CI_FETCH_WINDOW` (default 60), and SHALL NOT retry a 400, 401 or 403 (`[runner] secret store rejected the token`). A failed window gives `[runner] secret store unreachable`. [E]
+- **FR-026**: Each `bws` call SHALL time out after 30 seconds. The list calls SHALL retry once (the `store::fetch_json` rule of 010), and SHALL NOT retry a 400, 401 or 403 (`[runner] secret store rejected the access token`). A failed retry gives `[runner] secret store unreachable`. The backoff window and `FACTORY_CI_FETCH_WINDOW` belong to the tick's shell scripts, not to the runner (plan decision D6). [E]
 - **FR-027**: WHEN an `edit` fails transiently THE SYSTEM SHALL retry it once. WHEN a `create` fails transiently THE SYSTEM SHALL retry only after a fresh `secret list` shows the key still absent, so a create that succeeded on the server is never repeated. [E]
 - **FR-028**: THE SYSTEM SHALL stop after the job timeout of 10 minutes (workflow `timeout-minutes: 10`).
 
 ### Output and secrecy
 
-- **FR-029**: Every printed line SHALL pass `Log::emit` and its closed grammar, which gains only: the count line, the dry-run line, `[export] name P: <reason>` with reasons `no value`, `ambiguous`, `too short`, `too long`, `refused`, `write failed`, and the fixed faults of FR-004, FR-006, FR-010, FR-011, FR-014 and FR-026. No line holds a name, a value, a repo, a folder or a project id.
+- **FR-029**: Every printed line SHALL pass the closed grammar of `log.rs` (`Log::fault` and `public_form`), which gains only: the count line, the dry-run line, `[export] name P: <reason>` with reasons `no value`, `ambiguous`, `too short`, `too long`, `refused`, `repeated`, `write failed`, an `[export] entry N` line, and the fixed faults of FR-004, FR-006, FR-010, FR-011, FR-014 and FR-026. No line holds a name, a value, a repo, a folder or a project id.
 - **FR-030**: THE SYSTEM SHALL seed the redactor with every kept value, `BWS_ACCESS_TOKEN`, `BWS_ACCESS_TOKEN_EXPORT` and the repo token, with their base64 forms, before any other work. `bws` stdout and stderr SHALL be captured and discarded, never forwarded.
 - **FR-031**: THE SYSTEM SHALL write no value to disk, set no value in a file, cache, artifact, job summary, output or `GITHUB_ENV`, and the workflow SHALL have no `actions/upload-artifact`, no `actions/cache` and no `set -x`. The value reaches `bws` as an argument (T4) and nowhere else.
 - **FR-032**: THE SYSTEM SHALL run in the environment `factory-ci-export`, with `permissions: {}` (or `contents: read` only if a checkout step needs it; none is planned), a concurrency group `factory-ci-export` with `cancel-in-progress: false`, and pinned actions as the lint of 013 requires.
@@ -179,13 +179,13 @@ Each requirement is a check for the engineer and QA. `[E]` marks an error criter
 
 - New subcommand: `rust-ci-runner export-secrets --entry N | --repo OWNER/NAME [--folder PATH] [--dry-run]` (the workflow passes inputs through `env:`; the flags carry them in the process). It follows the `ci` argument rules: no repeated flag, no value starting with `--`.
 - Pipeline file: `[export]` with `secrets = [...]`, parsed by `pipeline.rs` `File` (new optional field, `deny_unknown_fields` on both levels).
-- Workflow: `.github/workflows/factory-ci-export.yml`, one job, runs the runner image like `factory-ci-manual`, with `BWS_ACCESS_TOKEN` and the repo token for reading, `BWS_ACCESS_TOKEN_EXPORT` for writing, and `FACTORY_CI_BWS_PROJECT`, `FACTORY_CI_BWS_PROJECT_EXPORT`, `GITHUB_REPOSITORY_OWNER`.
+- Workflow: `.github/workflows/factory-ci-export.yml`, one job, runs the runner image like `factory-ci-manual`, with `BWS_ACCESS_TOKEN` for reading (the clone token comes from Bitwarden), `BWS_ACCESS_TOKEN_EXPORT` for writing, and `FACTORY_CI_BWS_PROJECT`, `FACTORY_CI_BWS_PROJECT_EXPORT`, `GITHUB_REPOSITORY_OWNER`.
 
 ## Owner actions
 
 1. Create the GitHub Environment `factory-ci-export` in `sudtanj/infrastructure`. Deployment branches: `main` only. No required reviewer is needed; add yourself as one if you want a click before each run.
 2. Add every value to export as a secret of that Environment, not to the repo or the organization. Keep repo-level and organization-level secrets empty, because `toJSON(secrets)` also holds those.
-3. Add `BWS_ACCESS_TOKEN` (read) and the repo token to that Environment, the same values the `factory-ci` Environment holds.
+3. Add `BWS_ACCESS_TOKEN` (read) to that Environment, the same value the `factory-ci` Environment holds. The clone token is read from Bitwarden (`FACTORY_CI_TOKEN`) as `ci` does, so no repo token is added here (plan decision D5).
 4. In Bitwarden, create a machine account with write access to the target project only. Store its token as the Environment secret `BWS_ACCESS_TOKEN_EXPORT`. Set the variable `FACTORY_CI_BWS_PROJECT_EXPORT` to the project id.
 5. Pick the target project: the default project (shared keys are read from there) or the docker project. The free plan allows 3 machine accounts; this is the third.
 6. Confirm the Bitwarden value limit (013 T002, only an SDK figure of 25,000 characters is known).
