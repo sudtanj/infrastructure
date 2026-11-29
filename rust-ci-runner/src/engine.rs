@@ -341,6 +341,7 @@ impl Engine {
         container: &str,
         log: &Log,
         ship: bool,
+        results: &[String],
         end: Instant,
         timeout_msg: &str,
     ) -> State {
@@ -357,10 +358,14 @@ impl Engine {
         let err = child.stderr.take();
         let forms = log.secret_forms();
         let forms = &forms;
-        // A step that holds secrets prints where the log prints and ships nothing of its output.
+        // A step that holds secrets prints where the log prints and ships nothing of its output, except a
+        // stdout line equal to a declared `results` string (011 FR-087), shipped as `result <string>`.
         let emit = |l: &str, stream: &str| {
+            let line = l.strip_suffix('\n').unwrap_or(l);
             if ship {
                 log.out(who, stream, l)
+            } else if stream == "stdout" && results.iter().any(|r| r == line) {
+                log.out(who, stream, &format!("result {line}"))
             } else {
                 log.out_local(who, l)
             }
@@ -425,7 +430,17 @@ impl Engine {
         a.extend(extra.iter().cloned());
         a.extend(strs(&["--entrypoint", "sh", image, "-c", &script]));
         let env = [(s("FCI_TOKEN"), s(token))];
-        self.run_logged(&a, &env, "clone", &name, log, true, end, "clone timed out")
+        self.run_logged(
+            &a,
+            &env,
+            "clone",
+            &name,
+            log,
+            true,
+            &[],
+            end,
+            "clone timed out",
+        )
     }
 }
 
@@ -596,6 +611,7 @@ fn run_step(ctx: &RunCtx, name: &str, step: &Step, side: Option<&Sidecar>) -> St
         &container,
         ctx.log,
         env.is_empty(),
+        &step.results,
         end,
         &msg,
     )

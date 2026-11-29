@@ -89,7 +89,6 @@ fn shipped(toml: &str, out: &str, err: &str) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_declared_line_is_shipped_as_a_result_line() {
     // contracts "Step key results": declared line shipped to Loki as `result <string>`
     let got = shipped(
@@ -101,7 +100,6 @@ fn a_declared_line_is_shipped_as_a_result_line() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn each_matching_line_is_shipped_in_order_and_a_repeat_is_shipped_again() {
     let got = shipped(
         &marked("results = [\"claimed\", \"not ready\"]"),
@@ -115,7 +113,6 @@ fn each_matching_line_is_shipped_in_order_and_a_repeat_is_shipped_again() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_near_miss_is_not_shipped() {
     // trailing space, other case, a prefix, a suffix, a leading space, a longer line, a tab
     let out = "claimed \nClaimed\nCLAIMED\n claimed\nclaimed!\nxclaimed\nclaimed claimed\nclaimed\tx\n\tclaimed\ncla imed\nclaime\nclaimed\n";
@@ -124,7 +121,6 @@ fn a_near_miss_is_not_shipped() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_line_holding_the_secret_is_not_shipped_and_never_in_clear() {
     // I12: the canary line is dark; and nothing that ships holds the value
     let out = format!("{VALUE}\nprefix {VALUE} suffix\nclaimed\n");
@@ -134,7 +130,6 @@ fn a_line_holding_the_secret_is_not_shipped_and_never_in_clear() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn only_stdout_lines_count() {
     // contracts: "a stdout line"; the same text on stderr stays dark
     let got = shipped(
@@ -153,7 +148,6 @@ fn a_step_that_declares_no_results_ships_nothing_when_it_holds_secrets() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_result_of_80_characters_matches_byte_for_byte() {
     let long = "a".repeat(80);
     let got = shipped(
@@ -165,7 +159,6 @@ fn a_result_of_80_characters_matches_byte_for_byte() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_result_with_inner_spaces_and_punctuation_matches() {
     let got = shipped(
         &marked("results = [\"not ready: retry in 5 min\"]"),
@@ -185,7 +178,6 @@ fn clash(declared: &[&str], values: &[&str]) -> bool {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_declared_string_equal_to_a_value_is_refused() {
     // FR-087: `pipeline file refused` before the claim
     assert!(clash(&["claimed"], &["claimed"]));
@@ -193,7 +185,6 @@ fn a_declared_string_equal_to_a_value_is_refused() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_declared_string_that_contains_or_is_contained_in_a_value_is_refused() {
     assert!(clash(&["token is claimed-now"], &["claimed-now"]));
     assert!(clash(&["claimed"], &["xx-claimed-yy"]));
@@ -201,7 +192,6 @@ fn a_declared_string_that_contains_or_is_contained_in_a_value_is_refused() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_declared_string_that_overlaps_the_base64_form_or_a_line_is_refused() {
     let v = "line-one-secret\nline-two-secret";
     assert!(clash(&[&base64(v.as_bytes())], &[v]));
@@ -212,7 +202,6 @@ fn a_declared_string_that_overlaps_the_base64_form_or_a_line_is_refused() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn declared_strings_that_share_nothing_with_any_value_pass() {
     assert!(!clash(
         &["claimed", "not ready"],
@@ -223,7 +212,6 @@ fn declared_strings_that_share_nothing_with_any_value_pass() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_step_without_results_never_clashes() {
     let p = parse(&marked("")).unwrap();
     assert!(!p.results_clash(&["anything-at-all".to_string()]));

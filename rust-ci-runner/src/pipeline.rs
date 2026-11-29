@@ -523,8 +523,18 @@ impl Pipeline {
 
     /// 011 FR-087: true when a declared `results` string of any step contains, or is contained in, a value,
     /// its base64 form or a line of 4 or more characters of it.
-    pub fn results_clash(&self, _values: &[String]) -> bool {
-        todo!("011 T039")
+    pub fn results_clash(&self, values: &[String]) -> bool {
+        let mut needles: Vec<String> = Vec::new();
+        for v in values.iter().filter(|v| !v.is_empty()) {
+            needles.push(v.clone());
+            needles.push(crate::util::base64(v.as_bytes()));
+            needles.extend(v.lines().filter(|l| l.len() >= 4).map(String::from));
+        }
+        self.steps.values().flat_map(|s| &s.results).any(|r| {
+            needles
+                .iter()
+                .any(|n| r.contains(n.as_str()) || n.contains(r.as_str()))
+        })
     }
 
     pub fn needs_docker(&self) -> bool {
