@@ -392,6 +392,14 @@ plan_world; cand_row; run_plan RUNNER_TEMP="$W/no-such-dir"
 eq "no temp dir: exit 1" 1 "$RC"; has "no temp dir: fixed text" "$(cat "$W/gh_summary")" "cannot create a temp file"
 eq "no temp dir: no store call" 0 "$(bwscalls)"; eq "no temp dir: no phase A" "" "$(lph)"; eq "no temp dir: no output" "" "$(cat "$W/gh_out")"; rm -rf "$W"
 
+# a project name that is not a plain id never reaches bws
+for bad in 'a b' '-lead' 'a;b' 'proj/../x' "$(printf 'proj\nx')" "$(head -c 65 /dev/zero | tr '\0' 'a')"; do
+  plan_world; run_plan FACTORY_CI_BWS_PROJECT="$bad"
+  lfail "project name refused" "secret project name is not valid"; eq "project name refused: no store call" 0 "$(bwscalls)"; rm -rf "$W"
+done
+plan_world; cand_row; run_plan FACTORY_CI_BWS_PROJECT="$(head -c 64 /dev/zero | tr '\0' 'a')"
+eq "project name of 64 characters: exit" 0 "$RC"; rm -rf "$W"
+
 # a failing phase A still removes the file
 plan_world; cand_row; : > "$W/state/plan.a.fail"; run_plan
 eq "phase A fails: exit 1" 1 "$RC"; eq "phase A fails: the list file is gone" 0 "$([ -e "$(cat "$W/state/list.path")" ] && echo 1 || echo 0)"

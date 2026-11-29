@@ -28,6 +28,8 @@ fci_list() {
   FCI_JSON=
   FCI_ERR=
   [ -n "$project" ] || { FCI_ERR="no secret project configured"; return 1; }
+  # same rule as valid_project in rust-ci-runner/src/store.rs; the value goes to bws argv
+  [[ $project =~ ^[0-9A-Za-z][0-9A-Za-z-]{0,63}$ ]] || { FCI_ERR="secret project name is not valid"; return 1; }
   command -v bws > /dev/null 2>&1 || { FCI_ERR="secret store unreachable"; return 1; }
   errf=$(mktemp "${RUNNER_TEMP:-/tmp}/fci-err.XXXXXX") || { FCI_ERR="secret store unreachable"; return 1; }
   while :; do
