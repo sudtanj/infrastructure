@@ -23,6 +23,7 @@ rows=$tmp/fci-rows.json
 summary=$tmp/fci-summary.md
 list=
 rm -f "$cand" "$rows" "$summary"
+trap 'rm -f "$list" "$cand" "$rows" "$summary"' EXIT
 
 fail() {
   [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '%s\n' "$(fci_clean "$1")" >> "$GITHUB_STEP_SUMMARY"
@@ -98,6 +99,7 @@ while IFS= read -r row; do
   fi
 done < <(jq -c '.[]' "$rows")
 rm -f "$cand" "$rows" "$summary"
+trap 'rm -f "$list" "$cand" "$rows" "$summary"' EXIT
 
 matrix() { if [ "$#" -eq 0 ]; then echo '{"include":[]}'; else printf '%s\n' "$@" | jq -sc '{include: .}'; fi; }
 {

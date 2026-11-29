@@ -66,12 +66,14 @@ case "\$1" in
       *" --rows-in "*)
         echo C >> \$d/phases
         while [ \$# -gt 0 ]; do case \$1 in --rows-out) ro=\$2; shift;; --summary) sm=\$2; shift;; esac; shift; done
+        [ -e \$d/plan.c.fail ] && { echo "bad rows" >&2; exit 1; }
         cp \$d/rows.json "\$ro"; echo "item 0: o/r" > "\$sm"; echo "fail_tick=\$(cat \$d/fail_tick 2>/dev/null || echo 0)"; exit 0;;
       *)
         echo A >> \$d/phases
         while [ \$# -gt 0 ]; do case \$1 in --rows-out) ro=\$2; shift;; --repos) rp=\$2; shift;; esac; shift; done
         echo "\$rp" > \$d/list.path; stat -c %a "\$rp" > \$d/list.mode 2>/dev/null; cp "\$rp" \$d/list.content 2>/dev/null
         [ -e \$d/plan.a.fail ] && { echo "bad list" >&2; exit 1; }
+        [ -e \$d/plan.a.term ] && { kill -TERM \$PPID; sleep 1; exit 1; }
         cp \$d/cand.json "\$ro"; exit 0;;
     esac;;
   job)
@@ -395,6 +397,14 @@ plan_world; cand_row; : > "$W/state/plan.a.fail"; run_plan
 eq "phase A fails: exit 1" 1 "$RC"; eq "phase A fails: the list file is gone" 0 "$([ -e "$(cat "$W/state/list.path")" ] && echo 1 || echo 0)"
 eq "phase A fails: no list file left" 0 "$(lntmp)"; eq "phase A fails: no output" "" "$(cat "$W/gh_out")"
 lacks "phase A fails: no list text anywhere public" "$(lpublic)" secretmarkrepo; rm -rf "$W"
+
+# a failing phase C and a signal during phase A (no explicit cleanup runs) leave no list file
+plan_world; cand_row; : > "$W/state/plan.c.fail"; run_plan
+eq "phase C fails: exit 1" 1 "$RC"; eq "phase C fails: A then C ran" "A C" "$(lph)"
+eq "phase C fails: no list file left" 0 "$(lntmp)"; rm -rf "$W"
+plan_world; cand_row; : > "$W/state/plan.a.term"; run_plan
+eq "SIGTERM in phase A: exit non-zero" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+eq "SIGTERM in phase A: the exit trap removed the list file" 0 "$(lntmp)"; rm -rf "$W"
 
 # the script never traces and never prints the value
 eq "the plan script has no set -x" 0 "$(grep -c '^[^#]*set -x' "$here/factory-ci-plan.sh")"
