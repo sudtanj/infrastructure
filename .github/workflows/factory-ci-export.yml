@@ -126,7 +126,7 @@ jobs:
           FOLDER: ${{ inputs.folder }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          set -eu
+          set -euo pipefail
           flags=(--entry "$SOURCE" --folder "$FOLDER")
           if [ "$DRY_RUN" = true ]; then flags+=(--dry-run); fi
           jq -n 'env | with_entries(select(.key | test("^EXPORT_[0-9][0-9]$")))' | \

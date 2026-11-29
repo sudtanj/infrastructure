@@ -335,7 +335,8 @@ fn export(
     };
     let sec = match store::parse_list(&json) {
         Ok(v) => v,
-        Err(e) => return fail(&e.to_string()),
+        // a missing or unusable key has no fixed fault text of its own
+        Err(_) => return fail("secret store unreachable"),
     };
     let owner = env("GITHUB_REPOSITORY_OWNER").unwrap_or_default();
     let list = store::watch_text(&json)

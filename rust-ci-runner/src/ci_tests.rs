@@ -3560,6 +3560,28 @@ mod export_helpers {
     }
 
     #[test]
+    fn ci_checks_the_id_only_whatever_the_default_branch() {
+        // `ci` takes its ref from `--ref`: a default branch with `+`, `@` or `#`, or none, must not stop it
+        use crate::ci::check_id;
+        for body in [
+            "{\"id\":42,\"default_branch\":\"a+b\"}",
+            "{\"id\":42,\"default_branch\":\"a@b\"}",
+            "{\"id\":42,\"default_branch\":\"a#b\"}",
+            "{\"id\":42,\"default_branch\":\"\"}",
+            "{\"id\":42}",
+        ] {
+            let a = api(200, body);
+            assert!(
+                check_id("o/r", 42, TOK, &seams_for(&a.url)).is_ok(),
+                "{body}"
+            );
+            assert!(branch_of(body).is_err(), "export still refuses {body}");
+        }
+        let a = api(200, "{\"id\":43,\"default_branch\":\"main\"}");
+        assert!(check_id("o/r", 42, TOK, &seams_for(&a.url)).is_err());
+    }
+
+    #[test]
     fn identity_still_refuses_a_different_id_a_bad_status_and_an_unreadable_answer() {
         assert!(branch_of("{\"id\":43,\"default_branch\":\"main\"}").is_err());
         assert!(branch_of("{\"default_branch\":\"main\"}").is_err());

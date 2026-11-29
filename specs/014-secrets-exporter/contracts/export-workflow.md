@@ -42,7 +42,7 @@ jobs:
                 -e GITHUB_REPOSITORY_OWNER "$RUNNER_IMAGE" export-secrets "${flags[@]}" --work /tmp
 ```
 
-The runner validates `source` and `folder` (a bad value is `bad arguments`); the shell passes them as data. The step holds the fifty slot values and both tokens in its environment for its lifetime (same user, same throwaway VM as the argv exposure). `jq` selects slot names only, so no token enters the stdin JSON. No `pipefail`: the exit code of the step is the runner's.
+The runner validates `source` and `folder` (a bad value is `bad arguments`); the shell passes them as data. The step holds the fifty slot values and both tokens in its environment for its lifetime (same user, same throwaway VM as the argv exposure). `jq` selects slot names only, so no token enters the stdin JSON. `set -o pipefail` is on: a failed `jq` fails the step, and the runner exits 0 only when no slot failed, so the step exit is the runner's otherwise.
 
 No docker login (the image is public), no docker socket, no checkout, no `set -x`, no artifact, no cache, no `GITHUB_ENV` write of a value, no job summary.
 

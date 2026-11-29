@@ -199,6 +199,8 @@ What each slot becomes:
 
 The target is `FACTORY_CI_BWS_PROJECT`, or `FACTORY_CI_BWS_PROJECT_DOCKER` when the entry has `allow_docker`. The write token `BWS_ACCESS_TOKEN_EXPORT` needs "Can read, write" on that project. The read token fetches the watch list and the clone token. Each `bws` call gets one token and a 30 second cap. A failed write is not retried; run the export again to finish.
 
+The 1 MiB cap on standard input covers all 50 slots, mapped or not, so a few large unmapped secrets can fail the run with `export secrets unreadable`.
+
 `bws` takes the value as an argument, so it shows in the process list of the throwaway GitHub VM for the length of the call. The output is slot numbers and counts only (`[export] slot 03: too short`, `[export] created 2, updated 0, unchanged 1, skipped 0, failed 0`). If a watched repo ever gets outside writers, add a per-entry slot allowance.
 
 Do not add `[export]` to a repo's file before 0.6.0 is `latest`: older runners refuse the unknown key. Only one export runs at a time and one more waits. To roll back, run `gh workflow disable factory-ci-export`, revoke the export token, restore overwritten values from your backup, and only then clear or re-pin `RUNNER_IMAGE_DIGEST`.

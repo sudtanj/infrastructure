@@ -389,7 +389,7 @@ fn steps(
         log.fault("cannot reach the container engine");
         return false;
     }
-    if let Err(e) = identity(&a.repo, a.id, token, s) {
+    if let Err(e) = check_id(&a.repo, a.id, token, s) {
         detail(&format!("identity check: {e}"));
         log.fault("repository identity check failed");
         return false;
@@ -521,9 +521,14 @@ fn run_checkout(
     (passed, image)
 }
 
-/// `GET <api>/repos/<repo>`: the numeric id must be the one in the watch entry. Returns the default branch,
-/// which must be ref-shaped. Errors are fixed text.
-pub(crate) fn identity(repo: &str, want: u64, token: &str, s: &Seams) -> Result<String, String> {
+/// `GET <api>/repos/<repo>`: the numeric id must be the one in the watch entry. Returns the default branch as the
+/// API gave it, if any, unchecked. Errors are fixed text.
+pub(crate) fn check_id(
+    repo: &str,
+    want: u64,
+    token: &str,
+    s: &Seams,
+) -> Result<Option<String>, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(s.limits.identity)
         .redirects(0)
@@ -548,10 +553,14 @@ pub(crate) fn identity(repo: &str, want: u64, token: &str, s: &Seams) -> Result<
     if json.as_ref().and_then(|v| v["id"].as_u64()) != Some(want) {
         return Err("id differs from the watch entry".to_string());
     }
-    json.as_ref()
-        .and_then(|v| v["default_branch"].as_str())
+    Ok(json.and_then(|v| v["default_branch"].as_str().map(String::from)))
+}
+
+/// `check_id`, and the default branch must be ref-shaped: the export fetches it. `ci` takes its ref from the
+/// caller and uses `check_id` alone.
+pub(crate) fn identity(repo: &str, want: u64, token: &str, s: &Seams) -> Result<String, String> {
+    check_id(repo, want, token, s)?
         .filter(|b| ref_ok(b))
-        .map(String::from)
         .ok_or_else(|| "default branch unusable".to_string())
 }
 

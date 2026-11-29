@@ -377,3 +377,16 @@ impl Api for FakeApi {
         Ok(())
     }
 }
+
+/// Writes an executable test stub. A child writes it, so this process holds no write descriptor: another
+/// thread that forks while one is open leaks it into its child and the exec of the stub fails with ETXTBSY.
+pub(crate) fn write_exec(path: &std::path::Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let done = std::process::Command::new("/bin/sh")
+        .args(["-c", "printf '%s' \"$0\" > \"$1\"", text])
+        .arg(path)
+        .status()
+        .expect("sh starts");
+    assert!(done.success(), "cannot write {}", path.display());
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}

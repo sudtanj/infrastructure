@@ -34,7 +34,6 @@ use crate::log::{public_form, tests::Buf, FAULTS};
 use crate::store::{usable_secret, Row};
 use crate::util::{base64, random_id};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -289,7 +288,7 @@ fn the_exporter_and_the_reader_share_one_rule() {
         accepted += usize::from(none);
     }
     assert!(
-        accepted > 10,
+        accepted > 30,
         "the sweep never produced a usable value: {accepted}"
     );
 }
@@ -709,6 +708,8 @@ struct X {
     /// Rows of the target project: id, key, value.
     rows: Vec<(String, String, String)>,
     target_raw: Option<String>,
+    /// Replaces the whole answer of the read-token list.
+    read_raw: Option<String>,
     target_fail: Option<String>,
     read_fail: Option<String>,
     watch: Option<String>,
@@ -749,6 +750,7 @@ impl X {
             file: table(&[(1, "NAME_ONE"), (2, "NAME_TWO")]),
             rows: Vec::new(),
             target_raw: None,
+            read_raw: None,
             target_fail: None,
             read_fail: None,
             watch: None,
@@ -792,8 +794,7 @@ impl X {
 
     fn script(&self, name: &str, text: &str) {
         let p = self.root.join(name);
-        std::fs::write(&p, text).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fake::write_exec(&p, text);
     }
 
     fn scripts(&self) {
@@ -823,7 +824,9 @@ impl X {
         }
         std::fs::write(
             self.root.join("read.out"),
-            serde_json::Value::Array(read).to_string(),
+            self.read_raw
+                .clone()
+                .unwrap_or_else(|| serde_json::Value::Array(read).to_string()),
         )
         .unwrap();
         let target: Vec<_> = self
@@ -1565,6 +1568,36 @@ fn the_owner_rule_uses_the_owner_variable() {
     assert!(x.writes().is_empty());
     assert_public(&x);
     assert_eq!(x.work_entries(), 0);
+}
+
+#[test]
+fn a_read_list_without_the_clone_token_is_a_fixed_line_and_nothing_runs() {
+    // `parse_list` fails with a count or unusable-value error: one fixed fault, never empty output
+    let rows = |drop: &str, value: &str| {
+        let mut v = vec![("FACTORY_CI_REPOS", "x"), ("FACTORY_CI_TOKEN", CLONE)];
+        v.extend(LOG_ROWS);
+        v.retain(|(k, _)| *k != drop);
+        let list: Vec<_> = v
+            .iter()
+            .map(|(k, val)| {
+                let shown = if *k == "FACTORY_CI_TOKEN" && drop.is_empty() {
+                    value
+                } else {
+                    *val
+                };
+                serde_json::json!({"id": "r", "key": k, "value": shown})
+            })
+            .collect();
+        serde_json::Value::Array(list).to_string()
+    };
+    for raw in [rows("FACTORY_CI_TOKEN", ""), rows("", "abc")] {
+        let mut x = X::new();
+        x.read_raw = Some(raw);
+        let code = x.go(&x.args("1", &[]));
+        fault(&x, code, "secret store unreachable");
+        assert_eq!(x.gits(), 0);
+        assert!(!x.touched());
+    }
 }
 
 #[test]

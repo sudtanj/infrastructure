@@ -18,7 +18,6 @@
 
 use crate::engine::Engine;
 use crate::store::{fetch, fetch_with, parse_list, parse_list_with, Held, NamedError};
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -67,8 +66,7 @@ impl Sandbox {
             self.dir.display()
         );
         let p = self.dir.join("bws.sh");
-        std::fs::write(&p, script).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fake::write_exec(&p, &script);
         p.display().to_string()
     }
 
