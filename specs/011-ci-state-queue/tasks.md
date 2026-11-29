@@ -67,8 +67,8 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 ## Phase 5: Review fixes
 
 - [x] T041 Alert `main unprotected accepted` also matches tick rows: expr filter `|~ "(main|schedule) unprotected accepted"` in `alerts/factory-ci.yaml` (reviewer B1)
-- [ ] T042 `ledger::sweep` returns a failure result and `job.rs` writes `claim sweep failed` (FR-079, B2)
-- [ ] T043 Plan heartbeat emits `schedule ignored <n>` (FR-071)
+- [x] T042 `ledger::sweep` returns a failure result and `job.rs` writes `claim sweep failed` (FR-079, B2)
+- [x] T043 Plan heartbeat emits `schedule ignored <n>` (FR-071)
 - [ ] T044 `rust-ci-runner/README.md` gets the remaining FR-041 wording: tick latency, slot coalescing, tick on GitHub-hosted runners, 14-day token reminder (FR-041)
 - [ ] T045 Emit `schedule silent exit nothing due` and `schedule silent exit` on the `Claimed::Lost` exit, with tests (qa gap 6, reviewer 8)
 - [ ] T046 Stale `-1` `Dead` branch in `plan.rs` skips posting `error` when an own `error` status exists on the sha and context, with a test (reviewer 1)

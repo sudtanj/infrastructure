@@ -238,14 +238,12 @@ pub fn finish(c: &dyn Claims, id: u64, passed: bool, epoch: i64, run_id: &str) -
 }
 
 /// Keeps the `KEEP` newest tags of exactly `project` and never `current`; at most 5 deletions.
-/// Returns how many it deleted; a failure ends it quietly.
-pub fn sweep(c: &dyn Claims, project: &str, current: &str) -> usize {
+/// Returns how many it deleted; a failed list or delete ends it with that error.
+pub fn sweep(c: &dyn Claims, project: &str, current: &str) -> Result<usize, LedgerError> {
     let Some(p) = tag_project(project) else {
-        return 0;
+        return Ok(0);
     };
-    let Ok(listed) = c.list(&p) else {
-        return 0;
-    };
+    let listed = c.list(&p)?;
     let head = format!("{PREFIX}{p}/");
     let mut names: Vec<String> = listed
         .into_iter()
@@ -260,12 +258,10 @@ pub fn sweep(c: &dyn Claims, project: &str, current: &str) -> usize {
         .filter(|t| *t != current)
         .take(MAX_SWEEP)
     {
-        if c.delete(t).is_err() {
-            break;
-        }
+        c.delete(t)?;
         deleted += 1;
     }
-    deleted
+    Ok(deleted)
 }
 
 /// The only host the schedule token is sent to.

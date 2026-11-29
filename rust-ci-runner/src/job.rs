@@ -985,9 +985,10 @@ fn scheduled_attempt(
     } else {
         line("claim finish failed");
     }
-    let swept = ledger::sweep(&claims, &o.t.project, &tag);
-    if swept > 0 {
-        line(&format!("claim swept {swept}"));
+    match ledger::sweep(&claims, &o.t.project, &tag) {
+        Ok(0) => {}
+        Ok(swept) => line(&format!("claim swept {swept}")),
+        Err(_) => line("claim sweep failed"),
     }
     let last = tee.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let reason = last.filter(|_| state == "success").unwrap_or(reason);

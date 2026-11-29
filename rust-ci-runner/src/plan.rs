@@ -141,6 +141,8 @@ pub struct SchedStats {
     pub backoff: usize,
     pub refused: usize,
     pub accepted: usize,
+    /// Entries that cannot schedule (other secret branches, docker, public repo); a count, no name.
+    pub ignored: usize,
 }
 
 #[derive(Debug)]
@@ -234,6 +236,7 @@ pub fn candidates(apis: &Apis, list: &[WatchEntry], o: &Opts) -> Candidates {
                 c.sched.backoff += p.sched.backoff;
                 c.sched.refused += p.sched.refused;
                 c.sched.accepted += p.sched.accepted;
+                c.sched.ignored += p.sched.ignored;
             }
             Err(Stop::Problem(why)) => {
                 c.problems
@@ -367,9 +370,12 @@ fn read_repo(
             }
         }
     }
-    if let Some(tip) = main_tip.filter(|_| e.store_allowed("main", repo.private) && !e.allow_docker)
-    {
-        scheduled(api, e, o, cache, (&repo, &tip), reads, &mut out)?;
+    if let Some(tip) = main_tip {
+        if e.store_allowed("main", repo.private) && !e.allow_docker {
+            scheduled(api, e, o, cache, (&repo, &tip), reads, &mut out)?;
+        } else {
+            out.sched.ignored += 1;
+        }
     }
     Ok(out)
 }
@@ -749,6 +755,7 @@ pub fn finish(apis: &Apis, cand: Candidates, o: &Opts) -> Final {
             (due, format!("schedule due {due} rows")),
             (s.unreadable, "schedule ledger unreadable".to_string()),
             (s.backoff, format!("schedule backoff {}", s.backoff)),
+            (s.ignored, format!("schedule ignored {}", s.ignored)),
             (s.refused, format!("schedule gate refused {}", s.refused)),
             (
                 s.accepted,

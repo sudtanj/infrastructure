@@ -551,7 +551,7 @@ fn sweep_keeps_the_four_newest_and_deletes_the_rest() {
     // FR-079, I7
     let r = FakeReleases::new(NOW + 9 * D);
     let tags = seed(&r, "p", 6);
-    assert_eq!(sweep(&r, "p", &tags[5]), 2);
+    assert_eq!(sweep(&r, "p", &tags[5]), Ok(2));
     assert_eq!(r.tags(), tags[2..].to_vec());
     assert!(r.calls().iter().any(|c| c.starts_with("list p")));
 }
@@ -560,7 +560,7 @@ fn sweep_keeps_the_four_newest_and_deletes_the_rest() {
 fn sweep_deletes_nothing_at_four_or_fewer() {
     let r = FakeReleases::new(NOW + 9 * D);
     let tags = seed(&r, "p", 4);
-    assert_eq!(sweep(&r, "p", &tags[3]), 0);
+    assert_eq!(sweep(&r, "p", &tags[3]), Ok(0));
     assert_eq!(r.tags().len(), 4);
     assert!(!r.calls().iter().any(|c| c.starts_with("delete")));
 }
@@ -570,11 +570,11 @@ fn sweep_never_deletes_the_claim_just_run() {
     // I7: the current claim is among what stays, whatever the order
     let r = FakeReleases::new(NOW + 30 * D);
     let tags = seed(&r, "p", 8);
-    sweep(&r, "p", &tags[7]);
+    let _ = sweep(&r, "p", &tags[7]);
     assert!(r.tags().contains(&tags[7]));
     let r = FakeReleases::new(NOW + 30 * D);
     let tags = seed(&r, "p", 8);
-    sweep(&r, "p", &tags[0]);
+    let _ = sweep(&r, "p", &tags[0]);
     assert!(r.tags().contains(&tags[0]), "the current claim was deleted");
     assert!(r.tags().len() <= 5);
 }
@@ -584,7 +584,7 @@ fn sweep_deletes_at_most_five_per_run() {
     // contracts/ledger.md
     let r = FakeReleases::new(NOW + 60 * D);
     let tags = seed(&r, "p", 20);
-    assert_eq!(sweep(&r, "p", &tags[19]), 5);
+    assert_eq!(sweep(&r, "p", &tags[19]), Ok(5));
     assert_eq!(r.tags().len(), 15);
     assert_eq!(
         r.calls().iter().filter(|c| c.starts_with("delete")).count(),
@@ -598,7 +598,7 @@ fn sweep_of_x_never_touches_x_slash_y() {
     let r = FakeReleases::new(NOW + 30 * D);
     let x = seed(&r, "x", 6);
     let xy = seed(&r, "x/y", 6);
-    sweep(&r, "x", &x[5]);
+    let _ = sweep(&r, "x", &x[5]);
     let left = r.tags();
     for tg in &xy {
         assert!(left.contains(tg), "{tg} was swept by x");
@@ -610,7 +610,7 @@ fn sweep_of_x_never_touches_x_slash_y() {
         4
     );
     // and the nested project sweeps only itself
-    sweep(&r, "x/y", &xy[5]);
+    let _ = sweep(&r, "x/y", &xy[5]);
     assert_eq!(r.tags().iter().filter(|g| g.contains("/x/y/")).count(), 4);
     assert_eq!(r.tags().iter().filter(|g| g.contains("/x/2")).count(), 4);
 }
@@ -621,7 +621,7 @@ fn sweep_ignores_names_that_are_not_the_grammar() {
     let tags = seed(&r, "p", 6);
     r.set("factory-ci-schedule/p/notaslot", "x");
     r.set("factory-ci-schedule/p/20261126T000000Z-2", "x");
-    sweep(&r, "p", &tags[5]);
+    let _ = sweep(&r, "p", &tags[5]);
     let left = r.tags();
     assert!(left.contains(&"factory-ci-schedule/p/notaslot".to_string()));
     assert!(left.contains(&"factory-ci-schedule/p/20261126T000000Z-2".to_string()));
@@ -635,7 +635,7 @@ fn sweep_keeps_both_tries_of_a_slot_in_name_order() {
     r.set(&retry, &body('p', NOW + 2 * D + 10, RUN));
     tags.push(retry);
     r.set(&t("p", NOW + 3 * D, 0), &body('p', NOW + 3 * D + 10, RUN));
-    sweep(&r, "p", &t("p", NOW + 3 * D, 0));
+    let _ = sweep(&r, "p", &t("p", NOW + 3 * D, 0));
     // five names, the oldest is gone
     assert!(!r.tags().contains(&tags[0]));
     assert_eq!(r.tags().len(), 4);
@@ -647,12 +647,12 @@ fn a_failed_list_or_delete_never_fails_the_run() {
     let r = FakeReleases::new(NOW + 30 * D);
     let tags = seed(&r, "p", 6);
     r.fail_list();
-    assert_eq!(sweep(&r, "p", &tags[5]), 0);
+    assert_eq!(sweep(&r, "p", &tags[5]), Err(LedgerError::Net));
     assert_eq!(r.tags().len(), 6);
     let r = FakeReleases::new(NOW + 30 * D);
     let tags = seed(&r, "p", 6);
     r.fail_deletes();
-    assert_eq!(sweep(&r, "p", &tags[5]), 0);
+    assert_eq!(sweep(&r, "p", &tags[5]), Err(LedgerError::Net));
     assert_eq!(r.tags().len(), 6);
 }
 

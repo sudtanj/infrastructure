@@ -753,7 +753,6 @@ fn the_heartbeat_counts_ledger_faults_and_backoffs() {
 }
 
 #[test]
-#[ignore = "gap: FR-071 and loki-lines.md list `schedule ignored <n>` in the plan heartbeat; plan.rs writes due, ledger unreadable, backoff, gate refused and unprotected accepted only"]
 fn the_heartbeat_counts_schedules_ignored_by_the_entry_gate() {
     let api = fake();
     world(&api);

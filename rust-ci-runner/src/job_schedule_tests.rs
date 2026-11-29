@@ -1374,7 +1374,6 @@ fn a_sweep_list_that_fails_leaves_the_run_exit_status_and_claim_unchanged() {
 }
 
 #[test]
-#[ignore = "gap: FR-079 and loki-lines.md name `claim sweep failed`; ledger::sweep returns a count only and job.rs never writes the line, so the alert claim-sweep-failed cannot fire"]
 fn a_sweep_list_that_fails_writes_claim_sweep_failed() {
     let w = W::new(&vault_toml());
     seed_old_claims(&w, 6);
