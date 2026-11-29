@@ -9,8 +9,9 @@ use toml::{Table, Value};
 pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 100;
 const MAX_LIST: usize = 20;
-const ENTRY_KEYS: [&str; 6] = [
+const ENTRY_KEYS: [&str; 7] = [
     "repo",
+    "provider",
     "id",
     "branches",
     "secret_branches",
@@ -20,7 +21,7 @@ const ENTRY_KEYS: [&str; 6] = [
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WatchEntry {
-    /// 1-based position of the table in the text (T009 sets it; the test-first stub leaves 0).
+    /// 1-based position of the table in the text; every message names an entry by it.
     pub number: usize,
     pub repo: String,
     pub id: Option<u64>,
@@ -88,17 +89,16 @@ fn valid_repo(r: &str) -> bool {
     owner_ok && name_ok
 }
 
-fn glob_problem(g: &str) -> Option<String> {
+fn glob_problem(g: &str) -> Option<&'static str> {
     if g.is_empty() || g.len() > 100 {
-        return Some("length must be 1 to 100".to_string());
+        return Some("length");
     }
     if g.contains("..") {
-        return Some("unsupported sequence ..".to_string());
+        return Some("unsupported sequence");
     }
-    let bad = g
-        .chars()
-        .find(|c| !c.is_ascii_graphic() || "\\[]{}!^~:".contains(*c))?;
-    Some(format!("unsupported character {}", bad.escape_debug()))
+    g.chars()
+        .any(|c| !c.is_ascii_graphic() || "\\[]{}!^~:".contains(c))
+        .then_some("unsupported character")
 }
 
 fn strings(v: &Value, key: &str, label: &str, bad: &mut Vec<String>) -> Vec<String> {
@@ -124,7 +124,7 @@ fn globs(v: &Value, key: &str, label: &str, bad: &mut Vec<String>) -> Vec<String
     let list = strings(v, key, label, bad);
     for g in &list {
         if let Some(why) = glob_problem(g) {
-            bad.push(format!("{label}: malformed glob {g:?} ({why})"));
+            bad.push(format!("{label}: malformed glob ({why})"));
         }
     }
     list
@@ -134,12 +134,15 @@ pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
     if text.len() > MAX_BYTES {
         return Err(vec![format!("file: larger than {} KB", MAX_BYTES / 1024)]);
     }
-    let root: Table = text
-        .parse()
-        .map_err(|e: toml::de::Error| vec![format!("file: {}", e.message().replace('\n', " "))])?;
+    let root: Table = text.parse().map_err(|e: toml::de::Error| {
+        let at = e.span().map_or(0, |s| s.start).min(text.len());
+        let before = &text.as_bytes()[..at];
+        let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+        vec![format!("line {line}: invalid TOML")]
+    })?;
     let mut bad = Vec::new();
-    for k in root.keys().filter(|k| *k != "watch") {
-        bad.push(format!("file: unknown key {k:?}"));
+    if root.keys().any(|k| k != "watch") {
+        bad.push("file: unknown top-level key".to_string());
     }
     let tables = match root.get("watch") {
         None => &[][..],
@@ -150,6 +153,9 @@ pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
             ])
         }
     };
+    if tables.is_empty() {
+        bad.push("file: no entries".to_string());
+    }
     if tables.len() > MAX_ENTRIES {
         bad.push(format!("file: more than {MAX_ENTRIES} entries"));
     }
@@ -157,44 +163,36 @@ pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
     let mut seen: Vec<(String, usize)> = Vec::new();
     for (i, t) in tables.iter().enumerate() {
         let n = i + 1;
+        let label = format!("entry {n}");
         let Some(t) = t.as_table() else {
-            bad.push(format!("entry {n}: must be a table"));
+            bad.push(format!("{label}: must be a table"));
             continue;
         };
         let repo = t.get("repo").and_then(Value::as_str).unwrap_or("");
-        let label = if valid_repo(repo) {
-            repo.to_string()
-        } else {
-            format!("entry {n}")
-        };
-        for k in t.keys().filter(|k| !ENTRY_KEYS.contains(&k.as_str())) {
-            bad.push(format!("{label}: unknown key {k:?}"));
+        if t.keys().any(|k| !ENTRY_KEYS.contains(&k.as_str())) {
+            bad.push(format!("{label}: unknown key"));
+        }
+        if matches!(t.get("provider"), Some(v) if v.as_str() != Some("github")) {
+            bad.push(format!("{label}: unsupported provider"));
         }
         match t.get("repo") {
             None => bad.push(format!("{label}: missing repo")),
             Some(v) if v.as_str().is_none() => bad.push(format!("{label}: repo must be a string")),
-            Some(_) if label != repo => {
-                bad.push(format!("{label}: repo {repo:?} is not owner/name"))
-            }
+            Some(_) if !valid_repo(repo) => bad.push(format!("{label}: repo is not owner/name")),
             Some(_) => {}
         }
-        if let Some((_, first)) = seen
-            .iter()
-            .find(|(r, _)| r.eq_ignore_ascii_case(repo))
-            .filter(|_| label == repo)
-        {
-            bad.push(format!("{label}: duplicate of entry {first}"));
-        } else if label == repo {
-            seen.push((repo.to_string(), n));
+        if valid_repo(repo) {
+            if let Some((_, first)) = seen.iter().find(|(r, _)| r.eq_ignore_ascii_case(repo)) {
+                bad.push(format!("{label}: duplicate of entry {first}"));
+            } else {
+                seen.push((repo.to_string(), n));
+            }
         }
         let id = match t.get("id") {
             None => None,
             Some(Value::Integer(v)) if *v >= 0 => Some(*v as u64),
-            Some(v) => {
-                let shown = v
-                    .as_str()
-                    .map_or_else(|| v.to_string(), |s| format!("{s:?}"));
-                bad.push(format!("{label}: id {shown} is not a number"));
+            Some(_) => {
+                bad.push(format!("{label}: id is not a number"));
                 None
             }
         };
@@ -205,14 +203,21 @@ pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
         let secret_branches = t
             .get("secret_branches")
             .map(|v| globs(v, "secret_branches", &label, &mut bad));
+        if secret_branches
+            .iter()
+            .flatten()
+            .any(|g| g == "*" || g == "**")
+        {
+            bad.push(format!("{label}: secret_branches must not be * or **"));
+        }
         let secrets = t
             .get("secrets")
             .map_or_else(Vec::new, |v| strings(v, "secrets", &label, &mut bad));
         for (j, s) in secrets.iter().enumerate() {
             if !valid_secret_name(s) {
-                bad.push(format!("{label}: secret {s:?} is reserved or malformed"));
+                bad.push(format!("{label}: secret is reserved or malformed"));
             } else if secrets[..j].contains(s) {
-                bad.push(format!("{label}: secret {s:?} is listed twice"));
+                bad.push(format!("{label}: secret is listed twice"));
             }
         }
         let allow_docker = match t.get("allow_docker") {
@@ -223,8 +228,13 @@ pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
                 false
             }
         };
+        if t.get("id").is_none() && (allow_docker || !secrets.is_empty()) {
+            bad.push(format!(
+                "{label}: id is required with allow_docker or secrets"
+            ));
+        }
         out.push(WatchEntry {
-            number: 0,
+            number: n,
             repo: repo.to_string(),
             id,
             branches,
@@ -255,9 +265,25 @@ pub fn read(path: &Path) -> Result<Vec<WatchEntry>, String> {
     parse(&text).map_err(|p| p.join("\n"))
 }
 
-/// Test-first stub (T009 replaces it): one `entry N: repo owner differs from the repository owner`
-/// line per entry whose owner differs from `owner`, case-insensitive; an empty `owner` gives
-/// `file: repository owner is not known`. Pure: it never reads the environment.
-pub fn check_owner(_entries: &[WatchEntry], _owner: &str) -> Vec<String> {
-    todo!("T009: check_owner")
+/// One `entry N: repo owner differs from the repository owner` line per entry whose owner differs
+/// from `owner`, case-insensitive; an empty `owner` gives `file: repository owner is not known`.
+/// Pure: it never reads the environment.
+pub fn check_owner(entries: &[WatchEntry], owner: &str) -> Vec<String> {
+    if owner.is_empty() {
+        return vec!["file: repository owner is not known".to_string()];
+    }
+    entries
+        .iter()
+        .filter(|e| {
+            !e.repo
+                .split_once('/')
+                .is_some_and(|(o, _)| o.eq_ignore_ascii_case(owner))
+        })
+        .map(|e| {
+            format!(
+                "entry {}: repo owner differs from the repository owner",
+                e.number
+            )
+        })
+        .collect()
 }
