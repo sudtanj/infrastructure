@@ -209,15 +209,20 @@ fn rejected(stderr: &str) -> bool {
         .any(|m| e.contains(m))
 }
 
-/// One call. The child gets an empty environment plus `PATH`, `HOME`, the token and the server URL.
+/// One call, `project` after `secret list` when given. The child gets an empty environment plus `PATH`,
+/// `HOME`, the token and the server URL.
 fn attempt(
     bws_bin: &str,
     token: &str,
     server_url: Option<&str>,
     limit: Duration,
+    project: Option<&str>,
 ) -> Result<String, StoreError> {
     let mut c = Command::new(bws_bin);
-    c.args(["secret", "list", "-o", "json"]).env_clear();
+    c.args(["secret", "list"])
+        .args(project)
+        .args(["-o", "json"]);
+    c.env_clear();
     for k in ["PATH", "HOME"] {
         if let Ok(v) = std::env::var(k) {
             c.env(k, v);
@@ -234,7 +239,7 @@ fn attempt(
     }
 }
 
-/// Runs `bws secret list -o json` (no project argument: one project per machine account). `limit` is
+/// Runs `bws secret list -o json` (no project argument). `fetch_json` takes one. `limit` is
 /// per attempt. A rejected token is final; any other failure is tried once more.
 pub fn fetch(
     bws_bin: &str,
@@ -253,12 +258,34 @@ pub fn fetch_with(
     limit: Duration,
     allowed: &[String],
 ) -> Result<Fetched, StoreError> {
-    if server_url.is_some_and(|u| !allowed_server(u)) {
+    let out = fetch_json(bws_bin, token, server_url, limit, None)?;
+    parse_list_with(&out, allowed)
+}
+
+/// `project` is 1 to 64 characters of `[0-9A-Za-z-]` without a leading `-`, so it is one argv entry that
+/// cannot be read as an option.
+fn valid_project(p: &str) -> bool {
+    (1..=64).contains(&p.len())
+        && !p.starts_with('-')
+        && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// `bws secret list [PROJECT] -o json` and the raw output, so a caller can parse one answer twice.
+/// `limit` is per attempt. A rejected token is final; any other failure is tried once more.
+pub fn fetch_json(
+    bws_bin: &str,
+    token: &str,
+    server_url: Option<&str>,
+    limit: Duration,
+    project: Option<&str>,
+) -> Result<String, StoreError> {
+    if server_url.is_some_and(|u| !allowed_server(u)) || project.is_some_and(|p| !valid_project(p))
+    {
         return Err(StoreError::Unreachable);
     }
     for _ in 0..2 {
-        match attempt(bws_bin, token, server_url, limit) {
-            Ok(out) => return parse_list_with(&out, allowed),
+        match attempt(bws_bin, token, server_url, limit, project) {
+            Ok(out) => return Ok(out),
             Err(StoreError::Rejected) => return Err(StoreError::Rejected),
             Err(_) => {}
         }
@@ -275,20 +302,23 @@ pub enum ListError {
     Empty,
 }
 
-/// Test-first stub (T010 replaces it): `bws secret list [PROJECT] -o json` and the raw output,
-/// retried once on a transient failure, never on 400, 401 or 403.
-pub fn fetch_json(
-    _bws_bin: &str,
-    _token: &str,
-    _server_url: Option<&str>,
-    _limit: Duration,
-    _project: Option<&str>,
-) -> Result<String, StoreError> {
-    todo!("T010: fetch_json")
-}
-
-/// Test-first stub (T010 replaces it): the value of the one row whose key is exactly
-/// `FACTORY_CI_REPOS`.
-pub fn watch_text(_json: &str) -> Result<String, ListError> {
-    todo!("T010: watch_text")
+/// The value of the one row whose key is exactly `FACTORY_CI_REPOS`, kept as is: a TOML value holds
+/// newlines, so it does not go through `usable`. Rows are counted before the value is judged.
+pub fn watch_text(json: &str) -> Result<String, ListError> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(json).map_err(|_| ListError::Empty)?;
+    let hits: Vec<_> = rows
+        .iter()
+        .filter(|r| r.get("key").and_then(|k| k.as_str()) == Some("FACTORY_CI_REPOS"))
+        .collect();
+    let [row] = hits.as_slice() else {
+        return Err(match hits.len() {
+            0 => ListError::Missing,
+            n => ListError::Many(n),
+        });
+    };
+    row.get("value")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .map(str::to_string)
+        .ok_or(ListError::Empty)
 }
