@@ -32,7 +32,7 @@
 
 ## Notes
 
-- Revision 2 (owner decisions): opaque slots instead of `toJSON(secrets)`, always upsert, `:latest`; devops and security reviews folded in; `/speckit-analyze` run, stale lines fixed.
-- Changed against the brief: names also pass `valid_secret_name`; count line has `unchanged U`; `source` accepts a number as well as `owner/name`; source limited to the watch list; value reaches `bws` as argv (the CLI has no other input); parse stays strict for the whole list, isolation after.
+- Revision 3: opaque slots, always upsert, `:latest`, target = the entry's pipeline project, entry-number source, unlisted names refused, retries and deadline cut; reviews folded in; `/speckit-analyze` run.
+- Changed against the brief: names also pass `valid_secret_name`; count line has `unchanged U`; `source` is an entry number only (the typed `owner/name` form is cut); source limited to the watch list; value reaches `bws` as argv (the CLI has no other input); parse stays strict for the whole list, isolation after.
 - Unverified: bws CLI has no stdin or file option (read from source, not run); the Bitwarden value limit; whether origin/main already holds spec 014 (no fetch was possible).
 - Conflict to resolve: the standing note "no workflow YAML edits, toml only" versus the one new workflow file this brief needs.

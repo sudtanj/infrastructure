@@ -48,10 +48,10 @@ Read on 2026-11-29 from the branch tree (013 included). Nothing was run.
 
 - The brief forbids touching `.github/scripts/*.sh`. FR-033's "shell test" becomes `tests/export_workflow.rs`, run in the selftest `list` job. Decision D11.
 
-## R-11 Revision 2 (owner decisions, reviews)
+## R-11 Revisions 2 and 3
 
-- `toJSON(secrets)` is gone: GitHub prints a step's evaluated `env:` block in the public log, so the JSON keys (every secret name) would show. Fifty explicit `EXPORT_NN` env entries and a `jq` filter on the slot names replace it. `jq` is on the hosted `ubuntu-24.04` image (assumed, not run).
-- `store::usable_secret` already refuses control characters, surrounding whitespace, over 32 KiB and lines under 8 characters; the exporter calls it so the two cannot drift. It is private today and becomes `pub(crate)` (T005).
-- The tick pattern for the image (`docker pull -q`, `docker image inspect`, digest regex) is reused in step 1 with a `help | grep export-secrets` check (devops should-fix 2).
-- Pipelines read `FACTORY_CI_BWS_PROJECT` (or the docker project) only (`rust-ci-runner/README.md`, "Secrets"), so a separate export project is invisible to them. Plan D15 and R10.
-- Free plan: 3 machine accounts and 3 projects; two of each are in use (`rust-ci-runner/README.md`).
+- `toJSON(secrets)` is gone: GitHub prints a step's evaluated `env:` block in the public log, so JSON keys (every secret name) would show. Fifty explicit `EXPORT_NN` entries and a `jq` filter on slot names replace it (`jq` on the hosted image is assumed, not run).
+- `store::usable_secret` already refuses control characters, surrounding whitespace, over 32 KiB and lines under 8 characters; the exporter calls it (becomes `pub(crate)`, T005).
+- A pipeline looks up only shared `NAME` keys that the watch entry lists in `secrets` (`ci.rs` `unlisted`, `store::parse_list_with`) and only on `secret_branches`; the project is `FACTORY_CI_BWS_PROJECT`, or `FACTORY_CI_BWS_PROJECT_DOCKER` for `allow_docker`. So the target is the entry's pipeline project and every mapped name must be listed (plan D11, D12).
+- `WatchEntry` has `secrets` and `allow_docker` (`watch.rs`).
+- Free plan: 3 machine accounts, 3 projects; two accounts are in use.
