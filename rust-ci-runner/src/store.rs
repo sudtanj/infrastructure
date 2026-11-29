@@ -14,6 +14,11 @@ pub const REQUIRED_KEYS: [&str; 4] = [
     "FACTORY_CI_LOG_TOKEN",
 ];
 
+/// Environment variables of the store settings, named here for `export.rs`, which holds no vendor word.
+pub(crate) const PROJECT_VAR: &str = "FACTORY_CI_BWS_PROJECT";
+pub(crate) const DOCKER_PROJECT_VAR: &str = "FACTORY_CI_BWS_PROJECT_DOCKER";
+pub(crate) const SERVER_URL_VAR: &str = "FACTORY_CI_BWS_SERVER_URL";
+
 /// The four values. `Debug` prints no value.
 pub struct Secrets {
     pub token: String,
@@ -173,7 +178,7 @@ impl Held {
 
 /// At most 32 KiB, not blank, no control character but `\n` and `\r\n`, no surrounding whitespace
 /// on a single line, and every non-blank line at least 8 characters once trimmed.
-fn usable_secret(v: &str) -> bool {
+pub(crate) fn usable_secret(v: &str) -> bool {
     let t = v.trim();
     v.len() <= 32768
         && !t.is_empty()
@@ -209,19 +214,9 @@ fn rejected(stderr: &str) -> bool {
         .any(|m| e.contains(m))
 }
 
-/// One call, `project` after `secret list` when given. The child gets an empty environment plus `PATH`,
-/// `HOME`, the token and the server URL.
-fn attempt(
-    bws_bin: &str,
-    token: &str,
-    server_url: Option<&str>,
-    limit: Duration,
-    project: Option<&str>,
-) -> Result<String, StoreError> {
+/// A child of `bws_bin`: an empty environment plus `PATH`, `HOME`, the one token and the server URL.
+fn child(bws_bin: &str, token: &str, server_url: Option<&str>) -> Command {
     let mut c = Command::new(bws_bin);
-    c.args(["secret", "list"])
-        .args(project)
-        .args(["-o", "json"]);
     c.env_clear();
     for k in ["PATH", "HOME"] {
         if let Ok(v) = std::env::var(k) {
@@ -232,6 +227,21 @@ fn attempt(
     if let Some(u) = server_url {
         c.env("BWS_SERVER_URL", u);
     }
+    c
+}
+
+/// One call, `project` after `secret list` when given.
+fn attempt(
+    bws_bin: &str,
+    token: &str,
+    server_url: Option<&str>,
+    limit: Duration,
+    project: Option<&str>,
+) -> Result<String, StoreError> {
+    let mut c = child(bws_bin, token, server_url);
+    c.args(["secret", "list"])
+        .args(project)
+        .args(["-o", "json"]);
     match run_capped(c, limit) {
         Some((true, out, _)) => Ok(out),
         Some((false, _, err)) if rejected(&err) => Err(StoreError::Rejected),
@@ -264,7 +274,7 @@ pub fn fetch_with(
 
 /// `project` is 1 to 64 characters of `[0-9A-Za-z-]` without a leading `-`, so it is one argv entry that
 /// cannot be read as an option.
-fn valid_project(p: &str) -> bool {
+pub(crate) fn valid_project(p: &str) -> bool {
     (1..=64).contains(&p.len())
         && !p.starts_with('-')
         && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -291,6 +301,92 @@ pub fn fetch_json(
         }
     }
     Err(StoreError::Unreachable)
+}
+
+/// One stored secret of a project, as `secret list` prints it. Holds a value: no `Debug`.
+pub(crate) struct Row {
+    pub id: String,
+    pub key: String,
+    pub value: String,
+}
+
+/// A create or edit that did not finish. Carries nothing: the output of `bws` is dropped.
+#[derive(Debug, PartialEq)]
+pub(crate) struct WriteError;
+
+/// Every row of `project`. `token` is the only token the child gets.
+pub(crate) fn list_rows(
+    bws_bin: &str,
+    token: &str,
+    server_url: Option<&str>,
+    limit: Duration,
+    project: &str,
+) -> Result<Vec<Row>, StoreError> {
+    let out = fetch_json(bws_bin, token, server_url, limit, Some(project))?;
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&out).map_err(|_| StoreError::Unreachable)?;
+    let text = |r: &serde_json::Value, k: &str| r.get(k).and_then(|v| v.as_str()).map(String::from);
+    rows.iter()
+        .map(|r| {
+            Some(Row {
+                id: text(r, "id")?,
+                key: text(r, "key")?,
+                value: text(r, "value")?,
+            })
+        })
+        .collect::<Option<Vec<Row>>>()
+        .ok_or(StoreError::Unreachable)
+}
+
+/// `bws secret create -o none -- KEY VALUE PROJECT`. The value is one argv entry, after `--`.
+pub(crate) fn create_secret(
+    bws_bin: &str,
+    token: &str,
+    server_url: Option<&str>,
+    limit: Duration,
+    project: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), WriteError> {
+    if !valid_project(project) {
+        return Err(WriteError);
+    }
+    let args = ["-o", "none", "--", key, value, project];
+    write_call(bws_bin, token, server_url, limit, "create", &args)
+}
+
+/// `bws secret edit --value=VALUE -o none -- ID`. The `=` form keeps a value that starts with `-` one entry.
+pub(crate) fn edit_secret(
+    bws_bin: &str,
+    token: &str,
+    server_url: Option<&str>,
+    limit: Duration,
+    id: &str,
+    value: &str,
+) -> Result<(), WriteError> {
+    let flag = format!("--value={value}");
+    let args = [flag.as_str(), "-o", "none", "--", id];
+    write_call(bws_bin, token, server_url, limit, "edit", &args)
+}
+
+/// One attempt, never repeated: a write that timed out may have landed, and a rerun converges.
+fn write_call(
+    bws_bin: &str,
+    token: &str,
+    server_url: Option<&str>,
+    limit: Duration,
+    verb: &str,
+    args: &[&str],
+) -> Result<(), WriteError> {
+    if server_url.is_some_and(|u| !allowed_server(u)) {
+        return Err(WriteError);
+    }
+    let mut c = child(bws_bin, token, server_url);
+    c.args(["secret", verb]).args(args);
+    match run_capped(c, limit) {
+        Some((true, _, _)) => Ok(()),
+        _ => Err(WriteError),
+    }
 }
 
 /// Why the watch list could not be read from the one `secret list` answer (`ci` prints

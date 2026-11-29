@@ -149,10 +149,11 @@ rust-ci-runner plan --repos FILE --rows-out CAND
 rust-ci-runner plan --rows-in CAND --rows-out ROWS --summary FILE [--cap N]
 rust-ci-runner job --repo OWNER/NAME --sha SHA --project PATH --branch NAME --run-id ID [--prev SHA] [--allow-docker] [--quiet-logs] [--private] [--retry]
 rust-ci-runner ci --repos FILE --repo OWNER/NAME --ref REF [--project PATH] --work DIR [--allow-docker]
+rust-ci-runner export-secrets --entry N [--folder PATH] [--dry-run] --work DIR
 rust-ci-runner status --repo OWNER/NAME --sha SHA --project PATH --run-id ID --state error|failure|success --description TEXT [--retry]
 ```
 
-The tick calls `plan`, `job` and `status`. The manual workflow calls `ci`. You use `run` and `plan --check`.
+The tick calls `plan`, `job` and `status`. The manual workflow calls `ci`, and `factory-ci-export` calls `export-secrets`. You use `run` and `plan --check`.
 
 ## The `ci` command
 
@@ -168,6 +169,39 @@ The tick calls `plan`, `job` and `status`. The manual workflow calls `ci`. You u
 **Minimal output rule.** Every line passes one function in `log.rs`. Stdout carries only `[<step>] started`, `success in <N>s`, `failed in <N>s`, `skipped`, `[runner] pipeline passed|failed`, `[runner] log store answered HTTP <code>` and `[runner] log lines were dropped`. Stderr carries one line from a fixed list (`bad arguments`, `clone failed`, `pipeline file refused` and so on). A step named `runner` or `ci` is refused. Step output, failure reasons and error details go to Loki only, as step `ci` for the runner's own text. Every child process starts with a cleared environment and explicit stdio.
 
 The engine is `docker` and `bws` is `/usr/local/bin/bws`; nothing in the environment changes either.
+
+## The `export-secrets` command
+
+`export-secrets` copies GitHub Actions secrets into the Bitwarden project the pipelines read. `factory-ci-export.yml` runs it by hand. You paste each value once as a GitHub secret named `EXPORT_01` to `EXPORT_50` in the Environment `factory-ci-export`, map a slot to a Bitwarden name in the private repo, and dispatch the workflow.
+
+In the private repo's `.factory-ci.toml`, add a table. The file needs no steps.
+
+```toml
+[export]
+EXPORT_01 = "NAME_ONE"
+EXPORT_02 = "NAME_TWO"
+```
+
+| Rule | Detail |
+| --- | --- |
+| Keys | `EXPORT_01` to `EXPORT_50` only; any other key refuses the whole list |
+| Names | Pass the step secret rule, upper case, 128 characters at most, no name twice |
+| Watch entry | Every mapped name must be in the entry's `secrets`. Add the name there first, in Bitwarden |
+| Count | 50 slots parse, but an entry lists at most 20 secrets, so a real run exports 20 names at most |
+
+Workflow inputs: `source` is the watch list entry number (1 to 100), `folder` is the folder with the file (default `.`), `dry_run` shows the counts and writes nothing. The runner fetches the repo's default branch with the read token.
+
+What each slot becomes:
+
+- Empty or unset: skipped.
+- A line under 8 characters, a tab or other control character, surrounding whitespace on a single line, a trailing newline, a NUL, or a value over 25,000 characters or 32,768 bytes: that slot fails and the others go on.
+- Otherwise the runner creates the name, or edits it when the stored value differs. Two stored keys with one name fail the slot. Nothing is ever deleted. Every run overwrites a changed value. Back up the project first, because an edit has no undo.
+
+The target is `FACTORY_CI_BWS_PROJECT`, or `FACTORY_CI_BWS_PROJECT_DOCKER` when the entry has `allow_docker`. The write token `BWS_ACCESS_TOKEN_EXPORT` needs "Can read, write" on that project. The read token fetches the watch list and the clone token. Each `bws` call gets one token and a 30 second cap. A failed write is not retried; run the export again to finish.
+
+`bws` takes the value as an argument, so it shows in the process list of the throwaway GitHub VM for the length of the call. The output is slot numbers and counts only (`[export] slot 03: too short`, `[export] created 2, updated 0, unchanged 1, skipped 0, failed 0`). If a watched repo ever gets outside writers, add a per-entry slot allowance.
+
+Do not add `[export]` to a repo's file before 0.6.0 is `latest`: older runners refuse the unknown key. Only one export runs at a time and one more waits. To roll back, run `gh workflow disable factory-ci-export`, revoke the export token, restore overwritten values from your backup, and only then clear or re-pin `RUNNER_IMAGE_DIGEST`.
 
 ## The image
 

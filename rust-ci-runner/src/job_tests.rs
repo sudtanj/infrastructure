@@ -566,7 +566,6 @@ fn only_the_job_and_status_arms_of_main_silence_the_panic_hook() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_export_arm_of_main_silences_the_panic_hook_and_reads_both_tokens_once() {
     // 014 T010, security N: a panic message could carry a slot value or a token. The arm itself calls
     // `silence_panics();` (like `job`, `status` and `plan`), reads both tokens once and removes them from the

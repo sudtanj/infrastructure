@@ -30,7 +30,22 @@ pub struct Step {
 struct File {
     #[serde(default)]
     steps: BTreeMap<String, Step>,
+    /// `parse_export` reads the table; a pipeline run ignores it.
+    #[serde(default, rename = "export")]
+    _export: Option<toml::Value>,
 }
+
+/// The file as `parse_export` reads it: the steps are not looked at.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportFile {
+    #[serde(default, rename = "steps")]
+    _steps: Option<toml::Value>,
+    export: Option<toml::Value>,
+}
+
+/// Slots `EXPORT_01`..`EXPORT_50`.
+pub const MAX_EXPORT: usize = 50;
 
 #[derive(Debug, Clone)]
 pub struct Pipeline {
@@ -126,6 +141,64 @@ pub fn parse(text: &str) -> Result<Pipeline, Vec<String>> {
     } else {
         Err(bad)
     }
+}
+
+/// A secret name the exporter may write: the step rule, upper case, at most 128 characters.
+pub fn valid_export_name(s: &str) -> bool {
+    s.len() <= 128
+        && valid_secret_name(s)
+        && s.bytes()
+            .all(|b| b == b'_' || b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// `EXPORT_01`..`EXPORT_50` to the slot number; two ASCII digits, nothing else.
+fn export_slot(key: &str) -> Option<usize> {
+    let n = key
+        .strip_prefix("EXPORT_")
+        .filter(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()))?;
+    let n: usize = n.parse().ok()?;
+    (1..=MAX_EXPORT).contains(&n).then_some(n)
+}
+
+/// The `[export]` table of a file: slot and name pairs sorted by slot. The steps are not checked. The lines of
+/// `Err` hold a slot number and a reason at most, never a key, a name or file text.
+pub fn parse_export(text: &str) -> Result<Vec<(usize, String)>, Vec<String>> {
+    let one = |m: &str| Err(vec![m.to_string()]);
+    if text.len() > MAX_BYTES {
+        return one("file too large");
+    }
+    let Ok(file) = toml::from_str::<ExportFile>(text) else {
+        return one("invalid TOML");
+    };
+    let Some(table) = file.export else {
+        return one("no export table");
+    };
+    let toml::Value::Table(table) = table else {
+        return one("export is not a table");
+    };
+    if table.is_empty() {
+        return one("export list is empty");
+    }
+    let (mut pairs, mut bad) = (Vec::new(), Vec::new());
+    for (key, value) in &table {
+        let Some(slot) = export_slot(key) else {
+            bad.push("a key is not a slot".to_string());
+            continue;
+        };
+        match value.as_str() {
+            Some(name) if !valid_export_name(name) => bad.push(format!("slot {slot:02}: bad name")),
+            Some(name) if pairs.iter().any(|(_, n)| n == name) => {
+                bad.push(format!("slot {slot:02}: repeated name"))
+            }
+            Some(name) => pairs.push((slot, name.to_string())),
+            None => bad.push(format!("slot {slot:02}: bad name")),
+        }
+    }
+    if !bad.is_empty() {
+        return Err(bad);
+    }
+    pairs.sort();
+    Ok(pairs)
 }
 
 impl Pipeline {
@@ -775,7 +848,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn pairs_come_back_sorted_by_slot() {
         let t = quoted(&[
             ("EXPORT_03", "NAME_THREE"),
@@ -795,7 +867,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn no_table_and_an_empty_table_have_their_own_line() {
         assert_eq!(refused(""), ["no export table"]);
         assert_eq!(refused(STEPS), ["no export table"]);
@@ -807,7 +878,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_key_that_is_not_a_slot_refuses_the_whole_list_and_is_never_printed() {
         for key in [
             "EXPORT_00",
@@ -836,7 +906,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_value_that_is_not_a_string_refuses_the_list() {
         for v in [
             "5",
@@ -861,7 +930,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn each_bad_name_is_refused_with_its_slot_and_a_reason() {
         let long129 = "A".repeat(129);
         let cases: Vec<&str> = vec![
@@ -896,7 +964,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_name_of_128_characters_and_the_edge_shapes_pass() {
         let long128 = "A".repeat(128);
         for name in [
@@ -919,7 +986,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn two_slots_with_one_name_refuse_the_list_without_the_name() {
         let t = quoted(&[
             ("EXPORT_01", "NAME_ONE"),
@@ -941,7 +1007,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn fifty_slots_pass_in_order() {
         let names: Vec<String> = (1..=50).map(|i| format!("NAME_{i:02}")).collect();
         let keys: Vec<String> = (1..=50).map(|i| format!("EXPORT_{i:02}")).collect();
@@ -960,7 +1025,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_top_level_key_other_than_steps_and_export_is_refused() {
         let t = format!("extra = 1\n{}", quoted(&[("EXPORT_01", "NAME_ONE")]));
         assert!(parse_export(&t).is_err());
@@ -974,7 +1038,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn an_export_only_file_passes_export_and_fails_parse_without_steps() {
         let t = quoted(&[("EXPORT_01", "NAME_ONE")]);
         assert!(parse_export(&t).is_ok());
@@ -983,7 +1046,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn parse_export_skips_the_step_checks() {
         // the export reads the table only: a step that parse refuses does not matter
         let t = format!(
@@ -995,7 +1057,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn parse_of_any_file_is_the_same_with_and_without_an_export_table() {
         let plain = parse(STEPS).unwrap();
         let tables = [
@@ -1027,14 +1088,12 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_file_with_steps_and_export_gives_the_pairs() {
         let t = format!("{STEPS}\n{}", quoted(&[("EXPORT_02", "NAME_TWO")]));
         assert_eq!(parse_export(&t).unwrap(), vec![(2, "NAME_TWO".to_string())]);
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_syntax_error_and_a_repeated_key_hold_no_file_text() {
         for t in [
             "[export]\nEXPORT_01 = SECRETMARK_RAW\n",
@@ -1051,7 +1110,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_file_over_the_size_cap_is_refused() {
         let pad = "x".repeat(MAX_BYTES);
         let t = format!("[export]\nEXPORT_01 = \"NAME_ONE\"\n# {pad}\n");
@@ -1060,7 +1118,6 @@ mod export_tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn export_names_follow_the_secret_name_rule_and_the_uppercase_rule() {
         let z128 = "Z".repeat(128);
         for ok in ["NAME_ONE", "A", "_X", "X9", z128.as_str()] {

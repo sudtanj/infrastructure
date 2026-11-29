@@ -1335,7 +1335,6 @@ mod write_calls {
     // ---- list_rows ----
 
     #[test]
-    #[ignore = "test-first"]
     fn list_rows_returns_id_key_and_value_of_every_row() {
         let sb = Sandbox::new();
         let bws = sb.bws(
@@ -1373,7 +1372,6 @@ mod write_calls {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn list_rows_sends_the_given_token_and_no_other_token_variable() {
         let sb = Sandbox::new();
         let bws = sb.bws("[]", "cat \"$d/out\"");
@@ -1390,7 +1388,6 @@ mod write_calls {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_list_that_is_not_an_array_is_unreachable() {
         for answer in [
             "{\"a\": 1}",
@@ -1408,7 +1405,6 @@ mod write_calls {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_list_failure_is_rejected_for_the_auth_words_and_unreachable_otherwise() {
         for msg in [
             "Error: 401 Unauthorized",
@@ -1430,7 +1426,6 @@ mod write_calls {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_bad_project_or_server_is_refused_before_any_call() {
         let sb = Sandbox::new();
         let bws = sb.bws("[]", "cat \"$d/out\"");
@@ -1466,7 +1461,6 @@ mod write_calls {
     // ---- create_secret ----
 
     #[test]
-    #[ignore = "test-first"]
     fn create_argv_is_the_pinned_shape_with_the_value_as_one_entry() {
         let sb = Sandbox::new();
         let bws = noisy(&sb, 0);
@@ -1495,7 +1489,6 @@ mod write_calls {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_value_starting_with_a_dash_or_holding_lines_is_one_entry_after_the_separator() {
         let sb = Sandbox::new();
         let bws = noisy(&sb, 0);
@@ -1533,7 +1526,6 @@ mod write_calls {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn create_drops_the_output_and_is_never_retried() {
         let sb = Sandbox::new();
         let bws = noisy(&sb, 0);
@@ -1566,7 +1558,6 @@ mod write_calls {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_slow_create_stops_at_the_cap_after_one_call() {
         let sb = Sandbox::new();
         let bws = sb.bws("", "exec sleep 5");
@@ -1594,7 +1585,6 @@ mod write_calls {
     // ---- edit_secret ----
 
     #[test]
-    #[ignore = "test-first"]
     fn edit_argv_is_the_pinned_shape_with_the_value_in_the_value_option() {
         let sb = Sandbox::new();
         let bws = noisy(&sb, 0);
@@ -1618,7 +1608,6 @@ mod write_calls {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn an_edit_value_with_a_dash_or_lines_is_one_entry() {
         let sb = Sandbox::new();
         let bws = noisy(&sb, 0);
@@ -1631,7 +1620,6 @@ mod write_calls {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_failed_edit_is_an_error_after_one_call() {
         for body in [
             "exit 1",
@@ -1660,7 +1648,6 @@ mod write_calls {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn usable_secret_is_visible_to_the_exporter_and_keeps_its_rule() {
         for ok in [
             "abcdefgh",

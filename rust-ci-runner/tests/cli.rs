@@ -954,7 +954,6 @@ fn a_broken_pipeline_file_fails_only_its_own_folder() {
 // ---- 014 T010 (test-first): `export-secrets`, black box ----
 
 #[test]
-#[ignore = "test-first"]
 fn export_secrets_refuses_a_wrong_flag_set_with_one_fixed_line() {
     // FR-004: no flag, a repeated flag, an entry out of range, `--repo`; nothing else is printed and no
     // container engine, `bws` or `git` is started
@@ -1021,7 +1020,6 @@ fn export_secrets_refuses_a_wrong_flag_set_with_one_fixed_line() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn export_secrets_with_bad_arguments_never_reads_or_echoes_stdin() {
     use std::io::Write;
     use std::process::Stdio;
@@ -1048,7 +1046,6 @@ fn export_secrets_with_bad_arguments_never_reads_or_echoes_stdin() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn usage_text_lists_export_secrets_and_its_flags() {
     let sb = Sandbox::new();
     let u = stdout(&run_ok(&sb, &["help"]));

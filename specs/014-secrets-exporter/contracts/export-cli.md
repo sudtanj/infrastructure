@@ -22,7 +22,7 @@ EXPORT_01 = "NAME_ONE"
 EXPORT_02 = "NAME_TWO"
 ```
 
-Keys `EXPORT_01`..`EXPORT_50` only. Values pass `valid_secret_name` and `^[A-Z_][A-Z0-9_]{0,127}$`, no two equal. Every name must also appear in the resolved entry's `secrets`. Anything else refuses the whole list (`export list refused`); `slot NN: not allowed` marks a name the entry does not list.
+Keys `EXPORT_01`..`EXPORT_50` only; the entry's `secrets` holds at most 20 names (`watch.rs` MAX_LIST), so a real run exports at most 20 although 50 slots parse. Values pass `valid_secret_name` and `^[A-Z_][A-Z0-9_]{0,127}$`, no two equal. Every name must also appear in the resolved entry's `secrets`. Anything else refuses the whole list (`export list refused`); `slot NN: not allowed` marks a name the entry does not list.
 
 ## Value rule
 

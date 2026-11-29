@@ -3515,7 +3515,6 @@ mod export_helpers {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn identity_returns_the_default_branch_and_sends_the_bearer_token() {
         let a = api(200, "{\"id\":42,\"default_branch\":\"trunk\"}");
         let got = identity("o/r", 42, TOK, &seams_for(&a.url));
@@ -3525,7 +3524,6 @@ mod export_helpers {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn identity_accepts_a_ref_shaped_branch_and_refuses_the_rest() {
         let long200 = "a".repeat(200);
         let long201 = "a".repeat(201);
@@ -3562,7 +3560,6 @@ mod export_helpers {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn identity_still_refuses_a_different_id_a_bad_status_and_an_unreadable_answer() {
         assert!(branch_of("{\"id\":43,\"default_branch\":\"main\"}").is_err());
         assert!(branch_of("{\"default_branch\":\"main\"}").is_err());
@@ -3579,7 +3576,6 @@ mod export_helpers {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn identity_errors_do_not_echo_the_answer() {
         let e = branch_of("{\"id\":42,\"default_branch\":\"../SECRETMARK-BRANCH\"}").unwrap_err();
         assert!(!e.contains("SECRETMARK"), "{e}");
@@ -3588,7 +3584,6 @@ mod export_helpers {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn fetch_ref_fetches_the_named_branch_under_work_with_the_header_in_env() {
         let w = W::new(&pipe(&["a"]));
         w.scripts();
@@ -3634,7 +3629,6 @@ mod export_helpers {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn fetch_ref_returns_an_error_when_git_fails() {
         let mut w = W::new(&pipe(&["a"]));
         w.git_body =

@@ -1,7 +1,7 @@
-//! 014 T012 (test-first). The seven checks of `contracts/export-workflow.md` on `.github/workflows/factory-ci-export.yml`:
+//! 014 T012. The seven checks of `contracts/export-workflow.md` on `.github/workflows/factory-ci-export.yml`:
 //! FR-001 to FR-003, FR-031, FR-032, FR-034, SC-005. The checks read text, case-insensitively, like the contract says; the
 //! file is not parsed as YAML (no YAML crate here). The container flags (FR-033) are reviewed, not linted, and there is no
-//! mutation self-test (plan D17). Tests that read the new file carry `#[ignore = "test-first"]` until T013 adds it.
+//! mutation self-test (plan D17).
 //! These tests read `../.github`, so they need the whole repository checkout (the selftest `list` job has it).
 
 use std::path::PathBuf;
@@ -386,19 +386,16 @@ fn none(what: &str, bad: Vec<String>) {
 // ---- the tests on the real file (until T013 adds it) ----
 
 #[test]
-#[ignore = "test-first"]
 fn check_1_one_trigger_and_the_three_inputs() {
     none("trigger", check_trigger(&export_text()));
 }
 
 #[test]
-#[ignore = "test-first"]
 fn check_2_the_secrets_context_is_the_52_named_secrets_each_once() {
     none("secrets", check_secrets(&export_text(), &workflows()));
 }
 
 #[test]
-#[ignore = "test-first"]
 fn check_2_each_slot_is_one_named_env_entry_of_its_own_secret() {
     // `EXPORT_NN: ${{ secrets.EXPORT_NN }}`, the same NN on both sides; the two tokens likewise
     let text = export_text();
@@ -419,25 +416,21 @@ fn check_2_each_slot_is_one_named_env_entry_of_its_own_secret() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn check_3_environment_permissions_guard_timeout_and_concurrency() {
     none("settings", check_settings(&export_text()));
 }
 
 #[test]
-#[ignore = "test-first"]
 fn check_4_no_artifact_cache_trace_summary_or_docker_socket() {
     none("forbidden", check_forbidden(&export_text()));
 }
 
 #[test]
-#[ignore = "test-first"]
 fn check_5_two_steps_and_secrets_only_in_the_second() {
     none("steps", check_steps(&export_text()));
 }
 
 #[test]
-#[ignore = "test-first"]
 fn check_6_no_expression_inside_a_run_block() {
     let text = export_text();
     assert!(
@@ -448,7 +441,6 @@ fn check_6_no_expression_inside_a_run_block() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn check_7_every_uses_is_pinned_to_a_sha() {
     none("uses", check_uses(&export_text()));
 }

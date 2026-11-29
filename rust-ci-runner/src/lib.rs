@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod ci;
 pub mod engine;
+pub mod export;
 pub mod github;
 pub mod hub;
 pub mod image;
@@ -24,6 +25,8 @@ mod archive_tests;
 mod ci_tests;
 #[cfg(test)]
 mod engine_tests;
+#[cfg(test)]
+mod export_tests;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]

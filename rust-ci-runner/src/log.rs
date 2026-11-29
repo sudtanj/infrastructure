@@ -25,10 +25,30 @@ pub const FAULTS: &[&str] = &[
     "internal error",
     "step secret not allowed",
     "step secret unavailable",
+    "repository not in the watch list",
+    "no .factory-ci.toml",
+    "no export table",
+    "export list is empty",
+    "export list refused",
+    "export project unusable",
+    "export secrets unreadable",
 ];
 
 /// Printed when the log store answers 401 or 403 to the probe.
 pub const LOG_STORE_HINT: &str = "log store check failed: check FACTORY_CI_LOG_URL (host only, e.g. https://logs-prod-xxx.grafana.net), FACTORY_CI_LOG_USER (numeric user id) and FACTORY_CI_LOG_TOKEN (needs logs:write)";
+
+/// The reasons of a `slot NN: <reason>` line of the exporter.
+const EXPORT_REASONS: [&str; 9] = [
+    "empty",
+    "ambiguous",
+    "too short",
+    "too long",
+    "refused",
+    "bad name",
+    "repeated name",
+    "not allowed",
+    "write failed",
+];
 
 fn is_fault(text: &str) -> bool {
     if FAULTS.contains(&text) {
@@ -82,6 +102,28 @@ pub fn public_form(who: &str, text: &str) -> Option<String> {
                 .strip_prefix("log store answered HTTP ")
                 .is_some_and(|c| c.len() == 3 && digits(c));
         return ok.then(|| format!("[runner] {text}"));
+    }
+    if who == "export" {
+        let count = |s: &str, p: &str| s.strip_prefix(p).is_some_and(digits);
+        let counts = |s: &str, lead: [&str; 2]| {
+            let parts: Vec<&str> = s.split(", ").collect();
+            let prefixes = [lead[0], lead[1], "unchanged ", "skipped ", "failed "];
+            parts.len() == 5 && parts.iter().zip(prefixes).all(|(p, pre)| count(p, pre))
+        };
+        let ok = text.strip_prefix("entry ").is_some_and(digits)
+            || text.strip_prefix("slot ").is_some_and(|r| {
+                r.split_once(": ").is_some_and(|(n, reason)| {
+                    n.len() == 2
+                        && digits(n)
+                        && (1..=50).contains(&n.parse::<u8>().unwrap_or(0))
+                        && EXPORT_REASONS.contains(&reason)
+                })
+            })
+            || counts(text, ["created ", "updated "])
+            || text
+                .strip_prefix("dry run: ")
+                .is_some_and(|r| counts(r, ["would create ", "would update "]));
+        return ok.then(|| format!("[export] {text}"));
     }
     let head = text.split_once(':').map_or(text, |(h, _)| h);
     if text == "started" || secs(text, "success in ") {
@@ -1012,7 +1054,6 @@ pub mod tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn every_slot_line_of_every_reason_is_accepted() {
         for slot in 1..=50 {
             for r in EXPORT_REASONS {
@@ -1023,7 +1064,6 @@ pub mod tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn the_entry_line_and_both_count_lines_are_accepted() {
         for n in ["1", "7", "42", "100"] {
             let t = format!("entry {n}");
@@ -1041,7 +1081,6 @@ pub mod tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_marker_a_long_text_a_newline_and_a_malformed_slot_give_none() {
         let long = "x".repeat(5000);
         for t in [
@@ -1094,7 +1133,6 @@ pub mod tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn a_who_other_than_export_cannot_print_an_export_line() {
         for who in ["build", "ci", "exports", "Export", "runner"] {
             assert_eq!(public_form(who, "slot 01: empty"), None, "{who}");
@@ -1114,7 +1152,6 @@ pub mod tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn runner_and_step_lines_are_unchanged() {
         assert_eq!(
             public_form("runner", "pipeline passed"),
@@ -1142,7 +1179,6 @@ pub mod tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn export_events_print_through_the_public_log() {
         let (log, out, _err, _rec) = public(&[]);
         log.event("export", "entry 7");
@@ -1159,7 +1195,6 @@ pub mod tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn the_new_faults_are_in_the_list_and_print_alone() {
         let new = [
             "repository not in the watch list",
@@ -1203,7 +1238,6 @@ pub mod tests {
     }
 
     #[test]
-    #[ignore = "test-first"]
     fn the_count_line_text_of_the_exporter_passes_the_grammar() {
         // the lines `export::Counts::line` prints must be the lines this arm accepts
         let (log, out, _err, _rec) = public(&[]);

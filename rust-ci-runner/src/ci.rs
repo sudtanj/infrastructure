@@ -51,6 +51,11 @@ pub struct Seams {
 }
 
 impl Seams {
+    /// The secret store client and its per-call limit, for `export.rs`, which holds no vendor word.
+    pub(crate) fn store(&self) -> (&str, Duration) {
+        (&self.bws, self.limits.bws)
+    }
+
     /// Fixed values: nothing in the environment can point the runner at another `bws` or engine.
     pub fn production() -> Seams {
         Seams {
@@ -88,6 +93,24 @@ struct Args {
     allowed: Vec<String>,
     held: Held,
     ref_may_hold_secrets: bool,
+}
+
+/// A branch name the runner passes to `git fetch`: 1 to 200 characters of `[A-Za-z0-9._/-]`, no leading `-`, no `..`.
+fn ref_ok(git_ref: &str) -> bool {
+    (1..=200).contains(&git_ref.len())
+        && !git_ref.starts_with('-')
+        && !git_ref.contains("..")
+        && git_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+}
+
+/// The path must equal its canonical form: the runner builds every mount path under it unchanged.
+pub(crate) fn work_ok(work: &str) -> bool {
+    work.starts_with('/')
+        && !work.contains(':')
+        && std::fs::metadata(work).is_ok_and(|m| m.is_dir())
+        && std::fs::canonicalize(work).is_ok_and(|c| c.to_str() == Some(work))
 }
 
 /// Strict: no unknown flag, no repeated flag, no value that starts with `--`, no stray word.
@@ -128,18 +151,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         _ => return None,
     };
     let project = project.unwrap_or_else(|| ".".to_string());
-    let ref_ok = (1..=200).contains(&git_ref.len())
-        && !git_ref.starts_with('-')
-        && !git_ref.contains("..")
-        && git_ref
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
-    // The path must equal its canonical form: the runner builds every mount path under it unchanged.
-    let work_ok = work.starts_with('/')
-        && !work.contains(':')
-        && std::fs::metadata(&work).is_ok_and(|m| m.is_dir())
-        && std::fs::canonicalize(&work).is_ok_and(|c| c.to_str() == Some(work.as_str()));
-    if !(ref_ok && work_ok && (project == "." || folder_name_ok(&project))) {
+    if !(ref_ok(&git_ref) && work_ok(&work) && (project == "." || folder_name_ok(&project))) {
         return None;
     }
     Some(Args {
@@ -159,7 +171,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
 
 /// A writer both logs share: the first log has no redactor yet, the second has no sink yet.
 #[derive(Clone)]
-struct Shared(Arc<Mutex<Box<dyn Write + Send>>>);
+pub(crate) struct Shared(pub(crate) Arc<Mutex<Box<dyn Write + Send>>>);
 
 impl Write for Shared {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -171,13 +183,13 @@ impl Write for Shared {
     }
 }
 
-struct Streams {
-    out: Shared,
-    err: Shared,
+pub(crate) struct Streams {
+    pub(crate) out: Shared,
+    pub(crate) err: Shared,
 }
 
 impl Streams {
-    fn log(&self, red: Redactor, shipper: &Option<Arc<Shipper>>) -> Log {
+    pub(crate) fn log(&self, red: Redactor, shipper: &Option<Arc<Shipper>>) -> Log {
         let log = Log::new(Box::new(self.out.clone()), red, MAX_LOG_BYTES)
             .public_events(true)
             .with_err(Box::new(self.err.clone()));
@@ -377,12 +389,12 @@ fn steps(
         log.fault("cannot reach the container engine");
         return false;
     }
-    if let Err(e) = identity(a, a.id, token, s) {
+    if let Err(e) = identity(&a.repo, a.id, token, s) {
         detail(&format!("identity check: {e}"));
         log.fault("repository identity check failed");
         return false;
     }
-    let (src, sha) = match fetch_ref(a, token, run_id, s) {
+    let (src, sha) = match fetch_ref(&a.repo, &a.git_ref, run_id, &a.work, token, s) {
         Ok(v) => v,
         Err(e) => {
             detail(&e);
@@ -509,8 +521,9 @@ fn run_checkout(
     (passed, image)
 }
 
-/// `GET <api>/repos/<repo>`: the numeric id must be the one in the watch entry. Errors are fixed text.
-fn identity(a: &Args, want: u64, token: &str, s: &Seams) -> Result<(), String> {
+/// `GET <api>/repos/<repo>`: the numeric id must be the one in the watch entry. Returns the default branch,
+/// which must be ref-shaped. Errors are fixed text.
+pub(crate) fn identity(repo: &str, want: u64, token: &str, s: &Seams) -> Result<String, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(s.limits.identity)
         .redirects(0)
@@ -519,7 +532,7 @@ fn identity(a: &Args, want: u64, token: &str, s: &Seams) -> Result<(), String> {
         .get(&format!(
             "{}/repos/{}",
             s.api_base.trim_end_matches('/'),
-            a.repo
+            repo
         ))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Accept", "application/vnd.github+json")
@@ -531,14 +544,15 @@ fn identity(a: &Args, want: u64, token: &str, s: &Seams) -> Result<(), String> {
         Err(ureq::Error::Status(c, _)) => return Err(format!("HTTP {c}")),
         Err(_) => return Err("no answer".to_string()),
     };
-    let got = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v["id"].as_u64());
-    if got == Some(want) {
-        Ok(())
-    } else {
-        Err("id differs from the watch entry".to_string())
+    let json = serde_json::from_str::<serde_json::Value>(&body).ok();
+    if json.as_ref().and_then(|v| v["id"].as_u64()) != Some(want) {
+        return Err("id differs from the watch entry".to_string());
     }
+    json.as_ref()
+        .and_then(|v| v["default_branch"].as_str())
+        .filter(|b| ref_ok(b))
+        .map(String::from)
+        .ok_or_else(|| "default branch unusable".to_string())
 }
 
 /// A git child: cleared environment plus the allowlist. The clone header goes to the fetch only.
@@ -573,10 +587,17 @@ fn git_run(mut c: Command, args: &[&str], limit: Duration) -> Result<String, Str
 
 /// Fetches `refs/heads/<ref>` (a branch, never a tag) into a new directory under `--work`.
 /// Returns the checkout and its full SHA.
-fn fetch_ref(a: &Args, token: &str, run_id: &str, s: &Seams) -> Result<(PathBuf, String), String> {
-    let dir = format!("{}/ci-{run_id}-{}/src", a.work, random_id());
-    let url = format!("{}/{}.git", s.clone_base.trim_end_matches('/'), a.repo);
-    let refspec = format!("refs/heads/{}", a.git_ref);
+pub(crate) fn fetch_ref(
+    repo: &str,
+    git_ref: &str,
+    run_id: &str,
+    work: &str,
+    token: &str,
+    s: &Seams,
+) -> Result<(PathBuf, String), String> {
+    let dir = format!("{work}/ci-{run_id}-{}/src", random_id());
+    let url = format!("{}/{repo}.git", s.clone_base.trim_end_matches('/'));
+    let refspec = format!("refs/heads/{git_ref}");
     let header = format!(
         "Authorization: basic {}",
         base64(format!("x-access-token:{token}").as_bytes())

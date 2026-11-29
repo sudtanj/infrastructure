@@ -1,11 +1,9 @@
 <!--
-Sync Impact Report (feature 013, T026)
-Version change: 1.1.1 -> 1.2.0 (MINOR: guidance materially expanded)
-Modified principles: I (the watch list is the Bitwarden key FACTORY_CI_REPOS, no committed file; a
-schedule on the tick is permitted), II (the watch list is a Bitwarden value read by the plan script
-and by `ci`)
-Modified sections: Repository Structure and Constraints (no watched-repo list under .github/)
-Added sections: none. Removed sections: none. Deferred TODOs: none.
+Sync Impact Report (feature 014, T014)
+Version change: 1.2.0 -> 1.3.0 (MINOR: Principle II gains a carve-out for the export Environment)
+Modified principles: II (the export workflow `factory-ci-export` holds exportable values and two tokens in
+its own Environment)
+Modified sections: none. Added sections: none. Removed sections: none. Deferred TODOs: none.
 -->
 
 # Infrastructure Constitution
@@ -41,6 +39,12 @@ Rationale: one place owns all automation, so checks do not depend on whose machi
   access token in GitHub (and the optional Bitwarden server URL). It reads every other value it
   needs, the Grafana and Loki credentials and the clone token included, from Bitwarden, inside
   the runner. Owner decision of 2026-11-27, `specs/008-runner-owned-ci/`.
+- The manual export workflow (`factory-ci-export`) is the one exception to the line above. It runs
+  in its own Environment, `factory-ci-export`, limited to `main` with a required reviewer, and
+  holds the exportable values (opaque slots `EXPORT_01` to `EXPORT_50`) and two tokens: the
+  Bitwarden read token and a write-scoped one. The values reach the runner as named `env:` entries,
+  never through `toJSON(secrets)`, and go to Bitwarden only. Owner decision of 2026-11-29,
+  `specs/014-secrets-exporter/`.
 - A secret MUST NOT be committed in any file, including examples, fixtures and specs. Docs name
   a secret by key, never by value.
 
@@ -130,4 +134,4 @@ and stops agents from building what nobody specified.
 - Reviewers check pull requests against these principles; violations need either a fix or a
   justified exception recorded in the feature's `plan.md`.
 
-**Version**: 1.2.0 | **Ratified**: 2026-11-27 | **Last Amended**: 2026-11-29
+**Version**: 1.3.0 | **Ratified**: 2026-11-27 | **Last Amended**: 2026-11-29

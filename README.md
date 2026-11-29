@@ -5,6 +5,7 @@ The factory CI runner (`rust-ci-runner`) and every GitHub Actions workflow for s
 Docs:
 
 - `rust-ci-runner/README.md`: how the runner works, setup, release, limits.
+- `specs/014-secrets-exporter/`: the spec, plan, tasks and quickstart of the secrets exporter.
 - `docker/README.md`: how to add a public Docker image and refresh its pins.
 - `specs/002-ci-runner/`: the spec, plan, tasks and quickstart.
 - `specs/012-docker-images/`: the spec, plan, tasks and pins of the Docker image publishing.
@@ -20,6 +21,8 @@ Secrets:
 | --- | --- |
 | `BWS_ACCESS_TOKEN` | Bitwarden Secrets Manager access token for pipeline secrets |
 | `BWS_ACCESS_TOKEN_DOCKER` | Same, for repos with `allow_docker` |
+| `BWS_ACCESS_TOKEN_EXPORT` | Write token of the export workflow, Environment `factory-ci-export` only |
+| `EXPORT_01` to `EXPORT_50` | Values the export workflow copies into Bitwarden, Environment `factory-ci-export` only |
 | `FACTORY_CI_TOKEN` | Fine-grained GitHub token: read code, write commit statuses |
 | `FACTORY_CI_TOKEN_DOCKER` | Same, for `allow_docker` repos |
 | `FACTORY_CI_BLOB_KEY` | Encrypts job state, 32 characters or more |
@@ -88,6 +91,12 @@ Owner settings (GitHub, not code). Set them before the first run:
 - Optional: make the GHCR package public and drop the login step.
 
 Owner exceptions, 2026-11-27. The constitution (1.1.0) lets this manual workflow hold `BWS_ACCESS_TOKEN`. Only `.github/workflows/rust-ci-runner-release.yml` builds the released runner; `.github/workflows/factory-ci-selftest.yml` also compiles it and builds the image without pushing, so breakage shows up before the direct push to `main`. The selftest holds no secret, and a step in it fails if that changes. Feature 008 supersedes parts of `specs/005-plain-actions-ci/`, `specs/006-runner-unit-tests/` and `specs/007-runner-image/`. To run the runner's own unit and integration tests (steps `unit` and `integration`), start the `rust-ci-runner` pipeline of `sudtanj/infrastructure` with `entry` set to the 1-based position of `sudtanj/infrastructure` in the Bitwarden key `FACTORY_CI_REPOS`, `ref` `main` and `project` `rust-ci-runner`; the runner reads `rust-ci-runner/.factory-ci.toml` from the fetched branch.
+
+## Export secrets into Bitwarden
+
+`.github/workflows/factory-ci-export.yml` copies GitHub Actions secrets into the Bitwarden project the pipelines read. Paste each value as a secret `EXPORT_01` to `EXPORT_50` in the Environment `factory-ci-export` (branch `main`, you as required reviewer), map slots to names under `[export]` in the private repo's `.factory-ci.toml`, then run the workflow with the watch entry number as `source`. Use `dry_run` first. The log shows slot numbers and counts, never a name or value. Every run overwrites a changed value and nothing is deleted, so back up the project first. `rust-ci-runner/README.md` ("The `export-secrets` command") has the slot table, value rules and rollback.
+
+The Environment holds `BWS_ACCESS_TOKEN` (read), `BWS_ACCESS_TOKEN_EXPORT` (write, "Can read, write" on the target project) and the 50 `EXPORT_NN` secrets, and may use `FACTORY_CI_BWS_PROJECT`, `FACTORY_CI_BWS_PROJECT_DOCKER` and `FACTORY_CI_BWS_SERVER_URL`.
 
 ## License
 

@@ -1,10 +1,8 @@
-//! 014 T008, T009, T011, T017 (test-first). Targets `export` (new module) with stub `bws`, `git` and one tiny_http
-//! server that plays the GitHub API. FR-004 to FR-008, FR-013 to FR-030; I1 to I9, I11 to I13, SC-002, SC-003.
-//! Not wired yet: T008 adds `pub mod export;` and `#[cfg(test)] mod export_tests;` to lib.rs. Every test carries
-//! `#[ignore = "test-first"]`; the engineer removes the marker of each test as the code it waits for lands (T008
-//! tests with T008, the `run` tests with T009, and so on).
+//! 014 T008, T009, T011, T017. Tests `export` with stub `bws`, `git` and one tiny_http server that plays the
+//! GitHub API. FR-004 to FR-008, FR-013 to FR-030; I1 to I9, I11 to I13, SC-002, SC-003.
+//! `run` takes the two store tokens as one tuple (read, write): eight arguments trip clippy::too_many_arguments.
 //!
-//! Planned shapes (the engineer matches them):
+//! Shapes:
 //! - `Reason { TooShort, TooLong, Refused }` (`Debug`, `PartialEq`, `Clone`, `Copy`).
 //! - `Outcome { Skip, Value(String), Bad(Reason) }` (no `Debug`).
 //! - `Unreadable` (unit struct, `Debug`, `PartialEq`).
@@ -17,7 +15,7 @@
 //!   `decide(&[Row], name: &str, value: &str) -> Action`; `check_listed(&[(usize, String)], &[String]) ->
 //!   Result<(), Vec<usize>>` (the slots whose name is not listed); `target_project(allow_docker: bool, env: &dyn
 //!   Fn(&str) -> Option<String>) -> Option<String>`.
-//! - `run(args: &[String], read_token: &str, write_token: &str, env: &dyn Fn(&str) -> Option<String>, stdin:
+//! - `run(args: &[String], tokens: (&str, &str), env: &dyn Fn(&str) -> Option<String>, stdin:
 //!   Box<dyn Read + Send>, seams: &Seams, out: Box<dyn Write + Send>, err: Box<dyn Write + Send>) -> i32`, with
 //!   `ci::Seams` (the `bws`, `git`, `clone_base`, `protocol`, `api_base` and `limits` fields).
 //! - The environment closure answers `FACTORY_CI_BWS_PROJECT`, `FACTORY_CI_BWS_PROJECT_DOCKER`,
@@ -110,7 +108,6 @@ fn row(id: &str, key: &str, value: &str) -> Row {
 // ---- T008: entry number (FR-004) ----
 
 #[test]
-#[ignore = "test-first"]
 fn entry_numbers_follow_the_boundaries() {
     for (s, n) in [
         ("1", 1),
@@ -156,7 +153,6 @@ fn entry_numbers_follow_the_boundaries() {
 // ---- T008: value rule (FR-017, I8) ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_line_needs_eight_characters_trimmed() {
     assert!(value_problem("abcdefgh").is_none());
     assert_eq!(value_problem("abcdefg"), Some(Reason::TooShort));
@@ -180,7 +176,6 @@ fn a_line_needs_eight_characters_trimmed() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_single_line_with_a_trailing_newline_or_surrounding_space_is_refused() {
     for v in [
         "abcdefgh\n",
@@ -196,7 +191,19 @@ fn a_single_line_with_a_trailing_newline_or_surrounding_space_is_refused() {
 }
 
 #[test]
-#[ignore = "test-first"]
+fn a_trailing_newline_is_refused_even_where_the_reader_accepts_it() {
+    // FR-017: `usable_secret` takes a multi-line value that ends in a newline; the exporter does not
+    for v in [
+        "abcdefgh\nabcdefgh\n",
+        "abcdefgh\nabcdefgh\r\n",
+        "abcdefgh\n\n",
+    ] {
+        assert_eq!(value_problem(v), Some(Reason::Refused), "{v:?}");
+    }
+    assert!(usable_secret("abcdefgh\nabcdefgh\n"));
+}
+
+#[test]
 fn a_tab_a_control_character_or_a_separator_is_refused() {
     for v in [
         "abcdefgh\tx",
@@ -213,7 +220,6 @@ fn a_tab_a_control_character_or_a_separator_is_refused() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_nul_is_refused_before_any_other_reason() {
     for v in [
         "abcdefgh\0",
@@ -231,7 +237,6 @@ fn a_nul_is_refused_before_any_other_reason() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn length_caps_are_25000_characters_and_32768_bytes() {
     assert!(value_problem(&"a".repeat(25_000)).is_none());
     assert_eq!(value_problem(&"a".repeat(25_001)), Some(Reason::TooLong));
@@ -253,7 +258,6 @@ fn length_caps_are_25000_characters_and_32768_bytes() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_exporter_and_the_reader_share_one_rule() {
     // I8: a value passes only when `usable_secret` accepts it, it holds no NUL and fits the caps; and the
     // other way round. A deterministic sweep stands in for a property test (no property library here).
@@ -276,7 +280,10 @@ fn the_exporter_and_the_reader_share_one_rule() {
         if v.is_empty() {
             continue;
         }
-        let fits = v.chars().count() <= 25_000 && v.len() <= 32_768 && !v.contains('\0');
+        let fits = v.chars().count() <= 25_000
+            && v.len() <= 32_768
+            && !v.contains('\0')
+            && !v.ends_with('\n');
         let none = value_problem(&v).is_none();
         assert_eq!(none, usable_secret(&v) && fits, "{v:?}");
         accepted += usize::from(none);
@@ -290,7 +297,6 @@ fn the_exporter_and_the_reader_share_one_rule() {
 // ---- T008: stdin pick (FR-014 to FR-016) ----
 
 #[test]
-#[ignore = "test-first"]
 fn pick_values_keeps_mapped_slots_in_map_order() {
     let map = pairs(&[(1, "NAME_ONE"), (3, "NAME_THREE"), (50, "NAME_LAST")]);
     let json = slots(&[
@@ -310,7 +316,6 @@ fn pick_values_keeps_mapped_slots_in_map_order() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn pick_values_classifies_each_slot() {
     let long = "a".repeat(25_001);
     let map = pairs(&[(1, "A"), (2, "B"), (3, "C"), (4, "D"), (5, "E"), (6, "F")]);
@@ -335,7 +340,6 @@ fn pick_values_classifies_each_slot() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn an_unmapped_slot_and_other_keys_are_never_read() {
     let map = pairs(&[(1, "NAME_ONE")]);
     // slot 9 holds a value that `value_problem` would refuse; no key but a slot is looked at
@@ -352,7 +356,6 @@ fn an_unmapped_slot_and_other_keys_are_never_read() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn stdin_that_is_not_one_object_of_strings_is_unreadable() {
     let map = pairs(&[(1, "NAME_ONE")]);
     let over = format!("{{\"EXPORT_01\":\"{}\"}}", "a".repeat(1_048_576));
@@ -396,7 +399,6 @@ fn stdin_that_is_not_one_object_of_strings_is_unreadable() {
 // ---- T008: decide (FR-020, FR-021) ----
 
 #[test]
-#[ignore = "test-first"]
 fn decide_creates_edits_keeps_or_refuses() {
     assert_eq!(decide(&[], "NAME_ONE", "valueone1"), Action::Create);
     let other = [row("i1", "OTHER_KEY", "valueone1")];
@@ -421,7 +423,6 @@ fn decide_creates_edits_keeps_or_refuses() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn decide_matches_the_whole_key_exactly_and_the_value_byte_for_byte() {
     for key in [
         "name_one",
@@ -455,7 +456,6 @@ fn decide_matches_the_whole_key_exactly_and_the_value_byte_for_byte() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn two_rows_with_the_name_are_ambiguous_whatever_their_values() {
     let equal = [
         row("i1", "NAME_ONE", "valueone1"),
@@ -481,7 +481,6 @@ fn two_rows_with_the_name_are_ambiguous_whatever_their_values() {
 // ---- T008: the entry's `secrets` (FR-013, I5) ----
 
 #[test]
-#[ignore = "test-first"]
 fn every_mapped_name_must_be_listed_by_the_entry() {
     let map = pairs(&[(1, "NAME_ONE"), (2, "NAME_TWO")]);
     assert_eq!(
@@ -516,7 +515,6 @@ fn project_env(default: Option<&str>, docker: Option<&str>) -> impl Fn(&str) -> 
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_target_is_the_pipeline_project_of_the_entry() {
     let env = project_env(Some(DEFAULT_PROJ), Some(DOCKER_PROJ));
     assert_eq!(target_project(false, &env), Some(DEFAULT_PROJ.to_string()));
@@ -557,7 +555,6 @@ fn the_target_is_the_pipeline_project_of_the_entry() {
 // ---- T008: counts (FR-025, I1) ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_count_lines_have_the_exact_text() {
     let c = Counts {
         created: 1,
@@ -912,8 +909,7 @@ impl X {
         };
         run(
             args,
-            READ,
-            WRITE,
+            (READ, WRITE),
             &env,
             Box::new(stdin),
             &self.seams(),
@@ -1053,7 +1049,6 @@ fn fault(x: &X, code: i32, text: &str) {
 // ---- T009: US1, SC-002 (FR-019 to FR-025) ----
 
 #[test]
-#[ignore = "test-first"]
 fn two_new_names_are_created_in_the_pipeline_project() {
     let x = X::new();
     assert_eq!(x.ok(), 0, "{}", x.stderr());
@@ -1110,7 +1105,6 @@ fn two_new_names_are_created_in_the_pipeline_project() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_second_run_with_the_same_values_writes_nothing() {
     // SC-002, I4
     let mut x = X::new();
@@ -1131,7 +1125,6 @@ fn a_second_run_with_the_same_values_writes_nothing() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn one_changed_value_is_an_edit_and_needs_no_flag() {
     let mut x = X::new();
     x.set_rows(&[
@@ -1164,7 +1157,6 @@ fn one_changed_value_is_an_edit_and_needs_no_flag() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_key_no_slot_maps_to_is_untouched_and_nothing_is_deleted() {
     // US1.4, I2
     let mut x = X::new();
@@ -1191,7 +1183,6 @@ fn a_key_no_slot_maps_to_is_untouched_and_nothing_is_deleted() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn two_names_that_differ_only_in_case_are_two_keys() {
     let mut x = X::new();
     x.set_rows(&[("id1", "name_one", "valueone1")]);
@@ -1201,7 +1192,6 @@ fn two_names_that_differ_only_in_case_are_two_keys() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_target_list_is_read_with_the_write_token_after_the_watch_list() {
     let x = X::new();
     x.ok();
@@ -1212,7 +1202,6 @@ fn the_target_list_is_read_with_the_write_token_after_the_watch_list() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn twenty_slots_all_mapped_are_created() {
     // 50 slots pass `parse_export`; an entry lists at most 20 secrets (`watch.rs` MAX_LIST), so 20 is the largest run
     let mut x = X::new();
@@ -1245,7 +1234,6 @@ fn twenty_slots_all_mapped_are_created() {
 // ---- T009: US2, values (FR-015, FR-017, FR-021, FR-023) ----
 
 #[test]
-#[ignore = "test-first"]
 fn an_empty_or_missing_slot_is_skipped_and_the_exit_stays_0() {
     for json in [
         slots(&[(1, "valueone1"), (2, "")]),
@@ -1269,7 +1257,6 @@ fn an_empty_or_missing_slot_is_skipped_and_the_exit_stays_0() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_bad_value_fails_its_slot_and_the_others_go_on() {
     // US2.4: seven slots, five bad values, two good
     let mut x = X::new();
@@ -1311,7 +1298,6 @@ fn a_bad_value_fails_its_slot_and_the_others_go_on() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn two_stored_keys_of_one_name_fail_the_slot_and_nothing_is_written_for_it() {
     let mut x = X::new();
     x.set_rows(&[
@@ -1334,7 +1320,6 @@ fn two_stored_keys_of_one_name_fail_the_slot_and_nothing_is_written_for_it() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_failed_write_counts_failed_the_rest_go_on_and_it_is_not_retried() {
     for verb in ["create", "edit"] {
         let mut x = X::new();
@@ -1375,7 +1360,6 @@ fn a_failed_write_counts_failed_the_rest_go_on_and_it_is_not_retried() {
 // ---- T009: US3, dry run (FR-024, I7) ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_dry_run_lists_once_and_writes_nothing() {
     let mut x = X::new();
     x.file = table(&[(1, "NAME_ONE"), (2, "NAME_TWO"), (3, "NAME_THREE")]);
@@ -1406,7 +1390,6 @@ fn a_dry_run_lists_once_and_writes_nothing() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_dry_run_with_a_failed_slot_exits_1() {
     let mut x = X::new();
     x.json(&[(1, "valueone1"), (2, "short77")]);
@@ -1426,7 +1409,6 @@ fn a_dry_run_with_a_failed_slot_exits_1() {
 // ---- T009: target project (FR-018, I15) ----
 
 #[test]
-#[ignore = "test-first"]
 fn an_allow_docker_entry_writes_to_the_docker_project() {
     // US1.5
     let x = X::new();
@@ -1457,7 +1439,6 @@ fn an_allow_docker_entry_writes_to_the_docker_project() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_missing_or_bad_project_for_the_chosen_target_stops_before_any_write() {
     let cases: Vec<(&str, Vec<(&str, &str)>, &str)> = vec![
         (
@@ -1500,7 +1481,6 @@ fn a_missing_or_bad_project_for_the_chosen_target_stops_before_any_write() {
 // ---- T009: token per call (FR-019, I12) ----
 
 #[test]
-#[ignore = "test-first"]
 fn no_bws_call_carries_both_tokens_and_each_group_uses_its_own() {
     let mut x = X::new();
     x.set_rows(&[("id2", "NAME_TWO", "old-value-2")]);
@@ -1548,7 +1528,6 @@ fn no_bws_call_carries_both_tokens_and_each_group_uses_its_own() {
 // ---- T009: US2.1, US2.2: entry resolution (FR-004, FR-006, FR-007, I11) ----
 
 #[test]
-#[ignore = "test-first"]
 fn an_entry_that_is_not_usable_stops_before_git_the_api_and_any_write() {
     // entry 9 is past the end, entry 2 has no id, entry 4 belongs to another owner
     for entry in ["9", "2", "4", "100"] {
@@ -1566,7 +1545,6 @@ fn an_entry_that_is_not_usable_stops_before_git_the_api_and_any_write() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_owner_rule_uses_the_owner_variable() {
     let mut x = X::new();
     x.env = vec![(
@@ -1582,7 +1560,6 @@ fn the_owner_rule_uses_the_owner_variable() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_watch_list_faults_are_fixed_lines_and_stop_everything() {
     // no list row, a list that is not TOML, the store refusing the token, the store down
     let mut x = X::new();
@@ -1607,7 +1584,6 @@ fn the_watch_list_faults_are_fixed_lines_and_stop_everything() {
 // ---- T009: identity, clone, file (FR-008, FR-011) ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_default_branch_is_fetched_with_the_clone_token() {
     let x = X::new();
     x.api.set(200, "{\"id\":42,\"default_branch\":\"trunk\"}");
@@ -1641,7 +1617,6 @@ fn the_default_branch_is_fetched_with_the_clone_token() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn an_identity_or_clone_fault_is_a_fixed_line_and_leaves_nothing() {
     for body in [
         "{\"id\":99,\"default_branch\":\"main\"}",
@@ -1671,7 +1646,6 @@ fn an_identity_or_clone_fault_is_a_fixed_line_and_leaves_nothing() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_file_problem_is_a_fixed_line_before_stdin_is_read() {
     // the third column is the slot lines the contract names; None leaves the lines to `assert_public`
     let cases: Vec<(&str, &str, Option<Vec<&str>>)> = vec![
@@ -1735,7 +1709,6 @@ fn a_file_problem_is_a_fixed_line_before_stdin_is_read() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_missing_file_a_symlink_and_a_bad_encoding_are_fixed_lines_without_the_os_text() {
     let x = X::new();
     // the stub checkout copies the fixture, so remove the file from it
@@ -1784,7 +1757,6 @@ fn a_missing_file_a_symlink_and_a_bad_encoding_are_fixed_lines_without_the_os_te
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_file_with_only_an_export_table_is_enough() {
     // FR-012: no `no steps defined`
     let mut x = X::new();
@@ -1811,7 +1783,6 @@ fn a_file_with_only_an_export_table_is_enough() {
 // ---- T009: the entry's `secrets` gate (FR-013, I5) ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_name_the_entry_does_not_list_refuses_the_whole_list_before_stdin() {
     let mut x = X::new();
     x.file = table(&[
@@ -1846,7 +1817,6 @@ fn a_name_the_entry_does_not_list_refuses_the_whole_list_before_stdin() {
 // ---- T009: stdin (FR-014) ----
 
 #[test]
-#[ignore = "test-first"]
 fn stdin_that_cannot_be_read_gives_one_fixed_line_and_writes_nothing() {
     let over = format!("{{\"EXPORT_01\":\"{}\"}}", "a".repeat(1_048_577));
     for bad in [
@@ -1869,7 +1839,6 @@ fn stdin_that_cannot_be_read_gives_one_fixed_line_and_writes_nothing() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn an_unmapped_slot_and_github_token_never_reach_a_call_or_the_output() {
     // FR-016
     let mut x = X::new();
@@ -1884,7 +1853,6 @@ fn an_unmapped_slot_and_github_token_never_reach_a_call_or_the_output() {
 // ---- T009: the store (FR-026) ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_target_list_faults_are_fixed_lines_and_nothing_is_written() {
     let mut x = X::new();
     x.target_fail = Some("Error: 401 Unauthorized".to_string());
@@ -1907,7 +1875,6 @@ fn the_target_list_faults_are_fixed_lines_and_nothing_is_written() {
 // ---- T009: I1, I9 ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_five_counts_sum_to_the_mapped_slots_for_any_mix() {
     // I1: one slot of each kind
     let mut x = X::new();
@@ -1978,7 +1945,6 @@ fn the_five_counts_sum_to_the_mapped_slots_for_any_mix() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_checkout_is_gone_on_every_path() {
     // I9
     let mut dry = X::new();
@@ -2007,7 +1973,6 @@ fn the_checkout_is_gone_on_every_path() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_panic_after_the_checkout_gives_the_fixed_line_and_removes_it() {
     // the stdin reader panics once the checkout exists
     let mut x = X::new();
@@ -2035,7 +2000,6 @@ fn bad_args(x: &X, args: &[String], why: &str) {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_wrong_flag_set_is_refused_before_any_call() {
     let cases: Vec<Vec<&str>> = vec![
         vec![],
@@ -2082,7 +2046,6 @@ fn a_wrong_flag_set_is_refused_before_any_call() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_bad_folder_stops_before_any_bws_git_or_api_call() {
     // T017, FR-005
     let long101 = "a".repeat(101);
@@ -2108,7 +2071,6 @@ fn a_bad_folder_stops_before_any_bws_git_or_api_call() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn dot_and_a_plain_folder_name_pass_the_folder_check() {
     for extra in [vec![], vec!["--folder", "."], vec!["--folder", "proj"]] {
         let x = X::new();
@@ -2210,7 +2172,6 @@ fn walk(dir: &Path, into: &mut String) {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_full_run_over_hostile_input_prints_no_marker_and_leaves_no_file() {
     let x = hostile();
     let args = x.args("1", &["--folder", "SECRETMARK_FOLDER"]);
@@ -2364,7 +2325,6 @@ fn tweak(i: usize, x: &mut X) -> &'static str {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn every_hostile_input_gives_only_fixed_lines_and_no_marker() {
     let mut i = 0;
     loop {
@@ -2395,7 +2355,6 @@ fn every_hostile_input_gives_only_fixed_lines_and_no_marker() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn hostile_arguments_give_the_fixed_line_and_no_marker() {
     for extra in [
         vec!["--entry", "SECRETMARK_ENTRY"],
