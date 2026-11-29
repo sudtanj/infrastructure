@@ -106,6 +106,28 @@ jobs:
             exit 1
           fi
 
+      # The patterns use [x] so this step does not match itself.
+      - name: the tick plan step has no escape hatch and the watch list stays out of the other jobs
+        run: |
+          t=.github/workflows/factory-ci-tick.yml
+          job() { awk -v j="$1" '$0 ~ /^  [A-Za-z0-9_-]+:[ ]*$/ { on = ($1 == j ":") } on' "$t"; }
+          step=$(job plan | awk '/^      - name:/ { on = ($0 == "      - name: plan") } on')
+          test -n "$step" || { echo "the tick has no plan step" >&2; exit 1; }
+          if printf '%s\n' "$step" | grep -En '[c]ontinue-on-error|^ +[i]f:'; then
+            echo "the plan step must have no continue-on-error and no if:" >&2
+            exit 1
+          fi
+          for j in run run-docker verdict; do
+            if job "$j" | grep -En 'FACTORY_CI_[R]EPOS|fci_[w]atch_list'; then
+              echo "job $j must not read the watch list" >&2
+              exit 1
+            fi
+          done
+          if grep -En '[u]pload-artifact' "$t"; then
+            echo "the tick must have no artifact upload" >&2
+            exit 1
+          fi
+
   shell:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
