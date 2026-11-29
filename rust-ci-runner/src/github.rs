@@ -92,7 +92,7 @@ pub struct Rule {
 }
 
 pub trait Api {
-    /// 011 T014: the text of `path` at commit `sha` (64 KiB at most); `Ok(None)` when it is absent.
+    /// 011 T014: the text of `path` at commit `sha` (256 KiB at most, the pipeline limit); `Ok(None)` when it is absent.
     fn file(&self, _r: &str, _sha: &str, _path: &str) -> Result<Option<String>, ApiError> {
         Err(ApiError::Net("file: not supported".into()))
     }
@@ -393,7 +393,7 @@ struct WRelease {
 }
 
 /// A file read stays under this many bytes (011 D7).
-const MAX_FILE: usize = 64 * 1024;
+const MAX_FILE: usize = crate::pipeline::MAX_BYTES;
 
 /// `[A-Za-z0-9._/-]` only, no `..` part: a path or tag that cannot reshape the URL.
 fn plain_path(p: &str) -> bool {
@@ -425,7 +425,7 @@ impl Api for HttpApi {
         let url = format!("/repos/{r}/contents/{path}?ref={sha}");
         match self.send_as("GET", &url, None, "application/vnd.github.raw+json") {
             Ok(t) if t.len() > MAX_FILE => {
-                Err(ApiError::Http(0, "file: larger than 64 KiB".into()))
+                Err(ApiError::Http(0, "file: larger than 256 KiB".into()))
             }
             Ok(t) => Ok(Some(t)),
             Err(ApiError::Http(404, _)) => Ok(None),

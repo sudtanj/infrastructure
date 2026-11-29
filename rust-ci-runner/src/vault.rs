@@ -1,6 +1,6 @@
 //! The vault read by domain (011 D3). The one source file that may name the vendor.
 use crate::engine::{read_capped, Engine};
-use crate::util::base64;
+use crate::util::{base64, random_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::process::Stdio;
@@ -62,6 +62,7 @@ const MAX_LIST: u64 = 16 << 20;
 /// Runs `bw-list`; exit 11..15 map to login, unlock, list, bw, wipe; stdout is the item list.
 /// The script's stderr goes nowhere and nothing it prints reaches a reason.
 pub fn fetch(launch: &Launch, creds: &Creds, limit: Duration) -> Result<String, Reason> {
+    let mut name = None;
     let (bin, mut args) = match launch {
         Launch::Direct { script } => (script.as_str(), Vec::new()),
         Launch::Container { engine, image } => {
@@ -88,6 +89,10 @@ pub fn fetch(launch: &Launch, creds: &Creds, limit: Duration) -> Result<String, 
                 "/usr/local/bin/bw-list",
             ];
             let mut a: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+            // A name lets a timeout remove the container: killing the client leaves it running.
+            let n = format!("factory-ci-vault-{}", random_id());
+            a.extend(["--name".to_string(), n.clone()]);
+            name = Some(n);
             a.push(image.clone());
             (engine.as_str(), a)
         }
@@ -100,7 +105,8 @@ pub fn fetch(launch: &Launch, creds: &Creds, limit: Duration) -> Result<String, 
         ("BW_CLIENTSECRET".to_string(), creds.client_secret.clone()),
         ("BW_PASSWORD".to_string(), creds.password.clone()),
     ];
-    let mut c = Engine::new(bin).command(&args, &env);
+    let engine = Engine::new(bin);
+    let mut c = engine.command(&args, &env);
     c.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -119,6 +125,9 @@ pub fn fetch(launch: &Launch, creds: &Creds, limit: Duration) -> Result<String, 
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(n) = &name {
+                    engine.kill(n);
+                }
                 return Err(Reason::Bw);
             }
         }

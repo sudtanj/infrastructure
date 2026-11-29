@@ -594,3 +594,14 @@ fn description_invariants_hold_for_random_reasons() {
         }
     }
 }
+
+#[test]
+fn file_reads_up_to_the_pipeline_limit_and_refuses_more() {
+    // reviewer 5: the cap is the one of `pipeline::MAX_BYTES`, 256 KiB
+    let max = crate::pipeline::MAX_BYTES;
+    for (len, ok) in [(max, true), (max + 1, false)] {
+        let s = serve(move |_, _| Resp(200, vec![], "x".repeat(len)));
+        let got = api(&s).file("o/r", &sha(1), ".factory-ci.toml");
+        assert_eq!(got.is_ok(), ok, "{len}: {got:?}");
+    }
+}

@@ -150,6 +150,10 @@ fn the_tick_path_runs_the_pinned_image_in_a_locked_down_container() {
         image: PIN.to_string(),
     };
     fetch(&l, &creds(), LIMIT).unwrap();
+    let mut got = fx.argv();
+    let at = got.iter().position(|a| a == "--name").unwrap();
+    assert!(got[at + 1].starts_with("factory-ci-vault-"), "{got:?}");
+    got.drain(at..at + 2);
     let want = [
         "run",
         "--rm",
@@ -175,7 +179,7 @@ fn the_tick_path_runs_the_pinned_image_in_a_locked_down_container() {
         "org-0000",
         "col-1111",
     ];
-    assert_eq!(fx.argv(), want);
+    assert_eq!(got, want);
     let env = fx.get("env");
     assert!(env.lines().any(|x| x == "BW_PASSWORD=pw-CANARY-03"));
     assert!(!fx.get("argv").contains("CANARY-0"));
@@ -238,6 +242,33 @@ fn a_script_that_does_not_start_or_does_not_finish_is_a_reason_not_a_hang() {
     let t = Instant::now();
     assert!(fetch(&direct(&s), &creds(), Duration::from_secs(1)).is_err());
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+}
+
+#[test]
+fn a_container_that_outlives_the_limit_is_killed_and_removed_by_name() {
+    // security F5: killing the engine client leaves the container running
+    let fx = Fx::new();
+    let pre = "echo \"$@\" >> \"$d/all\"; [ \"$1\" = run ] && sleep 30";
+    let engine = fx.script(0, "[]", "", pre);
+    let l = Launch::Container {
+        engine,
+        image: PIN.to_string(),
+    };
+    assert_eq!(
+        fetch(&l, &creds(), Duration::from_secs(1)).unwrap_err(),
+        Reason::Bw
+    );
+    let all = fx.get("all");
+    let calls: Vec<&str> = all.lines().collect();
+    let name = calls[0]
+        .split(' ')
+        .skip_while(|a| *a != "--name")
+        .nth(1)
+        .unwrap();
+    assert_eq!(
+        calls[1..],
+        [format!("kill {name}"), format!("rm -f {name}")]
+    );
 }
 
 #[test]
