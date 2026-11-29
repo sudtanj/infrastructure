@@ -491,3 +491,92 @@ fn the_run_block_reader_ends_a_block_at_the_first_line_no_deeper_than_its_key() 
     assert!(blocks[1].contains("echo inline") && !blocks[1].contains("${{"));
     assert!(blocks[2].contains("${{ z }}"));
 }
+
+// ---- QA: the container flags (FR-033) and the image preflight (FR-035), read from the real file ----
+
+/// The file without comments, line continuations joined and whitespace collapsed to single spaces.
+fn flat() -> String {
+    code(&read(FILE))
+        .join("\n")
+        .replace("\\\n", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn qa_the_container_runs_with_every_flag_of_fr_033() {
+    let t = flat();
+    for want in [
+        "--user \"$(id -u):$(id -g)\"",
+        "--cap-drop ALL",
+        "--security-opt no-new-privileges",
+        "--read-only",
+        "--tmpfs /tmp:rw,size=256m",
+        "--ulimit core=0",
+        "--memory 1g",
+        "--pids-limit 128",
+        "--rm",
+        "-i ",
+    ] {
+        assert!(t.contains(want), "the docker run lacks `{want}`");
+    }
+    for bad in [
+        "--privileged",
+        " -v ",
+        "--volume",
+        "--mount",
+        "--network host",
+        "--net=host",
+        "--pid=host",
+        "docker.sock",
+    ] {
+        assert!(!t.contains(bad), "the docker run has `{bad}`");
+    }
+}
+
+#[test]
+fn qa_only_named_variables_enter_the_container_and_never_a_slot() {
+    let t = flat();
+    let words: Vec<&str> = t.split(' ').collect();
+    let mut named: Vec<String> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if *w == "-e" {
+            named.push(words[i + 1].to_string());
+        }
+    }
+    let mut want = vec![
+        "HOME=/tmp",
+        "BWS_ACCESS_TOKEN",
+        "BWS_ACCESS_TOKEN_EXPORT",
+        "FACTORY_CI_BWS_SERVER_URL",
+        "FACTORY_CI_BWS_PROJECT",
+        "FACTORY_CI_BWS_PROJECT_DOCKER",
+        "GITHUB_REPOSITORY_OWNER",
+    ];
+    named.sort();
+    want.sort();
+    assert_eq!(named, want, "the `-e` list changed");
+    assert!(!t.contains("--env-file") && !t.contains("GITHUB_TOKEN"));
+}
+
+#[test]
+fn qa_the_preflight_pins_a_digest_and_the_export_step_runs_that_digest() {
+    let t = flat();
+    assert!(
+        t.contains("runs-on: ubuntu-24.04"),
+        "not the GitHub-hosted runner"
+    );
+    assert!(!t.contains("self-hosted"));
+    assert!(t.contains("sha256:[0-9a-f]{64}"), "no 64 hex digest check");
+    assert!(t.contains("docker run --rm \"$image\" help | grep -q export-secrets"));
+    assert!(t.contains(
+        "runner image has no export-secrets; wait for release 0.6.0 or clear RUNNER_IMAGE_DIGEST"
+    ));
+    assert!(t.contains("echo \"image=$image\" >> \"$GITHUB_OUTPUT\""));
+    assert!(t.contains("RUNNER_IMAGE: ${{ steps.image.outputs.image }}"));
+    assert!(t.contains("\"$RUNNER_IMAGE\" export-secrets"));
+    // the second step never names the :latest tag: it runs the digest the first step checked
+    let at = t.find("- name: export").expect("no export step");
+    assert!(!t[at..].contains(":latest"), "step 2 runs a tag");
+}

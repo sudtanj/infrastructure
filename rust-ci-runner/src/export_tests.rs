@@ -714,6 +714,10 @@ struct X {
     watch: Option<String>,
     /// A substring of the argv of a create or edit that must fail.
     write_fail: Option<String>,
+    /// A pattern over `verb token args` of a `bws` call that hangs (the call is replaced by `sleep 5`).
+    hang: Option<String>,
+    /// The cap on one `bws` call, in milliseconds.
+    bws_ms: u64,
     /// A git verb that must fail.
     git_fail: Option<String>,
     stdin: Vec<u8>,
@@ -749,6 +753,8 @@ impl X {
             read_fail: None,
             watch: None,
             write_fail: None,
+            hang: None,
+            bws_ms: 5000,
             git_fail: None,
             stdin: slots(&[(1, "valueone1"), (2, "valuetwo2")]).into_bytes(),
             boom: false,
@@ -835,6 +841,7 @@ impl X {
             ("target.fail", &self.target_fail),
             ("write.fail", &self.write_fail),
             ("git.fail", &self.git_fail),
+            ("hang", &self.hang),
         ] {
             if let Some(t) = text {
                 std::fs::write(self.root.join(name), t).unwrap();
@@ -842,6 +849,7 @@ impl X {
         }
         let bws = "#!/bin/sh\nd='@D@'\nprintf '%s\\n' \"$BWS_ACCESS_TOKEN\" \"$@\" '=====' >> \"$d/bws.calls\"\n\
             e=$(/usr/bin/env); printf '%s\\n=====\\n' \"$e\" >> \"$d/bws.envs\"\n\
+            if [ -f \"$d/hang\" ]; then case \"$2 $BWS_ACCESS_TOKEN $*\" in *\"$(cat \"$d/hang\")\"*) exec sleep 5;; esac; fi\n\
             case \"$2\" in\n  list)\n    if [ \"$BWS_ACCESS_TOKEN\" = '@READ@' ]; then f=read; else f=target; fi\n\
             \x20   if [ -f \"$d/$f.fail\" ]; then cat \"$d/$f.fail\" >&2; exit 1; fi\n    cat \"$d/$f.out\";;\n\
             \x20 create|edit)\n    echo \"SECRETMARK-BWSOUT $*\"\n    echo \"SECRETMARK-BWSERR $*\" >&2\n\
@@ -870,7 +878,7 @@ impl X {
             api_base: self.api.url.clone(),
             remove_work: true,
             limits: Limits {
-                bws: Duration::from_secs(5),
+                bws: Duration::from_millis(self.bws_ms),
                 probe: Duration::from_secs(2),
                 fetch: Duration::from_secs(20),
                 identity: Duration::from_secs(3),
@@ -2382,4 +2390,123 @@ fn hostile_arguments_give_the_fixed_line_and_no_marker() {
         bad_args(&x, &args, &format!("{extra:?}"));
         assert_eq!(leaks(&x, &VALUES), Vec::<String>::new());
     }
+}
+
+// ---- QA: a hung `bws` call at the cap (FR-026, FR-027, FR-023) ----
+
+#[test]
+fn a_hung_list_call_is_unreachable_and_nothing_else_runs() {
+    for (pattern, git_calls) in [("list 0.read", 0), ("list 0.write", 1)] {
+        let mut x = X::new();
+        x.bws_ms = 500;
+        x.hang = Some(pattern.to_string());
+        let start = std::time::Instant::now();
+        let code = x.go(&x.args("1", &[]));
+        fault(&x, code, "secret store unreachable");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{pattern}: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(x.gits() > 0, git_calls > 0, "{pattern}");
+        assert_eq!(
+            x.calls().iter().filter(|c| c.verb() == "list").count(),
+            if git_calls == 0 { 1 } else { 2 },
+            "{pattern}: a list call was repeated"
+        );
+    }
+}
+
+#[test]
+fn a_hung_write_counts_failed_once_and_the_rest_go_on() {
+    for verb in ["create", "edit"] {
+        let mut x = X::new();
+        x.bws_ms = 500;
+        if verb == "edit" {
+            x.set_rows(&[
+                ("id1", "NAME_ONE", "old-value-1"),
+                ("id2", "NAME_TWO", "old-value-2"),
+            ]);
+            x.hang = Some("--value=valueone1".to_string());
+        } else {
+            x.hang = Some("NAME_ONE".to_string());
+        }
+        let start = std::time::Instant::now();
+        assert_eq!(x.ok(), 1, "{verb}: {}", x.stderr());
+        assert!(start.elapsed() < Duration::from_secs(4), "{verb}");
+        let line = if verb == "edit" {
+            "created 0, updated 1, unchanged 0, skipped 0, failed 1"
+        } else {
+            "created 1, updated 0, unchanged 0, skipped 0, failed 1"
+        };
+        assert_eq!(
+            x.stdout(),
+            out(&["entry 1", "slot 01: write failed", line]),
+            "{verb}"
+        );
+        let hung: Vec<_> = x
+            .writes()
+            .into_iter()
+            .filter(|c| {
+                c.args
+                    .iter()
+                    .any(|a| a.contains("valueone1") || a == "NAME_ONE")
+            })
+            .collect();
+        assert_eq!(hung.len(), 1, "{verb}: the timed out write was repeated");
+        assert_eq!(x.writes().len(), 2, "{verb}: the second slot did not go on");
+        assert_public(&x);
+    }
+}
+
+// ---- QA: one slot of each kind plus a failure, then the rerun converges (FR-027, FR-028) ----
+
+#[test]
+fn a_rerun_after_a_partial_failure_writes_only_what_is_left() {
+    let mut x = X::new();
+    x.write_fail = Some("NAME_TWO".to_string());
+    assert_eq!(x.ok(), 1, "{}", x.stderr());
+    assert_eq!(
+        x.stdout(),
+        out(&[
+            "entry 1",
+            "slot 02: write failed",
+            "created 1, updated 0, unchanged 0, skipped 0, failed 1"
+        ])
+    );
+    // the store now holds what the first run wrote; the failed slot is still missing
+    let mut y = X::new();
+    y.set_rows(&[("id1", "NAME_ONE", "valueone1")]);
+    assert_eq!(y.ok(), 0, "{}", y.stderr());
+    assert_eq!(
+        y.stdout(),
+        out(&[
+            "entry 1",
+            "created 1, updated 0, unchanged 1, skipped 0, failed 0"
+        ])
+    );
+    let w = y.writes();
+    assert_eq!(w.len(), 1);
+    assert!(w[0].args.iter().any(|a| a == "NAME_TWO"), "{:?}", w[0].args);
+}
+
+// ---- QA: the largest run an entry allows (watch.rs MAX_LIST = 20 names) ----
+
+#[test]
+fn more_slots_than_the_entry_lists_names_for_refuses_the_whole_list() {
+    let mut x = X::new();
+    let names: Vec<String> = (1..=21).map(|i| format!("NAME_{i:02}")).collect();
+    let listed: Vec<String> = names.iter().take(20).cloned().collect();
+    x.listed = listed;
+    let items: Vec<(usize, &str)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i + 1, n.as_str()))
+        .collect();
+    x.file = table(&items);
+    let code = x.go(&x.args("1", &[]));
+    fault(&x, code, "export list refused");
+    assert_eq!(x.detail(), out(&["slot 21: not allowed"]));
+    assert!(!x.touched(), "stdin was read before the list was accepted");
+    assert_public(&x);
 }
