@@ -17,10 +17,9 @@ Shipped by `log.out("ci", ...)` after redaction. `ci` is a reserved step name, s
 | `schedule ledger unreadable` (plan) | 0.7.0 | a ledger read failed, no scheduled row |
 | `schedule backoff <n>` (plan) | 0.7.0 | projects skipped by the error backoff |
 | `schedule ignored <n>` (plan) | 0.7.0 | schedules ignored by the gate, counts only |
-| `vault candidates <n>` | 0.8.0 | items that matched one declared domain (superseded by `vault domain matched <n> items` when n is above 1) |
-| `vault read <n> of <m> entries` | 0.8.0 | positions and counts only |
+| `vault read <n> of <m> entries` | 0.7.0 | positions and counts only |
 | `manual run` | 0.7.0 | a `ci --step` run started; no repo, project or step name |
-| `vault unavailable <reason>` | 0.8.0 | the read failed; reason without names (`no match`, `field`, `bw`, `wipe`, `key`) |
+| `vault unavailable <reason>` | 0.7.0 | the read failed; reason without names (`no match`, `field`, `bw`, `wipe`, `key`) |
 
 Public fault lines (FR-037): `vault unavailable`, `step not allowed`. Public status texts of the tick: `schedule token not configured`, `schedule claim failed`, `vault unavailable`, plus the existing 010 and 012 reasons.
 
@@ -33,6 +32,6 @@ Public fault lines (FR-037): `vault unavailable`, `step not allowed`. Public sta
 | `main unprotected accepted` | 0.7.0 | `accept_unprotected_main = true` let a row or manual run proceed |
 | `schedule gate refused <n>` / `schedule unprotected accepted <n>` (plan) | 0.7.0 | counts in the heartbeat |
 | `result <declared string>` | 0.7.0 | a stdout line equal to a `results` string |
-| `vault domain matched <n> items` | 0.8.0 | more than one item matched a domain (count only) |
+| `vault domain matched <n> items` | 0.7.0 | more than one item matched a domain (count only) |
 
 The `<reason>` of `vault unavailable` comes from the closed list `key`, `bw`, `login`, `unlock`, `list`, `parse`, `no match`, `field`, `short`, `wipe`. Public fault lines: `vault unavailable`, `step not allowed`, `main not protected`. Alert rules over these strings: `rust-ci-runner/alerts/factory-ci.yaml` (FR-085).

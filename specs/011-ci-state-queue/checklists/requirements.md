@@ -14,10 +14,10 @@
 ## Requirement Completeness
 
 - [x] No [NEEDS CLARIFICATION] markers remain; each open call has a default in Clarifications
-- [x] Requirements are testable and unambiguous (FR-001 to FR-081 in scope, each with boundary cases)
+- [x] Requirements are testable and unambiguous (FR-001 to FR-089 in scope, each with boundary cases)
 - [x] Success criteria are measurable (SC-001, SC-004, SC-006, SC-007, SC-010, SC-011)
 - [x] Success criteria avoid implementation detail where possible; SC-010 and SC-011 name Loki, statuses and tags, the existing observation points
-- [x] All acceptance scenarios are defined (four stories)
+- [x] All acceptance scenarios are defined (seven stories)
 - [x] Edge cases are identified
 - [x] Scope is clearly bounded (Scope table, Non-goals, Deferred section)
 - [x] Dependencies and assumptions identified (owner actions listed in plan.md)

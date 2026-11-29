@@ -12,7 +12,7 @@ The `[schedule]` table of a project's `.factory-ci.toml`, evaluated by `plan` an
 
 ## Claim
 
-A prerelease in the watched repo.
+A prerelease in the watched repo. A project whose file has no `[schedule]` table never gets one.
 
 | Field | Rule |
 |---|---|
@@ -27,7 +27,7 @@ State machine: absent -> `r` (after the pipeline checks and the vault read, befo
 
 ## Watch entry
 
-One new key: `WatchEntry.accept_unprotected_main`, a bool that must be the literal `true` when present (0.6.0 refuses it). `id` (numeric, already parsed) becomes required for scheduling; `secret_branches` exactly `["main"]` and a private repo give `store_allowed`; the merge gate (contracts/factory-ci-toml.md) must also pass or the key must be `true`.
+One new key: `WatchEntry.accept_unprotected_main`, a bool that must be the literal `true` when present (0.6.0 refuses it). `id` (numeric, already parsed) becomes required for scheduling; `secret_branches` exactly `["main"]` and a private repo give `store_allowed`; the merge gate (one rules call, contracts/factory-ci-toml.md) must also pass or the key must be `true`.
 
 ## Runner keys
 

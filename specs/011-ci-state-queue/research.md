@@ -12,13 +12,13 @@ Read on 2026-11-29 from the tree at `origin/main` 77a269a. The 2026-11-28 resear
 
 **Open**: tags with `/` in `releases/tags/{tag}` and the tag lookup lag after a create are proven by canary C3; fallback is `matching-refs` plus `GET releases/{id}`.
 
-## R-2 `bw` on the tick VM
+## R-2 `bw` in the image only, one script
 
-**Decision**: standalone `bw-oss-linux-<version>.zip` installed by a workflow step in the `run` job, SHA-256 pinned in the step.
+**Decision**: `bw` and the script `bw-list` live in the runner image (Alpine `nodejs` at a pinned apk version and the pinned npm-build bundle). The manual `ci`, which runs in the image, calls `bw-list` directly; the tick, which runs the binary on the VM, starts a throwaway container of the pinned image (`FACTORY_CI_RUNNER_IMAGE`, passed by one added `env:` line) only when a marked step declares `vault`.
 
-**Evidence**: `factory-ci-tick.yml` `run` job: `docker cp "$id:/rust-ci-runner"` then runs the binary on the VM; `bws` is installed by its own step. The 2026-11-28 research (read with `gh api` and `sha256sum` then) recorded for `cli-v2026.10.1`: the zip is 45,802,496 bytes, sha256 `53384064abe7555039281bc2e6fe51846368ba60db9b7ba89de183409d7f6738`, holds one 143 MB dynamically linked x86-64 ELF needing glibc up to 2.28, which `ubuntu-24.04` has. Not re-verified today; T020 does it.
+**Evidence**: `factory-ci-tick.yml` `run` job: `docker cp "$id:/rust-ci-runner"` then runs the binary on the VM; the guard step already uses `needs.plan.outputs.image`. The lint forbids `matrix.*` outside `ITEM_BLOB` and `factory-ci-plan.sh` cannot be edited, so a conditional install step cannot exist; an unconditional standalone-zip step costs about 190 MB per push row. The 2026-11-28 research (`deferred/research-full.md` R-C) recorded for `cli-v2026.10.1` the npm-build bundle sha256 `43401c3e27cb009a28035dc8f9bea43ae78880e0549490762542f55af0e6b2e3` (19 MB unpacked, no native module, `engines` node 22 or newer) and Alpine 3.23 `nodejs` 24.x; not re-verified today, T034 does it.
 
-**Rejected**: image-only `bw` (never reaches the VM), Node bundle (VM Node version), `docker run` image (extra pinned variable, container holding credentials).
+**Rejected**: a VM-installed standalone zip plus an image copy (two pins, per-row download), `docker run` of a second image (extra pinned variable), the Bitwarden web API (reimplements decryption). **Fallback** if a frozen shell test rejects the env line or the bundle fails on Alpine: the `install bw` step with the standalone `bw-oss-linux-2026.10.1.zip` (sha256 `53384064abe7555039281bc2e6fe51846368ba60db9b7ba89de183409d7f6738`, 45,802,496 bytes, needs glibc 2.28), `continue-on-error: true`.
 
 ## R-3 Selecting steps per run kind
 

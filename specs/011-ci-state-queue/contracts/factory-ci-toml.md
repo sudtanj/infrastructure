@@ -2,7 +2,7 @@
 
 Status: final as of 2026-11-29 (third revision of the day: ledger in the watched repo, vault by domain, step key `schedule`). The factory-monorepo plans for the Honeygain Lucky Pot project cite this file. A change here needs a dated clarification in `spec.md`.
 
-Runner releases: `[schedule]` and `schedule = true` are accepted from 0.7.0. A `vault` list is parsed and validated from 0.7.0 and read from 0.8.0 (in 0.7.0 a scheduled row whose marked step declares a valid list ends `vault unavailable`). Runner 0.6.0 and older refuse all three keys (`pipeline file refused`), so a project adds them only after the tick runs the matching digest.
+Runner release: everything below ships in 0.7.0 (one release). Runner 0.6.0 and older refuse `[schedule]`, `schedule = true`, `results`, `vault` and the watch key `accept_unprotected_main` (`pipeline file refused` or a watch-file error), so a project adds them only after the tick runs 0.7.0.
 
 ## Syntax
 
@@ -66,7 +66,7 @@ factory-ci-schedule/<project>/<slot>-<n>
 
 - A marked step may `depends_on` an unmarked step; that step runs on the scheduled row too.
 - An unmarked step may not list a marked step in `depends_on` (`pipeline file refused`).
-- `[schedule]` with no marked step, or a marked step with no `[schedule]` table: `pipeline file refused`.
+- `[schedule]` with no marked step: `pipeline file refused`. A marked step with no `[schedule]` table is allowed: `plan` never schedules it, push rows skip it, and `ci --step NAME` can run it (a supervised first run before the schedule is on).
 - Only a marked step may declare `vault`. An unmarked step with `vault`: `pipeline file refused`.
 - The secrets lift: on a scheduled `main` row that passes the gate, the `secrets` names of marked steps are resolved from Bitwarden like 010 (`<repo>/<NAME>`) and given only to the step that declared them. On every other row, and for unmarked steps, a `secrets` list keeps the 010 tick refusal (`NO_JOB_SECRETS`).
 - A marked step with `docker = true` may not declare `vault` or `secrets`.
@@ -82,7 +82,7 @@ Test rows (each is one runner test; fixture pipeline: unmarked `check`, unmarked
 | scheduled `main` row, gate passes | `install` and `claim` run; `check` does not; vault and secrets read |
 | scheduled row, gate fails (no `secret_branches` literal or no `id`) | no row planned (the schedule is ignored) |
 | `[schedule]`, no marked step | file refused |
-| marked step, no `[schedule]` | file refused |
+| marked step, no `[schedule]` table | file accepted; never scheduled; push skips it; `ci --step` runs it |
 | unmarked step depends on `claim` | file refused |
 | `vault` on an unmarked step | file refused |
 | unmarked step with `secrets`, push row | `NO_JOB_SECRETS` as before |
@@ -105,7 +105,7 @@ How the item is chosen (amended 2026-11-29: the owner replaced the item name by 
 3. Matching items are sorted by item id, bytewise ascending, and the first is the item. The id is a UUID: the order is the same on every run and is not the order of creation. When more than one item matches, the runner still takes the first and writes the fixed line `vault domain matched <n> items` (count only).
 4. Match: `https://www.honeygain.com/`, `https://honeygain.com:8443/x`, `HTTPS://honeygain.com/`. No match: `http://honeygain.com`, `https://evilhoneygain.com`, `https://honeygain.com.evil.test`, `https://honeygain.com@evil.test`, `https://evil.test#.honeygain.com`, `https://evil.test?.honeygain.com`, `https://evil.test\.honeygain.com`, `https://honeygain.com%2eevil.test`, `https://.honeygain.com`, `https:///honeygain.com`. Each is a unit test.
 5. No match: `vault unavailable` (reason `no match`), no container. The runner logs a count, never an item name, username, domain or value.
-6. Failures map to a closed list of reasons: `key`, `bw`, `login`, `unlock`, `list`, `parse`, `no match`, `field`, `short`, `wipe`. No error text derived from `bw` or from a parser reaches any line; `bw` stderr is discarded; `bw` runs with `--nointeraction --quiet`, by absolute path, after `bw --version` matches the pinned version. After the read the runner prints `::add-mask::` for each value, its base64 form and each line of 4 or more characters. The data directory is 0700, outside the mounted checkout, created fresh, removed by a drop guard and checked absent before the first container.
+6. Failures map to a closed list of reasons: `key`, `bw`, `login`, `unlock`, `list`, `parse`, `no match`, `field`, `short`, `wipe`. The runner calls one script, `bw-list`, which does login, unlock, list, logout and the wipe in one process inside the runner image (on the tick in a throwaway container started by the runner from `FACTORY_CI_RUNNER_IMAGE`; in the manual `ci` directly), prints only the list, discards `bw` stderr and exits 11 (login), 12 (unlock), 13 (list), 14 (`bw` missing or wrong version) or 15 (wipe). No error text derived from `bw-list` or a parser reaches any line. After the read the runner prints `::add-mask::` for each value, its base64 form and each line of 4 or more characters. The data directory is in the container tmpfs, 0700, never in the mounted checkout.
 
 Keep one login item per domain in the collection and give the runner's account the view-only role. A subdomain item with a lower id wins over the apex item (`admin.honeygain.com` before `honeygain.com`), and that is by the owner's rule.
 
@@ -125,7 +125,7 @@ Runtime rules:
 - Refused with the fixed text `vault unavailable` (no name, no count): no matching item, the field is missing or empty or holds a NUL, a value has a trimmed line under 4 characters, a vault key is missing from Bitwarden, `bw` is missing or fails, logout or cleanup fails. No container starts.
 - Not supported: TOTP codes, attachments, notes, more than one account, `uri` as a field.
 - Values are masked in every output like step secrets. A step that prints one in a transformed form (reversed, split) is not masked; the step is reviewed code on `main`.
-- The vault is read only for scheduled `main` rows of an entry with `secret_branches = ["main"]` and an `id`, and for a manual `ci --step` run under the gate of the manual-run section (0.8.0). A push row never reads it.
+- The vault is read only for scheduled `main` rows of an entry with `secret_branches = ["main"]` and an `id`, and for a manual `ci --step` run under the gate of the manual-run section. A push row never reads it.
 
 ## Bitwarden keys the tick reads (owner-created)
 
@@ -145,16 +145,15 @@ Added 2026-11-29 (owner requirement). The manual workflow `factory-monorepo-ci.y
 
 | Case | Expect |
 |---|---|
-| `ci --step claim`, private repo, ref `main`, entry `secret_branches` exactly `["main"]`, `claim` marked | runs `claim` and its needs only (`install`, not `check`); no claim written, no schedule status; Loki line `manual run`; vault and secrets read as on a scheduled row (0.8.0 for `vault`) |
-| ref other than `main`, a pull-request or fork ref | `[runner] step not allowed`, no `bw` call, no container; the workflow forces `--ref main` whenever `step` is non-empty and ignores the `ref` input |
+| `ci --step claim`, private repo, ref `main`, entry `secret_branches` exactly `["main"]`, `claim` marked | runs `claim` and its needs only (`install`, not `check`); no claim written, no schedule status; Loki line `manual run`; vault and secrets read as on a scheduled row; works with no `[schedule]` table |
+| ref other than `main`, a pull-request or fork ref | `[runner] step not allowed`, no `bw` call, no container; the runner is the enforcement point (the workflow passes `REF` unchanged), pinned by a Rust test |
 | `main` not protected and no `accept_unprotected_main` | `[runner] main not protected`, no `bw` call, no container |
 | `NAME` unmarked or unknown | `[runner] step not allowed` (refused, not run without secrets) |
 | repo not private, or `secret_branches` not the literal `["main"]` | `[runner] step not allowed` |
-| marked step with `vault` on 0.7.0 | `[runner] vault unavailable` |
 | `local --step claim` where `claim` has `vault` | `[runner] vault unavailable`; `local` never reads the vault |
 | `ci` without `--step` | marked steps skipped, as in the table above |
 
-Authorization: `workflow_dispatch` is limited to users with write access to the infrastructure repo, and the job runs only from `main` of that repo in the Environment `factory-ci`. A manual run writes no claim, posts no schedule status and never reads `FACTORY_CI_SCHEDULE_TOKEN`. Step output stays dark as on a scheduled run. A real Honeygain test run needs the vault, so it works from runner 0.8.0.
+Authorization: `workflow_dispatch` is limited to users with write access to the infrastructure repo, and the job runs only from `main` of that repo in the Environment `factory-ci`. A manual run writes no claim, posts no schedule status and never reads `FACTORY_CI_SCHEDULE_TOKEN`. Step output stays dark as on a scheduled run.
 
 ## Step key `results`
 
@@ -173,11 +172,12 @@ Test rows: declared line shipped; `claimed ` with a trailing space, `Claimed` an
 
 ## The merge gate and `accept_unprotected_main`
 
-Added 2026-11-29 (lead decision 3). A scheduled row is planned, and a manual step run proceeds, only when `main` of the watched repo is protected:
+Added 2026-11-29 (lead decision 3), reduced to one call by the critique decision. A scheduled row is planned, and a manual step run proceeds, only when `main` of the watched repo is protected:
 
-1. `GET /repos/{o}/{r}/rules/branches/main` (token `FACTORY_CI_TOKEN`, read only) lists a `pull_request` rule with `required_approving_review_count >= 1` and `require_code_owner_review: true`, a `non_fast_forward` rule and a `deletion` rule, and each ruleset it names (`GET /repos/{o}/{r}/rulesets/{id}`) has an empty `bypass_actors`.
-2. Or `GET /repos/{o}/{r}/branches/main/protection` shows required code-owner review with at least 1 approval, `allow_force_pushes.enabled` false, `allow_deletions.enabled` false and `enforce_admins.enabled` true.
-3. Or the watch entry has `accept_unprotected_main = true` (the literal; any other value is a watch-file error). The row runs and the warning `main unprotected accepted` is written.
-4. None of these: `plan` plans no row and adds the problem line `entry N: main not protected`; a manual run ends `[runner] main not protected` before any `bw` call. An unreadable or 403 answer counts as "not protected". Private-repo rulesets and branch protection need GitHub Pro on personal accounts, so on a free personal repo only the key can pass.
+1. One call: `GET /repos/{o}/{r}/rules/branches/main` (token `FACTORY_CI_TOKEN`, read only) lists a `pull_request` rule with `required_approving_review_count >= 1` and `require_code_owner_review: true`, a `non_fast_forward` rule and a `deletion` rule. `plan` makes the call for scheduled rows (once per repo per tick); the job does not repeat it; `ci --step` makes it itself.
+2. Or the watch entry has `accept_unprotected_main = true` (the literal; any other value is a watch-file error). The row runs and the warning `main unprotected accepted` is written.
+3. Neither: `plan` plans no row and adds the problem line `entry N: main not protected`; a manual run ends `[runner] main not protected` before any `bw-list` call. A 403, 404 or unreadable answer counts as "not protected".
 
-The key is new to the watch parser; 0.6.0 refuses an entry that has it. Set it only after the 0.7.0 bump; remove it before a rollback to 0.6.0. Test rows: each missing rule, a bypass actor, `enforce_admins` false, a 403, the protection fallback, the key with each wrong value, the key with a good value and the warning, and the manual run in each case.
+There is no branch-protection fallback and no ruleset follow-up. The rules endpoint does not return bypass actors, so the runner cannot check "no bypass": the owner keeps the ruleset's bypass list empty (README, owner action). Private-repo rulesets need GitHub Pro on personal accounts, so on a free personal repo only the key can pass; canary C8 (first in the quickstart) decides which applies.
+
+The key is new to the watch parser; 0.6.0 refuses an entry that has it. Set it only after the 0.7.0 bump; remove it before a rollback to 0.6.0. Test rows: each missing rule, a 403, a 404, the key with each wrong value, the key with a good value and the warning, and the manual run in each case.
