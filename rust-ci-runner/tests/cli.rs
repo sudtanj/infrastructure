@@ -5,6 +5,7 @@
 
 mod common;
 use common::*;
+use std::os::unix::fs::PermissionsExt;
 
 const OWNER_VAR: &str = "GITHUB_REPOSITORY_OWNER";
 
@@ -909,4 +910,39 @@ fn phase_a_plans_the_good_entries_and_reports_the_bad_one_as_a_problem() {
         !gh.requests().is_empty(),
         "the good entries were still looked up"
     );
+}
+
+// ---- 013 T036: a broken folder file never spoils a sibling folder ----
+
+#[test]
+fn a_broken_pipeline_file_fails_only_its_own_folder() {
+    let sb = Sandbox::new();
+    let root = sb.dir.join("repo");
+    for (name, text) in [
+        (".", pipeline(&[("root", "")])),
+        ("good", pipeline(&[("build", "")])),
+        ("bad", "[steps.x\nimage = ".to_string()),
+    ] {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(".factory-ci.toml"), text).unwrap();
+    }
+    let run = |folder: &str| {
+        sb.cmd(&["run", "--dir", dir_str(&root.join(folder))])
+            .output()
+            .unwrap()
+    };
+    // the broken folder fails with its own error and starts no container
+    let o = run("bad");
+    assert_eq!(o.status.code(), Some(1), "{}", out_text(&o));
+    assert!(!stderr(&o).is_empty() && stdout(&o).is_empty());
+    assert!(sb.calls().is_empty(), "{:?}", sb.calls());
+    // the siblings run although the broken file is unreadable and sits next to them
+    let bad = root.join("bad/.factory-ci.toml");
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+    for folder in [".", "good"] {
+        let o = run(folder);
+        assert!(o.status.success(), "{folder}: {}", out_text(&o));
+    }
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
 }

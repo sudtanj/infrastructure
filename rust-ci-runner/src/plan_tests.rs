@@ -518,3 +518,24 @@ fn a_repo_shorter_than_four_characters_is_not_masked_so_no_message_may_quote_it(
     let (_, fin) = plan_all(&api, &entries(&[("a/b", "")]), &o);
     assert_eq!(fin.problems, ["entry 1: HTTP 404"]);
 }
+
+#[test]
+fn a_broken_folder_pipeline_file_never_spoils_a_sibling_folder_in_the_plan() {
+    // 013 T036: the plan lists folders and never reads a `.factory-ci.toml`; each folder is its own row,
+    // so a folder whose file is garbage is the job's problem (`bad folder` fails there), not the repo's.
+    let api = fake();
+    add_repo(&api, R, &[("main", 1, 10)], &["good", "garbage"]);
+    let (cand, fin) = plan_all(&api, &entries(&[(R, "")]), &opts());
+    let mut ctx: Vec<_> = rows(&fin).iter().map(|r| r.project.clone()).collect();
+    ctx.sort();
+    assert_eq!(ctx, ["garbage", "good"]);
+    assert!(cand.problems.is_empty(), "{:?}", cand.problems);
+    assert!(fin.problems.is_empty(), "{:?}", fin.problems);
+    assert!(
+        api.calls()
+            .iter()
+            .all(|c| !c.contains("blob") && !c.contains("contents")),
+        "the plan read file content: {:?}",
+        api.calls()
+    );
+}
