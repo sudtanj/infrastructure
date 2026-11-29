@@ -96,7 +96,7 @@ fn hub(push: impl Fn(usize) -> u16 + Send + 'static) -> Hub {
                 let text = if i == NO_ID {
                     "{}".to_string()
                 } else {
-                    format!("{{\"id\":{i}}}")
+                    format!("{{\"id\":{i},\"default_branch\":\"main\"}}")
                 };
                 (code2.load(Ordering::SeqCst), text)
             };
@@ -3446,5 +3446,211 @@ mod list_store {
         let w = world_with(BAD_FIRST);
         assert_eq!(w.go(&entry_args(&w, "4")), 1);
         assert_eq!(w.stderr(), UNLISTED);
+    }
+}
+
+// ---- 014 T007 (test-first): `identity` returns the default branch, `fetch_ref` loses `&Args` ----
+// Planned shapes (both `pub(crate)`): `identity(repo: &str, want: u64, token: &str, s: &Seams) -> Result<String,
+// String>` (the default branch; an empty, missing or non-ref-shaped one is an error, like the `--ref` rule of
+// `parse_args`) and `fetch_ref(repo: &str, git_ref: &str, run_id: &str, work: &str, token: &str, s: &Seams) ->
+// Result<(PathBuf, String), String>`. The hub of this file now answers `{"id": N, "default_branch": "main"}`
+// so the existing cases keep their meaning. FR-008 (branch half).
+mod export_helpers {
+    use super::*;
+    use crate::ci::{fetch_ref, identity};
+
+    /// One answer for every request; the requests are kept.
+    struct Api {
+        url: String,
+        server: Arc<tiny_http::Server>,
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl Drop for Api {
+        fn drop(&mut self) {
+            self.server.unblock();
+        }
+    }
+
+    fn api(code: u16, body: &str) -> Api {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let (srv, log, body) = (server.clone(), seen.clone(), body.to_string());
+        std::thread::spawn(move || {
+            for rq in srv.incoming_requests() {
+                let auth = rq
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.to_string().eq_ignore_ascii_case("Authorization"))
+                    .map(|h| h.value.to_string())
+                    .unwrap_or_default();
+                log.lock().unwrap().push((rq.url().to_string(), auth));
+                let _ = rq
+                    .respond(tiny_http::Response::from_string(body.clone()).with_status_code(code));
+            }
+        });
+        Api {
+            url: format!("http://127.0.0.1:{port}"),
+            server,
+            seen,
+        }
+    }
+
+    fn seams_for(base: &str) -> Seams {
+        let mut s = Seams::production();
+        s.api_base = base.to_string();
+        s.limits = Limits {
+            bws: Duration::from_secs(5),
+            probe: Duration::from_secs(2),
+            fetch: Duration::from_secs(20),
+            identity: Duration::from_secs(3),
+        };
+        s
+    }
+
+    fn branch_of(body: &str) -> Result<String, String> {
+        let a = api(200, body);
+        identity("o/r", 42, TOK, &seams_for(&a.url))
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn identity_returns_the_default_branch_and_sends_the_bearer_token() {
+        let a = api(200, "{\"id\":42,\"default_branch\":\"trunk\"}");
+        let got = identity("o/r", 42, TOK, &seams_for(&a.url));
+        assert_eq!(got, Ok("trunk".to_string()));
+        let seen = a.seen.lock().unwrap().clone();
+        assert_eq!(seen, [("/repos/o/r".to_string(), format!("Bearer {TOK}"))]);
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn identity_accepts_a_ref_shaped_branch_and_refuses_the_rest() {
+        let long200 = "a".repeat(200);
+        let long201 = "a".repeat(201);
+        for ok in ["main", "release/1.2_x-y", "a", "v1.0", long200.as_str()] {
+            let body = format!("{{\"id\":42,\"default_branch\":\"{ok}\"}}");
+            assert_eq!(branch_of(&body), Ok(ok.to_string()), "{ok}");
+        }
+        for bad in [
+            "",
+            "../x",
+            "a/../b",
+            "-x",
+            "--upload-pack=x",
+            "a b",
+            "a;b",
+            "a\\nb",
+            "a:b",
+            "a~b",
+            "\u{e9}",
+            long201.as_str(),
+        ] {
+            let body = format!("{{\"id\":42,\"default_branch\":\"{bad}\"}}");
+            assert!(branch_of(&body).is_err(), "{bad:?} was accepted");
+        }
+        for body in [
+            "{\"id\":42}",
+            "{\"id\":42,\"default_branch\":null}",
+            "{\"id\":42,\"default_branch\":5}",
+            "{\"id\":42,\"default_branch\":[\"main\"]}",
+            "{\"id\":42,\"default_branch\":{}}",
+        ] {
+            assert!(branch_of(body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn identity_still_refuses_a_different_id_a_bad_status_and_an_unreadable_answer() {
+        assert!(branch_of("{\"id\":43,\"default_branch\":\"main\"}").is_err());
+        assert!(branch_of("{\"default_branch\":\"main\"}").is_err());
+        assert!(branch_of("not json").is_err());
+        for code in [401, 403, 404, 500] {
+            let a = api(code, "{\"id\":42,\"default_branch\":\"main\"}");
+            assert!(
+                identity("o/r", 42, TOK, &seams_for(&a.url)).is_err(),
+                "{code}"
+            );
+        }
+        // nothing is listening
+        assert!(identity("o/r", 42, TOK, &seams_for("http://127.0.0.1:1")).is_err());
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn identity_errors_do_not_echo_the_answer() {
+        let e = branch_of("{\"id\":42,\"default_branch\":\"../SECRETMARK-BRANCH\"}").unwrap_err();
+        assert!(!e.contains("SECRETMARK"), "{e}");
+        let e = branch_of("{\"id\":777000777,\"default_branch\":\"main\"}").unwrap_err();
+        assert!(!e.contains("777000777"), "{e}");
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn fetch_ref_fetches_the_named_branch_under_work_with_the_header_in_env() {
+        let w = W::new(&pipe(&["a"]));
+        w.scripts();
+        let s = seams_for("http://127.0.0.1:1");
+        let s = Seams {
+            git: w.p("git.sh"),
+            clone_base: w.base.clone(),
+            protocol: w.protocol.clone(),
+            ..s
+        };
+        let work = w.work.display().to_string();
+        let (dir, sha) = fetch_ref("o/r", "trunk", RUN, &work, TOK, &s).expect("fetch");
+        assert_eq!(sha, SHA);
+        assert!(dir.starts_with(&w.work), "{}", dir.display());
+        assert!(dir.ends_with("src"), "{}", dir.display());
+        assert!(dir.join(".factory-ci.toml").exists());
+        let calls = w.gits();
+        let verbs: Vec<&str> = calls
+            .iter()
+            .map(|c| {
+                ["init", "fetch", "checkout", "rev-parse"]
+                    .into_iter()
+                    .find(|v| c.iter().any(|a| a == v))
+                    .unwrap_or("?")
+            })
+            .collect();
+        assert_eq!(verbs, ["init", "fetch", "checkout", "rev-parse"]);
+        let fetch = &calls[1];
+        assert!(fetch.iter().any(|a| a == "refs/heads/trunk"), "{fetch:?}");
+        assert!(
+            fetch.iter().any(|a| a.ends_with("/o/r.git")),
+            "the repo is in the url: {fetch:?}"
+        );
+        assert!(
+            !fetch.iter().any(|a| a.contains(TOK)),
+            "the token is in argv: {fetch:?}"
+        );
+        let want = format!(
+            "GIT_CONFIG_VALUE_0=Authorization: basic {}",
+            base64(format!("x-access-token:{TOK}").as_bytes())
+        );
+        assert!(w.text("git.envs").lines().any(|l| l == want));
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn fetch_ref_returns_an_error_when_git_fails() {
+        let mut w = W::new(&pipe(&["a"]));
+        w.git_body =
+            "case \" $* \" in *\" fetch \"*) echo 'SECRETMARK-GIT' >&2; exit 1;; esac".to_string();
+        w.scripts();
+        let s = Seams {
+            git: w.p("git.sh"),
+            clone_base: w.base.clone(),
+            protocol: w.protocol.clone(),
+            ..seams_for("http://127.0.0.1:1")
+        };
+        let work = w.work.display().to_string();
+        let r = fetch_ref("o/r", "main", RUN, &work, TOK, &s);
+        assert!(r.is_err());
+        // a second branch name takes the same path
+        let r = fetch_ref("o/r", "release/1.0", RUN, &work, TOK, &s);
+        assert!(r.is_err());
     }
 }

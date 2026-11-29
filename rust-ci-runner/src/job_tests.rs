@@ -564,3 +564,49 @@ fn only_the_job_and_status_arms_of_main_silence_the_panic_hook() {
     }
     assert!(!include_str!("job.rs").contains("set_hook"));
 }
+
+#[test]
+#[ignore = "test-first"]
+fn the_export_arm_of_main_silences_the_panic_hook_and_reads_both_tokens_once() {
+    // 014 T010, security N: a panic message could carry a slot value or a token. The arm itself calls
+    // `silence_panics();` (like `job`, `status` and `plan`), reads both tokens once and removes them from the
+    // process environment, and caps the `bws` calls at 30 seconds.
+    let main = include_str!("main.rs");
+    let at = main
+        .find("Some(\"export-secrets\") =>")
+        .expect("main.rs has no export-secrets arm")
+        + 1;
+    let end = main[at..].find("Some(").map_or(main.len(), |n| at + n);
+    let arm = &main[at..end];
+    assert!(arm.contains("silence_panics();"), "{arm}");
+    assert!(
+        main.contains("export-secrets"),
+        "the usage text lacks the command"
+    );
+    // the tokens are read once and removed, wherever the arm does it
+    // the write token has one reader (the new arm); the read token is also read by `ci`, so one or two
+    let (read, removed) = (
+        "env::var(\"BWS_ACCESS_TOKEN_EXPORT\")",
+        "remove_var(\"BWS_ACCESS_TOKEN_EXPORT\")",
+    );
+    assert_eq!(
+        main.matches(read).count(),
+        1,
+        "the write token is read once"
+    );
+    assert_eq!(
+        main.matches(removed).count(),
+        1,
+        "the write token is removed once"
+    );
+    for (what, n) in [
+        ("env::var(\"BWS_ACCESS_TOKEN\")", 1),
+        ("remove_var(\"BWS_ACCESS_TOKEN\")", 1),
+    ] {
+        assert!(main.matches(what).count() >= n, "{what}");
+    }
+    assert!(
+        main.contains("from_secs(30)"),
+        "the export caps a bws call at 30 seconds"
+    );
+}

@@ -1264,3 +1264,430 @@ mod list_key {
         assert!(!format!("{e:?}").contains(secret));
     }
 }
+
+// ---- 014 T005 (test-first): the write calls ----
+// Planned shapes: `Row { id, key, value: String }` (fields visible in the crate, no `Debug`), `list_rows(&str, &str,
+// Option<&str>, Duration, &str) -> Result<Vec<Row>, StoreError>` (bws, token, server, limit, project),
+// `create_secret(&str, &str, Option<&str>, Duration, &str, &str, &str) -> Result<(), WriteError>` (bws, token,
+// server, limit, project, key, value), `edit_secret(&str, &str, Option<&str>, Duration, &str, &str) ->
+// Result<(), WriteError>` (bws, token, server, limit, id, value), `usable_secret` is `pub(crate)`. `WriteError` is
+// opaque here: the tests only ask `is_ok` and `is_err`. FR-019, FR-022, FR-026; I2, I12 (store half), I6.
+mod write_calls {
+    use super::*;
+    use crate::store::{create_secret, edit_secret, list_rows, usable_secret, StoreError};
+
+    const WRITE: &str = "0.write-token-ZZ99.fakefake";
+    const PROJ: &str = "0b2a39c1-5d4e-4f6a-8b7c-123456789abc";
+    const ID: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn rows(items: &[(&str, &str, &str)]) -> String {
+        let v: Vec<_> = items
+            .iter()
+            .map(|(id, k, v)| serde_json::json!({"id": id, "organizationId": "o", "projectId": "p", "key": k, "value": v, "note": "", "creationDate": "x", "revisionDate": "x"}))
+            .collect();
+        serde_json::Value::Array(v).to_string()
+    }
+
+    /// A stub that prints marker text on both streams, then exits with `code`.
+    fn noisy(sb: &Sandbox, code: i32) -> String {
+        sb.bws(
+            "",
+            &format!(
+                "echo SECRETMARK-OUT; echo SECRETMARK-ERR >&2; echo $# > \"$d/argc\"; exit {code}"
+            ),
+        )
+    }
+
+    fn argc(sb: &Sandbox) -> usize {
+        std::fs::read_to_string(sb.dir.join("argc"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    fn env_is_one_token(sb: &Sandbox, n: usize, token: &str, other: &str) {
+        let env = sb.env(n);
+        assert!(
+            env.lines()
+                .any(|l| l == format!("BWS_ACCESS_TOKEN={token}")),
+            "{env}"
+        );
+        assert!(
+            !env.contains(other),
+            "the other token is in the child: {env}"
+        );
+        let allowed = [
+            "PATH",
+            "HOME",
+            "BWS_ACCESS_TOKEN",
+            "BWS_SERVER_URL",
+            "PWD",
+            "OLDPWD",
+            "SHLVL",
+            "_",
+        ];
+        for k in names(&env) {
+            assert!(allowed.contains(&k.as_str()), "{k} is not on the allowlist");
+        }
+    }
+
+    // ---- list_rows ----
+
+    #[test]
+    #[ignore = "test-first"]
+    fn list_rows_returns_id_key_and_value_of_every_row() {
+        let sb = Sandbox::new();
+        let bws = sb.bws(
+            &rows(&[
+                (ID, "NAME_ONE", "valueone1"),
+                ("id-2", "OTHER_KEY", "valuetwo2"),
+            ]),
+            "cat \"$d/out\"",
+        );
+        let got = list_rows(&bws, WRITE, None, LONG, PROJ).ok().expect("rows");
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            (
+                got[0].id.as_str(),
+                got[0].key.as_str(),
+                got[0].value.as_str()
+            ),
+            (ID, "NAME_ONE", "valueone1")
+        );
+        assert_eq!(got[1].key, "OTHER_KEY");
+        assert_eq!(
+            sb.argv(1).lines().collect::<Vec<_>>(),
+            ["secret", "list", PROJ, "-o", "json"]
+        );
+        env_is_one_token(&sb, 1, WRITE, ACCESS);
+        // an empty project is an empty list, not an error
+        let sb = Sandbox::new();
+        let bws = sb.bws("[]", "cat \"$d/out\"");
+        assert_eq!(
+            list_rows(&bws, WRITE, None, LONG, PROJ)
+                .ok()
+                .map(|r| r.len()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn list_rows_sends_the_given_token_and_no_other_token_variable() {
+        let sb = Sandbox::new();
+        let bws = sb.bws("[]", "cat \"$d/out\"");
+        assert!(list_rows(&bws, WRITE, Some("https://vault.bitwarden.eu"), LONG, PROJ).is_ok());
+        let env = sb.env(1);
+        assert!(!env.contains("BWS_ACCESS_TOKEN_EXPORT"), "{env}");
+        assert!(
+            env.lines()
+                .any(|l| l == "BWS_SERVER_URL=https://vault.bitwarden.eu"),
+            "{env}"
+        );
+        env_is_one_token(&sb, 1, WRITE, "0.other-token");
+        assert!(!sb.argv(1).contains(WRITE), "token in argv");
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_list_that_is_not_an_array_is_unreachable() {
+        for answer in [
+            "{\"a\": 1}",
+            "not json",
+            "",
+            "null",
+            "\"x\"",
+            "[{\"id\": \"i\"}]",
+        ] {
+            let sb = Sandbox::new();
+            let bws = sb.bws(answer, "cat \"$d/out\"");
+            let r = list_rows(&bws, WRITE, None, LONG, PROJ);
+            assert!(matches!(r, Err(StoreError::Unreachable)), "{answer:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_list_failure_is_rejected_for_the_auth_words_and_unreachable_otherwise() {
+        for msg in [
+            "Error: 401 Unauthorized",
+            "Error: 403 Forbidden",
+            "Error: 400 Bad Request",
+        ] {
+            let sb = Sandbox::new();
+            let bws = sb.bws("", &format!("echo '{msg}' >&2; exit 1"));
+            let r = list_rows(&bws, WRITE, None, LONG, PROJ);
+            assert!(matches!(r, Err(StoreError::Rejected)), "{msg}");
+            assert_eq!(sb.calls(), 1, "{msg}: retried");
+        }
+        let sb = Sandbox::new();
+        let bws = sb.bws("", "echo 'Error: connection refused' >&2; exit 1");
+        let r = list_rows(&bws, WRITE, None, LONG, PROJ);
+        assert!(matches!(r, Err(StoreError::Unreachable)));
+        let r = list_rows("/nonexistent/bws", WRITE, None, LONG, PROJ);
+        assert!(matches!(r, Err(StoreError::Unreachable)));
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_bad_project_or_server_is_refused_before_any_call() {
+        let sb = Sandbox::new();
+        let bws = sb.bws("[]", "cat \"$d/out\"");
+        for p in ["", "-x", "--all", "a b", "a;b", "a/b"] {
+            let r = list_rows(&bws, WRITE, None, LONG, p);
+            assert!(matches!(r, Err(StoreError::Unreachable)), "{p:?}");
+            assert!(create_secret(&bws, WRITE, None, LONG, p, "NAME_ONE", "valueone1").is_err());
+        }
+        let r = list_rows(&bws, WRITE, Some("https://evil.example"), LONG, PROJ);
+        assert!(matches!(r, Err(StoreError::Unreachable)));
+        assert!(create_secret(
+            &bws,
+            WRITE,
+            Some("https://evil.example"),
+            LONG,
+            PROJ,
+            "NAME_ONE",
+            "valueone1"
+        )
+        .is_err());
+        assert!(edit_secret(
+            &bws,
+            WRITE,
+            Some("https://evil.example"),
+            LONG,
+            ID,
+            "valueone1"
+        )
+        .is_err());
+        assert_eq!(sb.calls(), 0, "a refused input reached bws");
+    }
+
+    // ---- create_secret ----
+
+    #[test]
+    #[ignore = "test-first"]
+    fn create_argv_is_the_pinned_shape_with_the_value_as_one_entry() {
+        let sb = Sandbox::new();
+        let bws = noisy(&sb, 0);
+        let r = create_secret(&bws, WRITE, None, LONG, PROJ, "NAME_ONE", "valueone1");
+        assert_eq!(r.ok(), Some(()));
+        assert_eq!(
+            sb.argv(1).lines().collect::<Vec<_>>(),
+            [
+                "secret",
+                "create",
+                "-o",
+                "none",
+                "--",
+                "NAME_ONE",
+                "valueone1",
+                PROJ
+            ]
+        );
+        assert_eq!(argc(&sb), 8);
+        env_is_one_token(&sb, 1, WRITE, ACCESS);
+        assert!(
+            !sb.env(1).contains("valueone1"),
+            "the value is in the child env"
+        );
+        assert!(!sb.argv(1).contains(WRITE), "token in argv");
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_value_starting_with_a_dash_or_holding_lines_is_one_entry_after_the_separator() {
+        let sb = Sandbox::new();
+        let bws = noisy(&sb, 0);
+        assert!(create_secret(&bws, WRITE, None, LONG, PROJ, "NAME_ONE", "-dashvalue-9").is_ok());
+        let a = sb.argv(1);
+        let at = a.lines().position(|l| l == "--").expect("separator");
+        assert_eq!(a.lines().nth(at + 2), Some("-dashvalue-9"), "{a}");
+        // two lines in one value: still one argument
+        let sb = Sandbox::new();
+        let bws = noisy(&sb, 0);
+        assert!(create_secret(
+            &bws,
+            WRITE,
+            None,
+            LONG,
+            PROJ,
+            "NAME_ONE",
+            "lineone-11\nlinetwo-22"
+        )
+        .is_ok());
+        assert_eq!(argc(&sb), 8);
+        let sb = Sandbox::new();
+        let bws = noisy(&sb, 0);
+        assert!(create_secret(
+            &bws,
+            WRITE,
+            None,
+            LONG,
+            PROJ,
+            "NAME_ONE",
+            "--value=x y;z $HOME"
+        )
+        .is_ok());
+        assert_eq!(argc(&sb), 8);
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn create_drops_the_output_and_is_never_retried() {
+        let sb = Sandbox::new();
+        let bws = noisy(&sb, 0);
+        let r: Result<(), _> =
+            create_secret(&bws, WRITE, None, LONG, PROJ, "NAME_ONE", "valueone1");
+        assert!(r.is_ok());
+        assert_eq!(sb.calls(), 1);
+        for code_msg in [
+            "exit 1",
+            "echo 'Error: connection refused' >&2; exit 1",
+            "echo 'Error: 401 Unauthorized' >&2; exit 1",
+            "echo 'Error: 403 Forbidden' >&2; exit 1",
+        ] {
+            let sb = Sandbox::new();
+            let bws = sb.bws("", code_msg);
+            let r = create_secret(&bws, WRITE, None, LONG, PROJ, "NAME_ONE", "valueone1");
+            assert!(r.is_err(), "{code_msg}");
+            assert_eq!(sb.calls(), 1, "{code_msg}: a failed write was repeated");
+        }
+        let r = create_secret(
+            "/nonexistent/bws",
+            WRITE,
+            None,
+            LONG,
+            PROJ,
+            "NAME_ONE",
+            "valueone1",
+        );
+        assert!(r.is_err());
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_slow_create_stops_at_the_cap_after_one_call() {
+        let sb = Sandbox::new();
+        let bws = sb.bws("", "exec sleep 5");
+        let start = Instant::now();
+        let r = create_secret(&bws, WRITE, None, SHORT, PROJ, "NAME_ONE", "valueone1");
+        assert!(r.is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(sb.calls(), 1, "a timed out write was repeated");
+        let sb = Sandbox::new();
+        let bws = sb.bws("", "exec sleep 5");
+        let start = Instant::now();
+        assert!(edit_secret(&bws, WRITE, None, SHORT, ID, "valueone1").is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(sb.calls(), 1);
+    }
+
+    // ---- edit_secret ----
+
+    #[test]
+    #[ignore = "test-first"]
+    fn edit_argv_is_the_pinned_shape_with_the_value_in_the_value_option() {
+        let sb = Sandbox::new();
+        let bws = noisy(&sb, 0);
+        assert!(edit_secret(&bws, WRITE, None, LONG, ID, "valuetwo2").is_ok());
+        assert_eq!(
+            sb.argv(1).lines().collect::<Vec<_>>(),
+            [
+                "secret",
+                "edit",
+                "--value=valuetwo2",
+                "-o",
+                "none",
+                "--",
+                ID
+            ]
+        );
+        assert_eq!(argc(&sb), 7);
+        env_is_one_token(&sb, 1, WRITE, ACCESS);
+        assert!(!sb.env(1).contains("valuetwo2"));
+        assert!(!sb.argv(1).contains(WRITE));
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn an_edit_value_with_a_dash_or_lines_is_one_entry() {
+        let sb = Sandbox::new();
+        let bws = noisy(&sb, 0);
+        assert!(edit_secret(&bws, WRITE, None, LONG, ID, "-dashvalue-9").is_ok());
+        assert_eq!(sb.argv(1).lines().nth(2), Some("--value=-dashvalue-9"));
+        let sb = Sandbox::new();
+        let bws = noisy(&sb, 0);
+        assert!(edit_secret(&bws, WRITE, None, LONG, ID, "lineone-11\nlinetwo-22").is_ok());
+        assert_eq!(argc(&sb), 7);
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_failed_edit_is_an_error_after_one_call() {
+        for body in [
+            "exit 1",
+            "echo 'Error: 401 Unauthorized' >&2; exit 1",
+            "echo 'boom' >&2; exit 2",
+        ] {
+            let sb = Sandbox::new();
+            let bws = sb.bws("", body);
+            assert!(
+                edit_secret(&bws, WRITE, None, LONG, ID, "valuetwo2").is_err(),
+                "{body}"
+            );
+            assert_eq!(sb.calls(), 1, "{body}");
+        }
+    }
+
+    // ---- no delete, one source of truth for the value rule ----
+
+    #[test]
+    fn store_source_has_no_delete_call() {
+        // I2, FR-022: no path removes or renames a key
+        let src = include_str!("store.rs").to_lowercase();
+        assert!(!src.contains("secret delete"));
+        assert!(!src.contains("\"delete\""));
+        assert!(!src.contains("secret\", \"delete"));
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn usable_secret_is_visible_to_the_exporter_and_keeps_its_rule() {
+        for ok in [
+            "abcdefgh",
+            "abcd efgh",
+            "abcdefgh\nabcdefgh",
+            "abcdefgh\n\nabcdefgh",
+            "abcdefgh\r\nabcdefgh",
+            "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
+        ] {
+            assert!(usable_secret(ok), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "        ",
+            "abcdefg",
+            "abcdefgh\nabcdefg",
+            "abcdefgh\n",
+            " abcdefgh",
+            "abcdefgh ",
+            "abcdefgh\tx",
+            "abcdefgh\0",
+            "abc\u{e9}efg",
+            "abcdefgh\u{2028}abcdefgh",
+        ] {
+            assert!(!usable_secret(bad), "{bad:?}");
+        }
+        assert!(usable_secret(&"a".repeat(32768)));
+        assert!(!usable_secret(&"a".repeat(32769)));
+    }
+}

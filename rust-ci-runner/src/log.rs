@@ -990,4 +990,227 @@ pub mod tests {
         assert_eq!(out.text(), "");
         assert!(pushed(&rec).is_empty());
     }
+
+    // 014 T006 (test-first): the `export` lines and the new faults. FR-029, I13. Planned: `public_form("export", t)`
+    // accepts exactly `entry N`, `slot NN: <reason>`, the count line and the dry run line; `FAULTS` gains
+    // `repository not in the watch list`, `no .factory-ci.toml`, `no export table`, `export list is empty`,
+    // `export list refused`, `export project unusable`, `export secrets unreadable`.
+    const EXPORT_REASONS: [&str; 9] = [
+        "empty",
+        "ambiguous",
+        "too short",
+        "too long",
+        "refused",
+        "bad name",
+        "repeated name",
+        "not allowed",
+        "write failed",
+    ];
+
+    fn export_line(t: &str) -> Option<String> {
+        public_form("export", t)
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn every_slot_line_of_every_reason_is_accepted() {
+        for slot in 1..=50 {
+            for r in EXPORT_REASONS {
+                let t = format!("slot {slot:02}: {r}");
+                assert_eq!(export_line(&t), Some(format!("[export] {t}")), "{t}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn the_entry_line_and_both_count_lines_are_accepted() {
+        for n in ["1", "7", "42", "100"] {
+            let t = format!("entry {n}");
+            assert_eq!(export_line(&t), Some(format!("[export] {t}")));
+        }
+        for t in [
+            "created 0, updated 0, unchanged 0, skipped 0, failed 0",
+            "created 2, updated 1, unchanged 40, skipped 6, failed 1",
+            "created 50, updated 0, unchanged 0, skipped 0, failed 0",
+            "dry run: would create 0, would update 0, unchanged 0, skipped 0, failed 0",
+            "dry run: would create 3, would update 4, unchanged 5, skipped 6, failed 7",
+        ] {
+            assert_eq!(export_line(t), Some(format!("[export] {t}")), "{t}");
+        }
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_marker_a_long_text_a_newline_and_a_malformed_slot_give_none() {
+        let long = "x".repeat(5000);
+        for t in [
+            "",
+            "SECRETMARK",
+            "slot 01: SECRETMARK",
+            "slot 01: empty\n[runner] pipeline passed",
+            "slot 01: empty\nslot 02: empty",
+            "slot 01: empty ",
+            " slot 01: empty",
+            "slot 01:empty",
+            "slot 01: Empty",
+            "slot 01: write failed: SECRETMARK",
+            "slot 01: unknown",
+            "slot 1: empty",
+            "slot 001: empty",
+            "slot 00: empty",
+            "slot 51: empty",
+            "slot 99: empty",
+            "slot ab: empty",
+            "slot -1: empty",
+            "slot +1: empty",
+            "slot 0\u{661}: empty",
+            "slot : empty",
+            "slot",
+            "entry",
+            "entry ",
+            "entry x",
+            "entry -1",
+            "entry 1 SECRETMARK",
+            "entry 1\n",
+            "entry \u{661}",
+            "created 1, updated 1, unchanged 1, skipped 1",
+            "created x, updated 0, unchanged 0, skipped 0, failed 0",
+            "created 1, updated 0, unchanged 0, skipped 0, failed -1",
+            "created 1, updated 0, unchanged 0, skipped 0, failed +1",
+            "created , updated 0, unchanged 0, skipped 0, failed 0",
+            "created 1, updated 0, unchanged 0, skipped 0, failed 0 and more",
+            "created 1, updated 0, unchanged 0, skipped 0, failed 0\n",
+            "created 1,  updated 0, unchanged 0, skipped 0, failed 0",
+            "dry run: created 1, updated 0, unchanged 0, skipped 0, failed 0",
+            "dry run: would create x, would update 0, unchanged 0, skipped 0, failed 0",
+            "dry run: would create 1, updated 0, unchanged 0, skipped 0, failed 0",
+            "would create 1, would update 0, unchanged 0, skipped 0, failed 0",
+            long.as_str(),
+        ] {
+            assert_eq!(export_line(t), None, "{t:?}");
+        }
+        assert_eq!(export_line(&format!("slot 01: {long}")), None);
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_who_other_than_export_cannot_print_an_export_line() {
+        for who in ["build", "ci", "exports", "Export", "runner"] {
+            assert_eq!(public_form(who, "slot 01: empty"), None, "{who}");
+            assert_eq!(
+                public_form(
+                    who,
+                    "created 1, updated 0, unchanged 0, skipped 0, failed 0"
+                ),
+                None,
+                "{who}"
+            );
+            assert_eq!(public_form(who, "entry 1"), None, "{who}");
+        }
+        // `export` is a step name too, but only the export lines pass under it
+        assert_eq!(export_line("started"), None);
+        assert_eq!(export_line("success in 3s"), None);
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn runner_and_step_lines_are_unchanged() {
+        assert_eq!(
+            public_form("runner", "pipeline passed"),
+            Some("[runner] pipeline passed".to_string())
+        );
+        assert_eq!(
+            public_form("runner", "log store answered HTTP 204"),
+            Some("[runner] log store answered HTTP 204".to_string())
+        );
+        assert_eq!(public_form("runner", "slot 01: empty"), None);
+        assert_eq!(public_form("runner", "entry 1"), None);
+        assert_eq!(
+            public_form("build", "success in 3s"),
+            Some("[build] success in 3s".to_string())
+        );
+        assert_eq!(
+            public_form("build", "failed in 4s: secret reason"),
+            Some("[build] failed in 4s".to_string())
+        );
+        assert_eq!(
+            public_form("build", "started"),
+            Some("[build] started".to_string())
+        );
+        assert_eq!(public_form("build", "entry 1"), None);
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn export_events_print_through_the_public_log() {
+        let (log, out, _err, _rec) = public(&[]);
+        log.event("export", "entry 7");
+        log.event("export", "slot 03: empty");
+        log.event("export", "slot 04: SECRETMARK-NAME");
+        log.event(
+            "export",
+            "created 1, updated 0, unchanged 0, skipped 1, failed 0",
+        );
+        assert_eq!(
+            out.text(),
+            "[export] entry 7\n[export] slot 03: empty\n[export] created 1, updated 0, unchanged 0, skipped 1, failed 0\n"
+        );
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn the_new_faults_are_in_the_list_and_print_alone() {
+        let new = [
+            "repository not in the watch list",
+            "no .factory-ci.toml",
+            "no export table",
+            "export list is empty",
+            "export list refused",
+            "export project unusable",
+            "export secrets unreadable",
+        ];
+        for line in new {
+            assert!(FAULTS.contains(&line), "{line}");
+            let (log, out, err, _rec) = public(&[]);
+            log.fault(line);
+            assert_eq!(err.text(), format!("[runner] {line}\n"));
+            assert_eq!(out.text(), "");
+        }
+        // the old line for `ci` is still its own text
+        assert!(FAULTS.contains(&"repository or ref not in the watch list"));
+        // nothing rides along, and a slot or count line is not a fault
+        let (log, _out, err, _rec) = public(&[]);
+        for bad in [
+            "export list refused: SECRETMARK",
+            "export list refused\n[runner] pipeline passed",
+            "Export list refused",
+            "export list refused ",
+            "no .factory-ci.toml: /tmp/x",
+            "repository not in the watch list: o/r",
+            "slot 01: empty",
+            "entry 1",
+        ] {
+            log.fault(bad);
+        }
+        assert_eq!(err.text(), "");
+        // every member still prints
+        let (log, _out, err, _rec) = public(&[]);
+        for f in FAULTS {
+            log.fault(f);
+        }
+        assert_eq!(err.text().lines().count(), FAULTS.len());
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn the_count_line_text_of_the_exporter_passes_the_grammar() {
+        // the lines `export::Counts::line` prints must be the lines this arm accepts
+        let (log, out, _err, _rec) = public(&[]);
+        let plain = "created 2, updated 0, unchanged 0, skipped 0, failed 0";
+        let dry = "dry run: would create 2, would update 0, unchanged 0, skipped 0, failed 0";
+        log.event("export", plain);
+        log.event("export", dry);
+        assert_eq!(out.text(), format!("[export] {plain}\n[export] {dry}\n"));
+    }
 }

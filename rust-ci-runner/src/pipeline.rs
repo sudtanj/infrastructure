@@ -730,3 +730,367 @@ commands = ["x"]
         }
     }
 }
+
+// 014 T004 (test-first). `[export]` slot map. Planned shapes (the engineer matches them):
+// `MAX_EXPORT: usize = 50`, `valid_export_name(&str) -> bool` (`valid_secret_name` and `^[A-Z_][A-Z0-9_]{0,127}$`),
+// `parse_export(&str) -> Result<Vec<(usize, String)>, Vec<String>>` (pairs sorted by slot, 1 to 50). The `Err`
+// lines are exactly `no export table` and `export list is empty` for those two cases, and `slot NN: bad name`
+// or `slot NN: repeated name` per problem slot (NN two digits); a key that is not a slot gets a line that never
+// holds the key. No line holds a Bitwarden name or any file text. FR-009 to FR-012, I5, I10.
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    const STEPS: &str = "[steps.lint]\nimage = \"alpine\"\ncommands = [\"echo lint\"]\n\n\
+        [steps.build]\nimage = \"alpine\"\ncommands = [\"echo build\"]\ndepends_on = [\"lint\"]\nsecrets = [\"NAME_ONE\"]\n";
+
+    /// Raw TOML for each value, so a test can write a number or a list.
+    fn raw(pairs: &[(&str, &str)]) -> String {
+        let mut t = String::from("[export]\n");
+        for (k, v) in pairs {
+            t.push_str(&format!("{k} = {v}\n"));
+        }
+        t
+    }
+
+    fn quoted(pairs: &[(&str, &str)]) -> String {
+        let q: Vec<(&str, String)> = pairs.iter().map(|(k, v)| (*k, format!("{v:?}"))).collect();
+        let r: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        raw(&r)
+    }
+
+    fn refused(t: &str) -> Vec<String> {
+        match parse_export(t) {
+            Err(v) => v,
+            Ok(p) => panic!("accepted {p:?} for {t}"),
+        }
+    }
+
+    fn slot_line(l: &str) -> bool {
+        l.strip_prefix("slot ").is_some_and(|r| {
+            r.len() > 4
+                && r.as_bytes()[..2].iter().all(u8::is_ascii_digit)
+                && r.as_bytes()[2] == b':'
+        })
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn pairs_come_back_sorted_by_slot() {
+        let t = quoted(&[
+            ("EXPORT_03", "NAME_THREE"),
+            ("EXPORT_01", "NAME_ONE"),
+            ("EXPORT_50", "NAME_LAST"),
+            ("EXPORT_02", "NAME_TWO"),
+        ]);
+        assert_eq!(
+            parse_export(&t).unwrap(),
+            vec![
+                (1, "NAME_ONE".to_string()),
+                (2, "NAME_TWO".to_string()),
+                (3, "NAME_THREE".to_string()),
+                (50, "NAME_LAST".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn no_table_and_an_empty_table_have_their_own_line() {
+        assert_eq!(refused(""), ["no export table"]);
+        assert_eq!(refused(STEPS), ["no export table"]);
+        assert_eq!(refused("[export]\n"), ["export list is empty"]);
+        assert_eq!(
+            refused(&format!("{STEPS}\n[export]\n")),
+            ["export list is empty"]
+        );
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_key_that_is_not_a_slot_refuses_the_whole_list_and_is_never_printed() {
+        for key in [
+            "EXPORT_00",
+            "EXPORT_51",
+            "EXPORT_99",
+            "EXPORT_1",
+            "EXPORT_001",
+            "export_01",
+            "Export_01",
+            "OTHER",
+            "SECRETMARK_KEY",
+            "\"EXPORT_01 \"",
+            "\" EXPORT_01\"",
+            "\"EXPORT_0\u{0661}\"",
+            "EXPORT_",
+        ] {
+            let t = quoted(&[("EXPORT_01", "NAME_ONE"), (key, "NAME_TWO")]);
+            let bare = key.trim_matches('"');
+            let lines = refused(&t);
+            assert!(!lines.is_empty(), "{key}");
+            for l in &lines {
+                assert!(!l.contains(bare), "{key} printed in {l:?}");
+                assert!(!l.contains("NAME_ONE") && !l.contains("NAME_TWO"), "{l}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_value_that_is_not_a_string_refuses_the_list() {
+        for v in [
+            "5",
+            "true",
+            "1.5",
+            "[\"NAME_ONE\"]",
+            "{ a = 1 }",
+            "1979-05-27",
+        ] {
+            let t = raw(&[("EXPORT_01", v), ("EXPORT_02", "\"NAME_TWO\"")]);
+            let lines = refused(&t);
+            assert!(lines.iter().all(|l| !l.contains("NAME_TWO")), "{v}");
+        }
+        // an export table that is not a table
+        for t in [
+            "export = \"NAME_ONE\"\n",
+            "export = 5\n",
+            "[[export]]\nEXPORT_01 = \"NAME_ONE\"\n",
+        ] {
+            assert!(parse_export(t).is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn each_bad_name_is_refused_with_its_slot_and_a_reason() {
+        let long129 = "A".repeat(129);
+        let cases: Vec<&str> = vec![
+            "name_one",
+            "Name_One",
+            "",
+            "1BAD",
+            "NAME-ONE",
+            "NAME ONE",
+            "NAME.ONE",
+            "NAME\\nTWO",
+            "N\u{c4}ME",
+            "BWS_X",
+            "BW_X",
+            "BITWARDEN_X",
+            "PATH",
+            "HOME",
+            "FACTORY_CI_TOKEN",
+            "FACTORY_CI_X",
+            "GITHUB_X",
+            "RUNNER_X",
+            "DOCKER_X",
+            "LD_PRELOAD",
+            "HTTPS_PROXY",
+            long129.as_str(),
+        ];
+        for name in cases {
+            let t = quoted(&[("EXPORT_07", name)]);
+            let lines = refused(&t);
+            assert_eq!(lines, ["slot 07: bad name"], "{name:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_name_of_128_characters_and_the_edge_shapes_pass() {
+        let long128 = "A".repeat(128);
+        for name in [
+            long128.as_str(),
+            "A",
+            "_",
+            "_LEADING",
+            "NAME_1",
+            "A1B2",
+            "BWX",
+            "MY_BW_KEY",
+        ] {
+            let t = quoted(&[("EXPORT_01", name)]);
+            assert_eq!(
+                parse_export(&t).unwrap(),
+                vec![(1, name.to_string())],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn two_slots_with_one_name_refuse_the_list_without_the_name() {
+        let t = quoted(&[
+            ("EXPORT_01", "NAME_ONE"),
+            ("EXPORT_02", "NAME_TWO"),
+            ("EXPORT_03", "NAME_ONE"),
+        ]);
+        let lines = refused(&t);
+        assert!(
+            lines.iter().any(|l| l.ends_with(": repeated name")),
+            "{lines:?}"
+        );
+        for l in &lines {
+            assert!(slot_line(l), "{l}");
+            assert!(!l.contains("NAME_"), "{l}");
+        }
+        // case differs: two names, not a repeat
+        let t = quoted(&[("EXPORT_01", "NAME_ONE"), ("EXPORT_02", "NAME_ONE2")]);
+        assert!(parse_export(&t).is_ok());
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn fifty_slots_pass_in_order() {
+        let names: Vec<String> = (1..=50).map(|i| format!("NAME_{i:02}")).collect();
+        let keys: Vec<String> = (1..=50).map(|i| format!("EXPORT_{i:02}")).collect();
+        let pairs: Vec<(&str, &str)> = keys
+            .iter()
+            .zip(&names)
+            .map(|(k, n)| (k.as_str(), n.as_str()))
+            .collect();
+        let got = parse_export(&quoted(&pairs)).unwrap();
+        assert_eq!(got.len(), 50);
+        assert_eq!(MAX_EXPORT, 50);
+        for (i, (slot, name)) in got.iter().enumerate() {
+            assert_eq!(*slot, i + 1);
+            assert_eq!(name, &names[i]);
+        }
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_top_level_key_other_than_steps_and_export_is_refused() {
+        let t = format!("extra = 1\n{}", quoted(&[("EXPORT_01", "NAME_ONE")]));
+        assert!(parse_export(&t).is_err());
+        assert!(parse(&format!("{STEPS}\nextra = 1\n")).is_err());
+        let t = format!(
+            "{STEPS}\nextra = 1\n{}",
+            quoted(&[("EXPORT_01", "NAME_ONE")])
+        );
+        assert!(parse_export(&t).is_err());
+        assert!(parse(&t).is_err());
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn an_export_only_file_passes_export_and_fails_parse_without_steps() {
+        let t = quoted(&[("EXPORT_01", "NAME_ONE")]);
+        assert!(parse_export(&t).is_ok());
+        let e = parse(&t).unwrap_err();
+        assert!(e.iter().any(|m| m == "no steps defined"), "{e:?}");
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn parse_export_skips_the_step_checks() {
+        // the export reads the table only: a step that parse refuses does not matter
+        let t = format!(
+            "[steps.a]\ncommands = [\"x\"]\n\n{}",
+            quoted(&[("EXPORT_01", "NAME_ONE")])
+        );
+        assert!(parse(&t).is_err());
+        assert_eq!(parse_export(&t).unwrap(), vec![(1, "NAME_ONE".to_string())]);
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn parse_of_any_file_is_the_same_with_and_without_an_export_table() {
+        let plain = parse(STEPS).unwrap();
+        let tables = [
+            quoted(&[("EXPORT_01", "NAME_ONE")]),
+            quoted(&[("EXPORT_01", "NAME_ONE"), ("EXPORT_02", "NAME_TWO")]),
+            // parse does not judge the table: a bad one has no effect on a pipeline run
+            raw(&[("OTHER", "5")]),
+            raw(&[("EXPORT_01", "[1]")]),
+            "[export]\n".to_string(),
+        ];
+        for ex in tables {
+            let with = parse(&format!("{STEPS}\n{ex}")).unwrap_or_else(|e| panic!("{ex}: {e:?}"));
+            assert_eq!(
+                format!("{:?}", with.steps),
+                format!("{:?}", plain.steps),
+                "{ex}"
+            );
+            let before = parse(&format!("{ex}\n{STEPS}")).unwrap();
+            assert_eq!(format!("{:?}", before.steps), format!("{:?}", plain.steps));
+        }
+        // the steps of a file with an export table come back as written
+        let p = parse(&format!(
+            "{STEPS}\n{}",
+            quoted(&[("EXPORT_01", "NAME_ONE")])
+        ))
+        .unwrap();
+        assert_eq!(p.steps.len(), 2);
+        assert_eq!(p.secret_names(), ["NAME_ONE"]);
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_file_with_steps_and_export_gives_the_pairs() {
+        let t = format!("{STEPS}\n{}", quoted(&[("EXPORT_02", "NAME_TWO")]));
+        assert_eq!(parse_export(&t).unwrap(), vec![(2, "NAME_TWO".to_string())]);
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_syntax_error_and_a_repeated_key_hold_no_file_text() {
+        for t in [
+            "[export]\nEXPORT_01 = SECRETMARK_RAW\n",
+            "[export\nEXPORT_01 = \"SECRETMARK_NAME\"\n",
+            "[export]\nEXPORT_01 = \"SECRETMARK_ONE\"\nEXPORT_01 = \"SECRETMARK_TWO\"\n",
+            "SECRETMARK_BARE\n[export]\n",
+        ] {
+            let lines = refused(t);
+            assert!(!lines.is_empty());
+            for l in &lines {
+                assert!(!l.contains("SECRETMARK"), "{t:?} leaked in {l:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn a_file_over_the_size_cap_is_refused() {
+        let pad = "x".repeat(MAX_BYTES);
+        let t = format!("[export]\nEXPORT_01 = \"NAME_ONE\"\n# {pad}\n");
+        assert!(t.len() > MAX_BYTES);
+        assert!(parse_export(&t).is_err());
+    }
+
+    #[test]
+    #[ignore = "test-first"]
+    fn export_names_follow_the_secret_name_rule_and_the_uppercase_rule() {
+        let z128 = "Z".repeat(128);
+        for ok in ["NAME_ONE", "A", "_X", "X9", z128.as_str()] {
+            assert!(valid_export_name(ok), "{ok}");
+        }
+        let z129 = "Z".repeat(129);
+        for bad in [
+            "",
+            "name",
+            "Name",
+            "1X",
+            "A-B",
+            "A B",
+            "BWS_X",
+            "PATH",
+            "FACTORY_CI_X",
+            z129.as_str(),
+        ] {
+            assert!(!valid_export_name(bad), "{bad}");
+        }
+        // anything the step rule refuses is refused here too
+        for n in [
+            "PATH",
+            "HOME",
+            "FACTORY_CI_TOKEN",
+            "GITHUB_X",
+            "BWS_X",
+            "LD_X",
+        ] {
+            assert!(!valid_secret_name(n) && !valid_export_name(n), "{n}");
+        }
+    }
+}

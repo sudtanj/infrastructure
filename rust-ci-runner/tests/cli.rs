@@ -950,3 +950,115 @@ fn a_broken_pipeline_file_fails_only_its_own_folder() {
     }
     std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
+
+// ---- 014 T010 (test-first): `export-secrets`, black box ----
+
+#[test]
+#[ignore = "test-first"]
+fn export_secrets_refuses_a_wrong_flag_set_with_one_fixed_line() {
+    // FR-004: no flag, a repeated flag, an entry out of range, `--repo`; nothing else is printed and no
+    // container engine, `bws` or `git` is started
+    let sb = Sandbox::new();
+    let work = sb.dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let w = dir_str(&work);
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["export-secrets"],
+        vec!["export-secrets", "--work", w],
+        vec!["export-secrets", "--entry", "1"],
+        vec![
+            "export-secrets",
+            "--entry",
+            "1",
+            "--entry",
+            "1",
+            "--work",
+            w,
+        ],
+        vec!["export-secrets", "--entry", "0", "--work", w],
+        vec!["export-secrets", "--entry", "101", "--work", w],
+        vec!["export-secrets", "--entry", "01", "--work", w],
+        vec!["export-secrets", "--entry", "x", "--work", w],
+        vec!["export-secrets", "--repo", "x/y", "--work", w],
+        vec![
+            "export-secrets",
+            "--entry",
+            "1",
+            "--repo",
+            "x/y",
+            "--work",
+            w,
+        ],
+        vec![
+            "export-secrets",
+            "--entry",
+            "1",
+            "--work",
+            w,
+            "--folder",
+            "..",
+        ],
+        vec![
+            "export-secrets",
+            "--entry",
+            "1",
+            "--work",
+            w,
+            "--folder",
+            "a/b",
+        ],
+        vec!["export-secrets", "--entry", "1", "--work", w, "--bogus"],
+        vec!["export-secrets", "--entry", "1", "--work", w, "stray"],
+        vec!["export-secrets", "--entry", "1", "--work", "relative"],
+    ];
+    for args in cases {
+        let o = run_ok(&sb, &args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert_eq!(stderr(&o), "[runner] bad arguments\n", "{args:?}");
+        assert_eq!(stdout(&o), "", "{args:?}");
+    }
+    assert!(sb.calls().is_empty(), "the container engine was called");
+}
+
+#[test]
+#[ignore = "test-first"]
+fn export_secrets_with_bad_arguments_never_reads_or_echoes_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let sb = Sandbox::new();
+    let mut c = sb.cmd(&["export-secrets", "--entry", "0", "--work", "/tmp"]);
+    c.env("BWS_ACCESS_TOKEN", "SECRETMARK-READ-TOKEN")
+        .env("BWS_ACCESS_TOKEN_EXPORT", "SECRETMARK-WRITE-TOKEN")
+        .env("EXPORT_01", "SECRETMARK-SLOT-VALUE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    // the child may exit before it reads: a closed pipe is fine
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"EXPORT_01\":\"SECRETMARK-SLOT-VALUE\"}");
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(stderr(&o), "[runner] bad arguments\n");
+    assert_eq!(stdout(&o), "");
+    assert!(sb.calls().is_empty());
+}
+
+#[test]
+#[ignore = "test-first"]
+fn usage_text_lists_export_secrets_and_its_flags() {
+    let sb = Sandbox::new();
+    let u = stdout(&run_ok(&sb, &["help"]));
+    for want in [
+        "export-secrets",
+        "--entry",
+        "--folder",
+        "--dry-run",
+        "BWS_ACCESS_TOKEN_EXPORT",
+    ] {
+        assert!(u.contains(want), "usage lacks {want}: {u}");
+    }
+}
