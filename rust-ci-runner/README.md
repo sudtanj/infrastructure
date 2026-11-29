@@ -11,9 +11,9 @@ other repos and posts a `factory-ci` commit status on each. The same binary runs
 
 ## How a tick works
 
-An unset `B_PRIVATE` now means B is public, so a private watched repo fails closed (the plan refuses it) instead of being treated as allowed.
-An unset `B_PRIVATE` means B is public, so a private watched repo fails closed: the plan refuses it.
+An outside scheduler dispatches `.github/workflows/factory-ci-tick.yml` in B every 5 minutes. B is public, so its
 Actions minutes are free. A private B is unsupported: an idle tick would bill about 17,000 minutes a month (A25).
+An unset `B_PRIVATE` means B is public, so a private watched repo fails closed: the plan refuses it.
 
 1. `plan` reads `.github/factory-ci-repos.toml`, lists each repo's branch tips and posts nothing for commits that
    already have a status. It writes the work as a matrix with an encrypted blob per item.
