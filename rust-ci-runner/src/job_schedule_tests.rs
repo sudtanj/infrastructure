@@ -1402,7 +1402,10 @@ fn a_sweep_never_deletes_the_claim_of_the_slot_it_just_ran() {
             .filter(|r| r.method == "DELETE")
             .map(|r| r.url.clone())
             .collect();
-    assert!(!deleted.is_empty(), "the sweep did delete the newer surplus");
+    assert!(
+        !deleted.is_empty(),
+        "the sweep did delete the newer surplus"
+    );
     assert!(
         deleted
             .iter()
