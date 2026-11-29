@@ -252,12 +252,17 @@ pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
 
 /// Reads and parses the watch list at `path`.
 pub fn read(path: &Path) -> Result<Vec<WatchEntry>, String> {
-    // One byte over the limit is enough for parse to refuse the file without reading all of it.
+    let f =
+        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    read_from(f)
+}
+
+/// Reads and parses a watch list from `input` (a file or stdin).
+pub fn read_from(input: impl Read) -> Result<Vec<WatchEntry>, String> {
+    // One byte over the limit is enough for parse to refuse the list without reading all of it.
     let mut buf = Vec::new();
-    let read =
-        std::fs::File::open(path).and_then(|f| f.take(MAX_BYTES as u64 + 1).read_to_end(&mut buf));
-    if let Err(e) = read {
-        return Err(format!("cannot read {}: {e}", path.display()));
+    if let Err(e) = input.take(MAX_BYTES as u64 + 1).read_to_end(&mut buf) {
+        return Err(format!("cannot read the watch list: {e}"));
     }
     let Ok(text) = String::from_utf8(buf) else {
         return Err("watch list is not valid UTF-8".to_string());
