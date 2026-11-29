@@ -57,7 +57,6 @@ fn marked(extra: &str) -> String {
 // ---- the schedule table ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_schedule_table_is_read_into_the_pipeline() {
     // FR-001
     let p = good(&fixture());
@@ -73,7 +72,6 @@ fn the_schedule_table_is_read_into_the_pipeline() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_bad_schedule_table_refuses_the_file() {
     // FR-001: every refusal of contracts/factory-ci-toml.md "[schedule]"
     let cases = [
@@ -112,7 +110,6 @@ fn a_bad_schedule_table_refuses_the_file() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_schedule_without_a_marked_step_is_refused() {
     // FR-080, contracts "[schedule] with no marked step"
     let text = format!("{HEAD}{}{}", step("a", ""), step("b", "schedule = false"));
@@ -120,7 +117,6 @@ fn a_schedule_without_a_marked_step_is_refused() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_marked_step_without_a_schedule_table_is_accepted() {
     // D2, owner decision: `ci --step` can run it, `plan` never schedules it
     let p = good(&format!(
@@ -133,7 +129,6 @@ fn a_marked_step_without_a_schedule_table_is_accepted() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn an_unmarked_step_may_not_need_a_marked_one() {
     // FR-080
     let text = format!(
@@ -153,7 +148,6 @@ fn an_unmarked_step_may_not_need_a_marked_one() {
 // ---- the selection table ----
 
 #[test]
-#[ignore = "test-first"]
 fn push_keeps_only_unmarked_steps_and_never_sees_vault_or_secrets() {
     // FR-080, selection table rows: push on main, feature branch, pull-request style, `ci`, `local`
     let push = good(&fixture()).for_push();
@@ -166,7 +160,6 @@ fn push_keeps_only_unmarked_steps_and_never_sees_vault_or_secrets() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn schedule_keeps_the_marked_steps_and_what_they_need() {
     // FR-080: `install` rides along, `check` does not
     let p = good(&fixture());
@@ -178,7 +171,6 @@ fn schedule_keeps_the_marked_steps_and_what_they_need() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn schedule_follows_depends_on_transitively_and_skips_the_unrelated() {
     let text = format!(
         "{}{}{}{}{}",
@@ -193,7 +185,6 @@ fn schedule_follows_depends_on_transitively_and_skips_the_unrelated() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_named_run_refuses_an_unmarked_or_unknown_step() {
     // FR-082: never run without the mark
     let p = good(&fixture());
@@ -203,7 +194,6 @@ fn a_named_run_refuses_an_unmarked_or_unknown_step() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_named_run_takes_only_that_marked_step() {
     let text = format!(
         "{}{}{}",
@@ -217,7 +207,6 @@ fn a_named_run_takes_only_that_marked_step() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn push_and_schedule_never_share_a_marked_step_and_schedule_is_closed() {
     // I5
     let texts = [
@@ -249,7 +238,6 @@ fn push_and_schedule_never_share_a_marked_step_and_schedule_is_closed() {
 // ---- the secrets lift and docker ----
 
 #[test]
-#[ignore = "test-first"]
 fn only_marked_steps_may_list_secrets_for_a_scheduled_row() {
     // FR-081: the helper names exactly the marked steps' secrets, sorted, once each
     let text = format!(
@@ -265,7 +253,6 @@ fn only_marked_steps_may_list_secrets_for_a_scheduled_row() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn scheduled_secret_names_is_empty_without_marked_secrets() {
     let p = good(&format!(
         "{}{}",
@@ -276,7 +263,6 @@ fn scheduled_secret_names_is_empty_without_marked_secrets() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_marked_docker_step_may_not_hold_vault_or_secrets() {
     // FR-080 `docker = true` combinations
     refused(&marked(&format!("docker = true\nvault = [{USER}]")));
@@ -294,7 +280,6 @@ fn a_marked_docker_step_may_not_hold_vault_or_secrets() {
 // ---- vault ----
 
 #[test]
-#[ignore = "test-first"]
 fn vault_is_allowed_only_on_a_marked_step() {
     // FR-042
     refused(&format!(
@@ -307,7 +292,6 @@ fn vault_is_allowed_only_on_a_marked_step() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn vault_entries_have_exactly_three_string_keys() {
     let cases = [
         "{ domain = \"a.com\", field = \"username\" }",
@@ -328,7 +312,6 @@ fn vault_entries_have_exactly_three_string_keys() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn vault_domain_is_a_lower_case_dns_name_with_a_dot() {
     // `VaultEntry.domain`
     let entry =
@@ -372,7 +355,6 @@ fn vault_domain_is_a_lower_case_dns_name_with_a_dot() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn vault_field_is_username_password_or_a_custom_name_but_never_uri() {
     let entry =
         |f: &str| format!("vault = [{{ domain = \"a.com\", field = \"{f}\", env = \"X_A\" }}]");
@@ -387,7 +369,6 @@ fn vault_field_is_username_password_or_a_custom_name_but_never_uri() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn vault_env_follows_the_secret_name_rule_and_is_not_reserved() {
     let entry = |e: &str| {
         format!("vault = [{{ domain = \"a.com\", field = \"username\", env = \"{e}\" }}]")
@@ -421,7 +402,6 @@ fn vault_env_follows_the_secret_name_rule_and_is_not_reserved() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn vault_env_collisions_are_refused() {
     let e = |d: &str, f: &str, env: &str| {
         format!("{{ domain = \"{d}\", field = \"{f}\", env = \"{env}\" }}")
@@ -508,7 +488,6 @@ fn vault_env_collisions_are_refused() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn vault_limits_are_20_per_step_and_50_per_pipeline() {
     let list = |from: usize, n: usize| -> String {
         let items: Vec<String> = (from..from + n)
@@ -534,7 +513,6 @@ fn vault_limits_are_20_per_step_and_50_per_pipeline() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn vault_pairs_are_the_distinct_domain_field_pairs_sorted() {
     let text = format!(
         "{HEAD}{}{}",
@@ -570,7 +548,6 @@ fn results(list: &str) -> String {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn results_take_8_strings_of_1_to_80_printable_ascii() {
     // FR-087 `Step.results`
     let eight: Vec<String> = (0..8).map(|i| format!("\"r{i}\"")).collect();
@@ -585,7 +562,6 @@ fn results_take_8_strings_of_1_to_80_printable_ascii() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn results_refuse_empty_duplicates_and_anything_outside_0x20_to_0x7e() {
     for bad in [
         "\"\"",
@@ -606,7 +582,6 @@ fn results_refuse_empty_duplicates_and_anything_outside_0x20_to_0x7e() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn results_on_an_unmarked_step_refuse_the_file() {
     refused(&format!(
         "{HEAD}{}{}",
@@ -617,7 +592,6 @@ fn results_on_an_unmarked_step_refuse_the_file() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn results_are_kept_in_the_declared_order() {
     let p = good(&results("\"claimed\", \"not ready\""));
     assert_eq!(p.steps["claim"].results, ["claimed", "not ready"]);

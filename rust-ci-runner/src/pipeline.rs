@@ -41,6 +41,14 @@ pub struct VaultEntry {
     pub env: String,
 }
 
+/// The `[schedule]` table as written; `schedule::parse` checks the values.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScheduleTable {
+    every: String,
+    offset: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
@@ -49,6 +57,7 @@ struct File {
     /// `parse_export` reads the table; a pipeline run ignores it.
     #[serde(default, rename = "export")]
     _export: Option<toml::Value>,
+    schedule: Option<ScheduleTable>,
 }
 
 /// The file as `parse_export` reads it: the steps are not looked at.
@@ -57,6 +66,8 @@ struct File {
 struct ExportFile {
     #[serde(default, rename = "steps")]
     _steps: Option<toml::Value>,
+    #[serde(default, rename = "schedule")]
+    _schedule: Option<toml::Value>,
     export: Option<toml::Value>,
 }
 
@@ -123,6 +134,86 @@ pub fn valid_secret_name(s: &str) -> bool {
     !s.is_empty() && shape && !reserved
 }
 
+/// Most `vault` entries of one step and of one pipeline (011 FR-042).
+const MAX_VAULT_STEP: usize = 20;
+const MAX_VAULT: usize = 50;
+/// Most `results` strings of a step, and the longest one (011 FR-087).
+const MAX_RESULTS: usize = 8;
+const MAX_RESULT_LEN: usize = 80;
+
+/// A lower-case DNS name with a dot: labels `[a-z0-9]([a-z0-9-]*[a-z0-9])?`, 253 bytes at most.
+fn valid_domain(d: &str) -> bool {
+    d.len() <= 253
+        && d.contains('.')
+        && d.split('.').all(|l| {
+            let b = l.as_bytes();
+            !b.is_empty()
+                && b.iter()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+                && b[0] != b'-'
+                && b[b.len() - 1] != b'-'
+        })
+}
+
+/// `username`, `password` or a custom field name: 1 to 128 bytes, no NUL, no newline, never `uri`.
+fn valid_field(f: &str) -> bool {
+    (1..=128).contains(&f.len()) && !f.contains(['\0', '\n']) && f != "uri"
+}
+
+impl Step {
+    /// The rules of `schedule`, `vault` and `results` that look at one step (011 FR-042, FR-080, FR-087).
+    fn schedule_problems(&self, name: &str) -> Vec<String> {
+        let mut bad = Vec::new();
+        if !self.schedule {
+            if !self.vault.is_empty() {
+                bad.push(format!("step {name}: vault needs schedule = true"));
+            }
+            if !self.results.is_empty() {
+                bad.push(format!("step {name}: results needs schedule = true"));
+            }
+        } else if self.docker && !(self.vault.is_empty() && self.secrets.is_empty()) {
+            bad.push(format!(
+                "step {name}: a docker step cannot hold vault or secrets with schedule = true"
+            ));
+        }
+        if self.vault.len() > MAX_VAULT_STEP {
+            bad.push(format!(
+                "step {name}: {} vault entries, the limit is {MAX_VAULT_STEP}",
+                self.vault.len()
+            ));
+        }
+        for (i, v) in self.vault.iter().enumerate() {
+            if !valid_domain(&v.domain) {
+                bad.push(format!("step {name}: vault entry {i} has a bad domain"));
+            }
+            if !valid_field(&v.field) {
+                bad.push(format!("step {name}: vault entry {i} has a bad field"));
+            }
+            if !valid_secret_name(&v.env) {
+                bad.push(format!("step {name}: vault entry {i} has a bad env name"));
+            }
+            if self.vault[..i].iter().any(|o| o.env == v.env) {
+                bad.push(format!("step {name}: vault entry {i} repeats an env name"));
+            }
+        }
+        if self.results.len() > MAX_RESULTS {
+            bad.push(format!(
+                "step {name}: {} results, the limit is {MAX_RESULTS}",
+                self.results.len()
+            ));
+        }
+        for (i, r) in self.results.iter().enumerate() {
+            let printable = r.bytes().all(|b| (0x20..=0x7e).contains(&b));
+            if !(1..=MAX_RESULT_LEN).contains(&r.len()) || !printable {
+                bad.push(format!("step {name}: result {i} is not 1 to {MAX_RESULT_LEN} printable ASCII characters"));
+            } else if self.results[..i].contains(r) {
+                bad.push(format!("step {name}: result {i} repeats an earlier one"));
+            }
+        }
+        bad
+    }
+}
+
 /// Reads `.factory-ci.toml` from the root of a checkout. A symlink is refused: the checkout
 /// is untrusted and a link could point at a file on the host.
 pub fn read_file(dir: &Path) -> Result<String, String> {
@@ -152,9 +243,15 @@ pub fn parse(text: &str) -> Result<Pipeline, Vec<String>> {
         )]);
     }
     let file: File = toml::from_str(text).map_err(|e| vec![format!("invalid TOML: {e}")])?;
+    let schedule = match file.schedule {
+        None => None,
+        Some(t) => {
+            Some(crate::schedule::parse(&t.every, t.offset.as_deref()).map_err(|e| vec![e])?)
+        }
+    };
     let p = Pipeline {
         steps: file.steps,
-        schedule: None,
+        schedule,
     };
     let bad = p.validate();
     if bad.is_empty() {
@@ -253,10 +350,15 @@ impl Pipeline {
                 bad.push(format!("step {name} has no commands"));
             }
             for d in &s.depends_on {
-                if !self.steps.contains_key(d) {
-                    bad.push(format!("step {name} depends on unknown step {d}"));
+                match self.steps.get(d) {
+                    None => bad.push(format!("step {name} depends on unknown step {d}")),
+                    Some(dep) if dep.schedule && !s.schedule => {
+                        bad.push(format!("step {name} depends on the scheduled step {d}"))
+                    }
+                    Some(_) => {}
                 }
             }
+            bad.extend(s.schedule_problems(name));
             for k in s.env.keys() {
                 if k.is_empty() || k.contains(['=', '\0']) {
                     bad.push(format!("step {name}: invalid env name '{k}'"));
@@ -270,6 +372,10 @@ impl Pipeline {
             if s.timeout.is_some_and(|t| t == 0 || t > 86400) {
                 bad.push(format!("step {name}: timeout must be 1 to 86400 seconds"));
             }
+        }
+        bad.extend(self.vault_problems());
+        if self.schedule.is_some() && !self.steps.values().any(|s| s.schedule) {
+            bad.push("[schedule] needs a step with schedule = true".to_string());
         }
         let cycle = self.cycle();
         if !cycle.is_empty() {
@@ -308,44 +414,111 @@ impl Pipeline {
         if !self.steps.contains_key(name) {
             return Err(format!("unknown step {name}"));
         }
+        Ok(self.closure(vec![name.to_string()]))
+    }
+
+    /// 011 D2: the unmarked steps only.
+    pub fn for_push(&self) -> Pipeline {
+        Pipeline {
+            steps: self
+                .steps
+                .iter()
+                .filter(|(_, s)| !s.schedule)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            schedule: self.schedule,
+        }
+    }
+
+    /// 011 D2: the marked steps (all, or just `name`) and what they need, transitively. An unknown or
+    /// unmarked `name` is an error.
+    pub fn for_schedule(&self, name: Option<&str>) -> Result<Pipeline, String> {
+        let roots: Vec<String> = match name {
+            Some(n) if self.steps.get(n).is_some_and(|s| s.schedule) => vec![n.to_string()],
+            Some(_) => return Err("no such step with schedule = true".to_string()),
+            None => self
+                .steps
+                .iter()
+                .filter(|(_, s)| s.schedule)
+                .map(|(k, _)| k.clone())
+                .collect(),
+        };
+        if roots.is_empty() {
+            return Err("no step with schedule = true".to_string());
+        }
+        Ok(self.closure(roots))
+    }
+
+    /// The steps of `roots` and everything they depend on.
+    fn closure(&self, roots: Vec<String>) -> Pipeline {
         let mut keep = BTreeSet::new();
-        let mut todo = vec![name.to_string()];
+        let mut todo = roots;
         while let Some(n) = todo.pop() {
             if keep.insert(n.clone()) {
                 todo.extend(self.steps[&n].depends_on.iter().cloned());
             }
         }
-        let steps = self
-            .steps
-            .iter()
-            .filter(|(k, _)| keep.contains(*k))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        Ok(Pipeline {
-            steps,
+        Pipeline {
+            steps: self
+                .steps
+                .iter()
+                .filter(|(k, _)| keep.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             schedule: self.schedule,
-        })
+        }
     }
 
-    /// 011 D2: the unmarked steps only.
-    pub fn for_push(&self) -> Pipeline {
-        todo!("011 T011")
-    }
-
-    /// 011 D2: the marked steps (all, or just `name`) and what they need, transitively. An unknown or
-    /// unmarked `name` is an error.
-    pub fn for_schedule(&self, _name: Option<&str>) -> Result<Pipeline, String> {
-        todo!("011 T011")
+    /// The pipeline-wide rules of `vault` (011 FR-042): 50 entries, no clash with a step `env` key or a
+    /// listed name anywhere, one `(domain, field)` per name.
+    fn vault_problems(&self) -> Vec<String> {
+        let mut bad = Vec::new();
+        let entries: Vec<&VaultEntry> = self.steps.values().flat_map(|s| &s.vault).collect();
+        if entries.len() > MAX_VAULT {
+            bad.push(format!(
+                "{} vault entries, the limit is {MAX_VAULT}",
+                entries.len()
+            ));
+        }
+        let mut taken: BTreeSet<&str> = BTreeSet::new();
+        for s in self.steps.values() {
+            taken.extend(s.env.keys().map(String::as_str));
+            taken.extend(s.secrets.iter().map(String::as_str));
+        }
+        let mut pairs: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+        for v in entries {
+            if taken.contains(v.env.as_str()) {
+                bad.push("a vault env name is also used by an env or secrets entry".to_string());
+            }
+            let pair = (v.domain.as_str(), v.field.as_str());
+            if *pairs.entry(v.env.as_str()).or_insert(pair) != pair {
+                bad.push("a vault env name maps to two different entries".to_string());
+            }
+        }
+        bad
     }
 
     /// 011: the distinct `(domain, field)` pairs of the marked steps, sorted.
     pub fn vault_pairs(&self) -> Vec<(String, String)> {
-        todo!("011 T011")
+        let pairs: BTreeSet<(String, String)> = self
+            .steps
+            .values()
+            .filter(|s| s.schedule)
+            .flat_map(|s| &s.vault)
+            .map(|v| (v.domain.clone(), v.field.clone()))
+            .collect();
+        pairs.into_iter().collect()
     }
 
     /// 011: the `secrets` names of the marked steps, sorted, once each.
     pub fn scheduled_secret_names(&self) -> Vec<String> {
-        todo!("011 T011")
+        let names: BTreeSet<&String> = self
+            .steps
+            .values()
+            .filter(|s| s.schedule)
+            .flat_map(|s| &s.secrets)
+            .collect();
+        names.into_iter().cloned().collect()
     }
 
     /// 011 FR-087: true when a declared `results` string of any step contains, or is contained in, a value,

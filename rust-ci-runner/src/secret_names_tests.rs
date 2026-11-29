@@ -183,7 +183,6 @@ fn each_runner_key_is_refused_in_a_watch_list_and_a_pipeline_whatever_the_case()
 }
 
 #[test]
-#[ignore = "test-first"]
 fn each_runner_key_is_refused_as_a_vault_env_name() {
     // FR-034, contracts "Step vault": `env` follows the secret name rule
     for k in SIX_KEYS {

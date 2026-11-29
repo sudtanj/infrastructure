@@ -429,7 +429,7 @@ fn run_checkout(
 ) -> (bool, Option<String>) {
     let detail = |text: &str| log.out("ci", "stderr", text);
     let loaded = project_dir(src, &a.project).and_then(|dir| {
-        load_pipeline(&dir, None)
+        load_pipeline(&dir, None, false)
             .map(|p| (dir, p))
             .map_err(|bad| bad.join("\n"))
     });

@@ -51,9 +51,19 @@ pub fn run_env(
     v
 }
 
-pub(crate) fn load_pipeline(dir: &Path, step: Option<&str>) -> Result<Pipeline, Vec<String>> {
+/// `scheduled` picks the marked steps (`for_schedule`, `step` names one of them); otherwise the unmarked ones
+/// (`for_push`, `step` as `only`). 011 D2.
+pub(crate) fn load_pipeline(
+    dir: &Path,
+    step: Option<&str>,
+    scheduled: bool,
+) -> Result<Pipeline, Vec<String>> {
     let text = pipeline::read_file(dir).map_err(|e| vec![e])?;
     let p = pipeline::parse(&text)?;
+    if scheduled {
+        return p.for_schedule(step).map_err(|e| vec![e]);
+    }
+    let p = p.for_push();
     match step {
         Some(s) => p.only(s).map_err(|e| vec![e]),
         None => Ok(p),
@@ -71,11 +81,12 @@ pub(crate) const NO_JOB_SECRETS: &str =
 pub(crate) fn prepare(
     dir: &Path,
     step: Option<&str>,
+    scheduled: bool,
     lookup: impl Fn(&str) -> Option<String>,
     allow_docker: bool,
     allow_secrets: bool,
 ) -> Result<(Pipeline, BTreeMap<String, String>), Vec<String>> {
-    let p = load_pipeline(dir, step)?;
+    let p = load_pipeline(dir, step, scheduled)?;
     if !allow_secrets && !p.secret_names().is_empty() {
         return Err(vec![NO_JOB_SECRETS.to_string()]);
     }
@@ -169,7 +180,7 @@ pub fn local_with(
         listed.then(|| var(env, n)).flatten()
     };
     // A local run needs no opt-in for docker steps.
-    let (p, secrets) = prepare(&ws, step, lookup, true, true).map_err(|v| v.join("\n"))?;
+    let (p, secrets) = prepare(&ws, step, false, lookup, true, true).map_err(|v| v.join("\n"))?;
     let id = random_id();
     let shipper = cfg.map(|c| {
         let labels = Labels {
@@ -586,7 +597,7 @@ fn attempt(
     {
         return d;
     }
-    let (p, secrets) = match prepare(&dir, None, |n| var(env, n), o.allow_docker, false) {
+    let (p, secrets) = match prepare(&dir, None, false, |n| var(env, n), o.allow_docker, false) {
         Ok(v) => v,
         Err(bad) => return done("error", bad.join(". ")),
     };
@@ -697,7 +708,7 @@ fn secret_names(
     .quiet(true);
     let end = Instant::now() + CLONE_LIMIT;
     let dir = checkout(o, env, engine, ws, &log, image, end).map_err(|d| d.reason)?;
-    let p = load_pipeline(&dir, None).map_err(|v| v.join(". "))?;
+    let p = load_pipeline(&dir, None, false).map_err(|v| v.join(". "))?;
     if !p.secret_names().is_empty() {
         return Err(NO_JOB_SECRETS.to_string());
     }
