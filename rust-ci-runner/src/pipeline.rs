@@ -1028,11 +1028,12 @@ mod export_tests {
     fn a_top_level_key_other_than_steps_and_export_is_refused() {
         let t = format!("extra = 1\n{}", quoted(&[("EXPORT_01", "NAME_ONE")]));
         assert!(parse_export(&t).is_err());
-        assert!(parse(&format!("{STEPS}\nextra = 1\n")).is_err());
+        // `extra` must come first: after a table header it would be a key of that table
         let t = format!(
-            "{STEPS}\nextra = 1\n{}",
+            "extra = 1\n{STEPS}\n{}",
             quoted(&[("EXPORT_01", "NAME_ONE")])
         );
+        assert!(parse(&format!("{STEPS}\nextra = 1\n")).is_err());
         assert!(parse_export(&t).is_err());
         assert!(parse(&t).is_err());
     }

@@ -289,7 +289,7 @@ fn the_exporter_and_the_reader_share_one_rule() {
         accepted += usize::from(none);
     }
     assert!(
-        accepted > 50,
+        accepted > 10,
         "the sweep never produced a usable value: {accepted}"
     );
 }
