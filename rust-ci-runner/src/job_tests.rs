@@ -393,16 +393,20 @@ fn the_clone_carries_the_token_in_the_environment_only() {
 }
 
 #[test]
-fn a_description_never_holds_a_secret_value() {
-    // FR-024
+fn a_pipeline_with_a_secret_is_refused_and_the_description_holds_neither_name_nor_value() {
+    // FR-024; the job passes no secrets (T017b)
     let (sb, g, fx) = setup(&pipeline(&[("deploy", "secrets = [\"NPM_TOKEN\"]")]));
     let engine = sb.engine(&fx, true, "-deploy", 1, "login failed for npm-secret-77");
     run_job(&sb, &g, &engine, &[], &[("NPM_TOKEN", "npm-secret-77")]);
-    assert_eq!(g.last()["state"], "failure");
+    assert_eq!(g.last()["state"], "error");
+    let last = g.last().to_string();
     assert!(
-        !g.last().to_string().contains("npm-secret-77"),
-        "{}",
-        g.last()
+        last.contains("steps with secrets are not run by this job"),
+        "{last}"
+    );
+    assert!(
+        !last.contains("npm-secret-77") && !last.contains("NPM_TOKEN"),
+        "{last}"
     );
 }
 
@@ -525,4 +529,83 @@ fn run_quiet_logs_fails_when_a_passing_run_dropped_lines() {
     let sb = Sandbox::new("qfail");
     let fx = sb.fixture(&[(".factory-ci.toml", &pipeline(&[("a", "")]))]);
     assert_eq!(quiet_run(&sb, &fx, 1, 500), Ok(false));
+}
+
+#[test]
+fn project_dir_refuses_a_symlinked_intermediate_directory() {
+    // 012 add-on: `docker` is a link to a folder inside the checkout, `docker/hello` is a plain directory
+    // whose canonical path stays inside it, but not at `<ws>/docker/hello`
+    let ws = std::env::temp_dir().join(format!("fci-pdir-{}", crate::util::random_id()));
+    std::fs::create_dir_all(ws.join("real/hello")).unwrap();
+    std::fs::create_dir_all(ws.join("plain")).unwrap();
+    std::os::unix::fs::symlink(ws.join("real"), ws.join("docker")).unwrap();
+    assert!(crate::job::project_dir(&ws, "docker/hello").is_err());
+    assert!(crate::job::project_dir(&ws, "plain").is_ok());
+    assert!(crate::job::project_dir(&ws, ".").is_ok());
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn only_the_job_and_status_arms_of_main_silence_the_panic_hook() {
+    // 012 T043, security S7: a panic message could carry a value read from the environment. The hook is
+    // process-wide, so `job::job` must not set it: the unit tests call it in-process. 013 D9: `plan` joins
+    // `job` and `status`, because `plan` now handles list text and an unwrap there must not print it.
+    let main = include_str!("main.rs");
+    let arm = |name: &str| {
+        let at = main.find(&format!("Some(\"{name}\") =>")).unwrap() + 1;
+        let end = main[at..].find("Some(").map_or(main.len(), |n| at + n);
+        &main[at..end]
+    };
+    for name in ["job", "status", "plan"] {
+        assert!(arm(name).contains("silence_panics();"), "{name}");
+    }
+    for name in ["run"] {
+        assert!(!arm(name).contains("silence_panics"), "{name}");
+    }
+    assert!(!include_str!("job.rs").contains("set_hook"));
+}
+
+#[test]
+fn the_export_arm_of_main_silences_the_panic_hook_and_reads_both_tokens_once() {
+    // 014 T010, security N: a panic message could carry a slot value or a token. The arm itself calls
+    // `silence_panics();` (like `job`, `status` and `plan`), reads both tokens once and removes them from the
+    // process environment, and caps the `bws` calls at 30 seconds.
+    let main = include_str!("main.rs");
+    let at = main
+        .find("Some(\"export-secrets\") =>")
+        .expect("main.rs has no export-secrets arm")
+        + 1;
+    let end = main[at..].find("Some(").map_or(main.len(), |n| at + n);
+    let arm = &main[at..end];
+    assert!(arm.contains("silence_panics();"), "{arm}");
+    assert!(
+        main.contains("export-secrets"),
+        "the usage text lacks the command"
+    );
+    // the tokens are read once and removed, wherever the arm does it
+    // the write token has one reader (the new arm); the read token is also read by `ci`, so one or two
+    let (read, removed) = (
+        "env::var(\"BWS_ACCESS_TOKEN_EXPORT\")",
+        "remove_var(\"BWS_ACCESS_TOKEN_EXPORT\")",
+    );
+    assert_eq!(
+        main.matches(read).count(),
+        1,
+        "the write token is read once"
+    );
+    assert_eq!(
+        main.matches(removed).count(),
+        1,
+        "the write token is removed once"
+    );
+    for (what, n) in [
+        ("env::var(\"BWS_ACCESS_TOKEN\")", 1),
+        ("remove_var(\"BWS_ACCESS_TOKEN\")", 1),
+    ] {
+        assert!(main.matches(what).count() >= n, "{what}");
+    }
+    assert!(
+        main.contains("from_secs(30)"),
+        "the export caps a bws call at 30 seconds"
+    );
 }

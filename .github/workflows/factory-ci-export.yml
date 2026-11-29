@@ -1,0 +1,138 @@
+name: factory-ci-export
+
+# Copies GitHub Actions secrets into the secret store project the pipelines read (feature 014, owner decision).
+# This is the one workflow whose job holds exportable values and a write-scoped store token. Why it is safe:
+#   - manual dispatch only, from main, behind the factory-ci-export Environment (branch policy main, required reviewer);
+#   - the values come in as fifty opaque slots, EXPORT_01 to EXPORT_50, each a named env entry. A step header on a
+#     public run lists those names, so no expression may list the whole secrets context;
+#   - the runner keeps only slots that the private repo's [export] table maps, to names its watch entry lists;
+#   - the public log shows slot numbers and counts, never a secret name or value.
+# Never run this on a self-hosted runner. The image is :latest on purpose (owner decision); step 1 checks it.
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Watch list entry number (1 to 100)
+        required: true
+        type: string
+      folder:
+        description: Folder with the .factory-ci.toml that holds the export table
+        required: false
+        type: string
+        default: "."
+      dry_run:
+        description: Show what would change, write nothing
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: factory-ci-export
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  export:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: factory-ci-export
+    permissions: {}
+    steps:
+      - name: resolve the runner image
+        id: image
+        env:
+          RUNNER_IMAGE_DIGEST: ${{ vars.RUNNER_IMAGE_DIGEST }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -eu
+          owner=$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')
+          if [ -n "$RUNNER_IMAGE_DIGEST" ]; then
+            re='^sha256:[0-9a-f]{64}$'
+            [[ $RUNNER_IMAGE_DIGEST =~ $re ]] \
+              || { echo "RUNNER_IMAGE_DIGEST is set but not a sha256 digest" >&2; exit 1; }
+            image="ghcr.io/$owner/rust-ci-runner@$RUNNER_IMAGE_DIGEST"
+            docker pull -q "$image" > /dev/null
+          else
+            docker pull -q "ghcr.io/$owner/rust-ci-runner:latest" > /dev/null
+            image=$(docker image inspect --format '{{index .RepoDigests 0}}' "ghcr.io/$owner/rust-ci-runner:latest")
+            re='^ghcr\.io/[^@]+@sha256:[0-9a-f]{64}$'
+            [[ $image =~ $re ]] || { echo "the pulled runner image has no ghcr.io repo digest" >&2; exit 1; }
+          fi
+          docker run --rm "$image" help | grep -q export-secrets \
+            || { echo "runner image has no export-secrets; wait for release 0.6.0 or clear RUNNER_IMAGE_DIGEST" >&2; exit 1; }
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - name: export
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+          BWS_ACCESS_TOKEN_EXPORT: ${{ secrets.BWS_ACCESS_TOKEN_EXPORT }}
+          EXPORT_01: ${{ secrets.EXPORT_01 }}
+          EXPORT_02: ${{ secrets.EXPORT_02 }}
+          EXPORT_03: ${{ secrets.EXPORT_03 }}
+          EXPORT_04: ${{ secrets.EXPORT_04 }}
+          EXPORT_05: ${{ secrets.EXPORT_05 }}
+          EXPORT_06: ${{ secrets.EXPORT_06 }}
+          EXPORT_07: ${{ secrets.EXPORT_07 }}
+          EXPORT_08: ${{ secrets.EXPORT_08 }}
+          EXPORT_09: ${{ secrets.EXPORT_09 }}
+          EXPORT_10: ${{ secrets.EXPORT_10 }}
+          EXPORT_11: ${{ secrets.EXPORT_11 }}
+          EXPORT_12: ${{ secrets.EXPORT_12 }}
+          EXPORT_13: ${{ secrets.EXPORT_13 }}
+          EXPORT_14: ${{ secrets.EXPORT_14 }}
+          EXPORT_15: ${{ secrets.EXPORT_15 }}
+          EXPORT_16: ${{ secrets.EXPORT_16 }}
+          EXPORT_17: ${{ secrets.EXPORT_17 }}
+          EXPORT_18: ${{ secrets.EXPORT_18 }}
+          EXPORT_19: ${{ secrets.EXPORT_19 }}
+          EXPORT_20: ${{ secrets.EXPORT_20 }}
+          EXPORT_21: ${{ secrets.EXPORT_21 }}
+          EXPORT_22: ${{ secrets.EXPORT_22 }}
+          EXPORT_23: ${{ secrets.EXPORT_23 }}
+          EXPORT_24: ${{ secrets.EXPORT_24 }}
+          EXPORT_25: ${{ secrets.EXPORT_25 }}
+          EXPORT_26: ${{ secrets.EXPORT_26 }}
+          EXPORT_27: ${{ secrets.EXPORT_27 }}
+          EXPORT_28: ${{ secrets.EXPORT_28 }}
+          EXPORT_29: ${{ secrets.EXPORT_29 }}
+          EXPORT_30: ${{ secrets.EXPORT_30 }}
+          EXPORT_31: ${{ secrets.EXPORT_31 }}
+          EXPORT_32: ${{ secrets.EXPORT_32 }}
+          EXPORT_33: ${{ secrets.EXPORT_33 }}
+          EXPORT_34: ${{ secrets.EXPORT_34 }}
+          EXPORT_35: ${{ secrets.EXPORT_35 }}
+          EXPORT_36: ${{ secrets.EXPORT_36 }}
+          EXPORT_37: ${{ secrets.EXPORT_37 }}
+          EXPORT_38: ${{ secrets.EXPORT_38 }}
+          EXPORT_39: ${{ secrets.EXPORT_39 }}
+          EXPORT_40: ${{ secrets.EXPORT_40 }}
+          EXPORT_41: ${{ secrets.EXPORT_41 }}
+          EXPORT_42: ${{ secrets.EXPORT_42 }}
+          EXPORT_43: ${{ secrets.EXPORT_43 }}
+          EXPORT_44: ${{ secrets.EXPORT_44 }}
+          EXPORT_45: ${{ secrets.EXPORT_45 }}
+          EXPORT_46: ${{ secrets.EXPORT_46 }}
+          EXPORT_47: ${{ secrets.EXPORT_47 }}
+          EXPORT_48: ${{ secrets.EXPORT_48 }}
+          EXPORT_49: ${{ secrets.EXPORT_49 }}
+          EXPORT_50: ${{ secrets.EXPORT_50 }}
+          FACTORY_CI_BWS_SERVER_URL: ${{ vars.FACTORY_CI_BWS_SERVER_URL }}
+          FACTORY_CI_BWS_PROJECT: ${{ vars.FACTORY_CI_BWS_PROJECT }}
+          FACTORY_CI_BWS_PROJECT_DOCKER: ${{ vars.FACTORY_CI_BWS_PROJECT_DOCKER }}
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          RUNNER_IMAGE: ${{ steps.image.outputs.image }}
+          SOURCE: ${{ inputs.source }}
+          FOLDER: ${{ inputs.folder }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          flags=(--entry "$SOURCE" --folder "$FOLDER")
+          if [ "$DRY_RUN" = true ]; then flags+=(--dry-run); fi
+          jq -n 'env | with_entries(select(.key | test("^EXPORT_[0-9][0-9]$")))' | \
+            docker run -q -i --rm --init --user "$(id -u):$(id -g)" --cap-drop ALL \
+              --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=256m \
+              --ulimit core=0 --memory 1g --pids-limit 128 -e HOME=/tmp \
+              -e BWS_ACCESS_TOKEN -e BWS_ACCESS_TOKEN_EXPORT -e FACTORY_CI_BWS_SERVER_URL \
+              -e FACTORY_CI_BWS_PROJECT -e FACTORY_CI_BWS_PROJECT_DOCKER \
+              -e GITHUB_REPOSITORY_OWNER "$RUNNER_IMAGE" export-secrets "${flags[@]}" --work /tmp

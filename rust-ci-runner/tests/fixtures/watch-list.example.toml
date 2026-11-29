@@ -1,0 +1,15 @@
+# Example watch list in the format of the Bitwarden key FACTORY_CI_REPOS. Fake repo names under the
+# repository owner `sudtanj`; the real list is not in git. The selftest runs
+# `plan --repos <this file> --check --owner sudtanj` and the tests in tests/repo_files.rs read it.
+
+[[watch]]
+repo = "sudtanj/example-app"
+id = 1001
+branches = ["main"]
+
+[[watch]]
+repo = "sudtanj/example-images"
+id = 1002
+branches = ["main"]
+allow_docker = true
+secrets = ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"]

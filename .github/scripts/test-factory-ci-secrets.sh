@@ -66,11 +66,14 @@ case "\$1" in
       *" --rows-in "*)
         echo C >> \$d/phases
         while [ \$# -gt 0 ]; do case \$1 in --rows-out) ro=\$2; shift;; --summary) sm=\$2; shift;; esac; shift; done
+        [ -e \$d/plan.c.fail ] && { echo "bad rows" >&2; exit 1; }
         cp \$d/rows.json "\$ro"; echo "item 0: o/r" > "\$sm"; echo "fail_tick=\$(cat \$d/fail_tick 2>/dev/null || echo 0)"; exit 0;;
       *)
         echo A >> \$d/phases
+        while [ \$# -gt 0 ]; do case \$1 in --rows-out) ro=\$2; shift;; --repos) rp=\$2; shift;; esac; shift; done
+        echo "\$rp" > \$d/list.path; stat -c %a "\$rp" > \$d/list.mode 2>/dev/null; cp "\$rp" \$d/list.content 2>/dev/null
         [ -e \$d/plan.a.fail ] && { echo "bad list" >&2; exit 1; }
-        while [ \$# -gt 0 ]; do case \$1 in --rows-out) ro=\$2; shift;; esac; shift; done
+        [ -e \$d/plan.a.term ] && { kill -TERM \$PPID; sleep 1; exit 1; }
         cp \$d/cand.json "\$ro"; exit 0;;
     esac;;
   job)
@@ -263,9 +266,11 @@ new_world; mkrow; names; run_job; a=$(runner_arg "$(real_n)")
 for f in --allow-docker --private --retry; do lacks "no $f by default" "$a" "$f"; done; rm -rf "$W"
 
 # ---------------------------------------------------------------- plan wrapper (AS 12.10, FR-045)
+# 013: the watch list is the Bitwarden key FACTORY_CI_REPOS; no file is written under .github.
+LIST=$(printf '[[watch]]\nrepo = "o/secretmarkrepo"\nid = 123\n')
 plan_world() {
   new_world
-  mkdir -p "$W/repo/.github"; echo '# list' > "$W/repo/.github/factory-ci-repos.toml"
+  store_add FACTORY_CI_REPOS "$LIST"
   jq -n '{rows:[], unchanged:[], invalid:[], problems:[], unchecked:[], checked:1}' > "$W/state/cand.json"
   echo '[]' > "$W/state/rows.json"; : > "$W/gh_out"; : > "$W/gh_summary"
 }
@@ -277,28 +282,36 @@ cand_row() {
 run_plan() {
   local -a env=(PATH="$W/bin:/usr/bin:/bin" HOME="$W" RUNNER_TEMP="$W/rt" GITHUB_OUTPUT="$W/gh_out" GITHUB_STEP_SUMMARY="$W/gh_summary"
     FACTORY_CI_BLOB_KEY="$KEY" FACTORY_CI_TOKEN=gh-token-ZZ9 FACTORY_CI_TOKEN_DOCKER=gh-docker-ZZ8 BWS_ACCESS_TOKEN=bws-token-YY8 HAVE_BWS=true
-    B_PRIVATE=false FCI_KEY_SEP=/ FACTORY_CI_FETCH_WINDOW=2 FACTORY_CI_BWS_PROJECT=proj-default)
-  env+=("$@")
+    B_PRIVATE=false FCI_KEY_SEP=/ FACTORY_CI_FETCH_WINDOW=2 FACTORY_CI_BWS_PROJECT=proj-default
+    GITHUB_REPOSITORY_OWNER=o)
+  local a
+  for a in "$@"; do
+    case $a in
+      -*) local n=${a#-}; local -a keep=(); local e
+          for e in "${env[@]}"; do [ "${e%%=*}" = "$n" ] || keep+=("$e"); done; env=("${keep[@]}") ;;
+      *) env+=("$a") ;;
+    esac
+  done
   OUT=$(cd "$W/repo" && env -i "${env[@]}" bash "$here/factory-ci-plan.sh" 2> "$W/err"); RC=$?
   ERR=$(cat "$W/err")
 }
 
 # No rows: no store call, phase C still runs.
 plan_world; run_plan
-eq "idle plan: exit" 0 "$RC"; eq "idle plan: no bws call (I28)" 0 "$(bwscalls)"; eq "idle plan: both phases ran" "A C" "$(tr '\n' ' ' < "$W/state/phases" | sed 's/ $//')"; rm -rf "$W"
+eq "idle plan: exit" 0 "$RC"; eq "idle plan: one bws call for the list" 1 "$(bwscalls)"; eq "idle plan: both phases ran" "A C" "$(tr '\n' ' ' < "$W/state/phases" | sed 's/ $//')"; rm -rf "$W"
 
 # Rows and a healthy store: the log credentials reach phase C.
 plan_world; cand_row; store_add FACTORY_CI_LOG_URL https://loki.example.com; store_add FACTORY_CI_LOG_USER u-1234; store_add FACTORY_CI_LOG_TOKEN t-12345
 run_plan; eq "healthy plan: exit" 0 "$RC"; eq "healthy plan: phases" "A C" "$(tr '\n' ' ' < "$W/state/phases" | sed 's/ $//')"
 cenv=$(cat "$W/state/runner.env.2"); has "phase C gets the log url" "$cenv" "FACTORY_CI_LOG_URL=https://loki.example.com"
-has "phase C gets the log token" "$cenv" "FACTORY_CI_LOG_TOKEN=t-12345"; eq "one store call" 1 "$(bwscalls)"
+has "phase C gets the log token" "$cenv" "FACTORY_CI_LOG_TOKEN=t-12345"; eq "healthy plan: two store calls (list, then log credentials)" 2 "$(bwscalls)"
 rm -rf "$W"
 
 # Rows and a rejected token or an unreachable store: non-zero, reason in the summary, phase C never starts.
 for mode in r401 down; do
   plan_world; cand_row; echo $mode > "$W/state/bws.mode"; run_plan
   eq "$mode plan: non-zero" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
-  eq "$mode plan: phase C never started" A "$(tr '\n' ' ' < "$W/state/phases" | sed 's/ $//')"
+  eq "$mode plan: phase A never ran" "" "$(tr '\n' ' ' < "$W/state/phases" 2>/dev/null | sed 's/ $//')"
   case $mode in
     r401) has "$mode plan: summary reason" "$(cat "$W/gh_summary")" "secret store rejected the token" ;;
     down) has "$mode plan: summary reason" "$(cat "$W/gh_summary")" "secret store unreachable" ;;
@@ -309,7 +322,103 @@ done
 
 # A malformed list fails before any store call.
 plan_world; cand_row; : > "$W/state/plan.a.fail"; run_plan
-eq "malformed list: non-zero" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"; eq "malformed list: no store call" 0 "$(bwscalls)"; eq "malformed list: phase C not started" A "$(tr '\n' ' ' < "$W/state/phases" | sed 's/ $//')"; rm -rf "$W"
+eq "malformed list: non-zero" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"; eq "malformed list: one store call (the list fetch comes before phase A)" 1 "$(bwscalls)"; eq "malformed list: phase C not started" A "$(tr '\n' ' ' < "$W/state/phases" | sed 's/ $//')"; rm -rf "$W"
+
+# ---------------------------------------------------------------- watch list from the store (013, FR-001, FR-003, FR-007, FR-008)
+# The plan script reads the key FACTORY_CI_REPOS with the plain Bitwarden token, writes the value to a
+# mode-0600 file in RUNNER_TEMP, gives phase A that file as --repos, and removes it on every exit path.
+# Failures print fixed text, run no phase A and write no output. No list text appears anywhere public.
+lph() { tr '\n' ' ' < "$W/state/phases" 2> /dev/null | sed 's/ $//'; }
+lntmp() { find "$W/rt" -name 'fci-list.*' 2> /dev/null | wc -l | tr -d ' '; }
+lpublic() { printf '%s\n%s\n%s\n%s' "$OUT" "$ERR" "$(cat "$W/gh_out")" "$(cat "$W/gh_summary")"; }
+lfail() {
+  eq "$1: exit 1" 1 "$RC"
+  has "$1: fixed text in the summary" "$(cat "$W/gh_summary")" "$2"
+  eq "$1: no phase A" "" "$(lph)"
+  eq "$1: no output" "" "$(cat "$W/gh_out")"
+  eq "$1: no list file left" 0 "$(lntmp)"
+  lacks "$1: no list text anywhere public" "$(lpublic)" secretmarkrepo
+}
+
+plan_world; cand_row; run_plan
+eq "list: exit" 0 "$RC"
+lp=$(cat "$W/state/list.path")
+has "list: --repos is a file under RUNNER_TEMP" "$lp" "$W/rt/fci-list."
+eq "list: mode 0600" 600 "$(cat "$W/state/list.mode")"
+printf '%s' "$LIST" | cmp -s - "$W/state/list.content"; eq "list: the file holds the exact value, no added newline" 0 "$?"
+has "list: the file existed while phase A ran" "$(cat "$W/state/runner.rt.1")" "fci-list."
+eq "list: gone after success" 0 "$([ -e "$lp" ] && echo 1 || echo 0)"
+eq "list: no list file left in RUNNER_TEMP" 0 "$(lntmp)"
+eq "list: nothing written under .github" 0 "$(find "$W/repo/.github" -type f | wc -l | tr -d ' ')"
+lacks "list: the runner environment has no Bitwarden token variable (phase A)" "$(cat "$W/state/runner.env.1")" BWS_ACCESS_TOKEN
+lacks "list: the runner environment has no Bitwarden token variable (phase C)" "$(cat "$W/state/runner.env.2")" BWS_ACCESS_TOKEN
+lacks "list: no list text in the runner environment" "$(cat "$W/state/runner.env.1")" secretmarkrepo
+lacks "list: no list text in the runner arguments" "$(cat "$W"/state/runner.argv.*)" secretmarkrepo
+lacks "list: no list text in stdout, stderr, GITHUB_OUTPUT or the summary" "$(lpublic)" secretmarkrepo
+eq "list: A then C" "A C" "$(lph)"
+has "list: the store was asked for the configured project" "$(cat "$W/state/bws.argv.1")" "proj-default"
+rm -rf "$W"
+
+plan_world; run_plan -BWS_ACCESS_TOKEN
+lfail "no token" "BWS_ACCESS_TOKEN is not set"; eq "no token: no store call" 0 "$(bwscalls)"; rm -rf "$W"
+plan_world; echo down > "$W/state/bws.mode"; run_plan
+lfail "store down" "secret store unreachable"; rm -rf "$W"
+plan_world; echo r401 > "$W/state/bws.mode"; run_plan
+lfail "401" "secret store rejected the token"; eq "401: not retried" 1 "$(bwscalls)"; rm -rf "$W"
+plan_world; echo '[]' > "$W/state/bws.json"; run_plan
+lfail "key missing" "watch list key FACTORY_CI_REPOS not found or empty"; rm -rf "$W"
+plan_world; store_add FACTORY_CI_REPOS "$LIST"; run_plan
+lfail "key twice" "watch list key FACTORY_CI_REPOS found more than once"; rm -rf "$W"
+plan_world; echo '[]' > "$W/state/bws.json"; store_add FACTORY_CI_REPOS ""; run_plan
+lfail "key empty" "watch list key FACTORY_CI_REPOS not found or empty"; rm -rf "$W"
+plan_world; echo '[]' > "$W/state/bws.json"; store_add FACTORY_CI_REPOS_X "$LIST"; store_add XFACTORY_CI_REPOS "$LIST"; run_plan
+lfail "a key that only starts or ends like it does not count" "watch list key FACTORY_CI_REPOS not found or empty"; rm -rf "$W"
+plan_world; echo '[]' > "$W/state/bws.json"; store_add factory_ci_repos "$LIST"; run_plan
+lfail "key in the wrong case" "watch list key FACTORY_CI_REPOS not found or empty"; rm -rf "$W"
+
+big=$(head -c 65537 /dev/zero | tr '\0' 'a')
+plan_world; echo '[]' > "$W/state/bws.json"; store_add FACTORY_CI_REPOS "$big"; run_plan
+lfail "value of 65,537 bytes" "watch list is larger than 64 KiB"
+lacks "value of 65,537 bytes: none of it printed" "$(lpublic)" aaaaaaaaaaaaaaaa; rm -rf "$W"
+ok=$(head -c 65536 /dev/zero | tr '\0' 'a')
+plan_world; cand_row; echo '[]' > "$W/state/bws.json"; store_add FACTORY_CI_REPOS "$ok"; run_plan
+eq "value of 65,536 bytes: exit" 0 "$RC"; eq "value of 65,536 bytes: the file holds 65536 bytes" 65536 "$(wc -c < "$W/state/list.content" | tr -d ' ')"
+printf '%s' "$ok" | cmp -s - "$W/state/list.content"; eq "value of 65,536 bytes: byte-exact" 0 "$?"
+eq "value of 65,536 bytes: mode 0600" 600 "$(cat "$W/state/list.mode")"; eq "value of 65,536 bytes: A then C" "A C" "$(lph)"
+eq "value of 65,536 bytes: file gone" 0 "$(lntmp)"; rm -rf "$W"
+
+# the temp file cannot be created: fixed text, no store call, no phase A
+plan_world; cand_row; run_plan RUNNER_TEMP="$W/no-such-dir"
+eq "no temp dir: exit 1" 1 "$RC"; has "no temp dir: fixed text" "$(cat "$W/gh_summary")" "cannot create a temp file"
+eq "no temp dir: no store call" 0 "$(bwscalls)"; eq "no temp dir: no phase A" "" "$(lph)"; eq "no temp dir: no output" "" "$(cat "$W/gh_out")"; rm -rf "$W"
+
+# a project name that is not a plain id never reaches bws
+for bad in 'a b' '-lead' 'a;b' 'proj/../x' "$(printf 'proj\nx')" "$(head -c 65 /dev/zero | tr '\0' 'a')"; do
+  plan_world; run_plan FACTORY_CI_BWS_PROJECT="$bad"
+  lfail "project name refused" "secret project name is not valid"; eq "project name refused: no store call" 0 "$(bwscalls)"; rm -rf "$W"
+done
+plan_world; cand_row; run_plan FACTORY_CI_BWS_PROJECT="$(head -c 64 /dev/zero | tr '\0' 'a')"
+eq "project name of 64 characters: exit" 0 "$RC"; rm -rf "$W"
+
+# a failing phase A still removes the file
+plan_world; cand_row; : > "$W/state/plan.a.fail"; run_plan
+eq "phase A fails: exit 1" 1 "$RC"; eq "phase A fails: the list file is gone" 0 "$([ -e "$(cat "$W/state/list.path")" ] && echo 1 || echo 0)"
+eq "phase A fails: no list file left" 0 "$(lntmp)"; eq "phase A fails: no output" "" "$(cat "$W/gh_out")"
+lacks "phase A fails: no list text anywhere public" "$(lpublic)" secretmarkrepo; rm -rf "$W"
+
+# a failing phase C and a signal during phase A (no explicit cleanup runs) leave no list file
+plan_world; cand_row; : > "$W/state/plan.c.fail"; run_plan
+eq "phase C fails: exit 1" 1 "$RC"; eq "phase C fails: A then C ran" "A C" "$(lph)"
+eq "phase C fails: no list file left" 0 "$(lntmp)"; rm -rf "$W"
+plan_world; cand_row; : > "$W/state/plan.a.term"; run_plan
+eq "SIGTERM in phase A: exit non-zero" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+eq "SIGTERM in phase A: the exit trap removed the list file" 0 "$(lntmp)"
+eq "SIGTERM in phase A: no fci-err file left" 0 "$(find "$W/rt" -name 'fci-err.*' | wc -l | tr -d ' ')"; rm -rf "$W"
+
+# the script never traces and never prints the value
+eq "the plan script has no set -x" 0 "$(grep -c '^[^#]*set -x' "$here/factory-ci-plan.sh")"
+eq "the secrets library has no set -x" 0 "$(grep -c '^[^#]*set -x' "$here/factory-ci-secrets.sh")"
+has "fci_watch_list exists" "$(cat "$here/factory-ci-secrets.sh")" "fci_watch_list"
 
 printf '%s checks, %s failed\n' "$total" "$failed"
 [ "$failed" -eq 0 ]

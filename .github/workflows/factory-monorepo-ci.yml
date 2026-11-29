@@ -6,10 +6,10 @@ name: factory-monorepo-ci
 on:
   workflow_dispatch:
     inputs:
-      repo:
-        description: repository to run, owner/name; it must be in .github/factory-ci-repos.toml
+      entry:
+        description: number of the entry in the watch list, from 1
         type: string
-        default: sudtanj/factory-monorepo
+        required: true
       ref:
         description: branch to run; it must match the branches of its watch entry
         type: string
@@ -20,14 +20,10 @@ on:
         default: .
 
 concurrency:
-  group: factory-monorepo-ci-${{ inputs.repo }}-${{ inputs.ref }}-${{ inputs.project }}
+  group: factory-monorepo-ci-${{ inputs.entry }}-${{ inputs.ref }}-${{ inputs.project }}
   cancel-in-progress: false
 
 permissions: {}
-
-env:
-  # Pinned by digest; bump this line after each release, by a reviewed commit.
-  RUNNER_IMAGE: ghcr.io/sudtanj/rust-ci-runner:0.2.0@sha256:f35772a54a14dde7d312f03704b559f1165526022c2fc020c8cced31b570bd91
 
 jobs:
   ci:
@@ -47,7 +43,10 @@ jobs:
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           FACTORY_CI_BWS_SERVER_URL: ${{ vars.FACTORY_CI_BWS_SERVER_URL }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ inputs.repo }}
+          FACTORY_CI_BWS_PROJECT: ${{ vars.FACTORY_CI_BWS_PROJECT }}
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          RUNNER_IMAGE_DIGEST: ${{ vars.RUNNER_IMAGE_DIGEST }}
+          ENTRY: ${{ inputs.entry }}
           REF: ${{ inputs.ref }}
           PROJECT: ${{ inputs.project }}
         run: |
@@ -55,13 +54,21 @@ jobs:
           DOCKER_CONFIG=$(mktemp -d); export DOCKER_CONFIG; trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null 2>&1 \
             || { echo "ghcr.io login failed" >&2; exit 1; }
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr 'A-Z' 'a-z')
+          # `latest` moves only after the release smoke test passes.
+          RUNNER_IMAGE=ghcr.io/$owner/rust-ci-runner:latest
+          if [ -n "$RUNNER_IMAGE_DIGEST" ]; then
+            re='^sha256:[0-9a-f]{64}$'
+            [[ $RUNNER_IMAGE_DIGEST =~ $re ]] \
+              || { echo "RUNNER_IMAGE_DIGEST is set but not a sha256 digest" >&2; exit 1; }
+            RUNNER_IMAGE=ghcr.io/$owner/rust-ci-runner@$RUNNER_IMAGE_DIGEST
+          fi
           mkdir -p "$RUNNER_TEMP/ci"
           docker run -q --rm --init --name "factory-ci-runner-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" \
             --cap-drop ALL --security-opt no-new-privileges --read-only \
             --tmpfs /tmp:rw,size=64m -e HOME=/tmp \
-            -e BWS_ACCESS_TOKEN -e GITHUB_RUN_ID -e FACTORY_CI_BWS_SERVER_URL \
+            -e BWS_ACCESS_TOKEN -e GITHUB_RUN_ID -e FACTORY_CI_BWS_SERVER_URL -e FACTORY_CI_BWS_PROJECT -e GITHUB_REPOSITORY_OWNER \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$RUNNER_TEMP/ci:$RUNNER_TEMP/ci" \
-            -v "$GITHUB_WORKSPACE/.github/factory-ci-repos.toml:/etc/factory-ci/repos.toml:ro" \
-            "$RUNNER_IMAGE" ci --repos /etc/factory-ci/repos.toml --repo "$REPO" --ref "$REF" --project "$PROJECT" --work "$RUNNER_TEMP/ci"
+            "$RUNNER_IMAGE" ci --entry "$ENTRY" --ref "$REF" --project "$PROJECT" --work "$RUNNER_TEMP/ci"

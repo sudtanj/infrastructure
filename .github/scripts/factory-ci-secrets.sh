@@ -28,8 +28,11 @@ fci_list() {
   FCI_JSON=
   FCI_ERR=
   [ -n "$project" ] || { FCI_ERR="no secret project configured"; return 1; }
+  # same rule as valid_project in rust-ci-runner/src/store.rs; the value goes to bws argv
+  [[ $project =~ ^[0-9A-Za-z][0-9A-Za-z-]{0,63}$ ]] || { FCI_ERR="secret project name is not valid"; return 1; }
   command -v bws > /dev/null 2>&1 || { FCI_ERR="secret store unreachable"; return 1; }
   errf=$(mktemp "${RUNNER_TEMP:-/tmp}/fci-err.XXXXXX") || { FCI_ERR="secret store unreachable"; return 1; }
+  FCI_ERRF=$errf # the caller's EXIT trap removes it if a signal ends the script during bws
   while :; do
     if out=$(BWS_ACCESS_TOKEN=$token timeout 30 bws secret list "$project" -o json 2> "$errf") \
       && printf '%s' "$out" | jq -e 'type == "array"' > /dev/null 2>&1; then
@@ -62,6 +65,28 @@ fci_key_value() {
   [ "$n" -eq 1 ] || return 1
   FCI_VALUE=$(printf '%s' "$FCI_JSON" | jq -r --arg k "$1" '.[] | select(.key == $k) | .value // ""')
   [ -n "$FCI_VALUE" ]
+}
+
+# fci_watch_list FILE: the value of FACTORY_CI_REPOS from FCI_JSON into FILE, with no added newline.
+# 0 written. 1 on failure, with FCI_ERR a fixed line: the value is never printed. Clears FCI_JSON
+# and FCI_VALUE on every path. Over 65536 bytes (LC_ALL=C counts bytes) is refused before the write,
+# the same limit as watch.rs.
+fci_watch_list() {
+  local rc=0
+  FCI_ERR=
+  fci_key_value FACTORY_CI_REPOS || rc=$?
+  case $rc in
+    0) ;;
+    2) FCI_ERR="watch list key FACTORY_CI_REPOS found more than once" ;;
+    *) FCI_ERR="watch list key FACTORY_CI_REPOS not found or empty" ;;
+  esac
+  if [ "$rc" -eq 0 ] && [ "${#FCI_VALUE}" -gt 65536 ]; then
+    FCI_ERR="watch list is larger than 64 KiB"
+  elif [ "$rc" -eq 0 ]; then
+    printf '%s' "$FCI_VALUE" > "$1" || FCI_ERR="cannot write the watch list"
+  fi
+  FCI_JSON= FCI_VALUE=
+  [ -z "$FCI_ERR" ]
 }
 
 # fci_lookup NAME: sources in the order of FR-040, first match wins. Needs FCI_REPO, FCI_REPO_ID (may

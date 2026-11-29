@@ -151,8 +151,8 @@ jobs:
           docker run --rm --platform linux/arm64 --entrypoint sh "$ref" -c 'bws --version'
           # The watch gate runs before Bitwarden, so a repo outside the list needs no token.
           set +e
-          err=$(docker run "${flags[@]}" -v "$GITHUB_WORKSPACE/.github/factory-ci-repos.toml:/etc/factory-ci/repos.toml:ro" \
-            "$ref" ci --repos /etc/factory-ci/repos.toml --repo x/y --ref main --work "$RUNNER_TEMP/ci" 2>&1 >/dev/null)
+          err=$(docker run "${flags[@]}" \
+            "$ref" ci --repo x/y --ref main --work "$RUNNER_TEMP/ci" 2>&1 >/dev/null)
           code=$?
           set -e
           [ "$code" = 1 ] && [ "$err" = "[runner] repository or ref not in the watch list" ] \
@@ -162,12 +162,36 @@ jobs:
           docker cp "$id:/rust-ci-runner" ./runner-from-image
           docker rm "$id" > /dev/null
           test -s ./runner-from-image
-      # `latest` moves only after the smoke test passed; it points at the same digest.
+      # `latest` moves only after the smoke test passed, it points at the same digest, and it never
+      # moves to a lower version than the one it holds (a re-run of an old tag cannot downgrade it).
+      # shortcut: plain x.y.z tags compared with sort -V, no pre-release tags; upgrade if those are used.
       - name: tag latest
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           IMAGE: ${{ steps.tags.outputs.image }}
           DIGEST: ${{ steps.push.outputs.digest }}
-        run: docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          VERSION: ${{ steps.tags.outputs.version }}
+        run: |
+          set -eu
+          semver='^[0-9]+\.[0-9]+\.[0-9]+$'
+          [[ $VERSION =~ $semver ]] || { echo "the tag is not rust-ci-runner-vX.Y.Z" >&2; exit 1; }
+          cur=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{.Manifest.Digest}}' 2> "$RUNNER_TEMP/latest.err") || {
+            grep -qi 'not found' "$RUNNER_TEMP/latest.err" || { echo "cannot read latest" >&2; exit 1; }
+            cur=
+          }
+          if [ -n "$cur" ]; then
+            held=
+            for t in $(gh api "repos/$REPO/git/matching-refs/tags/rust-ci-runner-v" --paginate --jq '.[].ref' | sed 's|^refs/tags/rust-ci-runner-v||'); do
+              [[ $t =~ $semver ]] || continue
+              d=$(docker buildx imagetools inspect "$IMAGE:$t" --format '{{.Manifest.Digest}}' 2> /dev/null) || continue
+              [ "$d" != "$cur" ] || held=$(printf '%s\n%s\n' "$held" "$t" | sort -V | tail -n 1)
+            done
+            [ -n "$held" ] || { echo "latest points at no released version; not moving it" >&2; exit 1; }
+            [ "$(printf '%s\n%s\n' "$held" "$VERSION" | sort -V | tail -n 1)" = "$VERSION" ] \
+              || { echo "latest is at $held, which is higher than $VERSION; not moving it" >&2; exit 1; }
+          fi
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
       - name: release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -185,6 +209,5 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           {
-            echo "Set the repository variable RUNNER_IMAGE_DIGEST to $DIGEST"
-            echo "Set RUNNER_IMAGE in factory-monorepo-ci.yml to $IMAGE@$DIGEST"
+            echo "Optional rollback pin: set the repository variable RUNNER_IMAGE_DIGEST to $DIGEST; leave it empty to follow latest"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -64,8 +64,9 @@ case "\$1" in
         cp \$d/rows.json "\$ro"; echo "item 0: o/r" > "\$sm"; echo "fail_tick=\$(cat \$d/fail_tick 2>/dev/null || echo 0)"; exit 0;;
       *)
         echo A >> \$d/phases
+        while [ \$# -gt 0 ]; do case \$1 in --rows-out) ro=\$2; shift;; --repos) rp=\$2; shift;; esac; shift; done
+        echo "\$rp" > \$d/list.path; stat -c %a "\$rp" > \$d/list.mode 2>/dev/null; cp "\$rp" \$d/list.content 2>/dev/null
         [ -e \$d/plan.a.fail ] && { echo "bad list" >&2; exit 1; }
-        while [ \$# -gt 0 ]; do case \$1 in --rows-out) ro=\$2; shift;; esac; shift; done
         cp \$d/cand.json "\$ro"; exit 0;;
     esac;;
   job)
@@ -134,9 +135,11 @@ new_world_hard() {
   chmod +x "$W/bin/sudo"
 }
 # ---------------------------------------------------------------- plan wrapper (AS 12.10, FR-045)
+# 013: the watch list is the Bitwarden key FACTORY_CI_REPOS; no file is written under .github.
+LIST=$(printf '[[watch]]\nrepo = "o/secretmarkrepo"\nid = 123\n')
 plan_world() {
   new_world
-  mkdir -p "$W/repo/.github"; echo '# list' > "$W/repo/.github/factory-ci-repos.toml"
+  store_add FACTORY_CI_REPOS "$LIST"
   jq -n '{rows:[], unchanged:[], invalid:[], problems:[], unchecked:[], checked:1}' > "$W/state/cand.json"
   echo '[]' > "$W/state/rows.json"; : > "$W/gh_out"; : > "$W/gh_summary"
 }
@@ -148,8 +151,16 @@ cand_row() {
 run_plan() {
   local -a env=(PATH="$W/bin:/usr/bin:/bin" HOME="$W" RUNNER_TEMP="$W/rt" GITHUB_OUTPUT="$W/gh_out" GITHUB_STEP_SUMMARY="$W/gh_summary"
     FACTORY_CI_BLOB_KEY="$KEY" FACTORY_CI_BLOB_KEY_DOCKER="$KEYD" FACTORY_CI_TOKEN=gh-token-ZZ9 FACTORY_CI_TOKEN_DOCKER=gh-docker-ZZ8 BWS_ACCESS_TOKEN=bws-token-YY8 HAVE_BWS=true
-    B_PRIVATE=false FCI_KEY_SEP=/ FACTORY_CI_FETCH_WINDOW=2 FACTORY_CI_BWS_PROJECT=proj-default)
-  env+=("$@")
+    B_PRIVATE=false FCI_KEY_SEP=/ FACTORY_CI_FETCH_WINDOW=2 FACTORY_CI_BWS_PROJECT=proj-default
+    GITHUB_REPOSITORY_OWNER=o)
+  local a
+  for a in "$@"; do
+    case $a in
+      -*) local n=${a#-}; local -a keep=(); local e
+          for e in "${env[@]}"; do [ "${e%%=*}" = "$n" ] || keep+=("$e"); done; env=("${keep[@]}") ;;
+      *) env+=("$a") ;;
+    esac
+  done
   OUT=$(cd "$W/repo" && env -i "${env[@]}" bash "$here/factory-ci-plan.sh" 2> "$W/err"); RC=$?
   ERR=$(cat "$W/err")
 }
@@ -304,6 +315,197 @@ wf="$here/../workflows/factory-ci-tick.yml"
 bash "$tmp/factory-ci-lint-workflow.sh" "$wf" > /dev/null 2>&1; eq "placeholder tolerated by the lint" 0 "$?"
 FACTORY_CI_LINT_STRICT=1 bash "$tmp/factory-ci-lint-workflow.sh" "$wf" > /dev/null 2>&1; eq "placeholder refused under FACTORY_CI_LINT_STRICT=1" 1 "$([ "$?" -ne 0 ] && echo 1 || echo 0)"
 rm -rf "$tmp"
+
+# ---------------------------------------------------------------- watch list from the store (013, FR-001, FR-003, FR-007, FR-008)
+# The plan script reads the key FACTORY_CI_REPOS with the plain Bitwarden token, writes the value to a
+# mode-0600 file in RUNNER_TEMP, gives phase A that file as --repos, and removes it on every exit path.
+# Failures print fixed text, run no phase A and write no output. No list text appears anywhere public.
+lph() { tr '\n' ' ' < "$W/state/phases" 2> /dev/null | sed 's/ $//'; }
+lntmp() { find "$W/rt" -name 'fci-list.*' 2> /dev/null | wc -l | tr -d ' '; }
+lpublic() { printf '%s\n%s\n%s\n%s' "$OUT" "$ERR" "$(cat "$W/gh_out")" "$(cat "$W/gh_summary")"; }
+lfail() {
+  eq "$1: exit 1" 1 "$RC"
+  has "$1: fixed text in the summary" "$(cat "$W/gh_summary")" "$2"
+  eq "$1: no phase A" "" "$(lph)"
+  eq "$1: no output" "" "$(cat "$W/gh_out")"
+  eq "$1: no list file left" 0 "$(lntmp)"
+  lacks "$1: no list text anywhere public" "$(lpublic)" secretmarkrepo
+}
+
+plan_world; cand_row; run_plan
+eq "list: exit" 0 "$RC"
+lp=$(cat "$W/state/list.path")
+has "list: --repos is a file under RUNNER_TEMP" "$lp" "$W/rt/fci-list."
+eq "list: mode 0600" 600 "$(cat "$W/state/list.mode")"
+printf '%s' "$LIST" | cmp -s - "$W/state/list.content"; eq "list: the file holds the exact value, no added newline" 0 "$?"
+has "list: the file existed while phase A ran" "$(cat "$W/state/runner.rt.1")" "fci-list."
+eq "list: gone after success" 0 "$([ -e "$lp" ] && echo 1 || echo 0)"
+eq "list: no list file left in RUNNER_TEMP" 0 "$(lntmp)"
+eq "list: nothing written under .github" 0 "$(find "$W/repo/.github" -type f | wc -l | tr -d ' ')"
+lacks "list: the runner environment has no Bitwarden token variable (phase A)" "$(cat "$W/state/runner.env.1")" BWS_ACCESS_TOKEN
+lacks "list: the runner environment has no Bitwarden token variable (phase C)" "$(cat "$W/state/runner.env.2")" BWS_ACCESS_TOKEN
+lacks "list: no list text in the runner environment" "$(cat "$W/state/runner.env.1")" secretmarkrepo
+lacks "list: no list text in the runner arguments" "$(cat "$W"/state/runner.argv.*)" secretmarkrepo
+lacks "list: no list text in stdout, stderr, GITHUB_OUTPUT or the summary" "$(lpublic)" secretmarkrepo
+eq "list: A then C" "A C" "$(lph)"
+has "list: the store was asked for the configured project" "$(cat "$W/state/bws.argv.1")" "proj-default"
+rm -rf "$W"
+
+plan_world; run_plan -BWS_ACCESS_TOKEN
+lfail "no token" "BWS_ACCESS_TOKEN is not set"; eq "no token: no store call" 0 "$(bwscalls)"; rm -rf "$W"
+plan_world; echo down > "$W/state/bws.mode"; run_plan
+lfail "store down" "secret store unreachable"; rm -rf "$W"
+plan_world; echo r401 > "$W/state/bws.mode"; run_plan
+lfail "401" "secret store rejected the token"; eq "401: not retried" 1 "$(bwscalls)"; rm -rf "$W"
+plan_world; echo '[]' > "$W/state/bws.json"; run_plan
+lfail "key missing" "watch list key FACTORY_CI_REPOS not found or empty"; rm -rf "$W"
+plan_world; store_add FACTORY_CI_REPOS "$LIST"; run_plan
+lfail "key twice" "watch list key FACTORY_CI_REPOS found more than once"; rm -rf "$W"
+plan_world; echo '[]' > "$W/state/bws.json"; store_add FACTORY_CI_REPOS ""; run_plan
+lfail "key empty" "watch list key FACTORY_CI_REPOS not found or empty"; rm -rf "$W"
+plan_world; echo '[]' > "$W/state/bws.json"; store_add FACTORY_CI_REPOS_X "$LIST"; store_add XFACTORY_CI_REPOS "$LIST"; run_plan
+lfail "a key that only starts or ends like it does not count" "watch list key FACTORY_CI_REPOS not found or empty"; rm -rf "$W"
+plan_world; echo '[]' > "$W/state/bws.json"; store_add factory_ci_repos "$LIST"; run_plan
+lfail "key in the wrong case" "watch list key FACTORY_CI_REPOS not found or empty"; rm -rf "$W"
+
+big=$(head -c 65537 /dev/zero | tr '\0' 'a')
+plan_world; echo '[]' > "$W/state/bws.json"; store_add FACTORY_CI_REPOS "$big"; run_plan
+lfail "value of 65,537 bytes" "watch list is larger than 64 KiB"
+lacks "value of 65,537 bytes: none of it printed" "$(lpublic)" aaaaaaaaaaaaaaaa; rm -rf "$W"
+ok=$(head -c 65536 /dev/zero | tr '\0' 'a')
+plan_world; cand_row; echo '[]' > "$W/state/bws.json"; store_add FACTORY_CI_REPOS "$ok"; run_plan
+eq "value of 65,536 bytes: exit" 0 "$RC"; eq "value of 65,536 bytes: the file holds 65536 bytes" 65536 "$(wc -c < "$W/state/list.content" | tr -d ' ')"
+printf '%s' "$ok" | cmp -s - "$W/state/list.content"; eq "value of 65,536 bytes: byte-exact" 0 "$?"
+eq "value of 65,536 bytes: mode 0600" 600 "$(cat "$W/state/list.mode")"; eq "value of 65,536 bytes: A then C" "A C" "$(lph)"
+eq "value of 65,536 bytes: file gone" 0 "$(lntmp)"; rm -rf "$W"
+
+# the temp file cannot be created: fixed text, no store call, no phase A
+plan_world; cand_row; run_plan RUNNER_TEMP="$W/no-such-dir"
+eq "no temp dir: exit 1" 1 "$RC"; has "no temp dir: fixed text" "$(cat "$W/gh_summary")" "cannot create a temp file"
+eq "no temp dir: no store call" 0 "$(bwscalls)"; eq "no temp dir: no phase A" "" "$(lph)"; eq "no temp dir: no output" "" "$(cat "$W/gh_out")"; rm -rf "$W"
+
+# a failing phase A still removes the file
+plan_world; cand_row; : > "$W/state/plan.a.fail"; run_plan
+eq "phase A fails: exit 1" 1 "$RC"; eq "phase A fails: the list file is gone" 0 "$([ -e "$(cat "$W/state/list.path")" ] && echo 1 || echo 0)"
+eq "phase A fails: no list file left" 0 "$(lntmp)"; eq "phase A fails: no output" "" "$(cat "$W/gh_out")"
+lacks "phase A fails: no list text anywhere public" "$(lpublic)" secretmarkrepo; rm -rf "$W"
+
+# the script never traces and never prints the value
+eq "the plan script has no set -x" 0 "$(grep -c '^[^#]*set -x' "$here/factory-ci-plan.sh")"
+eq "the secrets library has no set -x" 0 "$(grep -c '^[^#]*set -x' "$here/factory-ci-secrets.sh")"
+has "fci_watch_list exists" "$(cat "$here/factory-ci-secrets.sh")" "fci_watch_list"
+
+
+# ---- 013 T035 a, b, h: the real workflow steps run against fake docker and gh ----
+# step_run FILE NAME: the body of the `run: |` block of the step called NAME, unindented.
+step_run() {
+  awk -v want="      - name: $2" '
+    $0 == want { on = 1; next }
+    on && /^      - / { exit }
+    on && /^        run: \|$/ { body = 1; next }
+    body { if ($0 ~ /^$/) { print ""; next } if (match($0, /^ */) && RLENGTH < 10) exit; print substr($0, 11) }
+  ' "$1"
+}
+wfdir=$here/../workflows
+mk_fakes() {
+  S=$(mktemp -d); mkdir -p "$S/bin" "$S/dg" "$S/rt"
+  cat > "$S/bin/docker" << 'EOF'
+#!/bin/bash
+d=$(dirname "$0")/..
+printf '%s\n' "$*" >> "$d/docker.calls"
+key() { printf '%s' "$1" | tr '/:@' '___'; }
+case "$1 $2 $3" in
+  "buildx imagetools inspect")
+    if [ -e "$d/dg/$(key "$4")" ]; then cat "$d/dg/$(key "$4")"; exit 0; fi
+    if [ -e "$d/inspect.other" ]; then echo "boom" >&2; exit 1; fi
+    echo "ERROR: ghcr.io/o/x: not found" >&2; exit 1 ;;
+  "buildx imagetools create") exit 0 ;;
+esac
+case "$1" in
+  pull) exit 0 ;;
+  image) cat "$d/repodigest"; exit 0 ;;
+  create) echo cid; exit 0 ;;
+  cp) : > "$3"; exit 0 ;;
+  rm) exit 0 ;;
+esac
+exit 0
+EOF
+  cat > "$S/bin/gh" << 'EOF'
+#!/bin/bash
+cat "$(dirname "$0")/../tags" 2> /dev/null
+EOF
+  chmod +x "$S/bin/docker" "$S/bin/gh"
+}
+# run_step FILE NAME [VAR=value ...]: RC, OUT (stdout and stderr), runs under bash -e like Actions.
+run_step() {
+  local f=$1 n=$2; shift 2
+  step_run "$f" "$n" > "$S/step.sh"
+  OUT=$(cd "$S" && env -i PATH="$S/bin:/usr/bin:/bin" RUNNER_TEMP="$S/rt" GITHUB_OUTPUT="$S/out" GITHUB_PATH="$S/path" "$@" bash -e "$S/step.sh" 2>&1); RC=$?
+}
+creates() { cat "$S/docker.calls" 2> /dev/null | grep -c 'imagetools create' || true; }
+
+# h: `tag latest` never moves latest to a lower semver; a missing latest may be created
+rel=$wfdir/rust-ci-runner-release.yml
+img=ghcr.io/o/rust-ci-runner
+tag_latest() { run_step "$rel" "tag latest" REPO=o/r IMAGE=$img DIGEST=sha256:new "VERSION=$1" GH_TOKEN=x; }
+setup_latest() { # setup_latest LATEST_VERSION|none TAGS...
+  mk_fakes; : > "$S/tags"; local lv=$1; shift
+  for t in "$@"; do
+    printf 'refs/tags/rust-ci-runner-v%s\n' "$t" >> "$S/tags"
+    printf 'sha256:d%s\n' "$t" > "$S/dg/$(printf '%s' "$img:$t" | tr '/:@' '___')"
+  done
+  [ "$lv" = none ] || printf 'sha256:d%s\n' "$lv" > "$S/dg/$(printf '%s' "$img:latest" | tr '/:@' '___')"
+}
+[ -n "$(step_run "$rel" "tag latest")" ] || fail "tag latest: the step body was not extracted"
+setup_latest none; tag_latest 0.5.0
+eq "latest missing: allowed" 0 "$RC"; eq "latest missing: moved once" 1 "$(creates)"; rm -rf "$S"
+setup_latest 0.5.0 0.4.0 0.5.0; tag_latest 0.5.1
+eq "upgrade 0.5.0 to 0.5.1: allowed" 0 "$RC"; eq "upgrade: moved once" 1 "$(creates)"; rm -rf "$S"
+setup_latest 0.5.0 0.4.0 0.5.0; tag_latest 0.4.0
+eq "downgrade 0.5.0 to 0.4.0: refused" 1 "$RC"; eq "downgrade: latest not moved" 0 "$(creates)"; has "downgrade: says why" "$OUT" "not moving it"; rm -rf "$S"
+setup_latest 0.5.0 0.4.0 0.5.0; tag_latest 0.5.0
+eq "re-run of the held version: allowed" 0 "$RC"; eq "re-run: moved once" 1 "$(creates)"; rm -rf "$S"
+setup_latest 0.9.0 0.9.0 0.10.0; tag_latest 0.10.0
+eq "0.9.0 to 0.10.0 compares as versions, not text" 0 "$RC"; rm -rf "$S"
+setup_latest 0.10.0 0.9.0 0.10.0; tag_latest 0.9.0
+eq "0.10.0 to 0.9.0: refused" 1 "$RC"; eq "0.10.0 to 0.9.0: latest not moved" 0 "$(creates)"; rm -rf "$S"
+setup_latest 0.5.0 0.4.0; tag_latest 0.6.0
+eq "latest matches no released tag: refused" 1 "$RC"; eq "latest matches no tag: not moved" 0 "$(creates)"; rm -rf "$S"
+setup_latest 0.5.0 0.5.0; : > "$S/inspect.other"; rm -f "$S/dg/"*latest; tag_latest 0.6.0
+eq "latest unreadable for another reason: refused" 1 "$RC"; eq "latest unreadable: not moved" 0 "$(creates)"; rm -rf "$S"
+for v in 0.5 v0.5.0 0.5.0-rc1 ''; do
+  setup_latest none; tag_latest "$v"
+  eq "version [$v] is not x.y.z: refused" 1 "$RC"; eq "version [$v]: not moved" 0 "$(creates)"; rm -rf "$S"
+done
+
+# a: `fetch runner` resolves latest to a digest ref and logs it; a set pin is used as is
+tick=$wfdir/factory-ci-tick.yml
+fetch() { run_step "$tick" "fetch runner" "OWNER=$1" "RUNNER_IMAGE_DIGEST=$2"; }
+dg=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+[ -n "$(step_run "$tick" "fetch runner")" ] || fail "fetch runner: the step body was not extracted"
+mk_fakes; echo "ghcr.io/o/rust-ci-runner@$dg" > "$S/repodigest"; fetch O ""
+eq "resolve latest: exit" 0 "$RC"; eq "resolve latest: output is the digest ref" "image=ghcr.io/o/rust-ci-runner@$dg" "$(cat "$S/out")"
+has "resolve latest: the digest is logged" "$OUT" "runner image ghcr.io/o/rust-ci-runner@$dg"
+has "resolve latest: the owner is lowercased in the pull" "$(cat "$S/docker.calls")" "pull -q ghcr.io/o/rust-ci-runner:latest"; rm -rf "$S"
+for bad in "" "<no value>" "docker.io/o/x@$dg" "ghcr.io/o/x@sha256:abc" "ghcr.io/o/x:latest" "ghcr.io/o/x@$dg"$'\n'"extra"; do
+  mk_fakes; printf '%s\n' "$bad" > "$S/repodigest"; fetch o ""
+  eq "inspect answer [$bad]: refused" 1 "$RC"; eq "inspect answer [$bad]: no image output" "" "$(cat "$S/out" 2> /dev/null)"; rm -rf "$S"
+done
+mk_fakes; echo "ghcr.io/o/rust-ci-runner@sha256:ffff" > "$S/repodigest"; fetch o "$dg"
+eq "a set pin: exit" 0 "$RC"; eq "a set pin: output is the pin" "image=ghcr.io/o/rust-ci-runner@$dg" "$(cat "$S/out")"
+eq "a set pin: latest is never inspected" 0 "$(grep -c '^image inspect' "$S/docker.calls")"
+has "a set pin: pulled by digest" "$(cat "$S/docker.calls")" "pull -q ghcr.io/o/rust-ci-runner@$dg"; rm -rf "$S"
+
+# b: the guard refuses a multi-line or malformed RUNNER_IMAGE_DIGEST
+pin=r/i@sha256:0000000000000000000000000000000000000000000000000000000000000000
+guard() { run_step "$tick" "guard, pinned images" "RUNNER_IMAGE_DIGEST=$1" "FACTORY_CI_BLOB_KEY=$KEY" FACTORY_CI_BLOB_KEY_DOCKER= "FACTORY_CI_CLONE_IMAGE=$pin" "FACTORY_CI_DIND_IMAGE=$pin"; }
+mk_fakes
+guard ""; eq "guard: empty digest passes" 0 "$RC"
+guard "$dg"; eq "guard: a valid digest passes" 0 "$RC"
+for bad in "${dg}"$'\n'"x" "x"$'\n'"${dg}" "${dg}x" "sha256:ABC" "${dg} " "latest" "sha256:${dg#sha256:}0"; do
+  guard "$bad"; eq "guard: digest [$bad] refused" 1 "$RC"
+done
+rm -rf "$S"
 
 printf '%s checks, %s failed\n' "$total" "$failed"
 [ "$failed" -eq 0 ]

@@ -5,7 +5,7 @@
 use crate::log::Log;
 use crate::pipeline::{Pipeline, Step};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -27,6 +27,11 @@ const ENGINE_ENV: [&str; 7] = [
     "DOCKER_CERT_PATH",
     "DOCKER_TLS_VERIFY",
     "XDG_RUNTIME_DIR",
+];
+
+/// Run in the sidecar once the daemon is up: drops port 2375 from every interface but `eth0`, the run network.
+const DAEMON_GUARD: [&str; 12] = [
+    "iptables", "-I", "INPUT", "-p", "tcp", "--dport", "2375", "!", "-i", "eth0", "-j", "DROP",
 ];
 
 /// Memory limit of a step container; swap is capped at the same value so it cannot grow past it.
@@ -60,16 +65,61 @@ fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| x.to_string()).collect()
 }
 
-/// Reads lines, in pieces of at most 64 KB, and hands each to `f`.
-fn pump(r: impl Read, mut f: impl FnMut(&str)) {
+/// Reads lines, in pieces of at most 64 KB, and hands each to `f`. A piece cut with no newline never
+/// ends inside a character or inside an occurrence of one of `forms`: `Log::write` redacts each piece
+/// alone, so the cut moves back to the start of what would straddle it and that text opens the next piece.
+fn pump(r: impl Read, forms: &[String], mut f: impl FnMut(&str)) {
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
     loop {
-        buf.clear();
-        match r.by_ref().take(65536).read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => f(&String::from_utf8_lossy(&buf)),
+        let more = r
+            .by_ref()
+            .take((65536 - buf.len()) as u64)
+            .read_until(b'\n', &mut buf);
+        let eof = !matches!(more, Ok(n) if n > 0);
+        let cut = if buf.len() == 65536 && buf.last() != Some(&b'\n') {
+            cut_point(&buf, forms)
+        } else {
+            buf.len()
+        };
+        if !buf.is_empty() {
+            f(&String::from_utf8_lossy(&buf[..cut]));
         }
+        if eof {
+            break;
+        }
+        buf.drain(..cut);
+    }
+}
+
+/// Where to cut a full chunk: not inside a character, before the text at its end that starts a form
+/// (looked for once, within the longest form, so a run of a form's first character does not walk the cut
+/// back), and not inside a form that is complete in the chunk. Only a chain of whole forms that reaches the
+/// start of the chunk, such as one repeated character, leaves the character boundary alone.
+fn cut_point(buf: &[u8], forms: &[String]) -> usize {
+    let whole = match std::str::from_utf8(buf) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => buf.len(),
+    };
+    let widest = forms.iter().map(String::len).max().unwrap_or(0);
+    let mut cut = whole;
+    let tail = (cut.saturating_sub(widest)..cut).find(|&p| {
+        forms
+            .iter()
+            .any(|f| f.len() > cut - p && f.as_bytes().starts_with(&buf[p..cut]))
+    });
+    cut = tail.unwrap_or(cut);
+    while let Some(p) = (cut.saturating_sub(widest)..cut).find(|&p| {
+        forms
+            .iter()
+            .any(|f| f.len() > cut - p && buf[p..].starts_with(f.as_bytes()))
+    }) {
+        cut = p;
+    }
+    if cut == 0 {
+        whole
+    } else {
+        cut
     }
 }
 
@@ -146,22 +196,44 @@ impl Engine {
         limit: Duration,
         container: Option<&str>,
     ) -> Result<String, String> {
+        self.capture_in(args, env, &[], limit, container)
+    }
+
+    /// Like `capture`, with `input` written to the child's standard input from a thread and then
+    /// closed. The input is never put in argv or env, so a token can travel this way (FR-015).
+    pub fn capture_in(
+        &self,
+        args: &[String],
+        env: &[(String, String)],
+        input: &[u8],
+        limit: Duration,
+        container: Option<&str>,
+    ) -> Result<String, String> {
         let mut child = self
             .command(args, env)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("{SPAWN_FAIL}{}: {e}", self.bin))?;
+        let stdin = child.stdin.take();
         let out = child.stdout.take();
         let err = child.stderr.take();
-        let end = Instant::now() + limit;
+        // A limit too big for `Instant` means no limit; `+` would panic.
+        let end = Instant::now().checked_add(limit);
         std::thread::scope(|sc| {
+            // A child that exits without reading breaks the pipe; its exit status decides the result.
+            let w = sc.spawn(move || {
+                if let Some(mut s) = stdin {
+                    let _ = s.write_all(input);
+                }
+            });
             let o = sc.spawn(move || out.map(|r| read_capped(r, 16 << 20)).unwrap_or_default());
             let e = sc.spawn(move || err.map(|r| read_capped(r, 64 << 10)).unwrap_or_default());
             let status = loop {
                 match child.try_wait() {
                     Ok(Some(st)) => break Ok(st),
-                    Ok(None) if Instant::now() >= end => {
+                    Ok(None) if end.is_some_and(|e| Instant::now() >= e) => {
                         if let Some(name) = container {
                             self.kill(name);
                         }
@@ -173,6 +245,7 @@ impl Engine {
                     Err(e) => break Err(e.to_string()),
                 }
             };
+            let _ = w.join();
             let (o, e) = (o.join().unwrap_or_default(), e.join().unwrap_or_default());
             match status {
                 Ok(st) if st.success() => Ok(o),
@@ -219,6 +292,22 @@ impl Engine {
         self.cleanup(&format!("{LABEL}={run_id}"));
     }
 
+    /// True while a container, network or volume of the run exists. Fails closed: an engine
+    /// error counts as left.
+    pub fn run_left(&self, run_id: &str) -> bool {
+        let filter = format!("label={LABEL}={run_id}");
+        let kinds: [&[&str]; 3] = [
+            &["ps", "-aq"],
+            &["network", "ls", "-q"],
+            &["volume", "ls", "-q"],
+        ];
+        kinds.iter().any(|list| {
+            let mut a: Vec<&str> = list.to_vec();
+            a.extend(["--filter", &filter]);
+            self.quick(&a).map_or(true, |out| !out.trim().is_empty())
+        })
+    }
+
     /// Deletes `parent/name` as root inside a container: files that steps created as root
     /// cannot be removed by the runner's own user.
     pub fn remove_dir(&self, image: &str, parent: &Path, name: &str) -> Result<(), String> {
@@ -251,6 +340,7 @@ impl Engine {
         who: &str,
         container: &str,
         log: &Log,
+        ship: bool,
         end: Instant,
         timeout_msg: &str,
     ) -> State {
@@ -265,12 +355,22 @@ impl Engine {
         };
         let out = child.stdout.take();
         let err = child.stderr.take();
+        let forms = log.secret_forms();
+        let forms = &forms;
+        // A step that holds secrets prints where the log prints and ships nothing of its output.
+        let emit = |l: &str, stream: &str| {
+            if ship {
+                log.out(who, stream, l)
+            } else {
+                log.out_local(who, l)
+            }
+        };
         std::thread::scope(|sc| {
             if let Some(r) = out {
-                sc.spawn(move || pump(r, |l| log.out(who, "stdout", l)));
+                sc.spawn(move || pump(r, forms, |l| emit(l, "stdout")));
             }
             if let Some(r) = err {
-                sc.spawn(move || pump(r, |l| log.out(who, "stderr", l)));
+                sc.spawn(move || pump(r, forms, |l| emit(l, "stderr")));
             }
             loop {
                 match child.try_wait() {
@@ -325,7 +425,7 @@ impl Engine {
         a.extend(extra.iter().cloned());
         a.extend(strs(&["--entrypoint", "sh", image, "-c", &script]));
         let env = [(s("FCI_TOKEN"), s(token))];
-        self.run_logged(&a, &env, "clone", &name, log, end, "clone timed out")
+        self.run_logged(&a, &env, "clone", &name, log, true, end, "clone timed out")
     }
 }
 
@@ -415,6 +515,11 @@ impl Sidecar {
         let ready = Instant::now() + Duration::from_secs(90);
         loop {
             if e.quick(&["exec", &name, "docker", "info"]).is_ok() {
+                // The nested build containers sit on the daemon's own bridge and reach port 2375 on the
+                // sidecar itself, with no authentication. Only the step network (eth0) may connect.
+                let mut guard: Vec<&str> = vec!["exec", &name];
+                guard.extend(DAEMON_GUARD);
+                e.quick(&guard).map_err(fail)?;
                 return Ok(Sidecar {
                     network: net,
                     host: format!("tcp://{name}:2375"),
@@ -484,8 +589,16 @@ fn run_step(ctx: &RunCtx, name: &str, step: &Step, side: Option<&Sidecar>) -> St
         Some((at, t)) if at < ctx.deadline => (at, format!("timed out after {t}s")),
         _ => (ctx.deadline, s("run timed out")),
     };
-    ctx.engine
-        .run_logged(&a, &env, name, &container, ctx.log, end, &msg)
+    ctx.engine.run_logged(
+        &a,
+        &env,
+        name,
+        &container,
+        ctx.log,
+        env.is_empty(),
+        end,
+        &msg,
+    )
 }
 
 fn blocked(p: &Pipeline, states: &BTreeMap<String, State>, name: &str) -> Option<String> {
@@ -599,4 +712,282 @@ pub fn execute(ctx: &RunCtx, p: &Pipeline) -> Result<Outcome, String> {
         failed,
         timed_out,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pump;
+    use crate::redact::Redactor;
+    use crate::util::base64;
+    use std::io::{Cursor, Read};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // 010 T006. FR-013; I9. `pump(r, forms, f)`: a piece cut with no newline never ends inside a character or
+    // inside an occurrence of a form (`Redactor::forms`), and the cut-off text opens the next piece.
+    const V: &str = "canary-Zq81-value-key-0123456789";
+    const CUT: usize = 65536;
+
+    fn pieces(input: &[u8], forms: &[String]) -> Vec<String> {
+        let mut got = Vec::new();
+        pump(Cursor::new(input.to_vec()), forms, |p| {
+            got.push(p.to_string())
+        });
+        got
+    }
+
+    /// What `Log::write` makes of the pieces: each is redacted alone, then they are read as one line.
+    fn shown(red: &Redactor, got: &[String]) -> String {
+        got.iter()
+            .map(|p| red.apply(p.trim_end_matches('\n')))
+            .collect()
+    }
+
+    /// A reader that returns at most `step` bytes per call.
+    struct Drip<'a> {
+        data: &'a [u8],
+        step: usize,
+    }
+
+    impl Read for Drip<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.step.min(buf.len()).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn pump_masks_a_value_across_the_64k_cut() {
+        let red = Redactor::new([V.to_string()]);
+        let forms = red.forms();
+        for form in [V.to_string(), base64(V.as_bytes())] {
+            let starts = [
+                CUT - form.len(),
+                CUT - form.len() + 1,
+                CUT - form.len() / 2,
+                CUT - 1,
+                CUT,
+            ];
+            for start in starts {
+                let line = format!("{}{form}{}", "a".repeat(start), "b".repeat(200));
+                let got = pieces(format!("{line}\n").as_bytes(), &forms);
+                let want = format!("{}***{}", "a".repeat(start), "b".repeat(200));
+                assert_eq!(shown(&red, &got), want, "{form} at {start}");
+            }
+        }
+        // the same with a reader that gives a few bytes at a time
+        let line = format!("{}{V}{}\n", "a".repeat(CUT - 10), "b".repeat(200));
+        let mut got = Vec::new();
+        let r = Drip {
+            data: line.as_bytes(),
+            step: 7,
+        };
+        pump(r, &forms, |p| got.push(p.to_string()));
+        let want = format!("{}***{}", "a".repeat(CUT - 10), "b".repeat(200));
+        assert_eq!(shown(&red, &got), want);
+    }
+
+    #[test]
+    fn pump_masks_a_32_kib_value_across_the_cut() {
+        let v: String = (0..32768)
+            .map(|i| (b'a' + (i % 26) as u8) as char)
+            .collect();
+        let red = Redactor::new([v.clone()]);
+        let forms = red.forms();
+        for start in [CUT - 32767, CUT - 16384, CUT - 1] {
+            let line = format!("{}{v}{}", "x".repeat(start), "y".repeat(100));
+            let got = pieces(format!("{line}\n").as_bytes(), &forms);
+            let want = format!("{}***{}", "x".repeat(start), "y".repeat(100));
+            assert_eq!(shown(&red, &got), want, "start {start}");
+        }
+    }
+
+    // `Held::take` refuses a value over 32 KiB (store_tests `held_take_size_cap`), so the pump never sees a
+    // form built from one. This is the pump side: with a value one byte over, the forms stay under the
+    // 48 KiB cap, and nothing waits forever or is lost; a form that is longer than a chunk does not stall it
+    // either.
+    #[test]
+    fn pump_with_a_value_one_byte_over_the_cap_is_never_given_to_it() {
+        let v = "k".repeat(32769);
+        let red = Redactor::new([v]);
+        let forms = red.forms();
+        assert!(forms.iter().all(|f| f.len() <= 48 * 1024));
+        let input: Vec<u8> = (0..200_000u32).map(|i| b'a' + (i % 23) as u8).collect();
+        for forms in [forms, vec!["a".repeat(3 * CUT)]] {
+            let got = pieces(&input, &forms);
+            assert_eq!(got.concat().as_bytes(), &input[..]);
+        }
+    }
+
+    #[test]
+    fn pump_keeps_order_and_flushes_the_tail() {
+        for forms in [vec![], vec!["line 4".to_string()], vec!["a".repeat(100)]] {
+            // no newline at the end: the last text still arrives
+            let got = pieces(b"one\ntwo\nthree", &forms);
+            assert_eq!(got.concat(), "one\ntwo\nthree", "{forms:?}");
+            assert!(got.last().unwrap().ends_with("three"), "{forms:?}: {got:?}");
+            assert!(got.iter().all(|p| !p.is_empty()), "{forms:?}: {got:?}");
+            // lines keep their order
+            let text: String = (0..500).map(|i| format!("line {i}\n")).collect();
+            assert_eq!(pieces(text.as_bytes(), &forms).concat(), text, "{forms:?}");
+            assert!(pieces(b"", &forms).is_empty(), "{forms:?}");
+            assert_eq!(pieces(b"\n\n", &forms).concat(), "\n\n", "{forms:?}");
+            // a long stream without a newline, cut at 64 KB several times
+            let long: Vec<u8> = (0..3 * CUT + 17).map(|i| b'a' + (i % 26) as u8).collect();
+            assert_eq!(
+                pieces(&long, &forms).concat().as_bytes(),
+                &long[..],
+                "{forms:?}"
+            );
+        }
+        // no forms is what `pump` does today: pieces of at most 64 KB, a newline ends a piece
+        let line = format!("{}\n", "a".repeat(70_000));
+        let sizes: Vec<usize> = pieces(line.as_bytes(), &[])
+            .iter()
+            .map(String::len)
+            .collect();
+        assert_eq!(sizes, [CUT, 70_001 - CUT]);
+        assert_eq!(pieces(b"one\ntwo\nthree", &[]), ["one\n", "two\n", "three"]);
+    }
+
+    // A line that has arrived whole is handed over at once, not held until the stream ends.
+    #[test]
+    fn pump_does_not_hold_back_a_complete_line() {
+        struct Probe {
+            step: u8,
+            seen: Arc<AtomicUsize>,
+            ok: Arc<AtomicBool>,
+        }
+        impl Read for Probe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.step += 1;
+                if self.step == 1 {
+                    buf[..6].copy_from_slice(b"line1\n");
+                    return Ok(6);
+                }
+                if self.step == 2 {
+                    self.ok
+                        .store(self.seen.load(Ordering::SeqCst) >= 1, Ordering::SeqCst);
+                }
+                Ok(0)
+            }
+        }
+        let (seen, ok) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let r = Probe {
+            step: 0,
+            seen: seen.clone(),
+            ok: ok.clone(),
+        };
+        let s2 = seen.clone();
+        pump(r, &[], move |_| {
+            s2.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(ok.load(Ordering::SeqCst), "line1 was held back");
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pump_never_cuts_a_utf8_char() {
+        for ch in ["é", "漢", "😀"] {
+            for prefix in 0..4 {
+                let line = format!("{}{}", "a".repeat(prefix), ch.repeat(40_000));
+                for forms in [vec![], vec![ch.repeat(3)], vec![ch.repeat(50)]] {
+                    for tail in ["\n", ""] {
+                        let input = format!("{line}{tail}");
+                        let got = pieces(input.as_bytes(), &forms);
+                        let joined = got.concat();
+                        assert!(
+                            !joined.contains('\u{fffd}'),
+                            "{ch} prefix {prefix} {forms:?}"
+                        );
+                        assert_eq!(joined, input, "{ch} prefix {prefix} {forms:?}");
+                    }
+                }
+            }
+        }
+        // bytes that are not UTF-8 at all still come out, one replacement character each
+        assert_eq!(pieces(b"ab\xffcd\n", &[]).concat(), "ab\u{fffd}cd\n");
+    }
+
+    // A value that starts just before an emit boundary is not split: the cut moves back to where it starts.
+    #[test]
+    fn pump_does_not_split_a_value_at_its_own_emit_boundary() {
+        let red = Redactor::new([V.to_string()]);
+        let widest = red.forms().iter().map(String::len).max().unwrap_or(0);
+        let start = CUT - widest - 1;
+        let line = format!("{}{V}{}\n", "a".repeat(start), "b".repeat(500));
+        let got = pieces(line.as_bytes(), &red.forms());
+        let want = format!("{}***{}", "a".repeat(start), "b".repeat(500));
+        assert_eq!(shown(&red, &got), want);
+    }
+
+    // QA: every string `Redactor::add` makes (plain, base64 at three alignments, URL-safe, wrapped 76-column
+    // lines, percent, hex, clone header), placed before, across and after the 64 KB cut, is masked once the
+    // pieces are redacted one by one. Nothing is lost and no piece is over the cut. Values: ASCII, a wrapped
+    // one, multi-byte, two in one batch.
+    #[test]
+    fn pump_masks_every_form_around_the_cut() {
+        let wrapped = format!("canary-Zq81-{}", "k9".repeat(44));
+        let batches = [
+            vec![V.to_string()],
+            vec![wrapped],
+            vec!["pässwörd-漢字-😀-key-77".to_string()],
+            vec![V.to_string(), "second-Zq82-value-key".to_string()],
+        ];
+        for values in batches {
+            let red = Redactor::new(values.clone());
+            let forms = red.forms();
+            if values[0].len() == 100 {
+                assert!(forms.iter().any(|f| f.len() == 76), "no 76-column form");
+            }
+            for f in forms.iter().filter(|f| !f.contains('\n')) {
+                let len = f.len();
+                for k in [0, 1, 2, len / 2, len - 2, len - 1, len, len + 1] {
+                    let (pad, tail) = (" ".repeat(CUT - k), " ".repeat(100));
+                    let input = format!("{pad}{f}{tail}\n");
+                    let got = pieces(input.as_bytes(), &forms);
+                    assert_eq!(got.concat(), input, "lossless: {f} at {k}");
+                    assert!(got.iter().all(|p| p.len() <= CUT), "{f} at {k}");
+                    assert_eq!(shown(&red, &got), format!("{pad}***{tail}"), "{f} at {k}");
+                }
+            }
+        }
+    }
+
+    // Two occurrences back to back: the cut is inside the second, then inside the first.
+    #[test]
+    fn pump_masks_two_adjacent_values_around_the_cut() {
+        let red = Redactor::new([V.to_string()]);
+        let forms = red.forms();
+        for k in [1, V.len() / 2, V.len() - 1, V.len() + 1, 2 * V.len() - 1] {
+            let (pad, tail) = (" ".repeat(CUT - k), " ".repeat(50));
+            let input = format!("{pad}{V}{V}{tail}\n");
+            let got = pieces(input.as_bytes(), &forms);
+            assert_eq!(got.concat(), input, "k {k}");
+            assert_eq!(shown(&red, &got), format!("{pad}******{tail}"), "k {k}");
+        }
+    }
+
+    // D1 in test-map.md: a run of a form's first character before the value must not drive the cut back to
+    // the start of the chunk, and the cut stays before the value. The same with a text that repeats the
+    // value's own prefix.
+    #[test]
+    fn pump_masks_a_value_after_a_run_of_a_forms_first_character() {
+        let cases = [
+            ("a".repeat(CUT - 6), "fake-site-value-Q7x1"),
+            ("abc".repeat(21845), "abcabcabcabcabcabc-Z9"),
+        ];
+        for (fill, v) in cases {
+            let red = Redactor::new([v.to_string()]);
+            let input = format!("{fill}{v}tail\n");
+            let got = pieces(input.as_bytes(), &red.forms());
+            assert_eq!(got.concat(), input);
+            assert_eq!(shown(&red, &got), format!("{fill}***tail"), "{v}");
+        }
+    }
 }

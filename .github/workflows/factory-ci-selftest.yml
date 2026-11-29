@@ -10,14 +10,14 @@ on:
     paths:
       - "rust-ci-runner/**"
       - ".github/workflows/factory-ci*.yml"
-      - ".github/factory-ci-repos.toml"
+      - ".github/workflows/factory-monorepo-ci.yml"
       - ".github/scripts/**"
   push:
     branches-ignore: [main]
     paths:
       - "rust-ci-runner/**"
       - ".github/workflows/factory-ci*.yml"
-      - ".github/factory-ci-repos.toml"
+      - ".github/workflows/factory-monorepo-ci.yml"
       - ".github/scripts/**"
 
 permissions:
@@ -68,9 +68,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: type-check the unit tests
+      - name: unit tests
         working-directory: rust-ci-runner
-        run: cargo test --locked --lib --no-run
+        run: cargo test --locked --lib
       # The integration tests, executor.rs included (this runner has docker): a broken one turns the run red.
       - name: integration tests
         working-directory: rust-ci-runner
@@ -80,7 +80,7 @@ jobs:
         run: make lint
       - name: check the watch list
         working-directory: rust-ci-runner
-        run: cargo run --locked -q -- plan --repos ../.github/factory-ci-repos.toml --check
+        run: cargo run --locked -q -- plan --repos ../rust-ci-runner/tests/fixtures/watch-list.example.toml --check --owner sudtanj
 
   workflow:
     runs-on: ubuntu-24.04
@@ -101,6 +101,34 @@ jobs:
           fi
           if grep -En '[s]ecrets\.[A-Z_]' "$f" | grep -v 'secrets\.GITHUB_TOKEN'; then
             echo "factory-ci-selftest may use no secret other than GITHUB_TOKEN" >&2
+            exit 1
+          fi
+
+      # The patterns use [x] so this step does not match itself.
+      - name: the tick plan step has no escape hatch and the watch list stays out of the other jobs
+        run: |
+          t=.github/workflows/factory-ci-tick.yml
+          job() { awk -v j="$1" '$0 ~ /^  [A-Za-z0-9_-]+:[ ]*$/ { on = ($1 == j ":") } on' "$t"; }
+          step=$(job plan | awk '/^      - name:/ { on = ($0 == "      - name: plan") } on')
+          test -n "$step" || { echo "the tick has no plan step" >&2; exit 1; }
+          if printf '%s\n' "$step" | grep -En '[c]ontinue-on-error|^ +[i]f:'; then
+            echo "the plan step must have no continue-on-error and no if:" >&2
+            exit 1
+          fi
+          for j in run run-docker verdict; do
+            if job "$j" | grep -En 'FACTORY_CI_[R]EPOS|fci_[w]atch_list'; then
+              echo "job $j must not read the watch list" >&2
+              exit 1
+            fi
+          done
+          for s in factory-ci-job factory-ci-status; do
+            if grep -En 'fci_[w]atch_list|FACTORY_CI_[R]EPOS' ".github/scripts/$s.sh"; then
+              echo "$s.sh must not read the watch list" >&2
+              exit 1
+            fi
+          done
+          if grep -En '[u]pload-artifact' "$t"; then
+            echo "the tick must have no artifact upload" >&2
             exit 1
           fi
 

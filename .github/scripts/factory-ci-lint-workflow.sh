@@ -31,7 +31,7 @@ if [ "${1:-}" = --self-test ]; then
       case $out in *"FAIL $rule:"*) ;; *) echo "FAIL self-test: $rule not named in: $out"; fails=1 ;; esac
     fi
   done <<'MUTATIONS'
-no-schedule|wf|s/^  workflow_dispatch:/&\n  schedule:/
+schedule|wf|s/^  workflow_dispatch:/&\n  schedule:\n    - cron: "1 * * * *"/
 no-pull-request-target|wf|s/^  workflow_dispatch:/&\n  pull_request_target:/
 dispatch|wf|s/workflow_dispatch:/workflow_run:/
 concurrency-group|wf|s/group: factory-ci-tick/group: other/
@@ -59,6 +59,17 @@ verdict-ping|wf|s/GITHUB_REF" = refs\/heads\/main/GITHUB_REF" != x/
 verdict-fail|wf|s/"\$FAIL_TICK" != 1/true/
 verdict-fail|wf|s/"\$PLAN_RESULT" = success/true/
 verdict-always|wf|s/needs: \[plan, run, run-docker\]/needs: [plan, run]/
+heartbeat-gate|wf|s/^      - name: heartbeat$/&\n        if: always()/
+plan-step|wf|s/^        id: plan$/&\n        continue-on-error: true/
+plan-step|wf|s/^        id: plan$/&\n        if: always()/
+plan-step|wf|s/^    timeout-minutes: 15$/&\n    continue-on-error: true/
+plan-step|wf|s/^      - name: fetch runner$/&\n        continue-on-error: true/
+heartbeat-gate|wf|s/^    timeout-minutes: 5$/&\n    continue-on-error: true/
+heartbeat-gate|wf|s/^      - name: heartbeat$/&\n        continue-on-error: true/
+heartbeat-gate|wf|s/^      - name: fail on a bad plan$/&\n        continue-on-error: true/
+runner-image|wf|s/RUNNER_IMAGE: \$\{\{ needs.plan.outputs.image \}\}/RUNNER_IMAGE: x/
+runner-image|wf|s/^      image: \$\{\{ steps.runner.outputs.image \}\}$/      image: x/
+runner-image|wf|s/^( *)RUNNER_IMAGE: \$\{\{ needs.plan.outputs.image \}\}/&\n\1X: ghcr.io\/o\/rust-ci-runner:latest/
 matrix-ref|wf|s/^( *)B_PRIVATE: .*/&\n\1X: ${{ matrix.blob }}/
 item-name|wf|s/run: bash .github\/scripts\/factory-ci-status.sh/run: echo "$ITEM_BLOB"/
 run-docker-name|wf|s/fromJSON\(needs.plan.outputs.matrix_docker\)/fromJSON(needs.plan.outputs.matrix)/
@@ -71,6 +82,7 @@ release-tag|rel|s/rust-ci-runner-v\*/x-v*/
 release-targets|rel|s/aarch64-unknown-linux-musl/x/g
 release-platforms|rel|s/linux\/amd64,linux\/arm64/linux\/amd64/
 release-digest|rel|s/RUNNER_IMAGE_DIGEST/X/
+release-downgrade|rel|s/sort -V/sort/g
 selftest-shell|self|s/^  shell:/  other:/
 selftest-shell|self|s/test-factory-ci-hardening.sh/x.sh/
 selftest-shell|self|s/^  list:/      - uses: actions\/upload-artifact@v4\n&/
@@ -88,8 +100,11 @@ has() { grep -Eq -- "$1" "$wf"; }
 # job NAME: the lines of one job (two-space key under jobs:) up to the next job
 job() { awk -v j="$1" '$0 ~ /^  [A-Za-z0-9_-]+:[ ]*$/ { on = ($1 == j ":") } on' "$wf"; }
 
-# triggers
-has '^  schedule:' && bad no-schedule "a schedule trigger is present"
+# triggers: a schedule is allowed only as the one cron line "*/5 * * * *"
+if has '^  schedule:'; then
+  [ "$(grep -Ec '^  schedule:' "$wf")" -eq 1 ] && [ "$(grep -Ec '^    - cron:' "$wf")" -eq 1 ] && has '^    - cron: "\*/5 \* \* \* \*"$' ||
+    bad schedule "the schedule is not exactly one cron line, */5 * * * *"
+fi
 has '^  pull_request_target:' && bad no-pull-request-target "pull_request_target is present"
 has '^  workflow_dispatch:' || bad dispatch "workflow_dispatch is missing"
 has '^  group: factory-ci-tick$' || bad concurrency-group "group: factory-ci-tick is missing"
@@ -123,9 +138,17 @@ for j in plan run run-docker; do
   w=$(printf '%s\n' "$t" | grep -nE 'run: bash \.github/scripts/factory-ci-(plan|job)\.sh' | head -1 | cut -d: -f1)
   { [ -n "$g" ] && [ -n "$w" ] && [ "$g" -lt "$w" ]; } || bad guard-first "job $j: the pinned-image guard is missing or comes after the wrapper"
   printf '%s\n' "$t" | grep -q -- '-ge 32' || bad blob-key-length "job $j: the guard does not refuse a blob key under 32 characters"
-  for v in RUNNER_IMAGE_DIGEST FACTORY_CI_CLONE_IMAGE FACTORY_CI_DIND_IMAGE; do
+  for v in FACTORY_CI_CLONE_IMAGE FACTORY_CI_DIND_IMAGE; do
     printf '%s\n' "$t" | grep -q "$v: \\\${{ vars\\.$v }}" || bad guard-first "job $j: guard does not read $v"
   done
+  # one tick, one runner build: only plan resolves the image, the item jobs pull its output
+  if [ "$j" = plan ]; then
+    printf '%s\n' "$t" | grep -q 'RUNNER_IMAGE_DIGEST: \${{ vars\.RUNNER_IMAGE_DIGEST }}' || bad runner-image "job plan does not read RUNNER_IMAGE_DIGEST"
+    printf '%s\n' "$t" | grep -q 'image: \${{ steps\.runner\.outputs\.image }}' || bad runner-image "job plan does not expose the runner image"
+  else
+    printf '%s\n' "$t" | grep -q 'RUNNER_IMAGE: \${{ needs\.plan\.outputs\.image }}' || bad runner-image "job $j does not take the image from needs.plan.outputs"
+    printf '%s\n' "$t" | grep -q 'ghcr\.io' && bad runner-image "job $j names the runner image instead of using the plan output"
+  fi
 done
 v=$(job verdict)
 [ -n "$v" ] || bad job "job verdict is missing"
@@ -139,6 +162,18 @@ printf '%s\n' "$v" | grep -Eq '(echo|printf|cat).*HEARTBEAT_URL' && bad verdict-
 printf '%s\n' "$v" | grep -q 'GITHUB_REF" = refs/heads/main' || bad verdict-ping "the heartbeat is not limited to main"
 printf '%s\n' "$v" | grep -q 'PLAN_RESULT" = success' || bad verdict-fail "verdict does not fail on a plan that did not succeed"
 printf '%s\n' "$v" | grep -q 'FAIL_TICK" != 1' || bad verdict-fail "verdict does not fail on fail_tick"
+# a step's lines: from its "- name: NAME" line to the next step of the job
+step() { awk -v s="      - name: $2" '/^      - name:/ { on = ($0 == s) } on' <<< "$1"; }
+step "$v" heartbeat | grep -Eq '^ +if:' && bad heartbeat-gate "the heartbeat step has an if:, it must run only after a good plan"
+p=$(step "$(job plan)" plan)
+[ -n "$p" ] || bad plan-step "the plan job has no step named plan"
+printf '%s\n' "$p" | grep -Eq '^ +(continue-on-error|if):' && bad plan-step "the plan step has continue-on-error or an if:"
+for j in plan verdict; do
+  job "$j" | grep -Eq '^ *continue-on-error:' && {
+    bad plan-step "job $j has continue-on-error (job or step level)"
+    bad heartbeat-gate "job $j has continue-on-error (job or step level)"
+  }
+done
 
 # secrets
 grep -Ei '^ *(- )?if:' "$wf" | grep -q 'secrets\.' && bad if-secrets "an if: reads secrets."
@@ -221,7 +256,8 @@ if [ -r "$rel" ]; then
   r 'tags: \["rust-ci-runner-v\*"\]' || bad release-tag "the rust-ci-runner-v* tag trigger is gone"
   r 'x86_64-unknown-linux-musl' && r 'aarch64-unknown-linux-musl' || bad release-targets "a build target is gone"
   r 'platforms: linux/amd64,linux/arm64' || bad release-platforms "linux/amd64,linux/arm64 is gone"
-  r 'RUNNER_IMAGE_DIGEST' || bad release-digest "the RUNNER_IMAGE_DIGEST summary line is gone"
+  r 'RUNNER_IMAGE_DIGEST' || bad release-digest "the RUNNER_IMAGE_DIGEST summary line (optional rollback pin) is gone"
+  r 'sort -V' && r 'not moving it' || bad release-downgrade "the tag latest step no longer refuses a lower version"
 else
   bad release-tag "cannot read $rel"
 fi

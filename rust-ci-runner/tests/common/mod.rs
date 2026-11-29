@@ -315,3 +315,100 @@ pub fn job_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
 pub fn dir_str(p: &Path) -> &str {
     p.to_str().unwrap()
 }
+
+/// A GitHub that answers the reads of phase A for any repo: `GET /user`, `GET /repos/O/N` (id `id`,
+/// private when `private`), one branch `main` with the tip `SHA`, a tree holding the root pipeline file,
+/// no statuses and a one-commit history. Status posts answer 201. Every request is recorded.
+pub struct Gh {
+    pub url: String,
+    pub reqs: Arc<Mutex<Vec<Req>>>,
+}
+
+impl Gh {
+    pub fn start(id: u64, private: bool) -> Gh {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let gh = Gh {
+            url: format!("http://127.0.0.1:{port}"),
+            reqs: Arc::default(),
+        };
+        let reqs = gh.reqs.clone();
+        std::thread::spawn(move || {
+            for mut rq in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = rq.as_reader().read_to_string(&mut body);
+                let url = rq.url().to_string();
+                let method = rq.method().to_string();
+                reqs.lock().unwrap().push(Req {
+                    method: method.clone(),
+                    url: url.clone(),
+                    auth: String::new(),
+                    body,
+                });
+                let path = url.split('?').next().unwrap_or("");
+                let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+                let (code, text) = match (method.as_str(), parts.as_slice()) {
+                    ("POST", _) => (201, "{}".to_string()),
+                    ("GET", ["user"]) => (200, r#"{"login":"ci-bot"}"#.to_string()),
+                    ("GET", ["repos", _, _]) => (
+                        200,
+                        format!(r#"{{"id":{id},"private":{private},"default_branch":"main"}}"#),
+                    ),
+                    ("GET", ["repos", _, _, "branches"]) => (
+                        200,
+                        format!(r#"[{{"name":"main","commit":{{"sha":"{SHA}"}}}}]"#),
+                    ),
+                    ("GET", ["repos", _, _, "git", "trees", _]) => (
+                        200,
+                        r#"{"truncated":false,"tree":[{"path":".factory-ci.toml","type":"blob","sha":"1111111111111111111111111111111111111111"}]}"#
+                            .to_string(),
+                    ),
+                    ("GET", ["repos", _, _, "commits", _, "status"]) => {
+                        (200, r#"{"total_count":0,"statuses":[]}"#.to_string())
+                    }
+                    ("GET", ["repos", _, _, "commits"]) => (
+                        200,
+                        format!(
+                            r#"[{{"sha":"{SHA}","parents":[],"commit":{{"committer":{{"date":"2026-11-29T00:00:00Z"}}}}}}]"#
+                        ),
+                    ),
+                    _ => (404, "{}".to_string()),
+                };
+                let _ = rq.respond(tiny_http::Response::from_string(text).with_status_code(code));
+            }
+        });
+        gh
+    }
+
+    pub fn requests(&self) -> Vec<Req> {
+        self.reqs.lock().unwrap().clone()
+    }
+
+    /// Bodies of status posts as JSON.
+    pub fn statuses(&self) -> Vec<serde_json::Value> {
+        self.requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.url.contains("/statuses/"))
+            .map(|r| serde_json::from_str(&r.body).unwrap_or_default())
+            .collect()
+    }
+}
+
+/// Runs `c` with `input` on stdin and waits. A writer that finds the pipe closed (the runner stopped
+/// reading at its cap) is not an error.
+pub fn with_stdin(mut c: Command, input: &[u8]) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let bytes = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&bytes);
+    });
+    let out = child.wait_with_output().unwrap();
+    let _ = writer.join();
+    out
+}

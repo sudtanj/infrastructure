@@ -2,7 +2,7 @@
 //! I26, I28. Helpers come from `plan_tests`.
 
 use crate::fake::FakeApi;
-use crate::plan::{candidates, finish, Apis, Opts};
+use crate::plan::{candidates, Apis, Opts};
 use crate::plan_tests::{add_repo, entries, fake, opts, plan_all, rows, sha, NOW};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
@@ -50,19 +50,16 @@ fn users_are_looked_up_once_per_token() {
 }
 
 #[test]
-fn an_entry_id_that_differs_from_the_api_id_skips_the_repo_naming_both() {
-    // FR-052, M4
+fn an_entry_id_that_differs_from_the_api_id_skips_the_repo_and_names_no_id() {
+    // FR-052, M4; 013: the line is `entry N: id differs from the list`, neither id appears
     let api = fake();
     api.set_repo(R, 999, false, "main");
     add_repo(&api, R, &[("main", 1, 10)], &["."]);
     let (_, fin) = plan_all(&api, &entries(&[(R, "id = 123")]), &opts());
     assert!(rows(&fin).is_empty());
-    assert_eq!(fin.problems.len(), 1);
-    assert!(
-        fin.problems[0].contains("123") && fin.problems[0].contains("999"),
-        "{:?}",
-        fin.problems
-    );
+    assert_eq!(fin.problems, ["entry 1: id differs from the list"]);
+    let all = format!("{:?}{}", fin.problems, fin.summary);
+    assert!(!all.contains("123") && !all.contains("999"), "{all}");
     assert!(
         api.calls().iter().all(|c| !c.starts_with("branches")),
         "a skipped repo costs only the lookup"
@@ -80,13 +77,13 @@ fn no_id_leaves_repo_id_empty_and_a_matching_id_fills_it() {
 
 #[test]
 fn the_default_branch_comes_from_the_repo_lookup() {
-    // FR-060: default secret_branches is the repo's default branch
+    // The default branch still names the row; secrets_ok is false for every row of this fixture, which has no image project (T017b; 012 T013)
     let api = fake();
     api.set_repo(R, 1, false, "trunk");
     add_repo(&api, R, &[("main", 1, 30), ("trunk", 2, 20)], &["."]);
     let (_, fin) = plan_all(&api, &entries(&[(R, "")]), &opts());
     for r in rows(&fin) {
-        assert_eq!(r.secrets_ok, r.branch == "trunk", "{}", r.branch);
+        assert!(!r.secrets_ok, "{}", r.branch);
     }
 }
 
@@ -113,6 +110,11 @@ fn a_private_repo_on_a_public_b_without_a_log_store_is_dropped_with_a_problem() 
     let (_, fin) = plan_all(&api, &entries(&[(R, "")]), &o);
     assert!(rows(&fin).is_empty());
     assert_eq!(fin.problems.len(), 1);
+    assert_eq!(
+        fin.problems,
+        ["entry 1: private repository, public runner repo and no log store"]
+    );
+    assert!(!fin.summary.contains(R), "{}", fin.summary);
     assert!(api.posts().is_empty(), "no pending for a dropped row");
 }
 
@@ -252,58 +254,14 @@ fn closing_errors_come_after_pending_and_unchanged() {
 }
 
 #[test]
-fn rows_split_by_allow_docker_use_the_docker_token_and_share_unique_numbers() {
-    // FR-047, FR-048, plan.md decision 9
-    let plain = fake();
-    let docker = FakeApi::new("ci-docker-bot", NOW);
-    add_repo(&plain, "o/plain", &[("main", 1, 10)], &["."]);
-    add_repo(
-        &docker,
-        "o/dock",
-        &[("main", 2, 10), ("dev", 3, 20)],
-        &["."],
-    );
-    let list = entries(&[("o/plain", ""), ("o/dock", "allow_docker = true")]);
-    let apis = Apis {
-        plain: &plain,
-        docker: &docker,
-    };
-    let fin = finish(&apis, candidates(&apis, &list, &opts()), &opts());
-    assert_eq!(fin.matrix.len(), 1);
-    assert_eq!(fin.matrix_docker.len(), 2);
-    assert!(fin
-        .matrix_docker
-        .iter()
-        .all(|r| r.allow_docker && r.repo == "o/dock"));
-    assert!(
-        plain.calls().iter().all(|c| !c.contains("o/dock")),
-        "{:?}",
-        plain.calls()
-    );
-    assert!(
-        docker.calls().iter().all(|c| !c.contains("o/plain")),
-        "{:?}",
-        docker.calls()
-    );
-    assert!(docker.posts().len() == 2 && plain.posts().len() == 1);
-    let mut n: Vec<usize> = rows(&fin).iter().map(|r| r.n as usize).collect();
-    n.sort();
-    assert_eq!(n, [0, 1, 2]);
-}
-
-#[test]
-fn summary_lines_name_the_item_and_repo_only() {
+fn summary_lines_name_the_item_number_only() {
     // FR-058, FR-059, I26
     let api = fake();
     add_repo(&api, R, &[("feature-xyz", 0xabc123, 10)], &["go-invoices"]);
     let (_, fin) = plan_all(&api, &entries(&[(R, "")]), &opts());
-    let line = format!("item {}: {R}", rows(&fin)[0].n);
-    assert!(
-        fin.summary.lines().any(|l| l.contains(&line)),
-        "{}",
-        fin.summary
-    );
-    for secret in ["feature-xyz", "go-invoices", "abc123"] {
+    let line = format!("- item {}", rows(&fin)[0].n);
+    assert!(fin.summary.lines().any(|l| l == line), "{}", fin.summary);
+    for secret in ["feature-xyz", "go-invoices", "abc123", R] {
         assert!(
             !fin.summary.contains(secret),
             "{secret} leaked: {}",
@@ -323,7 +281,7 @@ fn problems_never_carry_branch_sha_or_project_text() {
     );
     let (_, fin) = plan_all(&api, &entries(&[(R, "")]), &opts());
     let all = format!("{:?}{}", fin.problems, fin.summary);
-    for secret in ["feature-xyz", "go-invoices", "abc123"] {
+    for secret in ["feature-xyz", "go-invoices", "abc123", R] {
         assert!(!all.contains(secret), "{secret} leaked: {all}");
     }
 }

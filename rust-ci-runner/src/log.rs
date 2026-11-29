@@ -1,6 +1,7 @@
 use crate::redact::Redactor;
+use crate::store::REQUIRED_KEYS;
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// A line is shipped in pieces of at most this many bytes (FR-036).
 const MAX_PIECE: usize = 16 * 1024;
@@ -10,7 +11,7 @@ const CUT_TEXT: &str = "log cut off at the size limit";
 pub const FAULTS: &[&str] = &[
     "bad arguments",
     "repository or ref not in the watch list",
-    "BWS_ACCESS_TOKEN is not set",
+    "watch list unusable",
     "secret store unreachable",
     "secret store rejected the access token",
     LOG_STORE_HINT,
@@ -22,20 +23,43 @@ pub const FAULTS: &[&str] = &[
     "docker steps are refused",
     "runner fault",
     "internal error",
+    "step secret not allowed",
+    "step secret unavailable",
+    "repository not in the watch list",
+    "no .factory-ci.toml",
+    "no export table",
+    "export list is empty",
+    "export list refused",
+    "export project unusable",
+    "export secrets unreadable",
 ];
 
 /// Printed when the log store answers 401 or 403 to the probe.
 pub const LOG_STORE_HINT: &str = "log store check failed: check FACTORY_CI_LOG_URL (host only, e.g. https://logs-prod-xxx.grafana.net), FACTORY_CI_LOG_USER (numeric user id) and FACTORY_CI_LOG_TOKEN (needs logs:write)";
 
-const SECRET_KEYS: [&str; 4] = [
-    "FACTORY_CI_TOKEN",
-    "FACTORY_CI_LOG_URL",
-    "FACTORY_CI_LOG_USER",
-    "FACTORY_CI_LOG_TOKEN",
+/// The reasons of a `slot NN: <reason>` line of the exporter.
+const EXPORT_REASONS: [&str; 9] = [
+    "empty",
+    "ambiguous",
+    "too short",
+    "too long",
+    "refused",
+    "bad name",
+    "repeated name",
+    "not allowed",
+    "write failed",
 ];
 
 fn is_fault(text: &str) -> bool {
     if FAULTS.contains(&text) {
+        return true;
+    }
+    // `entry N: unusable`: the list rejected the entry the caller asked for (a number, no name).
+    if text
+        .strip_prefix("entry ")
+        .and_then(|r| r.strip_suffix(": unusable"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
         return true;
     }
     let Some((key, rest)) = text
@@ -44,7 +68,7 @@ fn is_fault(text: &str) -> bool {
     else {
         return false;
     };
-    SECRET_KEYS.contains(&key)
+    REQUIRED_KEYS.contains(&key)
         && (rest == "unusable value"
             || rest
                 .strip_prefix("expected 1, found ")
@@ -79,6 +103,28 @@ pub fn public_form(who: &str, text: &str) -> Option<String> {
                 .is_some_and(|c| c.len() == 3 && digits(c));
         return ok.then(|| format!("[runner] {text}"));
     }
+    if who == "export" {
+        let count = |s: &str, p: &str| s.strip_prefix(p).is_some_and(digits);
+        let counts = |s: &str, lead: [&str; 2]| {
+            let parts: Vec<&str> = s.split(", ").collect();
+            let prefixes = [lead[0], lead[1], "unchanged ", "skipped ", "failed "];
+            parts.len() == 5 && parts.iter().zip(prefixes).all(|(p, pre)| count(p, pre))
+        };
+        let ok = text.strip_prefix("entry ").is_some_and(digits)
+            || text.strip_prefix("slot ").is_some_and(|r| {
+                r.split_once(": ").is_some_and(|(n, reason)| {
+                    n.len() == 2
+                        && digits(n)
+                        && (1..=50).contains(&n.parse::<u8>().unwrap_or(0))
+                        && EXPORT_REASONS.contains(&reason)
+                })
+            })
+            || counts(text, ["created ", "updated "])
+            || text
+                .strip_prefix("dry run: ")
+                .is_some_and(|r| counts(r, ["would create ", "would update "]));
+        return ok.then(|| format!("[export] {text}"));
+    }
     let head = text.split_once(':').map_or(text, |(h, _)| h);
     if text == "started" || secs(text, "success in ") {
         Some(format!("[{who}] {text}"))
@@ -98,7 +144,7 @@ pub trait Sink: Send + Sync {
 /// through the redactor, and cut off at the size limit.
 pub struct Log {
     inner: Mutex<Inner>,
-    red: Redactor,
+    red: RwLock<Redactor>,
     sink: Option<Arc<dyn Sink>>,
     quiet: bool,
     public: bool,
@@ -120,7 +166,7 @@ impl Log {
                 left: limit,
                 cut: false,
             }),
-            red,
+            red: RwLock::new(red),
             sink: None,
             quiet: false,
             public: false,
@@ -152,6 +198,30 @@ impl Log {
         self
     }
 
+    /// Masks `values` in every line written from now on; earlier lines stay as they were.
+    pub fn add_secrets(&self, values: Vec<String>) {
+        self.red
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(values);
+    }
+
+    pub fn secret_forms(&self) -> Vec<String> {
+        self.red
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forms()
+    }
+
+    /// Length of the longest form, 0 when there is none.
+    pub fn longest_secret(&self) -> usize {
+        self.secret_forms()
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Prints `[runner] <text>` on the fault stream when `text` is in `FAULTS`; drops anything else.
     pub fn fault(&self, text: &str) {
         if !is_fault(text) {
@@ -169,17 +239,41 @@ impl Log {
 
     /// Step or clone output: printed unless quiet or public, shipped with its stream.
     pub fn out(&self, who: &str, stream: &str, text: &str) {
-        self.write(who, stream, text, !self.quiet && !self.public);
+        self.write(who, Some(stream), text, !self.quiet && !self.public);
+    }
+
+    /// Output that is printed where the log prints, and not shipped: a step that holds secrets.
+    pub fn out_local(&self, who: &str, text: &str) {
+        self.write(who, None, text, !self.quiet && !self.public);
+    }
+
+    /// The name a public line shows: a step named like a secret value shows as `step`.
+    fn public_name(&self, who: &str) -> String {
+        let masked = self
+            .red
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply(who);
+        if masked == who {
+            who.to_string()
+        } else {
+            "step".to_string()
+        }
     }
 
     /// A runner event (started, result, duration): always printed. Callers pass fixed text.
     pub fn event(&self, who: &str, text: &str) {
-        self.write(who, "stdout", text, true);
+        self.write(who, Some("stdout"), text, true);
     }
 
-    fn write(&self, who: &str, stream: &str, text: &str, print: bool) {
+    fn write(&self, who: &str, stream: Option<&str>, text: &str, print: bool) {
         // Control characters other than tab could rewrite a terminal line or forge a log line (R7).
-        let text = self.red.apply(text.trim_end_matches(['\r', '\n']));
+        let raw = text.trim_end_matches(['\r', '\n']);
+        let text = self
+            .red
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply(raw);
         let bad = |c: char| c.is_control() && c != '\t';
         let text: String = text
             .chars()
@@ -195,7 +289,7 @@ impl Log {
                 n -= 1;
             }
             let (piece, tail) = rest.split_at(n);
-            if !self.emit(&mut g, who, stream, piece, print) || tail.is_empty() {
+            if !self.emit(&mut g, who, stream, piece, raw, print) || tail.is_empty() {
                 return;
             }
             rest = tail;
@@ -205,7 +299,15 @@ impl Log {
     /// False once the size limit is hit; the cut-off marker is printed and queued once. In public
     /// mode the limit applies to step output only: the fixed event lines are short, bounded by the
     /// pipeline, and never cut, so a long step cannot hide `pipeline passed`.
-    fn emit(&self, g: &mut Inner, who: &str, stream: &str, piece: &str, print: bool) -> bool {
+    fn emit(
+        &self,
+        g: &mut Inner,
+        who: &str,
+        stream: Option<&str>,
+        piece: &str,
+        raw: &str,
+        print: bool,
+    ) -> bool {
         let fixed = self.public && print;
         if g.cut && !fixed {
             return false;
@@ -228,7 +330,7 @@ impl Log {
         }
         if print {
             let shown = if self.public {
-                public_form(who, piece).map(|l| l + "\n")
+                public_form(&self.public_name(who), raw).map(|l| l + "\n")
             } else {
                 Some(msg)
             };
@@ -237,7 +339,7 @@ impl Log {
                 let _ = g.out.flush();
             }
         }
-        if let Some(s) = &self.sink {
+        if let (Some(s), Some(stream)) = (&self.sink, stream) {
             s.push(who, stream, piece);
         }
         true
@@ -571,7 +673,6 @@ pub mod tests {
     #[test]
     fn fault_accepts_only_the_fixed_list() {
         let (log, out, err, _rec) = public(&[]);
-        assert_eq!(FAULTS.len(), 14);
         for f in FAULTS {
             log.fault(f);
         }
@@ -581,7 +682,7 @@ pub mod tests {
         for must in [
             "bad arguments",
             "repository or ref not in the watch list",
-            "BWS_ACCESS_TOKEN is not set",
+            "watch list unusable",
             "secret store unreachable",
             "secret store rejected the access token",
             "log store check failed",
@@ -595,6 +696,8 @@ pub mod tests {
         ] {
             assert!(FAULTS.contains(&must), "{must}");
         }
+        // 013: no path prints the old token line any more
+        assert!(!FAULTS.contains(&"BWS_ACCESS_TOKEN is not set"));
         assert!(FAULTS.iter().any(|f| f.starts_with("log store check failed: check FACTORY_CI_LOG_URL (host only, e.g. https://logs-prod-xxx.grafana.net), FACTORY_CI_LOG_USER (numeric user id) and FACTORY_CI_LOG_TOKEN (needs logs:write)")));
         let (log, _out, err, _rec) = public(&[]);
         for k in [
@@ -692,5 +795,456 @@ pub mod tests {
                 < 10,
             "step output is still cut"
         );
+    }
+
+    // 010 T004. FR-011, FR-012; I6, I7.
+    // Planned: `Log::add_secrets(&self, Vec<String>)` (one batch, takes `&self`: the redactor sits in an
+    // `RwLock`), `Log::secret_forms(&self) -> Vec<String>`, `Log::longest_secret(&self) -> usize` (the
+    // longest form, 0 when there is none). Fake values only.
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn add_secrets_masks_later_lines_only() {
+        let (log, buf, rec) = with_rec(&[], 10_000);
+        log.out("s", "stdout", "before canary-Zq81-value-key");
+        log.add_secrets(strs(&["canary-Zq81-value-key"]));
+        log.out("s", "stdout", "after canary-Zq81-value-key");
+        log.event("s", "started");
+        let got = pushed(&rec);
+        assert_eq!(
+            got[0].2, "before canary-Zq81-value-key",
+            "earlier text is not rewritten"
+        );
+        assert_eq!(got[1].2, "after ***");
+        assert_eq!(got[2].2, "started");
+        assert_eq!(
+            buf.text(),
+            "[s] before canary-Zq81-value-key\n[s] after ***\n[s] started\n"
+        );
+        // a second batch adds to the first
+        log.add_secrets(strs(&["second-fake-value-77"]));
+        log.out(
+            "s",
+            "stdout",
+            "canary-Zq81-value-key and second-fake-value-77",
+        );
+        assert_eq!(pushed(&rec)[3].2, "*** and ***");
+    }
+
+    #[test]
+    fn add_secrets_keeps_size_limit_state() {
+        // "[a] 0123456789\n" is 15 bytes: two lines use the whole limit of 30
+        let (log, buf, rec) = with_rec(&[], 30);
+        log.out("a", "stdout", "0123456789");
+        log.add_secrets(strs(&["canary-Zq81-value-key"]));
+        log.out("a", "stdout", "0123456789");
+        log.add_secrets(strs(&["second-fake-value-77"]));
+        log.out("a", "stdout", "over the limit");
+        assert_eq!(
+            buf.text(),
+            "[a] 0123456789\n[a] 0123456789\n[runner] log cut off at the size limit\n"
+        );
+        // the cut flag survives another batch: no second marker, nothing more is kept
+        log.add_secrets(strs(&["third-fake-value-88"]));
+        log.out("a", "stdout", "still over");
+        log.out("a", "stdout", "canary-Zq81-value-key");
+        assert_eq!(
+            buf.text().matches("log cut off at the size limit").count(),
+            1
+        );
+        let marks = pushed(&rec)
+            .iter()
+            .filter(|p| p.2.contains("log cut off at the size limit"))
+            .count();
+        assert_eq!(marks, 1);
+        assert_eq!(pushed(&rec).len(), 3, "{:?}", pushed(&rec));
+    }
+
+    #[test]
+    fn a_secret_named_pass_cannot_mangle_a_public_line() {
+        for secret in [
+            "pass", "started", "failed", "success", "pipeline", "in", "s",
+        ] {
+            // known when the log is built, and added after
+            for late in [false, true] {
+                let (log, out, err, rec) = if late {
+                    let t = public(&[]);
+                    t.0.add_secrets(strs(&[secret]));
+                    t
+                } else {
+                    public(&[secret])
+                };
+                log.event("a", "started");
+                log.event("a", "success in 3s");
+                log.event("b", "failed in 4s: some reason");
+                log.event("c", "skipped: dependency b did not succeed");
+                log.event("runner", "pipeline passed");
+                log.event("runner", "pipeline failed");
+                log.event("runner", "log lines were dropped");
+                log.event("runner", "log store answered HTTP 204");
+                let want = "[a] started\n[a] success in 3s\n[b] failed in 4s\n[c] skipped\n\
+                            [runner] pipeline passed\n[runner] pipeline failed\n\
+                            [runner] log lines were dropped\n[runner] log store answered HTTP 204\n";
+                assert_eq!(out.text(), want, "secret {secret:?}, late {late}");
+                for l in out.text().lines() {
+                    assert!(grammar_line(l), "{l:?}");
+                }
+                assert_eq!(err.text(), "");
+                // the shipped copy is redacted, as before
+                let shipped: String = pushed(&rec)
+                    .iter()
+                    .map(|p| p.2.clone())
+                    .collect::<Vec<_>>()
+                    .join("|");
+                assert!(shipped.contains("***"), "secret {secret:?}: {shipped}");
+            }
+        }
+        // the shipped text of `pass` is the redacted one
+        let (log, _out, _err, rec) = public(&["pass"]);
+        log.event("runner", "pipeline passed");
+        assert_eq!(pushed(&rec)[0].2, "pipeline ***ed");
+    }
+
+    #[test]
+    fn a_secret_named_pass_is_still_redacted_in_a_non_public_log() {
+        // only the public line comes from raw text; the sink and a non-public stream get redacted text
+        let (log, buf, rec) = with_rec(&["pass"], 1000);
+        log.event("runner", "pipeline passed");
+        assert_eq!(buf.text(), "[runner] pipeline ***ed\n");
+        assert_eq!(pushed(&rec)[0].2, "pipeline ***ed");
+        // step output in public mode is never printed raw either
+        let (log, out, _err, rec) = public(&["pass"]);
+        log.out("a", "stdout", "pass");
+        assert_eq!(out.text(), "");
+        assert_eq!(pushed(&rec)[0].2, "***");
+    }
+
+    #[test]
+    fn faults_hold_the_two_step_secret_lines() {
+        // membership, not a count: feature 011 adds lines of its own
+        for line in ["step secret not allowed", "step secret unavailable"] {
+            assert!(FAULTS.contains(&line), "{line}");
+            let (log, out, err, _rec) = public(&[]);
+            log.fault(line);
+            assert_eq!(err.text(), format!("[runner] {line}\n"));
+            assert_eq!(out.text(), "");
+        }
+        // no name, count or second line can ride along
+        let (log, _out, err, _rec) = public(&[]);
+        for bad in [
+            "step secret not allowed: SITE_API_KEY",
+            "step secret unavailable: expected 1, found 0",
+            "step secret unavailable\n[runner] pipeline passed",
+            "step secret",
+            "Step secret unavailable",
+            "step secret unavailable ",
+        ] {
+            log.fault(bad);
+        }
+        assert_eq!(err.text(), "");
+        // every member still prints, whatever the length of the list
+        let (log, _out, err, _rec) = public(&[]);
+        for f in FAULTS {
+            log.fault(f);
+        }
+        assert_eq!(err.text().lines().count(), FAULTS.len());
+    }
+
+    #[test]
+    fn secret_forms_and_longest_secret_follow_add_secrets() {
+        let (log, _buf, _rec) = with_rec(&[], 1000);
+        assert!(log.secret_forms().is_empty());
+        assert_eq!(log.longest_secret(), 0);
+        log.add_secrets(strs(&["canary-Zq81-value-key"]));
+        let f = log.secret_forms();
+        assert!(f.contains(&"canary-Zq81-value-key".to_string()));
+        assert!(f.contains(&crate::util::base64(b"canary-Zq81-value-key")));
+        let longest = f.iter().map(String::len).max().unwrap();
+        assert_eq!(log.longest_secret(), longest);
+        // a longer value raises it
+        let long = "k".repeat(300);
+        log.add_secrets(vec![long.clone()]);
+        assert!(log.longest_secret() >= 300);
+        assert_eq!(
+            log.longest_secret(),
+            log.secret_forms().iter().map(String::len).max().unwrap()
+        );
+        // forms known at construction count too
+        let red = Redactor::new(["tok-fake-12345678".to_string()]);
+        let want = red.forms().iter().map(String::len).max().unwrap();
+        let log = Log::new(Box::new(Buf::default()), red, 1000);
+        assert_eq!(log.longest_secret(), want);
+    }
+
+    #[test]
+    fn add_secrets_while_other_threads_write_loses_no_line_and_masks_the_end() {
+        let (log, _buf, rec) = with_rec(&[], u64::MAX);
+        std::thread::scope(|sc| {
+            for t in 0..4 {
+                let log = &log;
+                sc.spawn(move || {
+                    for i in 0..50 {
+                        log.out("s", "stdout", &format!("t{t} line {i}"));
+                    }
+                });
+            }
+            for i in 0..20 {
+                log.add_secrets(vec![format!("fake-batch-{i}-value")]);
+            }
+        });
+        assert_eq!(pushed(&rec).len(), 200);
+        log.out("s", "stdout", "fake-batch-0-value fake-batch-19-value");
+        assert_eq!(pushed(&rec).last().unwrap().2, "*** ***");
+    }
+
+    // L6: a step named like a secret value never prints its name.
+    #[test]
+    fn a_step_named_like_a_secret_prints_without_its_name() {
+        let (log, out, _err, _rec) = public(&["deploy-prod-1"]);
+        log.event("deploy-prod-1", "started");
+        log.event("deploy-prod-1", "success in 3s");
+        log.event("other", "started");
+        assert_eq!(
+            out.text(),
+            "[step] started\n[step] success in 3s\n[other] started\n"
+        );
+        // a name that is only part of a secret still prints
+        let (log, out, _err, _rec) = public(&["xdeploy-prod-1x"]);
+        log.event("deploy-prod-1", "started");
+        assert_eq!(out.text(), "[deploy-prod-1] started\n");
+    }
+
+    // H1: `out_local` prints like `out` and ships nothing.
+    #[test]
+    fn out_local_prints_and_does_not_ship() {
+        let (log, buf, rec) = with_rec(&[], 1000);
+        log.out_local("a", "kept here");
+        log.out("a", "stdout", "shipped");
+        assert_eq!(buf.text(), "[a] kept here\n[a] shipped\n");
+        assert_eq!(
+            pushed(&rec),
+            [("a".into(), "stdout".into(), "shipped".into())]
+        );
+        let (log, out, _err, rec) = public(&[]);
+        log.out_local("a", "hidden");
+        assert_eq!(out.text(), "");
+        assert!(pushed(&rec).is_empty());
+    }
+
+    // 014 T006 (test-first): the `export` lines and the new faults. FR-029, I13. Planned: `public_form("export", t)`
+    // accepts exactly `entry N`, `slot NN: <reason>`, the count line and the dry run line; `FAULTS` gains
+    // `repository not in the watch list`, `no .factory-ci.toml`, `no export table`, `export list is empty`,
+    // `export list refused`, `export project unusable`, `export secrets unreadable`.
+    const EXPORT_REASONS: [&str; 9] = [
+        "empty",
+        "ambiguous",
+        "too short",
+        "too long",
+        "refused",
+        "bad name",
+        "repeated name",
+        "not allowed",
+        "write failed",
+    ];
+
+    fn export_line(t: &str) -> Option<String> {
+        public_form("export", t)
+    }
+
+    #[test]
+    fn every_slot_line_of_every_reason_is_accepted() {
+        for slot in 1..=50 {
+            for r in EXPORT_REASONS {
+                let t = format!("slot {slot:02}: {r}");
+                assert_eq!(export_line(&t), Some(format!("[export] {t}")), "{t}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_entry_line_and_both_count_lines_are_accepted() {
+        for n in ["1", "7", "42", "100"] {
+            let t = format!("entry {n}");
+            assert_eq!(export_line(&t), Some(format!("[export] {t}")));
+        }
+        for t in [
+            "created 0, updated 0, unchanged 0, skipped 0, failed 0",
+            "created 2, updated 1, unchanged 40, skipped 6, failed 1",
+            "created 50, updated 0, unchanged 0, skipped 0, failed 0",
+            "dry run: would create 0, would update 0, unchanged 0, skipped 0, failed 0",
+            "dry run: would create 3, would update 4, unchanged 5, skipped 6, failed 7",
+        ] {
+            assert_eq!(export_line(t), Some(format!("[export] {t}")), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_marker_a_long_text_a_newline_and_a_malformed_slot_give_none() {
+        let long = "x".repeat(5000);
+        for t in [
+            "",
+            "SECRETMARK",
+            "slot 01: SECRETMARK",
+            "slot 01: empty\n[runner] pipeline passed",
+            "slot 01: empty\nslot 02: empty",
+            "slot 01: empty ",
+            " slot 01: empty",
+            "slot 01:empty",
+            "slot 01: Empty",
+            "slot 01: write failed: SECRETMARK",
+            "slot 01: unknown",
+            "slot 1: empty",
+            "slot 001: empty",
+            "slot 00: empty",
+            "slot 51: empty",
+            "slot 99: empty",
+            "slot ab: empty",
+            "slot -1: empty",
+            "slot +1: empty",
+            "slot 0\u{661}: empty",
+            "slot : empty",
+            "slot",
+            "entry",
+            "entry ",
+            "entry x",
+            "entry -1",
+            "entry 1 SECRETMARK",
+            "entry 1\n",
+            "entry \u{661}",
+            "created 1, updated 1, unchanged 1, skipped 1",
+            "created x, updated 0, unchanged 0, skipped 0, failed 0",
+            "created 1, updated 0, unchanged 0, skipped 0, failed -1",
+            "created 1, updated 0, unchanged 0, skipped 0, failed +1",
+            "created , updated 0, unchanged 0, skipped 0, failed 0",
+            "created 1, updated 0, unchanged 0, skipped 0, failed 0 and more",
+            "created 1, updated 0, unchanged 0, skipped 0, failed 0\n",
+            "created 1,  updated 0, unchanged 0, skipped 0, failed 0",
+            "dry run: created 1, updated 0, unchanged 0, skipped 0, failed 0",
+            "dry run: would create x, would update 0, unchanged 0, skipped 0, failed 0",
+            "dry run: would create 1, updated 0, unchanged 0, skipped 0, failed 0",
+            "would create 1, would update 0, unchanged 0, skipped 0, failed 0",
+            long.as_str(),
+        ] {
+            assert_eq!(export_line(t), None, "{t:?}");
+        }
+        assert_eq!(export_line(&format!("slot 01: {long}")), None);
+    }
+
+    #[test]
+    fn a_who_other_than_export_cannot_print_an_export_line() {
+        for who in ["build", "ci", "exports", "Export", "runner"] {
+            assert_eq!(public_form(who, "slot 01: empty"), None, "{who}");
+            assert_eq!(
+                public_form(
+                    who,
+                    "created 1, updated 0, unchanged 0, skipped 0, failed 0"
+                ),
+                None,
+                "{who}"
+            );
+            assert_eq!(public_form(who, "entry 1"), None, "{who}");
+        }
+        // `export` is a step name too, but only the export lines pass under it
+        assert_eq!(export_line("started"), None);
+        assert_eq!(export_line("success in 3s"), None);
+    }
+
+    #[test]
+    fn runner_and_step_lines_are_unchanged() {
+        assert_eq!(
+            public_form("runner", "pipeline passed"),
+            Some("[runner] pipeline passed".to_string())
+        );
+        assert_eq!(
+            public_form("runner", "log store answered HTTP 204"),
+            Some("[runner] log store answered HTTP 204".to_string())
+        );
+        assert_eq!(public_form("runner", "slot 01: empty"), None);
+        assert_eq!(public_form("runner", "entry 1"), None);
+        assert_eq!(
+            public_form("build", "success in 3s"),
+            Some("[build] success in 3s".to_string())
+        );
+        assert_eq!(
+            public_form("build", "failed in 4s: secret reason"),
+            Some("[build] failed in 4s".to_string())
+        );
+        assert_eq!(
+            public_form("build", "started"),
+            Some("[build] started".to_string())
+        );
+        assert_eq!(public_form("build", "entry 1"), None);
+    }
+
+    #[test]
+    fn export_events_print_through_the_public_log() {
+        let (log, out, _err, _rec) = public(&[]);
+        log.event("export", "entry 7");
+        log.event("export", "slot 03: empty");
+        log.event("export", "slot 04: SECRETMARK-NAME");
+        log.event(
+            "export",
+            "created 1, updated 0, unchanged 0, skipped 1, failed 0",
+        );
+        assert_eq!(
+            out.text(),
+            "[export] entry 7\n[export] slot 03: empty\n[export] created 1, updated 0, unchanged 0, skipped 1, failed 0\n"
+        );
+    }
+
+    #[test]
+    fn the_new_faults_are_in_the_list_and_print_alone() {
+        let new = [
+            "repository not in the watch list",
+            "no .factory-ci.toml",
+            "no export table",
+            "export list is empty",
+            "export list refused",
+            "export project unusable",
+            "export secrets unreadable",
+        ];
+        for line in new {
+            assert!(FAULTS.contains(&line), "{line}");
+            let (log, out, err, _rec) = public(&[]);
+            log.fault(line);
+            assert_eq!(err.text(), format!("[runner] {line}\n"));
+            assert_eq!(out.text(), "");
+        }
+        // the old line for `ci` is still its own text
+        assert!(FAULTS.contains(&"repository or ref not in the watch list"));
+        // nothing rides along, and a slot or count line is not a fault
+        let (log, _out, err, _rec) = public(&[]);
+        for bad in [
+            "export list refused: SECRETMARK",
+            "export list refused\n[runner] pipeline passed",
+            "Export list refused",
+            "export list refused ",
+            "no .factory-ci.toml: /tmp/x",
+            "repository not in the watch list: o/r",
+            "slot 01: empty",
+            "entry 1",
+        ] {
+            log.fault(bad);
+        }
+        assert_eq!(err.text(), "");
+        // every member still prints
+        let (log, _out, err, _rec) = public(&[]);
+        for f in FAULTS {
+            log.fault(f);
+        }
+        assert_eq!(err.text().lines().count(), FAULTS.len());
+    }
+
+    #[test]
+    fn the_count_line_text_of_the_exporter_passes_the_grammar() {
+        // the lines `export::Counts::line` prints must be the lines this arm accepts
+        let (log, out, _err, _rec) = public(&[]);
+        let plain = "created 2, updated 0, unchanged 0, skipped 0, failed 0";
+        let dry = "dry run: would create 2, would update 0, unchanged 0, skipped 0, failed 0";
+        log.event("export", plain);
+        log.event("export", dry);
+        assert_eq!(out.text(), format!("[export] {plain}\n[export] {dry}\n"));
     }
 }

@@ -13,8 +13,9 @@ other repos and posts a `factory-ci` commit status on each. The same binary runs
 
 An outside scheduler dispatches `.github/workflows/factory-ci-tick.yml` in B every 5 minutes. B is public, so its
 Actions minutes are free. A private B is unsupported: an idle tick would bill about 17,000 minutes a month (A25).
+An unset `B_PRIVATE` means B is public, so a private watched repo fails closed: the plan refuses it.
 
-1. `plan` reads `.github/factory-ci-repos.toml`, lists each repo's branch tips and posts nothing for commits that
+1. `plan` reads the watch list from the Bitwarden key `FACTORY_CI_REPOS`, lists each repo's branch tips and posts nothing for commits that
    already have a status. It writes the work as a matrix with an encrypted blob per item.
 2. `run` (repos without `allow_docker`) and `run-docker` (repos with it) start one job per item. Each job clones the
    commit, runs the pipeline and posts the final status. Job names are `item N`.
@@ -48,9 +49,9 @@ holds for about 13 repos with 5 branches each; more repos still work with more c
    `factory-ci-plan` holds all of these.
    `factory-ci` holds `FACTORY_CI_TOKEN`, `BWS_ACCESS_TOKEN` and `FACTORY_CI_BLOB_KEY`; `factory-ci-docker` holds the
    docker equivalents with `FACTORY_CI_BLOB_KEY_DOCKER` (never the plain key). Pipeline secrets never go into GitHub.
-6. Release the runner (next section), then set the repository variables `RUNNER_IMAGE_DIGEST`,
-   `FACTORY_CI_CLONE_IMAGE` and `FACTORY_CI_DIND_IMAGE`.
-7. Set up Bitwarden and the log store (below), then list repos in `.github/factory-ci-repos.toml`.
+6. Release the runner (next section), then set the repository variables
+   `FACTORY_CI_CLONE_IMAGE` and `FACTORY_CI_DIND_IMAGE`. `RUNNER_IMAGE_DIGEST` stays empty unless you pin a rollback.
+7. Set up Bitwarden and the log store (below), then list repos in the Bitwarden key `FACTORY_CI_REPOS`.
 8. Dispatch one tick by hand and check the result.
 
 The full setup and its checks are in `specs/002-ci-runner/quickstart.md`. Rotate every token before day 80: replace the secret,
@@ -64,21 +65,21 @@ then builds and pushes the multi-arch image (runner, docker CLI, `git`, `bws`) w
 runs the pushed digest with the flags of the manual workflow: it checks `git`, `docker` and `bws`, runs the arm64 image,
 runs `ci` against a repo outside the watch list (it must print `[runner] repository or ref not in the watch list` and exit 1)
 and copies the binary out. Only then does the workflow move `:latest`, create the GitHub release (a rerun skips an
-existing one) and print two lines in the run summary: set the repository variable `RUNNER_IMAGE_DIGEST` to the digest
-alone, `sha256:<64 hex>`, and set `RUNNER_IMAGE` in `factory-monorepo-ci.yml` to `<image>:X.Y.Z@<digest>`.
+existing one) and print one line in the run summary: the digest, `sha256:<64 hex>`. Set the repository variable
+`RUNNER_IMAGE_DIGEST` to it only to pin a rollback. The tick and the manual workflow follow `:latest`, which moves only after the smoke step passes and never to a lower version than the one it holds.
 
 Bootstrap order for a release that changes the image: land the runner and image changes, check that the `rust-ci-runner`
-pipeline passes, push the tag, verify the digest with `docker pull` and `docker run --entrypoint docker <image>@<digest>
---version`, then land the workflow commit that carries the new digest. The old digest keeps working until then; never
-delete a published package version.
+pipeline passes, push the tag, then verify the digest with `docker pull` and `docker run --entrypoint docker <image>@<digest>
+--version`. Never delete a published package version. To roll back, set `RUNNER_IMAGE_DIGEST` to the previous digest;
+clear it to follow `:latest` again.
 
 Run the manual workflow `factory-ci-mirror-images` once for the clone and docker-in-docker images, and make the
-GHCR packages public. A tick pulls the runner by digest. When `RUNNER_IMAGE_DIGEST` is unset, the tick fails before
-it touches any repo.
+GHCR packages public. The `plan` job of a tick pulls `:latest` and resolves it to its digest (or uses the pinned digest when `RUNNER_IMAGE_DIGEST` is set); the item jobs pull that digest, so one tick uses one runner build. A
+malformed digest fails the tick before it touches any repo.
 
 ## The watch list
 
-`.github/factory-ci-repos.toml` is public. One `[[watch]]` table per repo; unknown keys are errors.
+The Bitwarden key `FACTORY_CI_REPOS` holds the watch list; the repo holds no copy. One `[[watch]]` table per repo; unknown keys are errors.
 
 ```toml
 [[watch]]
@@ -90,9 +91,9 @@ secrets = ["NPM_TOKEN"]            # shared keys, default none
 allow_docker = false               # default false
 ```
 
-Check a file with `rust-ci-runner plan --repos .github/factory-ci-repos.toml --check`. It reports every problem and
-needs no token or network. The selftest workflow runs it on pull requests. Removing an entry stops all contact with
-that repo; its old statuses stay.
+Check a list with `rust-ci-runner plan --repos FILE --check` (`-` reads standard input). It reports every problem and
+needs no token or network. Removing an entry stops all contact with that repo; its old statuses stay. The manual
+workflow `factory-monorepo-ci` takes `entry`, the 1-based position of the repo in the key.
 
 ## Secrets
 
@@ -148,10 +149,11 @@ rust-ci-runner plan --repos FILE --rows-out CAND
 rust-ci-runner plan --rows-in CAND --rows-out ROWS --summary FILE [--cap N]
 rust-ci-runner job --repo OWNER/NAME --sha SHA --project PATH --branch NAME --run-id ID [--prev SHA] [--allow-docker] [--quiet-logs] [--private] [--retry]
 rust-ci-runner ci --repos FILE --repo OWNER/NAME --ref REF [--project PATH] --work DIR [--allow-docker]
+rust-ci-runner export-secrets --entry N [--folder PATH] [--dry-run] --work DIR
 rust-ci-runner status --repo OWNER/NAME --sha SHA --project PATH --run-id ID --state error|failure|success --description TEXT [--retry]
 ```
 
-The tick calls `plan`, `job` and `status`. The manual workflow calls `ci`. You use `run` and `plan --check`.
+The tick calls `plan`, `job` and `status`. The manual workflow calls `ci`, and `factory-ci-export` calls `export-secrets`. You use `run` and `plan --check`.
 
 ## The `ci` command
 
@@ -167,6 +169,41 @@ The tick calls `plan`, `job` and `status`. The manual workflow calls `ci`. You u
 **Minimal output rule.** Every line passes one function in `log.rs`. Stdout carries only `[<step>] started`, `success in <N>s`, `failed in <N>s`, `skipped`, `[runner] pipeline passed|failed`, `[runner] log store answered HTTP <code>` and `[runner] log lines were dropped`. Stderr carries one line from a fixed list (`bad arguments`, `clone failed`, `pipeline file refused` and so on). A step named `runner` or `ci` is refused. Step output, failure reasons and error details go to Loki only, as step `ci` for the runner's own text. Every child process starts with a cleared environment and explicit stdio.
 
 The engine is `docker` and `bws` is `/usr/local/bin/bws`; nothing in the environment changes either.
+
+## The `export-secrets` command
+
+`export-secrets` copies GitHub Actions secrets into the Bitwarden project the pipelines read. `factory-ci-export.yml` runs it by hand. You paste each value once as a GitHub secret named `EXPORT_01` to `EXPORT_50` in the Environment `factory-ci-export`, map a slot to a Bitwarden name in the private repo, and dispatch the workflow.
+
+In the private repo's `.factory-ci.toml`, add a table. The file needs no steps.
+
+```toml
+[export]
+EXPORT_01 = "NAME_ONE"
+EXPORT_02 = "NAME_TWO"
+```
+
+| Rule | Detail |
+| --- | --- |
+| Keys | `EXPORT_01` to `EXPORT_50` only; any other key refuses the whole list |
+| Names | Pass the step secret rule, upper case, 128 characters at most, no name twice |
+| Watch entry | Every mapped name must be in the entry's `secrets`. Add the name there first, in Bitwarden |
+| Count | 50 slots parse, but an entry lists at most 20 secrets, so a real run exports 20 names at most |
+
+Workflow inputs: `source` is the watch list entry number (1 to 100), `folder` is the folder with the file (default `.`), `dry_run` shows the counts and writes nothing. The runner fetches the repo's default branch with the read token.
+
+What each slot becomes:
+
+- Empty or unset: skipped.
+- A line under 8 characters, a tab or other control character, surrounding whitespace on a single line, a trailing newline, a NUL, or a value over 25,000 characters or 32,768 bytes: that slot fails and the others go on.
+- Otherwise the runner creates the name, or edits it when the stored value differs. Two stored keys with one name fail the slot. Nothing is ever deleted. Every run overwrites a changed value. Back up the project first, because an edit has no undo.
+
+The target is `FACTORY_CI_BWS_PROJECT`, or `FACTORY_CI_BWS_PROJECT_DOCKER` when the entry has `allow_docker`. The write token `BWS_ACCESS_TOKEN_EXPORT` needs "Can read, write" on that project. The read token fetches the watch list and the clone token. Each `bws` call gets one token and a 30 second cap. A failed write is not retried; run the export again to finish.
+
+The 1 MiB cap on standard input covers all 50 slots, mapped or not, so a few large unmapped secrets can fail the run with `export secrets unreadable`.
+
+`bws` takes the value as an argument, so it shows in the process list of the throwaway GitHub VM for the length of the call. The output is slot numbers and counts only (`[export] slot 03: too short`, `[export] created 2, updated 0, unchanged 1, skipped 0, failed 0`). If a watched repo ever gets outside writers, add a per-entry slot allowance.
+
+Do not add `[export]` to a repo's file before 0.6.0 is `latest`: older runners refuse the unknown key. Only one export runs at a time and one more waits. To roll back, run `gh workflow disable factory-ci-export`, revoke the export token, restore overwritten values from your backup, and only then clear or re-pin `RUNNER_IMAGE_DIGEST`.
 
 ## The image
 
@@ -236,6 +273,22 @@ Treat a `docker = true` step as root on the host. Turn on `allow_docker` only fo
 whose pipelines you trust.  Steps without
 `docker = true` run on a separate per-run network, with `--pids-limit 512` and
 `no-new-privileges`, and cannot reach the daemon.
+
+## Docker image projects
+
+A folder `docker/<name>/` with a `Dockerfile`, a `README.md` and a `.factory-ci.toml` is an image project (`<name>` is 2 to 64 characters, lower-case kebab case). Only the central `job` runs it, and only on `main`; the manual `ci` command refuses it. The contract is `specs/012-docker-images/contracts/image-project.md` and `docker/README.md` says how to add one.
+
+On `main` the `job` does this, in order:
+
+1. `image::check` reads the folder. A failure ends the item in `failure` with `check failed: <ids>` before any container starts. `step-template` requires the one `build` step of the contract, with the pinned `docker:27.5.1-cli` image, no `env` and exactly its five commands.
+2. The `build` step runs on the docker sidecar and saves `image-amd64.tar` and `image-arm64.tar`. A failing step or a timeout ends the item in `error`, which gets one retry.
+3. The runner removes the sidecar, then runs `image::check` again, because until then the sidecar could change the folder. It moves the two archives into a fresh read-only directory and checks that each config is the right `linux` platform, runs as a numeric non-root user and has no shell entrypoint.
+4. It reads the tip of `main`, logs in to Docker Hub, creates the public repository `sudtanj/<name>` when it is missing, and stops when the repository is private.
+5. A first `crane:debug` container, started with the token on standard input, pushes both archives by digest and the manifest list `sha-<12 hex>`. The runner checks that the list has exactly `linux/amd64` and `linux/arm64`. After a second tip read, a second container tags `latest`, only when the commit is still the tip of `main`; an older commit ends with `published sha-<12> not latest`.
+
+The pipeline never lists a secret. The token reaches only the Hub login request and the two publish containers, on standard input. It comes from the Bitwarden keys `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, which the watch entry lists in `secrets` together with `allow_docker = true` and no `secret_branches`. The login name must equal the namespace `sudtanj`.
+
+The sidecar is privileged. Whoever controls a `main` build step can reach the host through it and is effectively a token holder. `main` is owner-merged, and the check is review help, not a barrier. Rootless BuildKit is the future fix and is out of scope. After a publish, pull the image without a login and confirm both tags list the two platforms (the post-publish check in the root `README.md`).
 
 ## Run a pipeline locally
 

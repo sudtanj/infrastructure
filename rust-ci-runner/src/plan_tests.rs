@@ -179,7 +179,7 @@ fn two_branches_at_one_sha_plan_once_with_the_alphabetically_first_name() {
 
 #[test]
 fn a_shared_sha_goes_to_the_default_branch_when_it_is_among_them() {
-    // R2, FR-060
+    // R2, FR-012; the tick passes no secrets (T017b)
     let api = fake();
     add_repo(
         &api,
@@ -191,12 +191,12 @@ fn a_shared_sha_goes_to_the_default_branch_when_it_is_among_them() {
     let rows = rows(&fin);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].branch, "main");
-    assert!(rows[0].secrets_ok);
+    assert!(!rows[0].secrets_ok);
 }
 
 #[test]
-fn a_secret_branch_among_several_at_one_sha_allows_secrets() {
-    // R2: the row is named for the first branch, secrets follow any match
+fn a_secret_branch_among_several_at_one_sha_still_gives_the_tick_no_secrets() {
+    // R2: the row is named for the first branch; `secret_branches` no longer opens secrets on the tick
     let api = fake();
     add_repo(&api, R, &[("alpha", 1, 10), ("release/1", 1, 10)], &["."]);
     let list = entries(&[(R, "secret_branches = [\"release/*\"]")]);
@@ -204,7 +204,7 @@ fn a_secret_branch_among_several_at_one_sha_allows_secrets() {
     let rows = rows(&fin);
     assert_eq!(
         (rows.len(), rows[0].branch.as_str(), rows[0].secrets_ok),
-        (1, "alpha", true)
+        (1, "alpha", false)
     );
 }
 
@@ -291,7 +291,44 @@ fn rows_carry_repo_id_secrets_ok_and_retry() {
     let (_, fin) = plan_all(&api, &entries(&[(R, "id = 123")]), &opts());
     let r = rows(&fin)[0].clone();
     assert_eq!(r.repo_id, "123");
-    assert!(r.secrets_ok && !r.retry);
+    assert!(!r.secrets_ok && !r.retry);
+}
+
+#[test]
+fn a_public_repo_image_row_gets_docker_and_secrets() {
+    // T048
+    let api = fake();
+    api.set_repo(R, 123, false, "main");
+    add_repo(&api, R, &[("main", 1, 10)], &["docker", "docker/img"]);
+    let list = entries(&[(R, "id = 123\nallow_docker = true")]);
+    let (_, fin) = plan_all(&api, &list, &opts());
+    let r = rows(&fin)[0].clone();
+    assert!(r.allow_docker && r.secrets_ok);
+}
+
+#[test]
+fn a_private_repo_image_project_gets_one_failure_status_and_no_row() {
+    // T048, T052: a row would end `error` and be retried every tick
+    let (plain, docker) = (fake(), fake());
+    for api in [&plain, &docker] {
+        api.set_repo(R, 123, true, "main");
+        add_repo(api, R, &[("main", 1, 10)], &["docker", "docker/img"]);
+    }
+    let list = entries(&[(R, "id = 123\nallow_docker = true")]);
+    let apis = Apis {
+        plain: &plain,
+        docker: &docker,
+    };
+    let cand = candidates(&apis, &list, &opts());
+    let fin = finish(&apis, cand, &opts());
+    assert!(rows(&fin).is_empty());
+    assert!(plain.posts().is_empty());
+    let p = docker.posts();
+    assert_eq!(p.len(), 1);
+    assert_eq!(
+        (p[0].state.as_str(), p[0].description.as_str()),
+        ("failure", "publish refused: source repository is private")
+    );
 }
 
 #[test]
@@ -359,4 +396,146 @@ fn rows_hold_valid_fields_for_random_fleets() {
             assert_eq!(r.context, crate::projects::context(&r.project));
         }
     }
+}
+
+// ---- 013 T007: entries are named by number, never by repo (FR-005, D6) ----
+
+#[test]
+fn the_summary_lists_each_planned_row_as_item_n_with_no_repo_name() {
+    let api = fake();
+    add_repo(&api, "o/a", &[("main", 1, 100)], &["."]);
+    add_repo(&api, "o/b", &[("main", 2, 90)], &["."]);
+    let (_, fin) = plan_all(&api, &entries(&[("o/a", ""), ("o/b", "")]), &opts());
+    let items: Vec<&str> = fin
+        .summary
+        .lines()
+        .filter(|l| l.starts_with("- item "))
+        .collect();
+    assert_eq!(items, ["- item 0", "- item 1"], "{}", fin.summary);
+    assert!(!fin.summary.contains("o/a") && !fin.summary.contains("o/b"));
+}
+
+#[test]
+fn a_problem_line_names_the_entry_by_its_position_in_the_list() {
+    // entry 2 fails; entry 1 and 3 are fine
+    let api = fake();
+    for (r, n) in [("o/a", 1), ("o/b", 2), ("o/c", 3)] {
+        add_repo(&api, r, &[("main", n, 10)], &["."]);
+    }
+    api.fail(
+        "branches o/b",
+        crate::github::ApiError::Http(404, "gone".into()),
+    );
+    let list = entries(&[("o/a", ""), ("o/b", ""), ("o/c", "")]);
+    let (cand, fin) = plan_all(&api, &list, &opts());
+    assert_eq!(cand.problems, ["entry 2: HTTP 404"]);
+    assert_eq!(fin.problems, ["entry 2: HTTP 404"]);
+    assert!(
+        fin.summary.contains("- entry 2: HTTP 404"),
+        "{}",
+        fin.summary
+    );
+}
+
+#[test]
+fn the_entry_number_is_the_table_position_not_the_index_into_the_slice() {
+    // K survives the docker partition: `main` hands phase A a sub-list, here entries 2 and 3 only
+    let api = fake();
+    add_repo(&api, "o/a", &[("main", 1, 10)], &["."]);
+    add_repo(&api, "o/b", &[("main", 2, 10)], &["."]);
+    add_repo(&api, "o/c", &[("main", 3, 10)], &["."]);
+    api.fail(
+        "branches o/c",
+        crate::github::ApiError::Http(500, "boom".into()),
+    );
+    let list = entries(&[("o/a", ""), ("o/b", ""), ("o/c", "")]);
+    let (cand, _) = plan_all(&api, &list[1..], &opts());
+    assert_eq!(cand.problems, ["entry 3: HTTP 500"]);
+}
+
+#[test]
+fn a_private_repo_refusal_in_phase_c_says_entry_n() {
+    let api = fake();
+    api.set_repo("o/priv", 5, true, "main");
+    add_repo(&api, "o/pub", &[("main", 1, 10)], &["."]);
+    add_repo(&api, "o/priv", &[("main", 2, 10)], &["."]);
+    let o = Opts {
+        b_private: false,
+        log_store: false,
+        ..opts()
+    };
+    let (_, fin) = plan_all(&api, &entries(&[("o/pub", ""), ("o/priv", "")]), &o);
+    assert_eq!(
+        fin.problems,
+        ["entry 2: private repository, public runner repo and no log store"]
+    );
+    assert!(!fin.summary.contains("o/priv"), "{}", fin.summary);
+}
+
+#[test]
+fn an_api_error_that_quotes_a_repo_name_is_masked_when_the_repo_is_a_seed() {
+    // D6: `plan_a` seeds `Opts.secrets` with every repo and owner; this is that contract at the library
+    let api = fake();
+    add_repo(
+        &api,
+        "SECRETMARK-OWN/SECRETMARK_REPO",
+        &[("main", 1, 10)],
+        &["."],
+    );
+    api.fail(
+        "branches SECRETMARK-OWN/SECRETMARK_REPO",
+        crate::github::ApiError::Net(
+            "GET /x: SECRETMARK-OWN/SECRETMARK_REPO exploded under SECRETMARK-OWN".into(),
+        ),
+    );
+    let list = entries(&[("SECRETMARK-OWN/SECRETMARK_REPO", "")]);
+    let o = Opts {
+        secrets: vec![
+            "SECRETMARK-OWN/SECRETMARK_REPO".to_string(),
+            "SECRETMARK-OWN".to_string(),
+        ],
+        ..opts()
+    };
+    let (cand, fin) = plan_all(&api, &list, &o);
+    let all = format!("{:?}{:?}{}", cand.problems, fin.problems, fin.summary);
+    assert!(all.contains("entry 1: "), "{all}");
+    assert!(!all.contains("SECRETMARK"), "{all}");
+}
+
+#[test]
+fn a_repo_shorter_than_four_characters_is_not_masked_so_no_message_may_quote_it() {
+    // the redactor ignores values under 4 chars: the message must not carry the name at all
+    let api = fake();
+    add_repo(&api, "a/b", &[("main", 1, 10)], &["."]);
+    api.fail(
+        "branches a/b",
+        crate::github::ApiError::Http(404, "a/b not found".into()),
+    );
+    let o = Opts {
+        secrets: vec!["a/b".to_string()],
+        ..opts()
+    };
+    let (_, fin) = plan_all(&api, &entries(&[("a/b", "")]), &o);
+    assert_eq!(fin.problems, ["entry 1: HTTP 404"]);
+}
+
+#[test]
+fn a_broken_folder_pipeline_file_never_spoils_a_sibling_folder_in_the_plan() {
+    // 013 T036: the plan lists folders and never reads a `.factory-ci.toml`; each folder is its own row,
+    // so a folder whose file is garbage is the job's problem (`bad folder` fails there), not the repo's.
+    let api = fake();
+    add_repo(&api, R, &[("main", 1, 10)], &["good", "garbage"]);
+    let (cand, fin) = plan_all(&api, &entries(&[(R, "")]), &opts());
+    let mut ctx: Vec<_> = rows(&fin).iter().map(|r| r.project.clone()).collect();
+    ctx.sort();
+    assert_eq!(ctx, ["garbage", "good"]);
+    assert!(cand.problems.is_empty(), "{:?}", cand.problems);
+    assert!(fin.problems.is_empty(), "{:?}", fin.problems);
+    assert!(
+        api.calls()
+            .iter()
+            .all(|c| !c.contains("blob") && !c.contains("contents")),
+        "the plan read file content: {:?}",
+        api.calls()
+    );
 }

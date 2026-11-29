@@ -1,11 +1,16 @@
+pub mod archive;
 pub mod ci;
 pub mod engine;
+pub mod export;
 pub mod github;
+pub mod hub;
+pub mod image;
 pub mod job;
 pub mod log;
 pub mod pipeline;
 pub mod plan;
 pub mod projects;
+pub mod publish;
 pub mod redact;
 pub mod ship;
 pub mod store;
@@ -15,11 +20,21 @@ pub mod walk;
 pub mod watch;
 
 #[cfg(test)]
+mod archive_tests;
+#[cfg(test)]
 mod ci_tests;
+#[cfg(test)]
+mod engine_tests;
+#[cfg(test)]
+mod export_tests;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
 mod github_tests;
+#[cfg(test)]
+mod hub_tests;
+#[cfg(test)]
+mod image_tests;
 #[cfg(test)]
 mod job_tests;
 #[cfg(test)]
@@ -29,11 +44,19 @@ mod plan_error_tests;
 #[cfg(test)]
 mod plan_hardening_tests;
 #[cfg(test)]
+mod plan_hostile_tests;
+#[cfg(test)]
+mod plan_image_tests;
+#[cfg(test)]
 mod plan_race_tests;
 #[cfg(test)]
 mod plan_tests;
 #[cfg(test)]
+mod projects_image_tests;
+#[cfg(test)]
 mod projects_tests;
+#[cfg(test)]
+mod publish_tests;
 #[cfg(test)]
 mod secret_names_tests;
 #[cfg(test)]

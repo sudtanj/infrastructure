@@ -30,7 +30,22 @@ pub struct Step {
 struct File {
     #[serde(default)]
     steps: BTreeMap<String, Step>,
+    /// `parse_export` reads the table; a pipeline run ignores it.
+    #[serde(default, rename = "export")]
+    _export: Option<toml::Value>,
 }
+
+/// The file as `parse_export` reads it: the steps are not looked at.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportFile {
+    #[serde(default, rename = "steps")]
+    _steps: Option<toml::Value>,
+    export: Option<toml::Value>,
+}
+
+/// Slots `EXPORT_01`..`EXPORT_50`.
+pub const MAX_EXPORT: usize = 50;
 
 #[derive(Debug, Clone)]
 pub struct Pipeline {
@@ -76,6 +91,8 @@ pub fn valid_secret_name(s: &str) -> bool {
         "ACTIONS_",
         "RUNNER_",
         "BWS_",
+        "BW_",
+        "BITWARDEN",
         "BASH_",
         "ITEM_",
         "LD_",
@@ -124,6 +141,64 @@ pub fn parse(text: &str) -> Result<Pipeline, Vec<String>> {
     } else {
         Err(bad)
     }
+}
+
+/// A secret name the exporter may write: the step rule, upper case, at most 128 characters.
+pub fn valid_export_name(s: &str) -> bool {
+    s.len() <= 128
+        && valid_secret_name(s)
+        && s.bytes()
+            .all(|b| b == b'_' || b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// `EXPORT_01`..`EXPORT_50` to the slot number; two ASCII digits, nothing else.
+fn export_slot(key: &str) -> Option<usize> {
+    let n = key
+        .strip_prefix("EXPORT_")
+        .filter(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()))?;
+    let n: usize = n.parse().ok()?;
+    (1..=MAX_EXPORT).contains(&n).then_some(n)
+}
+
+/// The `[export]` table of a file: slot and name pairs sorted by slot. The steps are not checked. The lines of
+/// `Err` hold a slot number and a reason at most, never a key, a name or file text.
+pub fn parse_export(text: &str) -> Result<Vec<(usize, String)>, Vec<String>> {
+    let one = |m: &str| Err(vec![m.to_string()]);
+    if text.len() > MAX_BYTES {
+        return one("file too large");
+    }
+    let Ok(file) = toml::from_str::<ExportFile>(text) else {
+        return one("invalid TOML");
+    };
+    let Some(table) = file.export else {
+        return one("no export table");
+    };
+    let toml::Value::Table(table) = table else {
+        return one("export is not a table");
+    };
+    if table.is_empty() {
+        return one("export list is empty");
+    }
+    let (mut pairs, mut bad) = (Vec::new(), Vec::new());
+    for (key, value) in &table {
+        let Some(slot) = export_slot(key) else {
+            bad.push("a key is not a slot".to_string());
+            continue;
+        };
+        match value.as_str() {
+            Some(name) if !valid_export_name(name) => bad.push(format!("slot {slot:02}: bad name")),
+            Some(name) if pairs.iter().any(|(_, n)| n == name) => {
+                bad.push(format!("slot {slot:02}: repeated name"))
+            }
+            Some(name) => pairs.push((slot, name.to_string())),
+            None => bad.push(format!("slot {slot:02}: bad name")),
+        }
+    }
+    if !bad.is_empty() {
+        return Err(bad);
+    }
+    pairs.sort();
+    Ok(pairs)
 }
 
 impl Pipeline {
@@ -265,6 +340,32 @@ impl Pipeline {
             .map(|(name, _)| format!("step {name} needs docker but repo does not allow it"))
             .collect()
     }
+
+    /// Every requested secret name, sorted, once each.
+    pub fn secret_names(&self) -> Vec<String> {
+        let names: BTreeSet<_> = self.steps.values().flat_map(|s| &s.secrets).collect();
+        names.into_iter().cloned().collect()
+    }
+
+    /// `(step, name)` of every requested name that is not byte-equal to an entry of `allowed`.
+    pub fn unlisted(&self, allowed: &[String]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (step, s) in &self.steps {
+            for name in s.secrets.iter().filter(|n| !allowed.contains(n)) {
+                out.push((step.clone(), name.clone()));
+            }
+        }
+        out
+    }
+
+    /// Secrets and docker access never share a pipeline, whatever the flags.
+    pub fn docker_secret_problems(&self) -> Vec<String> {
+        if self.needs_docker() && self.steps.values().any(|s| !s.secrets.is_empty()) {
+            vec!["a pipeline with secrets cannot have docker steps".to_string()]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -343,6 +444,14 @@ secrets = ["PATH"]
         assert!(has(&v, "step c: image must not start"));
         assert!(has(&v, "step c: timeout"));
         assert!(has(&v, "step c: invalid secret name 'PATH'"));
+    }
+
+    #[test]
+    fn dockerhub_names_are_valid_secret_names() {
+        // 012 T024: the two names the image publish step reads
+        for name in ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"] {
+            assert!(valid_secret_name(name), "{name}");
+        }
     }
 
     #[test]
@@ -509,5 +618,537 @@ commands = ["x"]
         let v = bad("[steps.ci]\nimage = \"x\"\ncommands = [\"y\"]\n");
         assert!(has(&v, "'ci' is reserved"), "{v:?}");
         assert!(parse("[steps.ci2]\nimage = \"x\"\ncommands = [\"y\"]\n").is_ok());
+    }
+
+    // 010 T002. FR-001 to FR-004, FR-007, FR-009; I4.
+    // Planned: `Pipeline::secret_names(&self) -> Vec<String>` (sorted, each once),
+    // `Pipeline::unlisted(&self, &[String]) -> Vec<(String, String)>` (`(step, name)` of every name not
+    // byte-equal to an entry), `Pipeline::docker_secret_problems(&self) -> Vec<String>` (empty when fine).
+    // Steps: `(name, secrets, docker)`.
+    fn made(steps: &[(&str, Vec<&str>, bool)]) -> Pipeline {
+        let mut t = String::new();
+        for (name, secrets, docker) in steps {
+            let list: Vec<String> = secrets.iter().map(|s| format!("{s:?}")).collect();
+            t.push_str(&format!(
+                "[steps.{name}]\nimage = \"x\"\ncommands = [\"y\"]\nsecrets = [{}]\ndocker = {docker}\n",
+                list.join(", ")
+            ));
+        }
+        parse(&t).unwrap()
+    }
+
+    fn allow(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn sorted(mut v: Vec<(String, String)>) -> Vec<(String, String)> {
+        v.sort();
+        v
+    }
+
+    fn pair(a: &str, b: &str) -> (String, String) {
+        (a.to_string(), b.to_string())
+    }
+
+    #[test]
+    fn secret_names_returns_each_name_once_sorted() {
+        let p = made(&[
+            ("b", vec!["ZED_KEY", "ALPHA_KEY"], false),
+            ("a", vec!["ALPHA_KEY", "MID_KEY"], false),
+            ("c", vec![], false),
+        ]);
+        assert_eq!(p.secret_names(), ["ALPHA_KEY", "MID_KEY", "ZED_KEY"]);
+        assert!(made(&[("a", vec![], false)]).secret_names().is_empty());
+        // a name repeated inside one step is still one name
+        assert_eq!(
+            made(&[("a", vec!["X_KEY", "X_KEY"], false)]).secret_names(),
+            ["X_KEY"]
+        );
+    }
+
+    #[test]
+    fn unlisted_is_empty_when_every_name_is_allowed() {
+        let p = made(&[
+            ("a", vec!["ONE_KEY", "TWO_KEY"], false),
+            ("b", vec!["ONE_KEY"], false),
+        ]);
+        assert!(p.unlisted(&allow(&["TWO_KEY", "ONE_KEY"])).is_empty());
+        assert!(p
+            .unlisted(&allow(&["ONE_KEY", "TWO_KEY", "EXTRA_KEY"]))
+            .is_empty());
+        assert!(made(&[("a", vec![], false)]).unlisted(&[]).is_empty());
+    }
+
+    #[test]
+    fn unlisted_reports_each_miss_with_its_step() {
+        let p = made(&[
+            ("a", vec!["ONE_KEY", "TWO_KEY"], false),
+            ("b", vec!["ONE_KEY"], false),
+        ]);
+        // one allowed, one listed
+        assert_eq!(p.unlisted(&allow(&["ONE_KEY"])), [pair("a", "TWO_KEY")]);
+        // empty allowlist: every (step, name) pair
+        assert_eq!(
+            sorted(p.unlisted(&[])),
+            [
+                pair("a", "ONE_KEY"),
+                pair("a", "TWO_KEY"),
+                pair("b", "ONE_KEY")
+            ]
+        );
+        // each miss
+        assert_eq!(
+            sorted(p.unlisted(&allow(&["TWO_KEY"]))),
+            [pair("a", "ONE_KEY"), pair("b", "ONE_KEY")]
+        );
+    }
+
+    #[test]
+    fn unlisted_compares_bytes_so_a_case_difference_is_a_miss() {
+        let p = made(&[("a", vec!["SITE_API_KEY"], false)]);
+        for near in [
+            "site_api_key",
+            "Site_Api_Key",
+            "SITE_API_KEY_",
+            "SITE_API_KE",
+            "SITE_API_KEY ",
+        ] {
+            assert_eq!(
+                p.unlisted(&allow(&[near])),
+                [pair("a", "SITE_API_KEY")],
+                "{near}"
+            );
+        }
+        assert!(p.unlisted(&allow(&["SITE_API_KEY"])).is_empty());
+    }
+
+    // I4: empty if and only if the names are a subset; a bigger allowlist never adds a miss.
+    #[test]
+    fn unlisted_is_empty_iff_names_are_a_subset_and_growing_never_adds() {
+        let p = made(&[
+            ("a", vec!["ONE_KEY", "TWO_KEY"], false),
+            ("b", vec!["THREE_KEY"], false),
+        ]);
+        let universe = ["ONE_KEY", "TWO_KEY", "THREE_KEY", "FOUR_KEY"];
+        for mask in 0u32..16 {
+            let sub: Vec<&str> = (0..4)
+                .filter(|i| mask & (1u32 << *i) != 0)
+                .map(|i| universe[i])
+                .collect();
+            let names = p.secret_names();
+            let subset = names.iter().all(|n| sub.contains(&n.as_str()));
+            let miss = p.unlisted(&allow(&sub));
+            assert_eq!(miss.is_empty(), subset, "{sub:?}");
+            for extra in universe {
+                let mut bigger = sub.clone();
+                bigger.push(extra);
+                assert!(
+                    p.unlisted(&allow(&bigger)).len() <= miss.len(),
+                    "{sub:?} + {extra}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn docker_secret_problems_flags_secrets_with_any_docker_step() {
+        // one step that has both
+        assert!(!made(&[("a", vec!["ONE_KEY"], true)])
+            .docker_secret_problems()
+            .is_empty());
+        // two separate steps
+        let two = made(&[("a", vec!["ONE_KEY"], false), ("b", vec![], true)]);
+        assert!(!two.docker_secret_problems().is_empty());
+        let two = made(&[("a", vec![], true), ("b", vec!["ONE_KEY"], false)]);
+        assert!(!two.docker_secret_problems().is_empty());
+        // docker alone, secrets alone, neither
+        assert!(made(&[("a", vec![], true), ("b", vec![], false)])
+            .docker_secret_problems()
+            .is_empty());
+        assert!(made(&[("a", vec!["ONE_KEY"], false)])
+            .docker_secret_problems()
+            .is_empty());
+        assert!(made(&[("a", vec![], false)])
+            .docker_secret_problems()
+            .is_empty());
+        // it takes no flag: the existing docker rule still has its own answer
+        let p = made(&[("a", vec!["ONE_KEY"], true)]);
+        assert!(p.docker_problems(true).is_empty());
+        assert!(!p.docker_secret_problems().is_empty());
+    }
+
+    #[test]
+    fn each_runner_setting_is_refused_in_a_step() {
+        for name in [
+            "FACTORY_CI_TOKEN",
+            "FACTORY_CI_LOG_URL",
+            "FACTORY_CI_LOG_USER",
+            "FACTORY_CI_LOG_TOKEN",
+            "BW_X",
+            "bw_x",
+            "BW_",
+            "BITWARDEN",
+            "bitwarden_x",
+            "Bitwarden",
+            "BITWARDENX",
+        ] {
+            assert!(!valid_secret_name(name), "{name} must be reserved");
+            let t = format!("[steps.a]\nimage = \"x\"\ncommands = [\"y\"]\nsecrets = [{name:?}]\n");
+            let v = bad(&t);
+            assert!(has(&v, name), "{name} not named in {v:?}");
+        }
+        // names that only look similar stay usable
+        for name in ["BWX", "BITWARD", "MY_BW_KEY", "SITE_API_KEY"] {
+            assert!(valid_secret_name(name), "{name}");
+        }
+    }
+}
+
+// 014 T004 (test-first). `[export]` slot map. Planned shapes (the engineer matches them):
+// `MAX_EXPORT: usize = 50`, `valid_export_name(&str) -> bool` (`valid_secret_name` and `^[A-Z_][A-Z0-9_]{0,127}$`),
+// `parse_export(&str) -> Result<Vec<(usize, String)>, Vec<String>>` (pairs sorted by slot, 1 to 50). The `Err`
+// lines are exactly `no export table` and `export list is empty` for those two cases, and `slot NN: bad name`
+// or `slot NN: repeated name` per problem slot (NN two digits); a key that is not a slot gets a line that never
+// holds the key. No line holds a Bitwarden name or any file text. FR-009 to FR-012, I5, I10.
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    const STEPS: &str = "[steps.lint]\nimage = \"alpine\"\ncommands = [\"echo lint\"]\n\n\
+        [steps.build]\nimage = \"alpine\"\ncommands = [\"echo build\"]\ndepends_on = [\"lint\"]\nsecrets = [\"NAME_ONE\"]\n";
+
+    /// Raw TOML for each value, so a test can write a number or a list.
+    fn raw(pairs: &[(&str, &str)]) -> String {
+        let mut t = String::from("[export]\n");
+        for (k, v) in pairs {
+            t.push_str(&format!("{k} = {v}\n"));
+        }
+        t
+    }
+
+    fn quoted(pairs: &[(&str, &str)]) -> String {
+        let q: Vec<(&str, String)> = pairs.iter().map(|(k, v)| (*k, format!("{v:?}"))).collect();
+        let r: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        raw(&r)
+    }
+
+    fn refused(t: &str) -> Vec<String> {
+        match parse_export(t) {
+            Err(v) => v,
+            Ok(p) => panic!("accepted {p:?} for {t}"),
+        }
+    }
+
+    fn slot_line(l: &str) -> bool {
+        l.strip_prefix("slot ").is_some_and(|r| {
+            r.len() > 4
+                && r.as_bytes()[..2].iter().all(u8::is_ascii_digit)
+                && r.as_bytes()[2] == b':'
+        })
+    }
+
+    #[test]
+    fn pairs_come_back_sorted_by_slot() {
+        let t = quoted(&[
+            ("EXPORT_03", "NAME_THREE"),
+            ("EXPORT_01", "NAME_ONE"),
+            ("EXPORT_50", "NAME_LAST"),
+            ("EXPORT_02", "NAME_TWO"),
+        ]);
+        assert_eq!(
+            parse_export(&t).unwrap(),
+            vec![
+                (1, "NAME_ONE".to_string()),
+                (2, "NAME_TWO".to_string()),
+                (3, "NAME_THREE".to_string()),
+                (50, "NAME_LAST".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_table_and_an_empty_table_have_their_own_line() {
+        assert_eq!(refused(""), ["no export table"]);
+        assert_eq!(refused(STEPS), ["no export table"]);
+        assert_eq!(refused("[export]\n"), ["export list is empty"]);
+        assert_eq!(
+            refused(&format!("{STEPS}\n[export]\n")),
+            ["export list is empty"]
+        );
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_slot_refuses_the_whole_list_and_is_never_printed() {
+        for key in [
+            "EXPORT_00",
+            "EXPORT_51",
+            "EXPORT_99",
+            "EXPORT_1",
+            "EXPORT_001",
+            "export_01",
+            "Export_01",
+            "OTHER",
+            "SECRETMARK_KEY",
+            "\"EXPORT_01 \"",
+            "\" EXPORT_01\"",
+            "\"EXPORT_0\u{0661}\"",
+            "EXPORT_",
+        ] {
+            let t = quoted(&[("EXPORT_01", "NAME_ONE"), (key, "NAME_TWO")]);
+            let bare = key.trim_matches('"');
+            let lines = refused(&t);
+            assert!(!lines.is_empty(), "{key}");
+            for l in &lines {
+                assert!(!l.contains(bare), "{key} printed in {l:?}");
+                assert!(!l.contains("NAME_ONE") && !l.contains("NAME_TWO"), "{l}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_string_refuses_the_list() {
+        for v in [
+            "5",
+            "true",
+            "1.5",
+            "[\"NAME_ONE\"]",
+            "{ a = 1 }",
+            "1979-05-27",
+        ] {
+            let t = raw(&[("EXPORT_01", v), ("EXPORT_02", "\"NAME_TWO\"")]);
+            let lines = refused(&t);
+            assert!(lines.iter().all(|l| !l.contains("NAME_TWO")), "{v}");
+        }
+        // an export table that is not a table
+        for t in [
+            "export = \"NAME_ONE\"\n",
+            "export = 5\n",
+            "[[export]]\nEXPORT_01 = \"NAME_ONE\"\n",
+        ] {
+            assert!(parse_export(t).is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    fn each_bad_name_is_refused_with_its_slot_and_a_reason() {
+        let long129 = "A".repeat(129);
+        let cases: Vec<&str> = vec![
+            "name_one",
+            "Name_One",
+            "",
+            "1BAD",
+            "NAME-ONE",
+            "NAME ONE",
+            "NAME.ONE",
+            "NAME\\nTWO",
+            "N\u{c4}ME",
+            "BWS_X",
+            "BW_X",
+            "BITWARDEN_X",
+            "PATH",
+            "HOME",
+            "FACTORY_CI_TOKEN",
+            "FACTORY_CI_X",
+            "GITHUB_X",
+            "RUNNER_X",
+            "DOCKER_X",
+            "LD_PRELOAD",
+            "HTTPS_PROXY",
+            long129.as_str(),
+        ];
+        for name in cases {
+            let t = quoted(&[("EXPORT_07", name)]);
+            let lines = refused(&t);
+            assert_eq!(lines, ["slot 07: bad name"], "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_of_128_characters_and_the_edge_shapes_pass() {
+        let long128 = "A".repeat(128);
+        for name in [
+            long128.as_str(),
+            "A",
+            "_",
+            "_LEADING",
+            "NAME_1",
+            "A1B2",
+            "BWX",
+            "MY_BW_KEY",
+        ] {
+            let t = quoted(&[("EXPORT_01", name)]);
+            assert_eq!(
+                parse_export(&t).unwrap(),
+                vec![(1, name.to_string())],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_slots_with_one_name_refuse_the_list_without_the_name() {
+        let t = quoted(&[
+            ("EXPORT_01", "NAME_ONE"),
+            ("EXPORT_02", "NAME_TWO"),
+            ("EXPORT_03", "NAME_ONE"),
+        ]);
+        let lines = refused(&t);
+        assert!(
+            lines.iter().any(|l| l.ends_with(": repeated name")),
+            "{lines:?}"
+        );
+        for l in &lines {
+            assert!(slot_line(l), "{l}");
+            assert!(!l.contains("NAME_"), "{l}");
+        }
+        // case differs: two names, not a repeat
+        let t = quoted(&[("EXPORT_01", "NAME_ONE"), ("EXPORT_02", "NAME_ONE2")]);
+        assert!(parse_export(&t).is_ok());
+    }
+
+    #[test]
+    fn fifty_slots_pass_in_order() {
+        let names: Vec<String> = (1..=50).map(|i| format!("NAME_{i:02}")).collect();
+        let keys: Vec<String> = (1..=50).map(|i| format!("EXPORT_{i:02}")).collect();
+        let pairs: Vec<(&str, &str)> = keys
+            .iter()
+            .zip(&names)
+            .map(|(k, n)| (k.as_str(), n.as_str()))
+            .collect();
+        let got = parse_export(&quoted(&pairs)).unwrap();
+        assert_eq!(got.len(), 50);
+        assert_eq!(MAX_EXPORT, 50);
+        for (i, (slot, name)) in got.iter().enumerate() {
+            assert_eq!(*slot, i + 1);
+            assert_eq!(name, &names[i]);
+        }
+    }
+
+    #[test]
+    fn a_top_level_key_other_than_steps_and_export_is_refused() {
+        let t = format!("extra = 1\n{}", quoted(&[("EXPORT_01", "NAME_ONE")]));
+        assert!(parse_export(&t).is_err());
+        // `extra` must come first: after a table header it would be a key of that table
+        let t = format!(
+            "extra = 1\n{STEPS}\n{}",
+            quoted(&[("EXPORT_01", "NAME_ONE")])
+        );
+        assert!(parse(&format!("{STEPS}\nextra = 1\n")).is_err());
+        assert!(parse_export(&t).is_err());
+        assert!(parse(&t).is_err());
+    }
+
+    #[test]
+    fn an_export_only_file_passes_export_and_fails_parse_without_steps() {
+        let t = quoted(&[("EXPORT_01", "NAME_ONE")]);
+        assert!(parse_export(&t).is_ok());
+        let e = parse(&t).unwrap_err();
+        assert!(e.iter().any(|m| m == "no steps defined"), "{e:?}");
+    }
+
+    #[test]
+    fn parse_export_skips_the_step_checks() {
+        // the export reads the table only: a step that parse refuses does not matter
+        let t = format!(
+            "[steps.a]\ncommands = [\"x\"]\n\n{}",
+            quoted(&[("EXPORT_01", "NAME_ONE")])
+        );
+        assert!(parse(&t).is_err());
+        assert_eq!(parse_export(&t).unwrap(), vec![(1, "NAME_ONE".to_string())]);
+    }
+
+    #[test]
+    fn parse_of_any_file_is_the_same_with_and_without_an_export_table() {
+        let plain = parse(STEPS).unwrap();
+        let tables = [
+            quoted(&[("EXPORT_01", "NAME_ONE")]),
+            quoted(&[("EXPORT_01", "NAME_ONE"), ("EXPORT_02", "NAME_TWO")]),
+            // parse does not judge the table: a bad one has no effect on a pipeline run
+            raw(&[("OTHER", "5")]),
+            raw(&[("EXPORT_01", "[1]")]),
+            "[export]\n".to_string(),
+        ];
+        for ex in tables {
+            let with = parse(&format!("{STEPS}\n{ex}")).unwrap_or_else(|e| panic!("{ex}: {e:?}"));
+            assert_eq!(
+                format!("{:?}", with.steps),
+                format!("{:?}", plain.steps),
+                "{ex}"
+            );
+            let before = parse(&format!("{ex}\n{STEPS}")).unwrap();
+            assert_eq!(format!("{:?}", before.steps), format!("{:?}", plain.steps));
+        }
+        // the steps of a file with an export table come back as written
+        let p = parse(&format!(
+            "{STEPS}\n{}",
+            quoted(&[("EXPORT_01", "NAME_ONE")])
+        ))
+        .unwrap();
+        assert_eq!(p.steps.len(), 2);
+        assert_eq!(p.secret_names(), ["NAME_ONE"]);
+    }
+
+    #[test]
+    fn a_file_with_steps_and_export_gives_the_pairs() {
+        let t = format!("{STEPS}\n{}", quoted(&[("EXPORT_02", "NAME_TWO")]));
+        assert_eq!(parse_export(&t).unwrap(), vec![(2, "NAME_TWO".to_string())]);
+    }
+
+    #[test]
+    fn a_syntax_error_and_a_repeated_key_hold_no_file_text() {
+        for t in [
+            "[export]\nEXPORT_01 = SECRETMARK_RAW\n",
+            "[export\nEXPORT_01 = \"SECRETMARK_NAME\"\n",
+            "[export]\nEXPORT_01 = \"SECRETMARK_ONE\"\nEXPORT_01 = \"SECRETMARK_TWO\"\n",
+            "SECRETMARK_BARE\n[export]\n",
+        ] {
+            let lines = refused(t);
+            assert!(!lines.is_empty());
+            for l in &lines {
+                assert!(!l.contains("SECRETMARK"), "{t:?} leaked in {l:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_over_the_size_cap_is_refused() {
+        let pad = "x".repeat(MAX_BYTES);
+        let t = format!("[export]\nEXPORT_01 = \"NAME_ONE\"\n# {pad}\n");
+        assert!(t.len() > MAX_BYTES);
+        assert!(parse_export(&t).is_err());
+    }
+
+    #[test]
+    fn export_names_follow_the_secret_name_rule_and_the_uppercase_rule() {
+        let z128 = "Z".repeat(128);
+        for ok in ["NAME_ONE", "A", "_X", "X9", z128.as_str()] {
+            assert!(valid_export_name(ok), "{ok}");
+        }
+        let z129 = "Z".repeat(129);
+        for bad in [
+            "",
+            "name",
+            "Name",
+            "1X",
+            "A-B",
+            "A B",
+            "BWS_X",
+            "PATH",
+            "FACTORY_CI_X",
+            z129.as_str(),
+        ] {
+            assert!(!valid_export_name(bad), "{bad}");
+        }
+        // anything the step rule refuses is refused here too
+        for n in [
+            "PATH",
+            "HOME",
+            "FACTORY_CI_TOKEN",
+            "GITHUB_X",
+            "BWS_X",
+            "LD_X",
+        ] {
+            assert!(!valid_secret_name(n) && !valid_export_name(n), "{n}");
+        }
     }
 }
