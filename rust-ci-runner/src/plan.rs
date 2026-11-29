@@ -80,6 +80,8 @@ impl Default for Opts {
 /// The matrix row (data-model.md Item). `run_id` and `n` are set by phase C.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Item {
+    /// The list entry number the row came from; the only name a message may use for it.
+    pub entry: usize,
     pub repo: String,
     pub repo_id: String,
     pub sha: String,
@@ -102,6 +104,7 @@ pub struct Item {
 /// A status post phase C still has to make.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
+    pub entry: usize,
     pub repo: String,
     pub sha: String,
     pub context: String,
@@ -160,8 +163,8 @@ fn reason(e: &ApiError) -> String {
     }
 }
 
-fn problem(red: &Redactor, repo: &str, why: &str) -> String {
-    let s = red.apply(&format!("{repo}: {why}"));
+fn problem(red: &Redactor, label: &str, why: &str) -> String {
+    let s = red.apply(&format!("{label}: {why}"));
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
@@ -174,7 +177,7 @@ pub fn candidates(apis: &Apis, list: &[WatchEntry], o: &Opts) -> Candidates {
     let names = |from: usize| {
         list[from..]
             .iter()
-            .map(|e| e.repo.clone())
+            .map(|e| format!("entry {}", e.number))
             .collect::<Vec<_>>()
     };
     // One cache and one `GET /user` per token, made at the first entry that uses it (FR-050).
@@ -209,7 +212,10 @@ pub fn candidates(apis: &Apis, list: &[WatchEntry], o: &Opts) -> Candidates {
                 c.unchanged.extend(p.unchanged);
                 c.invalid.extend(p.invalid);
             }
-            Err(Stop::Problem(why)) => c.problems.push(problem(&red, &e.repo, &why)),
+            Err(Stop::Problem(why)) => {
+                c.problems
+                    .push(problem(&red, &format!("entry {}", e.number), &why))
+            }
             Err(Stop::Limit) => {
                 c.unchecked = names(i);
                 break;
@@ -227,11 +233,8 @@ fn read_repo(
     cache: &mut walk::Cache,
 ) -> Result<Candidates, Stop> {
     let repo = api.repo(&e.repo)?;
-    if let Some(id) = e.id.filter(|id| *id != repo.id) {
-        return Err(Stop::Problem(format!(
-            "id {id} in the list, but the API says {}",
-            repo.id
-        )));
+    if e.id.is_some_and(|id| id != repo.id) {
+        return Err(Stop::Problem("id differs from the list".to_string()));
     }
     let mut tips = api.branches(&e.repo)?;
     tips.retain(|b| e.matches_branch(&b.name));
@@ -270,6 +273,7 @@ fn read_repo(
                 continue;
             };
             let post = |state: &str, description: String| Status {
+                entry: e.number,
                 repo: e.repo.clone(),
                 sha: b.sha.clone(),
                 context: p.context.clone(),
@@ -302,6 +306,7 @@ fn read_repo(
                         .push(post("failure", crate::publish::PRIVATE_SOURCE.into()))
                 }
                 Decision::Run { prev, retry } => out.rows.push(Item {
+                    entry: e.number,
                     repo: e.repo.clone(),
                     repo_id: if e.id == Some(repo.id) {
                         repo.id.to_string()
@@ -408,7 +413,7 @@ impl Writer<'_> {
                 Err(e) => {
                     self.problems.push(problem(
                         self.red,
-                        &s.repo,
+                        &format!("entry {}", s.entry),
                         &format!("status post failed ({})", reason(&e)),
                     ));
                     return false;
@@ -423,21 +428,21 @@ impl Writer<'_> {
 pub fn finish(apis: &Apis, cand: Candidates, o: &Opts) -> Final {
     let red = Redactor::new(o.secrets.clone());
     let mut problems = cand.problems.clone();
-    let mut refused: Vec<String> = Vec::new();
+    let mut refused: Vec<usize> = Vec::new();
     let mut rows = Vec::new();
     for r in cand.rows {
         if r.fail_closed && !o.log_store {
-            if !refused.contains(&r.repo) {
-                refused.push(r.repo);
+            if !refused.contains(&r.entry) {
+                refused.push(r.entry);
             }
         } else {
             rows.push(r);
         }
     }
-    for repo in &refused {
+    for entry in &refused {
         problems.push(problem(
             &red,
-            repo,
+            &format!("entry {entry}"),
             "private repository, public runner repo and no log store",
         ));
     }
@@ -456,6 +461,7 @@ pub fn finish(apis: &Apis, cand: Candidates, o: &Opts) -> Final {
     for r in capped {
         let description = if r.retry { "queued (retry)" } else { "queued" };
         let s = Status {
+            entry: r.entry,
             repo: r.repo.clone(),
             sha: r.sha.clone(),
             context: r.context.clone(),
@@ -509,12 +515,12 @@ pub fn finish(apis: &Apis, cand: Candidates, o: &Opts) -> Final {
     }
 }
 
-/// Markdown with repo names only (FR-058): no branch, sha, project path or secret name.
+/// Markdown with item and entry numbers only (FR-058): no repo, branch, sha, project path or secret name.
 fn summary(kept: &[Item], unchecked: &[String], problems: &[String], counts: [usize; 4]) -> String {
     let [checked, unchanged, waiting, deferred] = counts;
     let mut s = String::from("## factory-ci tick\n\n");
     for r in kept {
-        s.push_str(&format!("- item {}: {}\n", r.n, r.repo));
+        s.push_str(&format!("- item {}\n", r.n));
     }
     s.push_str(&format!(
         "\nchecked repos: {checked}, planned: {}, unchanged: {unchanged}, waiting: {waiting}, writes deferred: {deferred}\n",
