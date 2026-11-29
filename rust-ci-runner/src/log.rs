@@ -32,6 +32,9 @@ pub const FAULTS: &[&str] = &[
     "export list refused",
     "export project unusable",
     "export secrets unreadable",
+    "vault unavailable",
+    "step not allowed",
+    "main not protected",
 ];
 
 /// Printed when the log store answers 401 or 403 to the probe.

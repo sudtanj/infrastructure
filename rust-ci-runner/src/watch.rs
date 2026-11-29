@@ -37,8 +37,10 @@ pub struct WatchEntry {
 
 impl WatchEntry {
     /// 011 D4: a private repo, branch `main`, and `secret_branches` exactly `["main"]`.
-    pub fn store_allowed(&self, _branch: &str, _private: bool) -> bool {
-        todo!("011 T012")
+    pub fn store_allowed(&self, branch: &str, private: bool) -> bool {
+        private
+            && branch == "main"
+            && self.secret_branches.as_deref() == Some(&["main".to_string()][..])
     }
 
     pub fn matches_branch(&self, name: &str) -> bool {

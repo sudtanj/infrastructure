@@ -14,6 +14,21 @@ pub const REQUIRED_KEYS: [&str; 4] = [
     "FACTORY_CI_LOG_TOKEN",
 ];
 
+/// 011: the six runner-only keys, each stored as `<repo>/<NAME>` and handed over as a process variable.
+pub const SCHEDULE_TOKEN: &str = "FACTORY_CI_SCHEDULE_TOKEN";
+pub const VAULT_CLIENTID: &str = "FACTORY_CI_VAULT_CLIENTID";
+pub const VAULT_CLIENTSECRET: &str = "FACTORY_CI_VAULT_CLIENTSECRET";
+pub const VAULT_PASSWORD: &str = "FACTORY_CI_VAULT_PASSWORD";
+pub const VAULT_ORGID: &str = "FACTORY_CI_VAULT_ORGID";
+pub const VAULT_COLLECTIONID: &str = "FACTORY_CI_VAULT_COLLECTIONID";
+pub const VAULT_KEYS: [&str; 5] = [
+    VAULT_CLIENTID,
+    VAULT_CLIENTSECRET,
+    VAULT_PASSWORD,
+    VAULT_ORGID,
+    VAULT_COLLECTIONID,
+];
+
 /// Environment variables of the store settings, named here for `export.rs`, which holds no vendor word.
 pub(crate) const PROJECT_VAR: &str = "FACTORY_CI_BWS_PROJECT";
 pub(crate) const DOCKER_PROJECT_VAR: &str = "FACTORY_CI_BWS_PROJECT_DOCKER";

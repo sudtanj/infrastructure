@@ -952,7 +952,6 @@ fn the_owner_rule_drops_only_the_offending_entries() {
 // ---- 011 T007: `store_allowed`, FR-037 ----
 
 #[test]
-#[ignore = "test-first"]
 fn store_allowed_needs_private_main_and_secret_branches_exactly_main() {
     // plan.md D4
     let entry = |sb: &str| {

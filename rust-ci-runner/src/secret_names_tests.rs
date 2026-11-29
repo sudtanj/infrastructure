@@ -219,7 +219,6 @@ fn fault_text(text: &str) -> String {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn faults_holds_the_three_new_public_lines() {
     // FR-037: membership, never a count
     for line in [
@@ -233,7 +232,6 @@ fn faults_holds_the_three_new_public_lines() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_new_fault_lines_are_closed_a_near_miss_prints_nothing() {
     for near in [
         "vault unavailable: no match",
