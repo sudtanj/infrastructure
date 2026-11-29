@@ -15,7 +15,7 @@ Read on 2026-11-29 from the branch tree (013 included). Nothing was run.
 
 ## R-3 Name rule
 
-- `valid_secret_name` allows lowercase and refuses a leading digit, plus reserved names and prefixes (`BWS_`, `BW_`, `GITHUB_`, `GH_`, `ACTIONS_`, `RUNNER_`, `FACTORY_CI`, `BITWARDEN`, `DOCKER_`, `GIT_`, `PATH`, a `_PROXY` suffix). The owner's extra rule `^[A-Z_][A-Z0-9_]{0,127}$` adds upper case only and the 128-character cap. One function, `valid_export_name`, checks both.
+- `valid_secret_name` allows lowercase and refuses a leading digit, plus reserved names and prefixes (`BWS_`, `BW_`, `GITHUB_`, `GH_`, `ACTIONS_`, `RUNNER_`, `FACTORY_CI`, `BITWARDEN`, `DOCKER_`, `GIT_`, `PATH`, a `_PROXY` suffix). The owner's extra rule `^[A-Z_][A-Z0-9_]{0,127}$` adds upper case only and the 128-character cap. One function, `valid_export_name`, checks both. In revision 2 it checks the values of the `[export]` slot map; the keys are the slots `EXPORT_01`..`EXPORT_50`.
 
 ## R-4 `bws` write syntax (T4)
 
@@ -47,3 +47,11 @@ Read on 2026-11-29 from the branch tree (013 included). Nothing was run.
 ## R-10 Shell test versus Rust test
 
 - The brief forbids touching `.github/scripts/*.sh`. FR-033's "shell test" becomes `tests/export_workflow.rs`, run in the selftest `list` job. Decision D11.
+
+## R-11 Revision 2 (owner decisions, reviews)
+
+- `toJSON(secrets)` is gone: GitHub prints a step's evaluated `env:` block in the public log, so the JSON keys (every secret name) would show. Fifty explicit `EXPORT_NN` env entries and a `jq` filter on the slot names replace it. `jq` is on the hosted `ubuntu-24.04` image (assumed, not run).
+- `store::usable_secret` already refuses control characters, surrounding whitespace, over 32 KiB and lines under 8 characters; the exporter calls it so the two cannot drift. It is private today and becomes `pub(crate)` (T005).
+- The tick pattern for the image (`docker pull -q`, `docker image inspect`, digest regex) is reused in step 1 with a `help | grep export-secrets` check (devops should-fix 2).
+- Pipelines read `FACTORY_CI_BWS_PROJECT` (or the docker project) only (`rust-ci-runner/README.md`, "Secrets"), so a separate export project is invisible to them. Plan D15 and R10.
+- Free plan: 3 machine accounts and 3 projects; two of each are in use (`rust-ci-runner/README.md`).
