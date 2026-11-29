@@ -141,7 +141,7 @@ pub struct SchedStats {
     pub backoff: usize,
     pub refused: usize,
     pub accepted: usize,
-    /// Entries that cannot schedule (other secret branches, docker, public repo); a count, no name.
+    /// Entries with `secret_branches` that cannot schedule (other branches, docker, public repo); a count, no name.
     pub ignored: usize,
 }
 
@@ -373,7 +373,7 @@ fn read_repo(
     if let Some(tip) = main_tip {
         if e.store_allowed("main", repo.private) && !e.allow_docker {
             scheduled(api, e, o, cache, (&repo, &tip), reads, &mut out)?;
-        } else {
+        } else if e.secret_branches.is_some() {
             out.sched.ignored += 1;
         }
     }

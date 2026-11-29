@@ -24,8 +24,13 @@ FROM bws-${TARGETARCH} AS bws
 # The standalone linux binary was tried first and rejected: it is a glibc build and fails on Alpine (fcntl64).
 FROM --platform=$BUILDPLATFORM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 AS bw
 RUN apk add --no-cache nodejs npm
-ADD --checksum=sha256:79607f1362efca6fe1951dce7fee79bbfa7bb8f08a0d91715dece80bc1896168 https://registry.npmjs.org/@bitwarden/cli/-/cli-2026.10.1.tgz /cli.tgz
-RUN npm install -g --prefix /opt/bw --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund /cli.tgz && npm cache clean --force
+WORKDIR /opt/bw
+# bw/package-lock.json pins every transitive dependency by version and sha512 (the tarball is `file:cli.tgz`).
+# To bump the CLI: change the ADD pin and rebuild the lock with `npm install --package-lock-only --ignore-scripts`.
+COPY bw/package.json bw/package-lock.json ./
+ADD --checksum=sha256:79607f1362efca6fe1951dce7fee79bbfa7bb8f08a0d91715dece80bc1896168 https://registry.npmjs.org/@bitwarden/cli/-/cli-2026.10.1.tgz /opt/bw/cli.tgz
+RUN npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund && rm cli.tgz && npm cache clean --force \
+    && mkdir bin && ln -s ../node_modules/.bin/bw bin/bw
 
 FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
 # A global ARG is not visible inside a stage.

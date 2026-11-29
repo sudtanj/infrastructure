@@ -79,7 +79,7 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 - [x] T051 Scheduled prepare errors post the fixed `PIPELINE_REFUSED` text to the public status, detail to Loki only, with a test (FR-072, reviewer 7)
 - [x] T052 Merge gate in `protection.rs` also requires `dismiss_stale_reviews_on_push` and `require_last_push_approval`; no CODEOWNERS fetch; spec, contracts, tests and quickstart (empty ruleset bypass list) updated (security F1)
 - [x] T053 Add `--test bw_list` to the integration command in `rust-ci-runner/.factory-ci.toml` (qa)
-- [ ] T054 Pin `@bitwarden/cli` transitive dependencies: committed `package-lock.json`, Dockerfile `npm ci --ignore-scripts --omit=dev` (security F2); before the first live vault run
+- [x] T054 Pin `@bitwarden/cli` transitive dependencies: committed `package-lock.json`, Dockerfile `npm ci --ignore-scripts --omit=dev` (security F2); lock built by a temporary CI step on this branch (run 46288665582, artifact downloaded, step removed); also stages `bw/` in the release and selftest image context
 
 ## Final Phase: Docs (last task)
 
