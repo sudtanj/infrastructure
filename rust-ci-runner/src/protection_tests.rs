@@ -18,6 +18,8 @@ fn pr(approvals: u64, code_owner: bool) -> Rule {
         kind: "pull_request".into(),
         approvals,
         code_owner,
+        dismiss_stale: true,
+        last_push: true,
     }
 }
 
@@ -72,6 +74,23 @@ fn the_pull_request_rule_needs_one_approval_and_a_code_owner_review() {
         ("2 and owner", 2, true, true),
     ] {
         let rules = vec![pr(a, owner), rule("non_fast_forward"), rule("deletion")];
+        assert_eq!(gate(rules), want, "{label}");
+    }
+}
+
+#[test]
+fn the_pull_request_rule_also_needs_stale_dismissal_and_last_push_approval() {
+    // security F1: an approval must not survive a later push, nor come from the pusher
+    for (label, stale, last, want) in [
+        ("neither", false, false, false),
+        ("no stale dismissal", false, true, false),
+        ("no last push approval", true, false, false),
+        ("both", true, true, true),
+    ] {
+        let mut r = pr(1, true);
+        r.dismiss_stale = stale;
+        r.last_push = last;
+        let rules = vec![r, rule("non_fast_forward"), rule("deletion")];
         assert_eq!(gate(rules), want, "{label}");
     }
 }

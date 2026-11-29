@@ -83,12 +83,14 @@ pub struct Release {
     pub body: String,
 }
 
-/// One rule of `GET rules/branches/<b>` (011 D10); the two review fields are 0 and false on other kinds.
+/// One rule of `GET rules/branches/<b>` (011 D10); the review fields are 0 and false on other kinds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rule {
     pub kind: String,
     pub approvals: u64,
     pub code_owner: bool,
+    pub dismiss_stale: bool,
+    pub last_push: bool,
 }
 
 pub trait Api {
@@ -460,18 +462,24 @@ impl Api for HttpApi {
         let rows: Vec<WRule> = self.get(&format!("/repos/{r}/rules/branches/{branch}"))?;
         Ok(rows
             .into_iter()
-            .map(|w| Rule {
-                approvals: w
-                    .parameters
-                    .get("required_approving_review_count")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                code_owner: w
-                    .parameters
-                    .get("require_code_owner_review")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                kind: w.kind,
+            .map(|w| {
+                let flag = |k: &str| {
+                    w.parameters
+                        .get(k)
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                };
+                Rule {
+                    approvals: w
+                        .parameters
+                        .get("required_approving_review_count")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    code_owner: flag("require_code_owner_review"),
+                    dismiss_stale: flag("dismiss_stale_reviews_on_push"),
+                    last_push: flag("require_last_push_approval"),
+                    kind: w.kind,
+                }
             })
             .collect())
     }

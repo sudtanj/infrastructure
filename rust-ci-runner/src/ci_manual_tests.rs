@@ -34,7 +34,7 @@ const MAIN_ONLY: &str = "secret_branches = [\"main\"]";
 
 const PROTECTED: &str =
     "[{\"type\":\"pull_request\",\"parameters\":{\"required_approving_review_count\":1,\
-    \"require_code_owner_review\":true,\"dismiss_stale_reviews_on_push\":false},\"ruleset_id\":1},\
+    \"require_code_owner_review\":true,\"dismiss_stale_reviews_on_push\":true,\"require_last_push_approval\":true},\"ruleset_id\":1},\
     {\"type\":\"non_fast_forward\",\"ruleset_id\":1},{\"type\":\"deletion\",\"ruleset_id\":1}]";
 
 // ---- the fake Loki and GitHub ----
@@ -792,12 +792,14 @@ fn secret_branches_must_be_exactly_main() {
 #[test]
 fn an_unprotected_main_ends_main_not_protected_before_any_bw_list_call() {
     // FR-086, T036: `ci --step` ends `[runner] main not protected`
-    let cases: [(&str, u16, &str); 8] = [
+    let cases: [(&str, u16, &str); 10] = [
         ("no rules", 200, "[]"),
         ("no pull request", 200, "[{\"type\":\"non_fast_forward\"},{\"type\":\"deletion\"}]"),
         ("no deletion", 200, "[{\"type\":\"pull_request\",\"parameters\":{\"required_approving_review_count\":1,\"require_code_owner_review\":true}},{\"type\":\"non_fast_forward\"}]"),
         ("no code owner", 200, "[{\"type\":\"pull_request\",\"parameters\":{\"required_approving_review_count\":1,\"require_code_owner_review\":false}},{\"type\":\"non_fast_forward\"},{\"type\":\"deletion\"}]"),
         ("zero approvals", 200, "[{\"type\":\"pull_request\",\"parameters\":{\"required_approving_review_count\":0,\"require_code_owner_review\":true}},{\"type\":\"non_fast_forward\"},{\"type\":\"deletion\"}]"),
+        ("no stale dismissal", 200, "[{\"type\":\"pull_request\",\"parameters\":{\"required_approving_review_count\":1,\"require_code_owner_review\":true,\"dismiss_stale_reviews_on_push\":false,\"require_last_push_approval\":true}},{\"type\":\"non_fast_forward\"},{\"type\":\"deletion\"}]"),
+        ("no last push approval", 200, "[{\"type\":\"pull_request\",\"parameters\":{\"required_approving_review_count\":1,\"require_code_owner_review\":true,\"dismiss_stale_reviews_on_push\":true,\"require_last_push_approval\":false}},{\"type\":\"non_fast_forward\"},{\"type\":\"deletion\"}]"),
         ("403", 403, "{\"message\":\"forbidden\"}"),
         ("404", 404, "{\"message\":\"Not Found\"}"),
         ("unreadable", 200, "this is not json"),

@@ -174,7 +174,7 @@ Test rows: declared line shipped; `claimed ` with a trailing space, `Claimed` an
 
 Added 2026-11-29 (lead decision 3), reduced to one call by the critique decision. A scheduled row is planned, and a manual step run proceeds, only when `main` of the watched repo is protected:
 
-1. One call: `GET /repos/{o}/{r}/rules/branches/main` (token `FACTORY_CI_TOKEN`, read only) lists a `pull_request` rule with `required_approving_review_count >= 1` and `require_code_owner_review: true`, a `non_fast_forward` rule and a `deletion` rule. `plan` makes the call for scheduled rows (once per repo per tick); the job does not repeat it; `ci --step` makes it itself.
+1. One call: `GET /repos/{o}/{r}/rules/branches/main` (token `FACTORY_CI_TOKEN`, read only) lists a `pull_request` rule with `required_approving_review_count >= 1`, `require_code_owner_review: true`, `dismiss_stale_reviews_on_push: true` and `require_last_push_approval: true`, a `non_fast_forward` rule and a `deletion` rule. `plan` makes the call for scheduled rows (once per repo per tick); the job does not repeat it; `ci --step` makes it itself.
 2. Or the watch entry has `accept_unprotected_main = true` (the literal; any other value is a watch-file error). The row runs and the warning `main unprotected accepted` is written.
 3. Neither: `plan` plans no row and adds the problem line `entry N: main not protected`; a manual run ends `[runner] main not protected` before any `bw-list` call. A 403, 404 or unreadable answer counts as "not protected".
 

@@ -42,6 +42,8 @@ pub(crate) fn rule(kind: &str) -> Rule {
         kind: kind.to_string(),
         approvals: 0,
         code_owner: false,
+        dismiss_stale: false,
+        last_push: false,
     }
 }
 
@@ -51,6 +53,8 @@ pub(crate) fn protected() -> Vec<Rule> {
             kind: "pull_request".into(),
             approvals: 1,
             code_owner: true,
+            dismiss_stale: true,
+            last_push: true,
         },
         rule("non_fast_forward"),
         rule("deletion"),

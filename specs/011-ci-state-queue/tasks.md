@@ -77,7 +77,7 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 - [x] T049 Vault container gets a unique `--name` and `docker rm -f` on timeout in `vault.rs`, with a fake-engine test (security F5, reviewer 4)
 - [x] T050 `github.rs` `file()` cap raised from 64 KiB to 256 KiB to match the pipeline limit, with a test (reviewer 5)
 - [x] T051 Scheduled prepare errors post the fixed `PIPELINE_REFUSED` text to the public status, detail to Loki only, with a test (FR-072, reviewer 7)
-- [ ] T052 Merge gate in `protection.rs` also requires `dismiss_stale_reviews_on_push` and `require_last_push_approval`; no CODEOWNERS fetch; spec, contracts, tests and quickstart (empty ruleset bypass list) updated (security F1)
+- [x] T052 Merge gate in `protection.rs` also requires `dismiss_stale_reviews_on_push` and `require_last_push_approval`; no CODEOWNERS fetch; spec, contracts, tests and quickstart (empty ruleset bypass list) updated (security F1)
 - [x] T053 Add `--test bw_list` to the integration command in `rust-ci-runner/.factory-ci.toml` (qa)
 - [ ] T054 Pin `@bitwarden/cli` transitive dependencies: committed `package-lock.json`, Dockerfile `npm ci --ignore-scripts --omit=dev` (security F2); before the first live vault run
 

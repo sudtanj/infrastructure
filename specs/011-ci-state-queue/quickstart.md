@@ -22,6 +22,8 @@ Nobody prints a value in any step below; checks read status codes, counts and na
 
 As the list in plan.md: gate check (C8 first), `CODEOWNERS`, entry `id` and `secret_branches` (and `accept_unprotected_main` if C8 says so), the scoped token, the release and tag trigger check, the Environment limits, Loki retention, the dispatcher name, importing `rust-ci-runner/alerts/factory-ci.yaml` into Grafana, the vault item URI and view-only role.
 
+Ruleset bypass list: empty (the runner cannot read it, so it cannot check it). The `main` ruleset also sets `dismiss_stale_reviews_on_push` and `require_last_push_approval` on its pull-request rule; the gate refuses a ruleset without them.
+
 ## 4. Canaries on the real repo (owner or approved agent; scratch project name, never a real project; no value printed)
 
 | ID | Check | Expect |
