@@ -23,8 +23,11 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(root().join(rel)).unwrap_or_else(|e| panic!("cannot read {rel}: {e}"))
 }
 
+/// The example list (013 T023): the real list is a Bitwarden value, not a committed file.
+const FIXTURE: &str = "rust-ci-runner/tests/fixtures/watch-list.example.toml";
+
 fn entries() -> Vec<WatchEntry> {
-    parse(&read(".github/factory-ci-repos.toml")).unwrap_or_else(|p| panic!("watch list: {p:?}"))
+    parse(&read(FIXTURE)).unwrap_or_else(|p| panic!("watch list fixture: {p:?}"))
 }
 
 /// Secret names that appear in more than one entry, each once.
@@ -45,7 +48,7 @@ fn repeated(list: &[WatchEntry]) -> Vec<String> {
 }
 
 #[test]
-fn no_secret_name_in_two_committed_entries() {
+fn no_secret_name_in_two_fixture_entries() {
     let r = repeated(&entries());
     assert!(r.is_empty(), "shared across entries: {r:?}");
 }
@@ -89,20 +92,20 @@ fn entry_problems(e: &WatchEntry) -> Vec<String> {
 }
 
 #[test]
-fn infrastructure_entry_lists_exactly_the_two_dockerhub_names_and_no_secret_branches() {
+fn fixture_images_entry_lists_exactly_the_two_dockerhub_names_and_no_secret_branches() {
     // 012 T022; FR-023, 010 FR-010. Passes in both shapes: before and after the follow-up PR (T020).
     let list = entries();
     let mine: Vec<&WatchEntry> = list
         .iter()
-        .filter(|e| e.repo.eq_ignore_ascii_case("sudtanj/infrastructure"))
+        .filter(|e| e.repo.eq_ignore_ascii_case("sudtanj/example-images"))
         .collect();
     assert!(
         !mine.is_empty(),
-        "the watch list has no sudtanj/infrastructure entry"
+        "the fixture has no sudtanj/example-images entry"
     );
     for e in mine {
         let p = entry_problems(e);
-        assert!(p.is_empty(), "sudtanj/infrastructure: {p:?}");
+        assert!(p.is_empty(), "sudtanj/example-images: {p:?}");
     }
 }
 
@@ -144,6 +147,7 @@ fn frozen(path: &str) -> bool {
 }
 
 #[test]
+#[ignore = "013 changes workflows and scripts by design (PR-2 to PR-4); FR-022 was feature 012 only. Lead: delete this test and its rule check at T023"]
 fn no_workflow_or_script_changes_against_the_base() {
     // 012 T022; FR-022, K6: `git diff --name-only <base>...HEAD`, `<base>` from FACTORY_CI_BASE or origin/main.
     // Without git or the base (a shallow checkout) it prints a skip line: that is not a pass.
@@ -392,4 +396,91 @@ fn runner_pipeline_integration_names_job_publish_and_not_the_repo_file_tests() {
         !tests.iter().any(|t| t.starts_with("repo_files")),
         "{tests:?}"
     );
+}
+
+// ---- 013 T023: the watch list is a Bitwarden value; no committed list is left (FR-013) ----
+
+fn toml_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            if !matches!(
+                name.as_str(),
+                ".git" | "target" | "worktrees" | "node_modules"
+            ) {
+                toml_files(&p, out);
+            }
+        } else if name.ends_with(".toml") {
+            out.push(p);
+        }
+    }
+}
+
+#[test]
+fn committed_watch_file_is_absent() {
+    // red while `.github/factory-ci-repos.toml` exists (T025 deletes it)
+    assert!(
+        !root().join(".github/factory-ci-repos.toml").exists(),
+        "the committed watch list is still in the tree"
+    );
+}
+
+#[test]
+fn no_committed_toml_outside_the_fixtures_holds_a_watch_table() {
+    let mut all = Vec::new();
+    toml_files(&root(), &mut all);
+    assert!(all.len() > 3, "the walk found {} toml files", all.len());
+    let fixtures = root().join("rust-ci-runner/tests/fixtures");
+    let hits: Vec<String> = all
+        .iter()
+        .filter(|p| !p.starts_with(&fixtures))
+        .filter(|p| {
+            std::fs::read_to_string(p)
+                .unwrap_or_default()
+                .lines()
+                .any(|l| {
+                    l.trim_start().starts_with("[[watch]]") && !l.trim_start().starts_with('#')
+                })
+        })
+        .map(|p| p.strip_prefix(root()).unwrap().display().to_string())
+        .collect();
+    assert!(
+        hits.is_empty(),
+        "watch tables outside the fixtures: {hits:?}"
+    );
+}
+
+#[test]
+fn the_walk_for_watch_tables_does_find_the_fixture() {
+    // the check above would pass for any tree if the walk never reached a file
+    let mut all = Vec::new();
+    toml_files(&root(), &mut all);
+    let fixture = root().join(FIXTURE);
+    assert!(all.contains(&fixture), "{all:?}");
+    assert!(std::fs::read_to_string(fixture)
+        .unwrap()
+        .contains("[[watch]]"));
+}
+
+#[test]
+fn the_fixture_uses_fake_names_under_the_owner_and_passes_the_owner_rule() {
+    let list = entries();
+    assert!(list.len() >= 2);
+    assert!(
+        list.iter().all(|e| e.repo.starts_with("sudtanj/example-")),
+        "{list:?}"
+    );
+    assert!(
+        rust_ci_runner::watch::check_owner(&list, "sudtanj").is_empty(),
+        "the selftest `list` job runs `--check --owner sudtanj` over this file"
+    );
+    assert!(!rust_ci_runner::watch::check_owner(&list, "somebody").is_empty());
+}
+
+#[test]
+fn runner_version_is_0_5_0() {
+    // T014: new fault, new rules; `cargo_toml_and_lock_versions_match` keeps the two files in step
+    assert_eq!(package_version(&read("rust-ci-runner/Cargo.toml")), "0.5.0");
+    assert_eq!(locked_version(&read("rust-ci-runner/Cargo.lock")), "0.5.0");
 }

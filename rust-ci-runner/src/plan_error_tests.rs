@@ -1,5 +1,5 @@
 //! T027. Per-repo errors and the rate-limit stop. FR-013, FR-014; AS 6.1, 6.2, 6.4; SC-004;
-//! I2, I7, I13. Helpers come from `plan_tests`. Problem lines are `<repo or list>: <reason>`.
+//! I2, I7, I13. Helpers come from `plan_tests`. Problem lines are `entry N: <reason>` or `list: <reason>` (013).
 
 use crate::github::ApiError;
 use crate::plan::Opts;
@@ -21,12 +21,12 @@ fn assert_bad_repo_skipped(err: ApiError, reason: &str) {
     assert_eq!(r[0].repo, "o/good");
     assert_eq!(fin.problems.len(), 1);
     assert!(
-        fin.problems[0].starts_with("o/bad") && fin.problems[0].contains(reason),
+        fin.problems[0].starts_with("entry 1: ") && fin.problems[0].contains(reason),
         "{:?}",
         fin.problems
     );
     assert!(
-        fin.summary.contains("o/bad"),
+        fin.summary.contains("entry 1: ") && !fin.summary.contains("o/bad"),
         "problems are listed in the summary"
     );
     assert!(fin.unchecked.is_empty());
@@ -84,7 +84,7 @@ fn a_repo_with_101_branches_is_an_error_with_no_partial_rows() {
     assert!(
         fin.problems
             .iter()
-            .any(|p| p.starts_with("o/big") && p.contains("100")),
+            .any(|p| p.starts_with("entry 1: ") && p.contains("100")),
         "{:?}",
         fin.problems
     );
@@ -130,7 +130,7 @@ fn a_repo_with_more_than_500_branches_is_a_problem_and_the_others_continue() {
     let hit = fin
         .problems
         .iter()
-        .any(|p| p.starts_with("o/huge") && p.contains("more than 500 branches"));
+        .any(|p| p.starts_with("entry 1: ") && p.contains("more than 500 branches"));
     assert!(hit, "{:?}", fin.problems);
     assert!(fin.unchecked.is_empty());
 }
@@ -158,8 +158,8 @@ fn rate_limit_on_the_third_repo_keeps_earlier_rows_and_lists_the_rest_unchecked(
         api.posts().iter().filter(|p| p.state == "pending").count(),
         2
     );
-    assert_eq!(fin.unchecked, ["o/c", "o/d", "o/e"]);
-    assert_eq!(cand.unchecked, ["o/c", "o/d", "o/e"]);
+    assert_eq!(fin.unchecked, ["entry 3", "entry 4", "entry 5"]);
+    assert_eq!(cand.unchecked, ["entry 3", "entry 4", "entry 5"]);
     // I13: nothing after the limited call touched d or e
     assert!(
         api.calls()
@@ -178,7 +178,7 @@ fn a_rate_limit_inside_the_walk_also_stops_reads() {
     api.fail("commits o/a", ApiError::RateLimited("limit".into()));
     let (_, fin) = plan_all(&api, &entries(&[("o/a", ""), ("o/b", "")]), &opts());
     assert!(
-        fin.unchecked.contains(&"o/b".to_string()),
+        fin.unchecked.contains(&"entry 2".to_string()),
         "{:?}",
         fin.unchecked
     );
@@ -263,4 +263,36 @@ fn no_token_reaches_the_problems_the_summary_or_the_rows() {
         rows(&fin)
     );
     assert!(!all.contains(token), "{all}");
+}
+
+// ---- 013 T007: the rate-limit list holds entry numbers, K from the table position ----
+
+#[test]
+fn the_unchecked_list_holds_entry_numbers_even_for_a_sub_list() {
+    let api = fake();
+    for (i, n) in ["o/a", "o/b", "o/c", "o/d"].iter().enumerate() {
+        add_repo(&api, n, &[("main", 10 + i as u32, 10)], &["."]);
+    }
+    api.fail("branches o/c", ApiError::RateLimited("limit".into()));
+    let list = entries(&[("o/a", ""), ("o/b", ""), ("o/c", ""), ("o/d", "")]);
+    // the docker partition hands phase A entries 2 to 4 only
+    let (cand, fin) = plan_all(&api, &list[1..], &opts());
+    assert_eq!(cand.unchecked, ["entry 3", "entry 4"]);
+    assert_eq!(fin.unchecked, ["entry 3", "entry 4"]);
+    assert!(
+        fin.summary.contains("- entry 3\n") && fin.summary.contains("- entry 4\n"),
+        "{}",
+        fin.summary
+    );
+    assert!(!fin.summary.contains("o/c") && !fin.summary.contains("o/d"));
+}
+
+#[test]
+fn a_user_lookup_that_hits_the_limit_lists_every_entry_by_number() {
+    let api = fake();
+    add_repo(&api, "o/a", &[("main", 1, 10)], &["."]);
+    add_repo(&api, "o/b", &[("main", 2, 10)], &["."]);
+    api.fail("user", ApiError::RateLimited("limit".into()));
+    let (cand, _) = plan_all(&api, &entries(&[("o/a", ""), ("o/b", "")]), &opts());
+    assert_eq!(cand.unchecked, ["entry 1", "entry 2"]);
 }

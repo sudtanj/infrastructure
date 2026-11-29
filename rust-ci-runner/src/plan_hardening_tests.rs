@@ -50,19 +50,16 @@ fn users_are_looked_up_once_per_token() {
 }
 
 #[test]
-fn an_entry_id_that_differs_from_the_api_id_skips_the_repo_naming_both() {
-    // FR-052, M4
+fn an_entry_id_that_differs_from_the_api_id_skips_the_repo_and_names_no_id() {
+    // FR-052, M4; 013: the line is `entry N: id differs from the list`, neither id appears
     let api = fake();
     api.set_repo(R, 999, false, "main");
     add_repo(&api, R, &[("main", 1, 10)], &["."]);
     let (_, fin) = plan_all(&api, &entries(&[(R, "id = 123")]), &opts());
     assert!(rows(&fin).is_empty());
-    assert_eq!(fin.problems.len(), 1);
-    assert!(
-        fin.problems[0].contains("123") && fin.problems[0].contains("999"),
-        "{:?}",
-        fin.problems
-    );
+    assert_eq!(fin.problems, ["entry 1: id differs from the list"]);
+    let all = format!("{:?}{}", fin.problems, fin.summary);
+    assert!(!all.contains("123") && !all.contains("999"), "{all}");
     assert!(
         api.calls().iter().all(|c| !c.starts_with("branches")),
         "a skipped repo costs only the lookup"
@@ -113,6 +110,11 @@ fn a_private_repo_on_a_public_b_without_a_log_store_is_dropped_with_a_problem() 
     let (_, fin) = plan_all(&api, &entries(&[(R, "")]), &o);
     assert!(rows(&fin).is_empty());
     assert_eq!(fin.problems.len(), 1);
+    assert_eq!(
+        fin.problems,
+        ["entry 1: private repository, public runner repo and no log store"]
+    );
+    assert!(!fin.summary.contains(R), "{}", fin.summary);
     assert!(api.posts().is_empty(), "no pending for a dropped row");
 }
 
@@ -252,18 +254,14 @@ fn closing_errors_come_after_pending_and_unchanged() {
 }
 
 #[test]
-fn summary_lines_name_the_item_and_repo_only() {
+fn summary_lines_name_the_item_number_only() {
     // FR-058, FR-059, I26
     let api = fake();
     add_repo(&api, R, &[("feature-xyz", 0xabc123, 10)], &["go-invoices"]);
     let (_, fin) = plan_all(&api, &entries(&[(R, "")]), &opts());
-    let line = format!("item {}: {R}", rows(&fin)[0].n);
-    assert!(
-        fin.summary.lines().any(|l| l.contains(&line)),
-        "{}",
-        fin.summary
-    );
-    for secret in ["feature-xyz", "go-invoices", "abc123"] {
+    let line = format!("- item {}", rows(&fin)[0].n);
+    assert!(fin.summary.lines().any(|l| l == line), "{}", fin.summary);
+    for secret in ["feature-xyz", "go-invoices", "abc123", R] {
         assert!(
             !fin.summary.contains(secret),
             "{secret} leaked: {}",
@@ -283,7 +281,7 @@ fn problems_never_carry_branch_sha_or_project_text() {
     );
     let (_, fin) = plan_all(&api, &entries(&[(R, "")]), &opts());
     let all = format!("{:?}{}", fin.problems, fin.summary);
-    for secret in ["feature-xyz", "go-invoices", "abc123"] {
+    for secret in ["feature-xyz", "go-invoices", "abc123", R] {
         assert!(!all.contains(secret), "{secret} leaked: {all}");
     }
 }

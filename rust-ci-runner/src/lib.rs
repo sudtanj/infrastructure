@@ -41,6 +41,8 @@ mod plan_error_tests;
 #[cfg(test)]
 mod plan_hardening_tests;
 #[cfg(test)]
+mod plan_hostile_tests;
+#[cfg(test)]
 mod plan_image_tests;
 #[cfg(test)]
 mod plan_race_tests;

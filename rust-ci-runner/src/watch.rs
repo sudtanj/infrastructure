@@ -20,6 +20,8 @@ const ENTRY_KEYS: [&str; 6] = [
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WatchEntry {
+    /// 1-based position of the table in the text (T009 sets it; the test-first stub leaves 0).
+    pub number: usize,
     pub repo: String,
     pub id: Option<u64>,
     pub branches: Vec<String>,
@@ -222,6 +224,7 @@ pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
             }
         };
         out.push(WatchEntry {
+            number: 0,
             repo: repo.to_string(),
             id,
             branches,
@@ -250,4 +253,11 @@ pub fn read(path: &Path) -> Result<Vec<WatchEntry>, String> {
         return Err("watch list is not valid UTF-8".to_string());
     };
     parse(&text).map_err(|p| p.join("\n"))
+}
+
+/// Test-first stub (T009 replaces it): one `entry N: repo owner differs from the repository owner`
+/// line per entry whose owner differs from `owner`, case-insensitive; an empty `owner` gives
+/// `file: repository owner is not known`. Pure: it never reads the environment.
+pub fn check_owner(_entries: &[WatchEntry], _owner: &str) -> Vec<String> {
+    todo!("T009: check_owner")
 }

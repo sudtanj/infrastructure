@@ -397,3 +397,124 @@ fn rows_hold_valid_fields_for_random_fleets() {
         }
     }
 }
+
+// ---- 013 T007: entries are named by number, never by repo (FR-005, D6) ----
+
+#[test]
+fn the_summary_lists_each_planned_row_as_item_n_with_no_repo_name() {
+    let api = fake();
+    add_repo(&api, "o/a", &[("main", 1, 100)], &["."]);
+    add_repo(&api, "o/b", &[("main", 2, 90)], &["."]);
+    let (_, fin) = plan_all(&api, &entries(&[("o/a", ""), ("o/b", "")]), &opts());
+    let items: Vec<&str> = fin
+        .summary
+        .lines()
+        .filter(|l| l.starts_with("- item "))
+        .collect();
+    assert_eq!(items, ["- item 0", "- item 1"], "{}", fin.summary);
+    assert!(!fin.summary.contains("o/a") && !fin.summary.contains("o/b"));
+}
+
+#[test]
+fn a_problem_line_names_the_entry_by_its_position_in_the_list() {
+    // entry 2 fails; entry 1 and 3 are fine
+    let api = fake();
+    for (r, n) in [("o/a", 1), ("o/b", 2), ("o/c", 3)] {
+        add_repo(&api, r, &[("main", n, 10)], &["."]);
+    }
+    api.fail(
+        "branches o/b",
+        crate::github::ApiError::Http(404, "gone".into()),
+    );
+    let list = entries(&[("o/a", ""), ("o/b", ""), ("o/c", "")]);
+    let (cand, fin) = plan_all(&api, &list, &opts());
+    assert_eq!(cand.problems, ["entry 2: HTTP 404"]);
+    assert_eq!(fin.problems, ["entry 2: HTTP 404"]);
+    assert!(
+        fin.summary.contains("- entry 2: HTTP 404"),
+        "{}",
+        fin.summary
+    );
+}
+
+#[test]
+fn the_entry_number_is_the_table_position_not_the_index_into_the_slice() {
+    // K survives the docker partition: `main` hands phase A a sub-list, here entries 2 and 3 only
+    let api = fake();
+    add_repo(&api, "o/a", &[("main", 1, 10)], &["."]);
+    add_repo(&api, "o/b", &[("main", 2, 10)], &["."]);
+    add_repo(&api, "o/c", &[("main", 3, 10)], &["."]);
+    api.fail(
+        "branches o/c",
+        crate::github::ApiError::Http(500, "boom".into()),
+    );
+    let list = entries(&[("o/a", ""), ("o/b", ""), ("o/c", "")]);
+    let (cand, _) = plan_all(&api, &list[1..], &opts());
+    assert_eq!(cand.problems, ["entry 3: HTTP 500"]);
+}
+
+#[test]
+fn a_private_repo_refusal_in_phase_c_says_entry_n() {
+    let api = fake();
+    api.set_repo("o/priv", 5, true, "main");
+    add_repo(&api, "o/pub", &[("main", 1, 10)], &["."]);
+    add_repo(&api, "o/priv", &[("main", 2, 10)], &["."]);
+    let o = Opts {
+        b_private: false,
+        log_store: false,
+        ..opts()
+    };
+    let (_, fin) = plan_all(&api, &entries(&[("o/pub", ""), ("o/priv", "")]), &o);
+    assert_eq!(
+        fin.problems,
+        ["entry 2: private repository, public runner repo and no log store"]
+    );
+    assert!(!fin.summary.contains("o/priv"), "{}", fin.summary);
+}
+
+#[test]
+fn an_api_error_that_quotes_a_repo_name_is_masked_when_the_repo_is_a_seed() {
+    // D6: `plan_a` seeds `Opts.secrets` with every repo and owner; this is that contract at the library
+    let api = fake();
+    add_repo(
+        &api,
+        "SECRETMARK-OWN/SECRETMARK_REPO",
+        &[("main", 1, 10)],
+        &["."],
+    );
+    api.fail(
+        "branches SECRETMARK-OWN/SECRETMARK_REPO",
+        crate::github::ApiError::Net(
+            "GET /x: SECRETMARK-OWN/SECRETMARK_REPO exploded under SECRETMARK-OWN".into(),
+        ),
+    );
+    let list = entries(&[("SECRETMARK-OWN/SECRETMARK_REPO", "")]);
+    let o = Opts {
+        secrets: vec![
+            "SECRETMARK-OWN/SECRETMARK_REPO".to_string(),
+            "SECRETMARK-OWN".to_string(),
+        ],
+        ..opts()
+    };
+    let (cand, fin) = plan_all(&api, &list, &o);
+    let all = format!("{:?}{:?}{}", cand.problems, fin.problems, fin.summary);
+    assert!(all.contains("entry 1: "), "{all}");
+    assert!(!all.contains("SECRETMARK"), "{all}");
+}
+
+#[test]
+fn a_repo_shorter_than_four_characters_is_not_masked_so_no_message_may_quote_it() {
+    // the redactor ignores values under 4 chars: the message must not carry the name at all
+    let api = fake();
+    add_repo(&api, "a/b", &[("main", 1, 10)], &["."]);
+    api.fail(
+        "branches a/b",
+        crate::github::ApiError::Http(404, "a/b not found".into()),
+    );
+    let o = Opts {
+        secrets: vec!["a/b".to_string()],
+        ..opts()
+    };
+    let (_, fin) = plan_all(&api, &entries(&[("a/b", "")]), &o);
+    assert_eq!(fin.problems, ["entry 1: HTTP 404"]);
+}

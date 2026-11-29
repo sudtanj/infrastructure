@@ -15,7 +15,8 @@ use crate::plan::{candidates, finish, Apis};
 use crate::plan_tests::{add_repo, entries, fake, opts, plan_all, rows, sha, NOW};
 
 const R: &str = "o/r";
-const BOTH: &str = "allow_docker = true\nsecrets = [\"DOCKERHUB_USERNAME\", \"DOCKERHUB_TOKEN\"]";
+const BOTH: &str =
+    "id = 1\nallow_docker = true\nsecrets = [\"DOCKERHUB_USERNAME\", \"DOCKERHUB_TOKEN\"]";
 
 /// Registers `tips` (`(branch, sha number, commit age)`); each tip's tree holds the `folders` and, under a
 /// `docker` folder, the `images`, every one with a `.factory-ci.toml`.
@@ -115,7 +116,8 @@ fn secrets_ok_true_only_for_main_image_rows() {
             &["svc", "rust-ci-runner"],
             &["hello-static", "other"],
         );
-        let extra = format!("{flag}secrets = [\"DOCKERHUB_USERNAME\", \"DOCKERHUB_TOKEN\"]");
+        let extra =
+            format!("id = 1\n{flag}secrets = [\"DOCKERHUB_USERNAME\", \"DOCKERHUB_TOKEN\"]");
         let (_, fin) = plan_all(&api, &entries(&[(R, extra.as_str())]), &opts());
         assert_eq!(rows(&fin).len(), 12, "3 branches x 4 projects");
         for r in rows(&fin) {
@@ -148,7 +150,7 @@ fn secrets_ok_needs_the_entry_flag_too() {
     // This test pins I7, the stricter reading: without the flag no row gets the names.
     let api = fake();
     add(&api, &[("main", 1, 100)], &[], &["hello-static"]);
-    let extra = "secrets = [\"DOCKERHUB_USERNAME\", \"DOCKERHUB_TOKEN\"]";
+    let extra = "id = 1\nsecrets = [\"DOCKERHUB_USERNAME\", \"DOCKERHUB_TOKEN\"]";
     let (_, fin) = plan_all(&api, &entries(&[(R, extra)]), &opts());
     let all = rows(&fin);
     assert_eq!(all.len(), 1);
@@ -315,7 +317,7 @@ fn rows_split_by_allow_docker_use_the_docker_token_and_share_unique_numbers() {
         ],
     );
     docker.set_commits("o/dock", &sha(2), vec![(sha(2), vec![], 10)]);
-    let list = entries(&[("o/plain", ""), ("o/dock", "allow_docker = true")]);
+    let list = entries(&[("o/plain", ""), ("o/dock", "id = 1\nallow_docker = true")]);
     let apis = Apis {
         plain: &plain,
         docker: &docker,

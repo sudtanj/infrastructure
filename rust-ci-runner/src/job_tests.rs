@@ -548,17 +548,18 @@ fn project_dir_refuses_a_symlinked_intermediate_directory() {
 #[test]
 fn only_the_job_and_status_arms_of_main_silence_the_panic_hook() {
     // 012 T043, security S7: a panic message could carry a value read from the environment. The hook is
-    // process-wide, so `job::job` must not set it: the unit tests call it in-process.
+    // process-wide, so `job::job` must not set it: the unit tests call it in-process. 013 D9: `plan` joins
+    // `job` and `status`, because `plan` now handles list text and an unwrap there must not print it.
     let main = include_str!("main.rs");
     let arm = |name: &str| {
         let at = main.find(&format!("Some(\"{name}\") =>")).unwrap() + 1;
         let end = main[at..].find("Some(").map_or(main.len(), |n| at + n);
         &main[at..end]
     };
-    for name in ["job", "status"] {
+    for name in ["job", "status", "plan"] {
         assert!(arm(name).contains("silence_panics();"), "{name}");
     }
-    for name in ["run", "plan"] {
+    for name in ["run"] {
         assert!(!arm(name).contains("silence_panics"), "{name}");
     }
     assert!(!include_str!("job.rs").contains("set_hook"));

@@ -561,11 +561,12 @@ fn assert_public(w: &W) {
 #[test]
 fn ci_requires_all_flags() {
     let w = W::new(&pipe(&["a"]));
-    for flag in ["--repos", "--repo", "--ref", "--work"] {
+    // 013: `--repos` is optional now (the store is the source), so only these three are required
+    for flag in ["--repo", "--ref", "--work"] {
         let code = w.go(&set(w.args(), flag, None));
         assert_eq!(code, 1, "{flag}");
     }
-    assert_eq!(w.stderr().lines().count(), 4);
+    assert_eq!(w.stderr().lines().count(), 3);
     assert!(
         w.stderr().lines().all(|l| l == "[runner] bad arguments"),
         "{}",
@@ -878,7 +879,11 @@ fn missing_access_token_exits_1_without_calling_bws() {
     let mut w = W::new(&pipe(&["a"]));
     w.token = String::new();
     assert_eq!(w.ok(), 1);
-    assert_eq!(w.stderr(), "[runner] BWS_ACCESS_TOKEN is not set\n");
+    // 013: the fault `BWS_ACCESS_TOKEN is not set` is gone; an empty token is "not listed"
+    assert_eq!(
+        w.stderr(),
+        "[runner] repository or ref not in the watch list\n"
+    );
     assert_eq!(w.stdout(), "");
     assert_eq!(w.bws_calls(), 0);
 }
@@ -1758,7 +1763,7 @@ fn every_stderr_line_is_in_the_fixed_list() {
         ),
         (
             "no token",
-            "BWS_ACCESS_TOKEN is not set",
+            "repository or ref not in the watch list",
             || {
                 let mut w = W::new(&pipe(&["a"]));
                 w.token = String::new();
@@ -3022,5 +3027,348 @@ printf '%s' '{VAL}' | od -An -tx1 | tr -d ' \n' | tr a-f A-F; echo"#
         );
         assert!(!format!("{}{}", w.stdout(), w.stderr()).contains(name));
         assert_public(&w);
+    }
+}
+
+// ---- 013 T006: the list comes from the store (no `--repos`) ----
+// The fake `bws` serves the four settings and the list under `FACTORY_CI_REPOS`. The owner and the project
+// come from the world's own `env` closure (`W::env`), never from the ambient variables of the test process.
+// `--entry N` names an entry of the list, so no repo name is typed anywhere.
+mod list_store {
+    use super::*;
+
+    const UNLISTED: &str = "[runner] repository or ref not in the watch list\n";
+    const UNUSABLE: &str = "[runner] watch list unusable\n";
+    const BAD_ARGS: &str = "[runner] bad arguments\n";
+    const LIST_KEY: &str = "FACTORY_CI_REPOS";
+    const OWNER_VAR: &str = "GITHUB_REPOSITORY_OWNER";
+    const PROJECT_VAR: &str = "FACTORY_CI_BWS_PROJECT";
+    const PROJECT: &str = "0b2a39c1-5d4e-4f6a-8b7c-123456789abc";
+
+    /// A world whose list is served by `bws`; owner `o` and the project are in the `env` closure.
+    fn world_with(list: &str) -> W {
+        let mut w = W::new(&pipe(&["a"]));
+        w.secrets.push((LIST_KEY.to_string(), list.to_string()));
+        w.env.push((OWNER_VAR.into(), "o".into()));
+        w.env.push((PROJECT_VAR.into(), PROJECT.into()));
+        w
+    }
+
+    fn world() -> W {
+        world_with(WATCH)
+    }
+
+    fn with_owner(mut w: W, owner: Option<&str>) -> W {
+        w.env.retain(|(k, _)| k != OWNER_VAR);
+        if let Some(o) = owner {
+            w.env.push((OWNER_VAR.into(), o.into()));
+        }
+        w
+    }
+
+    /// The default arguments with `--repos` and `--repo` removed and `--entry N` added.
+    fn entry_args(w: &W, n: &str) -> Vec<String> {
+        set(
+            set(set(w.args(), "--repos", None), "--repo", None),
+            "--entry",
+            Some(n),
+        )
+    }
+
+    fn store_args(w: &W) -> Vec<String> {
+        set(w.args(), "--repos", None)
+    }
+
+    fn quiet(w: &W) {
+        assert_eq!(w.stdout(), "");
+        assert_eq!(
+            w.docker().len() + w.gits().len(),
+            0,
+            "nothing past the gate ran"
+        );
+        assert!(w.hub.pushes().is_empty() && w.hub.api_calls().is_empty());
+    }
+
+    #[test]
+    fn entry_for_a_listed_entry_proceeds_with_one_bws_call_and_the_project() {
+        let w = world();
+        assert_eq!(w.go(&entry_args(&w, "1")), 0, "{}", w.stderr());
+        assert_eq!(w.bws_calls(), 1);
+        let call = &w.blocks("bws.calls")[0];
+        assert_eq!(call[..5], ["secret", "list", PROJECT, "-o", "json"]);
+        assert!(
+            w.stdout().contains("[runner] pipeline passed"),
+            "{}",
+            w.stdout()
+        );
+        assert_public(&w);
+    }
+
+    #[test]
+    fn repo_still_works_with_the_store_source_and_makes_one_call() {
+        let w = world();
+        assert_eq!(w.go(&store_args(&w)), 0, "{}", w.stderr());
+        assert_eq!(w.bws_calls(), 1);
+    }
+
+    #[test]
+    fn no_project_in_the_env_means_no_project_argument() {
+        let mut w = world();
+        w.env.retain(|(k, _)| k != PROJECT_VAR);
+        assert_eq!(w.go(&entry_args(&w, "1")), 0, "{}", w.stderr());
+        assert_eq!(
+            w.blocks("bws.calls")[0][..4],
+            ["secret", "list", "-o", "json"]
+        );
+    }
+
+    #[test]
+    fn an_entry_past_the_end_or_without_an_id_prints_the_unlisted_line() {
+        // WATCH holds 4 entries; entry 2 has no id
+        for n in ["2", "5", "100"] {
+            let w = world();
+            assert_eq!(w.go(&entry_args(&w, n)), 1, "{n}");
+            assert_eq!(w.stderr(), UNLISTED, "{n}");
+            assert_eq!(w.bws_calls(), 1, "{n}");
+            quiet(&w);
+        }
+    }
+
+    #[test]
+    fn entry_0_101_and_x_are_refused_before_any_call() {
+        for n in [
+            "0",
+            "101",
+            "x",
+            "-1",
+            "01x",
+            "1.5",
+            "",
+            "999999999999999999999",
+        ] {
+            let w = world();
+            assert_eq!(w.go(&entry_args(&w, n)), 1, "{n:?}");
+            let e = w.stderr();
+            assert!(e == BAD_ARGS || e == UNLISTED, "{n:?}: {e}");
+            assert_eq!(w.bws_calls(), 0, "{n:?}");
+            quiet(&w);
+        }
+    }
+
+    #[test]
+    fn entry_with_repo_or_without_either_flag_is_a_usage_error() {
+        let w = world();
+        let both = set(entry_args(&w, "1"), "--repo", Some("o/r"));
+        assert_eq!(w.go(&both), 1);
+        let neither = set(set(w.args(), "--repos", None), "--repo", None);
+        assert_eq!(w.go(&neither), 1);
+        // with a file too: exactly one of the two
+        let neither_file = set(w.args(), "--repo", None);
+        assert_eq!(w.go(&neither_file), 1);
+        let both_file = set(w.args(), "--entry", Some("1"));
+        assert_eq!(w.go(&both_file), 1);
+        assert_eq!(w.stderr(), BAD_ARGS.repeat(4));
+        assert_eq!(w.bws_calls(), 0);
+        quiet(&w);
+    }
+
+    #[test]
+    fn entry_is_given_once() {
+        let w = world();
+        let mut a = entry_args(&w, "1");
+        a.extend(["--entry".to_string(), "1".to_string()]);
+        assert_eq!(w.go(&a), 1);
+        assert_eq!(w.stderr(), BAD_ARGS);
+        assert_eq!(w.bws_calls(), 0);
+    }
+
+    #[test]
+    fn entry_resolves_from_a_repos_file_too() {
+        let w = W::new(&pipe(&["a"]));
+        let by_entry = set(set(w.args(), "--repo", None), "--entry", Some("1"));
+        assert_eq!(w.go(&by_entry), 0, "{}", w.stderr());
+        // entry 2 of the file has no id; entry 9 is past the end: the old line, before bws
+        for n in ["2", "9"] {
+            let w = W::new(&pipe(&["a"]));
+            let a = set(set(w.args(), "--repo", None), "--entry", Some(n));
+            assert_eq!(w.go(&a), 1, "{n}");
+            assert_eq!(w.stderr(), UNLISTED, "{n}");
+            assert_eq!(w.bws_calls(), 0, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_repo_not_in_the_list_prints_the_unlisted_line() {
+        let w = world();
+        assert_eq!(w.go(&set(store_args(&w), "--repo", Some("x/y"))), 1);
+        assert_eq!(w.stderr(), UNLISTED);
+        assert_eq!(w.bws_calls(), 1);
+        quiet(&w);
+        // a ref outside `branches`
+        let w = world();
+        let a = set(
+            set(store_args(&w), "--repo", Some("o/mainonly")),
+            "--ref",
+            Some("dev"),
+        );
+        assert_eq!(w.go(&a), 1);
+        assert_eq!(w.stderr(), UNLISTED);
+        assert_eq!(w.bws_calls(), 1);
+    }
+
+    #[test]
+    fn smoke_unlisted_without_token() {
+        // the release smoke: no token, no `--repos`, no mount; the old line, exit 1, no call
+        let mut w = world();
+        w.token = String::new();
+        let a = set(store_args(&w), "--repo", Some("x/y"));
+        assert_eq!(w.go(&a), 1);
+        assert_eq!(w.stderr(), UNLISTED);
+        assert_eq!(w.bws_calls(), 0);
+        quiet(&w);
+        let mut w = world();
+        w.token = String::new();
+        assert_eq!(w.go(&entry_args(&w, "1")), 1);
+        assert_eq!(w.stderr(), UNLISTED);
+        assert_eq!(w.bws_calls(), 0);
+    }
+
+    fn unusable(w: &W, args: &[String], calls: usize) {
+        assert_eq!(w.go(args), 1);
+        assert_eq!(w.stderr(), UNUSABLE);
+        assert_eq!(w.bws_calls(), calls);
+        quiet(w);
+    }
+
+    #[test]
+    fn a_missing_duplicate_empty_or_malformed_list_prints_watch_list_unusable() {
+        // missing: no row with the key
+        let mut w = world();
+        w.secrets.retain(|(k, _)| k != LIST_KEY);
+        unusable(&w, &entry_args(&w, "1"), 1);
+        // duplicate
+        let mut w = world();
+        w.secrets.push((LIST_KEY.to_string(), WATCH.to_string()));
+        unusable(&w, &entry_args(&w, "1"), 1);
+        // empty and blank
+        for v in ["", "  \n\t"] {
+            let w = world_with(v);
+            unusable(&w, &entry_args(&w, "1"), 1);
+        }
+        // malformed
+        for v in [
+            "[[watch]]\nrepo = \"nope\"\n",
+            "[[watch\nrepo = ",
+            "bogus = 1\n[[watch]]\nrepo = \"o/r\"\nid = 42\n",
+            "# only a comment\n",
+        ] {
+            let w = world_with(v);
+            unusable(&w, &entry_args(&w, "1"), 1);
+        }
+    }
+
+    #[test]
+    fn a_list_of_101_entries_is_unusable_and_100_is_not() {
+        let many = |k: usize| -> String {
+            (0..k)
+                .map(|i| format!("[[watch]]\nrepo = \"o/r{i}\"\nid = {i}\n"))
+                .collect()
+        };
+        let w = world_with(&many(101));
+        unusable(&w, &entry_args(&w, "1"), 1);
+        // 100 entries pass the list rules; entry 100 has id 99, the fake API says 42, so the
+        // fault is the identity check and not the list
+        let w = world_with(&many(100));
+        assert_eq!(w.go(&entry_args(&w, "100")), 1);
+        assert_ne!(w.stderr(), UNUSABLE);
+        assert_ne!(w.stderr(), UNLISTED);
+    }
+
+    #[test]
+    fn an_owner_mismatch_or_an_unknown_owner_is_unusable() {
+        // WATCH holds `o/...`; the repository owner is `z`
+        let w = with_owner(world(), Some("z"));
+        unusable(&w, &entry_args(&w, "1"), 1);
+        // not set and empty
+        let w = with_owner(world(), None);
+        unusable(&w, &entry_args(&w, "1"), 1);
+        let w = with_owner(world(), Some(""));
+        unusable(&w, &entry_args(&w, "1"), 1);
+        // case does not matter
+        let w = with_owner(world(), Some("O"));
+        assert_eq!(w.go(&entry_args(&w, "1")), 0, "{}", w.stderr());
+    }
+
+    #[test]
+    fn the_owner_rule_applies_to_the_store_source_only() {
+        let mut w = W::new(&pipe(&["a"]));
+        w.env.push((OWNER_VAR.into(), "z".into()));
+        assert_eq!(w.ok(), 0, "{}", w.stderr());
+    }
+
+    #[test]
+    fn a_store_that_is_down_or_rejects_the_token_prints_the_store_lines() {
+        let mut w = world();
+        w.bws_body = "echo 'connection refused' >&2; exit 1".to_string();
+        assert_eq!(w.go(&entry_args(&w, "1")), 1);
+        assert_eq!(w.stderr(), "[runner] secret store unreachable\n");
+        assert_eq!(w.bws_calls(), 2);
+        let mut w = world();
+        w.bws_body = "echo '401 Unauthorized' >&2; exit 1".to_string();
+        assert_eq!(w.go(&entry_args(&w, "1")), 1);
+        assert_eq!(
+            w.stderr(),
+            "[runner] secret store rejected the access token\n"
+        );
+        assert_eq!(w.bws_calls(), 1);
+    }
+
+    #[test]
+    fn no_list_text_reaches_stdout_stderr_or_the_log_store() {
+        // every key and value of the list is a marker; the list is bad in several ways at once, then good
+        let bad =
+            "[[watch]]\nrepo = \"SECRETMARK_OWNER/SECRETMARK_REPO\"\nid = \"SECRETMARK_ID\"\n\
+                   branches = [\"SECRETMARK_GLOB[\"]\nsecrets = [\"SECRETMARK_NAME-\"]\n\
+                   SECRETMARK_KEY = 1\nprovider = \"SECRETMARK_PROV\"\n";
+        let w = world_with(bad);
+        unusable(&w, &entry_args(&w, "1"), 1);
+        let all = format!("{}{}{}", w.stdout(), w.stderr(), w.hub.bodies());
+        assert!(!all.contains("SECRETMARK"), "{all}");
+        // a good list with marker names beside the target: a full run prints nothing of them
+        let good = "[[watch]]\nrepo = \"o/r\"\nid = 42\nbranches = [\"*\"]\n\n\
+                    [[watch]]\nrepo = \"o/SECRETMARK_REPO\"\nid = 7\nbranches = [\"SECRETMARK_BRANCH*\"]\n\
+                    secrets = [\"SECRETMARK_NAME\"]\nsecret_branches = [\"SECRETMARK_SB\"]\n";
+        let w = world_with(good);
+        assert_eq!(w.go(&entry_args(&w, "1")), 0, "{}", w.stderr());
+        let all = format!("{}{}{}", w.stdout(), w.stderr(), w.hub.bodies());
+        assert!(!all.contains("SECRETMARK"), "{all}");
+        assert!(
+            !format!("{}{}", w.stdout(), w.stderr()).contains("o/r"),
+            "the repo name stays out of the public log: {all}"
+        );
+        assert_public(&w);
+    }
+
+    #[test]
+    fn the_list_is_kept_out_of_the_step_containers() {
+        let w = world();
+        assert_eq!(w.go(&entry_args(&w, "1")), 0, "{}", w.stderr());
+        for call in w.docker() {
+            let flat = call.join("\n");
+            assert!(!flat.contains(LIST_KEY), "{flat}");
+            assert!(!flat.contains("[[watch]]"), "{flat}");
+        }
+    }
+
+    #[test]
+    fn one_bws_call_per_run_and_the_access_value_never_in_argv() {
+        // I6: at most one `bws` call per run, none with an empty token
+        let w = world();
+        assert_eq!(w.go(&entry_args(&w, "1")), 0, "{}", w.stderr());
+        assert!(w
+            .blocks("bws.calls")
+            .iter()
+            .all(|c| !c.join(" ").contains(ACCESS)));
+        assert_eq!(w.bws_calls(), 1);
     }
 }

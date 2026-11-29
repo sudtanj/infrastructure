@@ -11,6 +11,11 @@ fn entry(extra: &str) -> String {
     format!("[[watch]]\nrepo = \"{R}\"\n{extra}\n")
 }
 
+/// With an id: 013 requires one next to `secrets` and `allow_docker`.
+fn entry_id(extra: &str) -> String {
+    format!("[[watch]]\nrepo = \"{R}\"\nid = 1\n{extra}\n")
+}
+
 #[test]
 fn id_parses_as_a_number_and_a_string_is_refused() {
     assert_eq!(parse(&entry("id = 42")).unwrap()[0].id, Some(42));
@@ -37,13 +42,13 @@ fn secret_branches_parse_and_follow_the_glob_rules_of_branches() {
 fn bitwarden_project_is_an_unknown_key() {
     // FR-040: no per-repo projects
     let p = parse(&entry("bitwarden_project = \"x\"")).unwrap_err();
-    assert!(p.iter().any(|l| l.contains("bitwarden_project")), "{p:?}");
+    assert_eq!(p, ["entry 1: unknown key"]);
 }
 
 #[test]
 fn the_store_token_name_in_secrets_is_a_problem() {
-    let p = parse(&entry("secrets = [\"BWS_ACCESS_TOKEN\"]")).unwrap_err();
-    assert!(p.iter().any(|l| l.contains("BWS_ACCESS_TOKEN")), "{p:?}");
+    let p = parse(&entry_id("secrets = [\"BWS_ACCESS_TOKEN\"]")).unwrap_err();
+    assert_eq!(p, ["entry 1: secret is reserved or malformed"]);
 }
 
 #[test]
@@ -73,7 +78,7 @@ fn rows_carry_the_entry_shared_names_space_separated() {
     let api = fake_with(1);
     let (_, fin) = plan_all(
         &api,
-        &entries(&[(R, "secrets = [\"NPM_TOKEN\", \"DEPLOY_KEY\"]")]),
+        &entries(&[(R, "id = 1\nsecrets = [\"NPM_TOKEN\", \"DEPLOY_KEY\"]")]),
         &opts(),
     );
     assert_eq!(rows(&fin)[0].secrets, "NPM_TOKEN DEPLOY_KEY");
@@ -136,15 +141,18 @@ fn bw_and_bitwarden_names_are_refused_in_an_entry_and_a_pipeline() {
         "Bitwarden",
         "BITWARDENX",
     ] {
-        let p = parse(&entry(&format!("secrets = [{n:?}]"))).unwrap_err();
-        assert!(p.iter().any(|l| l.contains(n)), "{n} in an entry: {p:?}");
+        let p = parse(&entry_id(&format!("secrets = [{n:?}]"))).unwrap_err();
+        assert_eq!(p, ["entry 1: secret is reserved or malformed"], "{n}");
         let t = format!("[steps.a]\nimage = \"x\"\ncommands = [\"y\"]\nsecrets = [{n:?}]\n");
         let v = crate::pipeline::parse(&t).unwrap_err();
         assert!(v.iter().any(|l| l.contains(n)), "{n} in a pipeline: {v:?}");
         assert!(!crate::pipeline::valid_secret_name(n), "{n}");
     }
     for n in ["BWX", "MY_BW_KEY", "SITE_API_KEY"] {
-        assert!(parse(&entry(&format!("secrets = [{n:?}]"))).is_ok(), "{n}");
+        assert!(
+            parse(&entry_id(&format!("secrets = [{n:?}]"))).is_ok(),
+            "{n}"
+        );
         assert!(crate::pipeline::valid_secret_name(n), "{n}");
     }
 }

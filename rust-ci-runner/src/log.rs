@@ -632,7 +632,7 @@ pub mod tests {
         for must in [
             "bad arguments",
             "repository or ref not in the watch list",
-            "BWS_ACCESS_TOKEN is not set",
+            "watch list unusable",
             "secret store unreachable",
             "secret store rejected the access token",
             "log store check failed",
@@ -646,6 +646,8 @@ pub mod tests {
         ] {
             assert!(FAULTS.contains(&must), "{must}");
         }
+        // 013: no path prints the old token line any more
+        assert!(!FAULTS.contains(&"BWS_ACCESS_TOKEN is not set"));
         assert!(FAULTS.iter().any(|f| f.starts_with("log store check failed: check FACTORY_CI_LOG_URL (host only, e.g. https://logs-prod-xxx.grafana.net), FACTORY_CI_LOG_USER (numeric user id) and FACTORY_CI_LOG_TOKEN (needs logs:write)")));
         let (log, _out, err, _rec) = public(&[]);
         for k in [

@@ -265,3 +265,30 @@ pub fn fetch_with(
     }
     Err(StoreError::Unreachable)
 }
+
+/// Why the watch list could not be read from the one `secret list` answer (`ci` prints
+/// `watch list unusable` for each; the plan script has its own fixed lines). Holds no list text.
+#[derive(Debug, PartialEq)]
+pub enum ListError {
+    Missing,
+    Many(usize),
+    Empty,
+}
+
+/// Test-first stub (T010 replaces it): `bws secret list [PROJECT] -o json` and the raw output,
+/// retried once on a transient failure, never on 400, 401 or 403.
+pub fn fetch_json(
+    _bws_bin: &str,
+    _token: &str,
+    _server_url: Option<&str>,
+    _limit: Duration,
+    _project: Option<&str>,
+) -> Result<String, StoreError> {
+    todo!("T010: fetch_json")
+}
+
+/// Test-first stub (T010 replaces it): the value of the one row whose key is exactly
+/// `FACTORY_CI_REPOS`.
+pub fn watch_text(_json: &str) -> Result<String, ListError> {
+    todo!("T010: watch_text")
+}

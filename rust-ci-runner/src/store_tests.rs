@@ -1034,3 +1034,233 @@ fn debug_and_display_of_held_results_and_errors_hold_no_value_and_no_name() {
     let text = format!("{s:?}");
     assert!(!text.contains("fake-held-value-4444"), "{text}");
 }
+
+// ---- 013 T005: the project argument, `fetch_json`, `watch_text` (data-model.md ListError) ----
+// Planned shapes: `fetch_json(&str, &str, Option<&str>, Duration, Option<&str>) -> Result<String,
+// StoreError>` (the raw JSON, so `ci` parses one answer twice); `watch_text(&str) -> Result<String,
+// ListError>` with `ListError::{Missing, Many(usize), Empty}`. The project follows `secret list` as its
+// own argv entry, as the plan script passes it.
+mod list_key {
+    use super::*;
+    use crate::store::{fetch_json, watch_text, ListError, StoreError};
+
+    const KEY: &str = "FACTORY_CI_REPOS";
+    const TEXT: &str = "[[watch]]\nrepo = \"o/r\"\nid = 1\n";
+
+    fn rows(pairs: &[(&str, &str)]) -> String {
+        list(pairs)
+    }
+
+    #[test]
+    fn project_is_one_argv_entry_after_secret_list() {
+        let sb = Sandbox::new();
+        let r = fetch_json(&sb.ok(), ACCESS, None, LONG, Some("proj-0123-abcd"));
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(
+            sb.argv(1).lines().collect::<Vec<_>>(),
+            ["secret", "list", "proj-0123-abcd", "-o", "json"]
+        );
+        let sb = Sandbox::new();
+        assert!(fetch_json(&sb.ok(), ACCESS, None, LONG, None).is_ok());
+        assert_eq!(
+            sb.argv(1).lines().collect::<Vec<_>>(),
+            ["secret", "list", "-o", "json"]
+        );
+    }
+
+    #[test]
+    fn fetch_json_returns_the_raw_answer() {
+        let sb = Sandbox::new();
+        let raw = list(&GOOD);
+        let out = fetch_json(&sb.ok(), ACCESS, None, LONG, None).unwrap();
+        assert_eq!(out, raw);
+    }
+
+    #[test]
+    fn a_bad_project_is_refused_before_any_call() {
+        let long65 = "a".repeat(65);
+        for p in [
+            "",
+            "-x",
+            "--all",
+            "-",
+            "a b",
+            "a;b",
+            "a\nb",
+            "a/b",
+            "a$b",
+            "é",
+            "a.b",
+            "a_b",
+            "a'b",
+            long65.as_str(),
+        ] {
+            let sb = Sandbox::new();
+            let r = fetch_json(&sb.ok(), ACCESS, None, LONG, Some(p));
+            assert_eq!(r, Err(StoreError::Unreachable), "{p:?}");
+            assert_eq!(sb.calls(), 0, "{p:?} reached bws");
+        }
+    }
+
+    #[test]
+    fn a_project_of_64_characters_or_a_uuid_is_passed() {
+        let ok64 = format!("{}-{}", "A".repeat(31), "9".repeat(32));
+        assert_eq!(ok64.len(), 64);
+        for p in [
+            ok64.as_str(),
+            "0b2a39c1-5d4e-4f6a-8b7c-123456789abc",
+            "a",
+            "9",
+        ] {
+            let sb = Sandbox::new();
+            assert!(
+                fetch_json(&sb.ok(), ACCESS, None, LONG, Some(p)).is_ok(),
+                "{p}"
+            );
+            assert_eq!(sb.calls(), 1, "{p}");
+        }
+    }
+
+    #[test]
+    fn fetch_json_retries_once_on_a_transient_failure() {
+        let sb = Sandbox::new();
+        let bws = sb.bws("", "echo 'Error: connection refused' >&2; exit 1");
+        assert_eq!(
+            fetch_json(&bws, ACCESS, None, LONG, Some("p1")),
+            Err(StoreError::Unreachable)
+        );
+        assert_eq!(sb.calls(), 2);
+        let sb = Sandbox::new();
+        let bws = sb.bws(
+            &list(&GOOD),
+            "[ \"$n\" = 1 ] && { echo 'Error: timed out' >&2; exit 1; }\ncat \"$d/out\"",
+        );
+        assert!(fetch_json(&bws, ACCESS, None, LONG, Some("p1")).is_ok());
+        assert_eq!(sb.calls(), 2);
+        // the project rides on the retry too
+        assert_eq!(sb.argv(2).lines().nth(2), Some("p1"));
+    }
+
+    #[test]
+    fn fetch_json_never_retries_a_400_401_or_403() {
+        for msg in [
+            "Error: 400 Bad Request",
+            "Error: 401 Unauthorized",
+            "Error: 403 Forbidden",
+        ] {
+            let sb = Sandbox::new();
+            let bws = sb.bws("", &format!("echo '{msg}' >&2; exit 1"));
+            assert_eq!(
+                fetch_json(&bws, ACCESS, None, LONG, Some("p1")),
+                Err(StoreError::Rejected),
+                "{msg}"
+            );
+            assert_eq!(sb.calls(), 1, "{msg}: retried");
+        }
+    }
+
+    #[test]
+    fn fetch_json_refuses_a_foreign_server_url_and_keeps_the_token_out_of_argv() {
+        let sb = Sandbox::new();
+        let r = fetch_json(&sb.ok(), ACCESS, Some("https://evil.example"), LONG, None);
+        assert_eq!(r, Err(StoreError::Unreachable));
+        assert_eq!(sb.calls(), 0);
+        let sb = Sandbox::new();
+        fetch_json(&sb.ok(), ACCESS, None, LONG, Some("p1")).unwrap();
+        assert!(!sb.argv(1).contains(ACCESS));
+        assert!(sb
+            .env(1)
+            .lines()
+            .any(|l| l == format!("BWS_ACCESS_TOKEN={ACCESS}")));
+    }
+
+    #[test]
+    fn watch_text_returns_the_value_of_the_one_row() {
+        let j = rows(&[(KEY, TEXT)]);
+        assert_eq!(watch_text(&j), Ok(TEXT.to_string()));
+    }
+
+    #[test]
+    fn watch_text_keeps_newlines_tabs_and_the_trailing_newline() {
+        let v = "# c\r\n[[watch]]\n\trepo = \"o/r\"\n\n";
+        assert_eq!(watch_text(&rows(&[(KEY, v)])), Ok(v.to_string()));
+    }
+
+    #[test]
+    fn watch_text_finds_one_row_among_thirty() {
+        let owned: Vec<(String, String)> = (0..30)
+            .map(|i| (format!("OTHER_{i}"), format!("value-{i}-xxxxxxxx")))
+            .collect();
+        let mut pairs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        pairs.insert(17, (KEY, TEXT));
+        assert_eq!(watch_text(&rows(&pairs)), Ok(TEXT.to_string()));
+    }
+
+    #[test]
+    fn watch_text_is_missing_without_an_exact_key() {
+        assert_eq!(watch_text(&rows(&[])), Err(ListError::Missing));
+        assert_eq!(watch_text(&rows(&GOOD)), Err(ListError::Missing));
+        for k in [
+            "factory_ci_repos",
+            "Factory_Ci_Repos",
+            "FACTORY_CI_REPOS_X",
+            "XFACTORY_CI_REPOS",
+            "FACTORY_CI_REPO",
+            " FACTORY_CI_REPOS",
+        ] {
+            assert_eq!(
+                watch_text(&rows(&[(k, TEXT)])),
+                Err(ListError::Missing),
+                "{k}"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_text_counts_the_rows_before_it_judges_the_value() {
+        assert_eq!(
+            watch_text(&rows(&[(KEY, TEXT), (KEY, TEXT)])),
+            Err(ListError::Many(2))
+        );
+        assert_eq!(
+            watch_text(&rows(&[(KEY, TEXT), (KEY, ""), (KEY, TEXT)])),
+            Err(ListError::Many(3))
+        );
+        assert_eq!(
+            watch_text(&rows(&[(KEY, ""), (KEY, TEXT)])),
+            Err(ListError::Many(2))
+        );
+    }
+
+    #[test]
+    fn watch_text_is_empty_for_blank_null_absent_and_non_string_values() {
+        for v in ["", " ", "\n", " \t\r\n ", "\u{a0}"] {
+            assert_eq!(
+                watch_text(&rows(&[(KEY, v)])),
+                Err(ListError::Empty),
+                "{v:?}"
+            );
+        }
+        let one = |value: &str| format!("[{{\"id\":\"i\",\"key\":\"{KEY}\"{value}}}]");
+        for v in [
+            ",\"value\":null",
+            ",\"value\":5",
+            ",\"value\":true",
+            ",\"value\":[]",
+            ",\"value\":{}",
+            "",
+        ] {
+            assert_eq!(watch_text(&one(v)), Err(ListError::Empty), "{v}");
+        }
+    }
+
+    #[test]
+    fn list_errors_hold_no_list_text() {
+        let secret = "SECRETMARK_LISTTEXT";
+        let e = watch_text(&rows(&[(KEY, secret), (KEY, secret)])).unwrap_err();
+        assert!(!format!("{e:?}").contains(secret));
+    }
+}
