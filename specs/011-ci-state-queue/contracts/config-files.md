@@ -58,3 +58,12 @@ See the last section of [factory-ci-toml.md](factory-ci-toml.md). The watch entr
 ```
 
 The concurrency group adds `${{ inputs.step }}`; the `run the job` step gets `STEP: ${{ inputs.step }}` in `env:` and the `ci` argument list ends with `${STEP:+--step "$STEP"}`. The value never appears inline in the script. `rust-ci-runner ci --step NAME` is new (FR-082): the runner validates `NAME` as a step name and applies the gate of the manual-run section of [factory-ci-toml.md](factory-ci-toml.md). In 0.8.0 the image also carries `bw` (Dockerfile, FR-084); the tick still uses its own VM copy.
+
+## Amendments of 2026-11-29 (after the devops assessment and the threat model)
+
+- The `install bw` step carries `continue-on-error: true`, deletes the download on a pin mismatch before it fails, checks the release's published checksum file when there is one, and the runner calls `bw` by the absolute path `$RUNNER_TEMP/bin/bw` after `bw --version` matches. A Rust test reads the workflow file read-only and asserts the flag; a failed install ends only a vault row.
+- The manual workflow sets `REF` to `main` whenever `step` is non-empty (`${{ inputs.step != '' && 'main' || inputs.ref }}`) and passes it as `--ref`; the `ref` input is ignored for a step run.
+- Watch entry key `accept_unprotected_main = true` (literal only), read by `plan` and `ci --step`; new to the parser, refused by 0.6.0.
+- `rust-ci-runner/alerts/factory-ci.yaml` holds the alert rules of FR-085; a Rust test checks every string against `loki-lines.md`.
+- Rollout is pin-first (spec FR-038): record the previous digest, pin it, tag, pin the new digest, watch two ticks, clear the pin. Rollback sets the recorded digest, never an empty value.
+- New fixed public fault lines: `step not allowed`, `main not protected`, `vault unavailable`. New status texts: `schedule token not configured`, `schedule claim failed`.

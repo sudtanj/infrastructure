@@ -34,7 +34,7 @@ The step also takes every key it takes today (`image`, `commands`, `depends_on`,
 - At most one `[schedule]` table per file. No other key. A `[schedule]` with no `every`, a bad value or unit, a value outside the range, `offset` not smaller than `every`, or a second table: `pipeline file refused`.
 - UTC only. A slot is an instant `t` in seconds since the Unix epoch with `t = offset (mod every)`. `due(now) = now - ((now - offset) mod every)`. No cron text, no time zone, no daylight saving.
 - Examples: `every = "1d"`, `offset = "15m"` is 00:15 UTC daily (the Lucky Pot schedule). `every = "6h"` is 00, 06, 12, 18 UTC. `every = "7d"` lands on Thursday 00:00 UTC (the epoch was a Thursday); Monday 09:00 UTC weekly is `every = "7d"`, `offset = "4d9h"`.
-- Missed slots run once. The tick runs a due slot on its next run, within about 10 minutes of the slot.
+- Missed slots run once. The tick runs a due slot on its next run: usually within 5 to 10 minutes of the slot, at worst behind the longest tick (job limit 45 minutes). A due slot stays due until the next slot starts.
 - Honoured only for `main` of a private repo whose watch entry has a numeric `id`, `allow_docker = false` and `secret_branches = ["main"]`, and for a project that is not `docker/<name>`. Anywhere else the table is parsed and checked, then ignored.
 - A scheduled pipeline is capped at 10 minutes from its start. Make the marked steps finish well inside that.
 - `[schedule]` needs at least one step with `schedule = true` (below).
@@ -98,15 +98,16 @@ Test rows (each is one runner test; fixture pipeline: unmarked `check`, unmarked
 | `field` | `username`, `password`, or the exact name of a custom field of the item (1 to 128 bytes, no NUL, no newline). `uri` is not readable |
 | `env` | the environment variable that receives the value. Same shape as a `secrets` name (`^[A-Za-z_][A-Za-z0-9_]*$`) and not reserved: refused when upper-cased it starts with `FACTORY_CI`, `BW_`, `BWS_`, `BITWARDENCLI`, `DOCKER_`, `GITHUB_`, `RUNNER_` or another prefix the 010 secret-name rule refuses, or equals `PATH`, `HOME` and the other exact names of that rule |
 
-How the item is chosen (amended 2026-11-29: the owner replaced the item name by the domain):
+How the item is chosen (amended 2026-11-29: the owner replaced the item name by the domain; the owner's "first found" rule stays):
 
-1. The runner lists the one collection of the dedicated account (`--organizationid` and `--collectionid`).
-2. A login item matches a domain when at least one of its URIs has the scheme `https` (any letter case) and a host that, lower-cased and without a trailing dot, equals the domain or ends with `.` plus the domain. A URI with userinfo (`@` before the host) never matches. A port is ignored. `http`, other schemes and items with no URI never match.
-3. Matching items are sorted by item id, bytewise ascending, and the first is the item. The order is the same on every run. No other item is read.
-4. `https://www.honeygain.com/` and `https://honeygain.com:8443/x` match `honeygain.com`. `http://honeygain.com`, `https://evilhoneygain.com`, `https://honeygain.com.evil.test` and `https://honeygain.com@evil.test` do not.
-5. No match: `vault unavailable`, no container. The runner logs a count of candidates, never an item name, username, domain or value.
+1. The runner lists the one collection of the dedicated account (`--organizationid` and `--collectionid`) and parses it into a minimal record per item (`id`, `type`, URIs, the declared fields). Other items are dropped unread.
+2. A login item matches a domain when at least one of its URIs has the scheme `https` (any letter case) and a host that, lower-cased and without a trailing dot, equals the domain or ends with `.` plus the domain. The host is the authority up to the first of `/`, `?`, `#` or `\`. A URI with userinfo (`@` in the authority), a control character, a tab or newline, a `%` in the host, an empty host or a leading dot never matches. A port is ignored. `http`, other schemes and items with no URI never match.
+3. Matching items are sorted by item id, bytewise ascending, and the first is the item. The id is a UUID: the order is the same on every run and is not the order of creation. When more than one item matches, the runner still takes the first and writes the fixed line `vault domain matched <n> items` (count only).
+4. Match: `https://www.honeygain.com/`, `https://honeygain.com:8443/x`, `HTTPS://honeygain.com/`. No match: `http://honeygain.com`, `https://evilhoneygain.com`, `https://honeygain.com.evil.test`, `https://honeygain.com@evil.test`, `https://evil.test#.honeygain.com`, `https://evil.test?.honeygain.com`, `https://evil.test\.honeygain.com`, `https://honeygain.com%2eevil.test`, `https://.honeygain.com`, `https:///honeygain.com`. Each is a unit test.
+5. No match: `vault unavailable` (reason `no match`), no container. The runner logs a count, never an item name, username, domain or value.
+6. Failures map to a closed list of reasons: `key`, `bw`, `login`, `unlock`, `list`, `parse`, `no match`, `field`, `short`, `wipe`. No error text derived from `bw` or from a parser reaches any line; `bw` stderr is discarded; `bw` runs with `--nointeraction --quiet`, by absolute path, after `bw --version` matches the pinned version. After the read the runner prints `::add-mask::` for each value, its base64 form and each line of 4 or more characters. The data directory is 0700, outside the mounted checkout, created fresh, removed by a drop guard and checked absent before the first container.
 
-Keep one login item per domain in the collection. A subdomain item with a lower id wins over the apex item (`admin.honeygain.com` before `honeygain.com`), and that is by design.
+Keep one login item per domain in the collection and give the runner's account the view-only role. A subdomain item with a lower id wins over the apex item (`admin.honeygain.com` before `honeygain.com`), and that is by the owner's rule.
 
 Pipeline rules, all `pipeline file refused` before any vault call:
 
@@ -145,7 +146,8 @@ Added 2026-11-29 (owner requirement). The manual workflow `factory-monorepo-ci.y
 | Case | Expect |
 |---|---|
 | `ci --step claim`, private repo, ref `main`, entry `secret_branches` exactly `["main"]`, `claim` marked | runs `claim` and its needs only (`install`, not `check`); no claim written, no schedule status; Loki line `manual run`; vault and secrets read as on a scheduled row (0.8.0 for `vault`) |
-| ref other than `main`, a pull-request or fork ref | `[runner] step not allowed`, no `bw` call, no container |
+| ref other than `main`, a pull-request or fork ref | `[runner] step not allowed`, no `bw` call, no container; the workflow forces `--ref main` whenever `step` is non-empty and ignores the `ref` input |
+| `main` not protected and no `accept_unprotected_main` | `[runner] main not protected`, no `bw` call, no container |
 | `NAME` unmarked or unknown | `[runner] step not allowed` (refused, not run without secrets) |
 | repo not private, or `secret_branches` not the literal `["main"]` | `[runner] step not allowed` |
 | marked step with `vault` on 0.7.0 | `[runner] vault unavailable` |
@@ -153,3 +155,29 @@ Added 2026-11-29 (owner requirement). The manual workflow `factory-monorepo-ci.y
 | `ci` without `--step` | marked steps skipped, as in the table above |
 
 Authorization: `workflow_dispatch` is limited to users with write access to the infrastructure repo, and the job runs only from `main` of that repo in the Environment `factory-ci`. A manual run writes no claim, posts no schedule status and never reads `FACTORY_CI_SCHEDULE_TOKEN`. Step output stays dark as on a scheduled run. A real Honeygain test run needs the vault, so it works from runner 0.8.0.
+
+## Step key `results`
+
+Added 2026-11-29 (lead decision 5). A marked step may declare `results = ["claimed", "not ready"]`.
+
+| Rule | Value |
+|---|---|
+| where | only on a step with `schedule = true`; on an unmarked step the file is refused |
+| size | at most 8 strings; each 1 to 80 printable ASCII characters (0x20 to 0x7E); unique |
+| shipped | only a stdout line equal to a declared string byte for byte (line end removed): to Loki as `result <string>`, and as the description of the final schedule status (last match wins) |
+| dark | every other line stays dark, as for any step that holds secrets |
+| refusal | after the vault read, a declared string that contains or is contained in a vault value, a secret value, or a base64 form or line of one: `pipeline file refused` before the claim |
+| manual run | matching lines go to Loki; no status |
+
+Test rows: declared line shipped; `claimed ` with a trailing space, `Claimed` and a line holding a canary not shipped; 8 entries pass, 9 fail; 80 characters pass, 81 fail; a tab or a non-ASCII character fails; `results` on an unmarked step fails; a string equal to a vault value ends the row before the claim.
+
+## The merge gate and `accept_unprotected_main`
+
+Added 2026-11-29 (lead decision 3). A scheduled row is planned, and a manual step run proceeds, only when `main` of the watched repo is protected:
+
+1. `GET /repos/{o}/{r}/rules/branches/main` (token `FACTORY_CI_TOKEN`, read only) lists a `pull_request` rule with `required_approving_review_count >= 1` and `require_code_owner_review: true`, a `non_fast_forward` rule and a `deletion` rule, and each ruleset it names (`GET /repos/{o}/{r}/rulesets/{id}`) has an empty `bypass_actors`.
+2. Or `GET /repos/{o}/{r}/branches/main/protection` shows required code-owner review with at least 1 approval, `allow_force_pushes.enabled` false, `allow_deletions.enabled` false and `enforce_admins.enabled` true.
+3. Or the watch entry has `accept_unprotected_main = true` (the literal; any other value is a watch-file error). The row runs and the warning `main unprotected accepted` is written.
+4. None of these: `plan` plans no row and adds the problem line `entry N: main not protected`; a manual run ends `[runner] main not protected` before any `bw` call. An unreadable or 403 answer counts as "not protected". Private-repo rulesets and branch protection need GitHub Pro on personal accounts, so on a free personal repo only the key can pass.
+
+The key is new to the watch parser; 0.6.0 refuses an entry that has it. Set it only after the 0.7.0 bump; remove it before a rollback to 0.6.0. Test rows: each missing rule, a bypass actor, `enforce_admins` false, a 403, the protection fallback, the key with each wrong value, the key with a good value and the warning, and the manual run in each case.

@@ -8,7 +8,7 @@ The `[schedule]` table of a project's `.factory-ci.toml`, evaluated by `plan` an
 
 ## Step additions
 
-`Step.schedule`: bool, default false. `Step.vault`: list of `VaultEntry { domain, field, env }`, only on a step with `schedule = true`. Rules and limits: contracts/factory-ci-toml.md.
+`Step.schedule`: bool, default false. `Step.vault`: list of `VaultEntry { domain, field, env }`, only on a step with `schedule = true`. `Step.results`: list of at most 8 unique strings of 1 to 80 printable ASCII characters, only on a marked step. Rules and limits: contracts/factory-ci-toml.md.
 
 ## Claim
 
@@ -27,7 +27,7 @@ State machine: absent -> `r` (after the pipeline checks and the vault read, befo
 
 ## Watch entry
 
-No new key. `id` (numeric, already parsed) becomes required for scheduling; `secret_branches` exactly `["main"]` and a private repo give `store_allowed`.
+One new key: `WatchEntry.accept_unprotected_main`, a bool that must be the literal `true` when present (0.6.0 refuses it). `id` (numeric, already parsed) becomes required for scheduling; `secret_branches` exactly `["main"]` and a private repo give `store_allowed`; the merge gate (contracts/factory-ci-toml.md) must also pass or the key must be `true`.
 
 ## Runner keys
 
@@ -43,8 +43,8 @@ Input: the distinct `(domain, field)` pairs of the marked steps. Output: a map f
 
 ## Public texts
 
-Status descriptions: `schedule token not configured`, `schedule claim failed`, `vault unavailable`, plus the 010 and 012 reasons. Stderr fault line: `vault unavailable`.
+Status descriptions: `schedule token not configured`, `schedule claim failed`, `vault unavailable`, a declared `results` string on a pass, plus the 010 and 012 reasons. Stderr fault lines: `vault unavailable`, `step not allowed`, `main not protected`.
 
 ## Field names cited by tasks
 
-`Schedule.every`, `Schedule.offset`, `Step.schedule`, `Step.vault`, `Claim.tag`, `Claim.body`, `Runner keys`, `Scheduled row`, `Vault read.map`.
+`Schedule.every`, `Schedule.offset`, `Step.schedule`, `Step.vault`, `Step.results`, `WatchEntry.accept_unprotected_main`, `Claim.tag`, `Claim.body`, `Runner keys`, `Scheduled row`, `Vault read.map`.
