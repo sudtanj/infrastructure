@@ -14,7 +14,7 @@ use crate::pipeline::valid_name;
 use crate::projects::folder_name_ok;
 use crate::redact::Redactor;
 use crate::ship::{self, Labels, LogConfig, Meta, Shipper, FLUSH_WINDOW};
-use crate::store::{self, Held, NamedError};
+use crate::store::{self, Held, NamedError, StoreError};
 use crate::util::{base64, random_id};
 use crate::watch;
 use std::collections::BTreeMap;
@@ -249,6 +249,10 @@ fn job(
                 Ok(j) => j,
                 Err(e) => return fail(&e.to_string()),
             };
+            // Not an array: the store answered, but not like a store (same as `parse_list_with` before).
+            if serde_json::from_str::<Vec<serde_json::Value>>(&j).is_err() {
+                return fail(&StoreError::Unreachable.to_string());
+            }
             let owner = env("GITHUB_REPOSITORY_OWNER").unwrap_or_default();
             let list = store::watch_text(&j)
                 .ok()

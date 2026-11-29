@@ -167,7 +167,7 @@ fn plan_c(
     let text = std::fs::read_to_string(input)
         .map_err(|e| format!("cannot read {}: {e}", input.display()))?;
     let mut cand: plan::Candidates =
-        serde_json::from_str(&text).map_err(|e| format!("bad candidates file: {e}"))?;
+        serde_json::from_str(&text).map_err(|_| "bad candidates file".to_string())?;
     let api = HttpApi::from_env("FACTORY_CI_TOKEN")?;
     let mut o = plan_opts();
     o.secrets.extend(name_seeds(

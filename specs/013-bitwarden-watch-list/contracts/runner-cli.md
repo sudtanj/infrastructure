@@ -21,7 +21,7 @@ Same keys and limits as before, plus the reserved optional `provider` (`repo`, `
 | `entry N: id is required with allow_docker or secrets` | new rule |
 | `entry N: branches must be a list of strings` / `branches has more than 20 items` | same two forms for `secret_branches` and `secrets` |
 | `entry N: malformed glob (length)` / `(unsupported sequence)` / `(unsupported character)` | glob problems, no glob shown |
-| `entry N: secret_branches must not be * or **` | new rule |
+| `entry N: secret_branches must not be * or **` | new rule: refused for any `secret_branches` item made only of `*`, `?` and `/` with at least one `*` (`*`, `**`, `?*`, `*/*`), because `*` matches `/` too; `?`, `main`, `release/*`, `*/x` stay allowed |
 | `entry N: secret is reserved or malformed` / `secret is listed twice` | secrets |
 | `entry N: allow_docker must be true or false` | type |
 

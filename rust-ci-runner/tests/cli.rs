@@ -829,3 +829,27 @@ fn usage_text_names_the_new_flags() {
         assert!(u.contains(want), "usage lacks {want}: {u}");
     }
 }
+
+#[test]
+fn a_corrupted_candidates_file_prints_only_the_fixed_line() {
+    let sb = Sandbox::new();
+    // serde would echo the unexpected character of this text
+    let cand = sb.write("cand.json", "{\"rows\": SECRETMARK-BAD");
+    let (rows, summary) = (sb.dir.join("rows.json"), sb.dir.join("summary.md"));
+    let o = sb
+        .cmd(&[
+            "plan",
+            "--rows-in",
+            dir_str(&cand),
+            "--rows-out",
+            dir_str(&rows),
+            "--summary",
+            dir_str(&summary),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(stderr(&o), "bad candidates file\n");
+    assert_eq!(stdout(&o), "");
+    assert!(!rows.exists());
+}

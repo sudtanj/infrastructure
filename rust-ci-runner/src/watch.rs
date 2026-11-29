@@ -203,10 +203,11 @@ pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
         let secret_branches = t
             .get("secret_branches")
             .map(|v| globs(v, "secret_branches", &label, &mut bad));
+        // `*` matches `/`, so `*/*` opens every slash branch the way `*` opens all.
         if secret_branches
             .iter()
             .flatten()
-            .any(|g| g == "*" || g == "**")
+            .any(|g| g.contains('*') && g.bytes().all(|b| matches!(b, b'*' | b'?' | b'/')))
         {
             bad.push(format!("{label}: secret_branches must not be * or **"));
         }

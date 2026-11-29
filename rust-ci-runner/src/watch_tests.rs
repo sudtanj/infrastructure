@@ -460,7 +460,7 @@ fn secrets_allowed_on_follows_secret_branches_when_set() {
 #[test]
 fn secret_branches_star_and_double_star_are_refused() {
     // 010's "star opens it on purpose" tests become refusals (FR-006)
-    for g in ["*", "**"] {
+    for g in ["*", "**", "***", "?*", "*?", "*/*", "?/*"] {
         let p = problems(&one(&format!("secret_branches = [{g:?}]")));
         assert_eq!(p, ["entry 1: secret_branches must not be * or **"], "{g}");
         let p = problems(&one(&format!(
@@ -470,7 +470,7 @@ fn secret_branches_star_and_double_star_are_refused() {
     }
     // `branches` may still be `*`
     assert!(parse(&one("branches = [\"*\"]")).is_ok());
-    for g in ["main*", "*/x", "?*", "a**"] {
+    for g in ["main*", "*/x", "a**", "?", "main", "release/*"] {
         assert!(
             parse(&one(&format!("secret_branches = [{g:?}]"))).is_ok(),
             "{g}"

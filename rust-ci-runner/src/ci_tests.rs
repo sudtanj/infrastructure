@@ -3313,6 +3313,21 @@ mod list_store {
     }
 
     #[test]
+    fn a_bws_answer_that_is_not_an_array_prints_store_unreachable() {
+        for body in ["echo garbage", "echo '{\"key\":\"x\"}'", "echo '\"s\"'"] {
+            let mut w = world();
+            w.bws_body = body.to_string();
+            assert_eq!(w.go(&entry_args(&w, "1")), 1, "{body}");
+            assert_eq!(w.stderr(), "[runner] secret store unreachable\n", "{body}");
+            quiet(&w);
+        }
+        // a valid array without the key is still an unusable list
+        let mut w = world();
+        w.secrets.retain(|(k, _)| k != LIST_KEY);
+        unusable(&w, &entry_args(&w, "1"), 1);
+    }
+
+    #[test]
     fn a_store_that_is_down_or_rejects_the_token_prints_the_store_lines() {
         let mut w = world();
         w.bws_body = "echo 'connection refused' >&2; exit 1".to_string();
