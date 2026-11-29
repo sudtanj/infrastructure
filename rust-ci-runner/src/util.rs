@@ -100,6 +100,17 @@ pub fn short_sha(s: &str) -> &str {
     s.get(..8).unwrap_or(s)
 }
 
+/// 011 T013: an HTTP `Date` header (`Thu, 26 Nov 2026 00:00:00 GMT`) to Unix seconds; anything else is `None`.
+pub fn parse_http_date(_s: &str) -> Option<i64> {
+    todo!("011 T013")
+}
+
+/// 011 T013: whole days from `now` to a `github-authentication-token-expiration` header
+/// (`2026-12-03 10:00:00 UTC`), rounded down; `None` when it does not parse.
+pub fn days_until(_expiry: &str, _now: i64) -> Option<i64> {
+    todo!("011 T013")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

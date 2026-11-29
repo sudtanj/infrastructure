@@ -76,7 +76,35 @@ pub struct ChangedFile {
     pub previous_filename: Option<String>,
 }
 
+/// A claim release (011, contracts/ledger.md).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    pub id: u64,
+    pub body: String,
+}
+
+/// One rule of `GET rules/branches/<b>` (011 D10); the two review fields are 0 and false on other kinds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rule {
+    pub kind: String,
+    pub approvals: u64,
+    pub code_owner: bool,
+}
+
 pub trait Api {
+    /// 011 T014: the text of `path` at commit `sha` (64 KiB at most); `Ok(None)` when it is absent.
+    fn file(&self, _r: &str, _sha: &str, _path: &str) -> Result<Option<String>, ApiError> {
+        unimplemented!("011 T014")
+    }
+    /// 011 T014: `GET releases/tags/<tag>` with the plan token: the release (404 is `None`) and the
+    /// server `Date` as epoch seconds.
+    fn release(&self, _r: &str, _tag: &str) -> Result<(Option<Release>, i64), ApiError> {
+        unimplemented!("011 T014")
+    }
+    /// 011 T037: `GET rules/branches/<branch>`.
+    fn rules(&self, _r: &str, _branch: &str) -> Result<Vec<Rule>, ApiError> {
+        unimplemented!("011 T037")
+    }
     /// Login of the token's user.
     fn user(&self) -> Result<String, ApiError>;
     fn repo(&self, r: &str) -> Result<Repo, ApiError>;

@@ -23,6 +23,22 @@ pub struct Step {
     pub timeout: Option<u64>,
     #[serde(default)]
     pub docker: bool,
+    /// 011 FR-080: the step runs only on scheduled rows and `ci --step`.
+    #[serde(default)]
+    pub schedule: bool,
+    #[serde(default)]
+    pub vault: Vec<VaultEntry>,
+    #[serde(default)]
+    pub results: Vec<String>,
+}
+
+/// One `vault = [{ domain, field, env }]` entry (011 FR-042).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultEntry {
+    pub domain: String,
+    pub field: String,
+    pub env: String,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +66,8 @@ pub const MAX_EXPORT: usize = 50;
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     pub steps: BTreeMap<String, Step>,
+    /// 011 FR-001: the `[schedule]` table, if the file has one.
+    pub schedule: Option<crate::schedule::Schedule>,
 }
 
 pub fn valid_name(s: &str) -> bool {
@@ -134,7 +152,10 @@ pub fn parse(text: &str) -> Result<Pipeline, Vec<String>> {
         )]);
     }
     let file: File = toml::from_str(text).map_err(|e| vec![format!("invalid TOML: {e}")])?;
-    let p = Pipeline { steps: file.steps };
+    let p = Pipeline {
+        steps: file.steps,
+        schedule: None,
+    };
     let bad = p.validate();
     if bad.is_empty() {
         Ok(p)
@@ -300,7 +321,37 @@ impl Pipeline {
             .filter(|(k, _)| keep.contains(*k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        Ok(Pipeline { steps })
+        Ok(Pipeline {
+            steps,
+            schedule: self.schedule,
+        })
+    }
+
+    /// 011 D2: the unmarked steps only.
+    pub fn for_push(&self) -> Pipeline {
+        todo!("011 T011")
+    }
+
+    /// 011 D2: the marked steps (all, or just `name`) and what they need, transitively. An unknown or
+    /// unmarked `name` is an error.
+    pub fn for_schedule(&self, _name: Option<&str>) -> Result<Pipeline, String> {
+        todo!("011 T011")
+    }
+
+    /// 011: the distinct `(domain, field)` pairs of the marked steps, sorted.
+    pub fn vault_pairs(&self) -> Vec<(String, String)> {
+        todo!("011 T011")
+    }
+
+    /// 011: the `secrets` names of the marked steps, sorted, once each.
+    pub fn scheduled_secret_names(&self) -> Vec<String> {
+        todo!("011 T011")
+    }
+
+    /// 011 FR-087: true when a declared `results` string of any step contains, or is contained in, a value,
+    /// its base64 form or a line of 4 or more characters of it.
+    pub fn results_clash(&self, _values: &[String]) -> bool {
+        todo!("011 T039")
     }
 
     pub fn needs_docker(&self) -> bool {

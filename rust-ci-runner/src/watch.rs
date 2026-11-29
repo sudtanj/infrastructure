@@ -31,9 +31,16 @@ pub struct WatchEntry {
     pub secret_branches: Option<Vec<String>>,
     pub secrets: Vec<String>,
     pub allow_docker: bool,
+    /// 011 FR-086: the literal `true` only; `None` when the key is absent.
+    pub accept_unprotected_main: Option<bool>,
 }
 
 impl WatchEntry {
+    /// 011 D4: a private repo, branch `main`, and `secret_branches` exactly `["main"]`.
+    pub fn store_allowed(&self, _branch: &str, _private: bool) -> bool {
+        todo!("011 T012")
+    }
+
     pub fn matches_branch(&self, name: &str) -> bool {
         self.branches.iter().any(|g| glob_match(g, name))
     }
@@ -249,6 +256,7 @@ fn scan(text: &str) -> Scanned {
                 secret_branches,
                 secrets,
                 allow_docker,
+                accept_unprotected_main: None,
             });
         }
     }

@@ -17,7 +17,7 @@
 //!   non-recursive call on `commit_sha` answers `root` as `(name, kind, object sha)`; a call on an
 //!   object sha in `sub` answers that folder's `(path, kind)` entries.
 use crate::github::{
-    Api, ApiError, Branch, ChangedFile, Commit, Repo, StatusEntry, Tree, TreeEntry,
+    Api, ApiError, Branch, ChangedFile, Commit, Release, Repo, Rule, StatusEntry, Tree, TreeEntry,
     MAX_LISTED_BRANCHES,
 };
 use std::collections::HashMap;
@@ -50,6 +50,9 @@ struct State {
     reads: usize,
     writes: usize,
     posts: Vec<Post>,
+    files: HashMap<(String, String, String), String>,
+    releases: HashMap<(String, String), Release>,
+    rules: HashMap<String, Vec<Rule>>,
 }
 
 pub struct FakeApi(Mutex<State>);
@@ -110,6 +113,9 @@ impl FakeApi {
             reads: 0,
             writes: 0,
             posts: Vec::new(),
+            files: HashMap::new(),
+            releases: HashMap::new(),
+            rules: HashMap::new(),
         }))
     }
 
@@ -260,6 +266,27 @@ impl FakeApi {
             .changed
             .insert((repo.into(), base.into(), head.into()), None);
     }
+    /// 011: the text `file` answers for `path` at commit `sha`; unset answers `Ok(None)`.
+    pub fn set_file(&self, repo: &str, sha: &str, path: &str, text: &str) {
+        let k = (repo.into(), sha.into(), path.into());
+        self.st().files.insert(k, text.to_string());
+    }
+    /// 011: a claim release; `release` answers it with the fake's clock as the `Date`.
+    pub fn set_release(&self, repo: &str, tag: &str, id: u64, body: &str) {
+        let r = Release {
+            id,
+            body: body.to_string(),
+        };
+        self.st().releases.insert((repo.into(), tag.into()), r);
+    }
+    /// 011: what `rules` answers for `repo` on any branch; unset answers an empty list (no rule).
+    pub fn set_rules(&self, repo: &str, rules: Vec<Rule>) {
+        self.st().rules.insert(repo.to_string(), rules);
+    }
+    /// 011: moves the clock the next calls see (statuses posted, the release `Date`).
+    pub fn set_now(&self, now: i64) {
+        self.st().now = now;
+    }
     pub fn fail(&self, prefix: &str, err: ApiError) {
         self.st().fails.push((prefix.to_string(), err));
     }
@@ -278,6 +305,23 @@ impl FakeApi {
 }
 
 impl Api for FakeApi {
+    fn file(&self, r: &str, sha: &str, path: &str) -> Result<Option<String>, ApiError> {
+        let s = self.begin(format!("file {r} {sha} {path}"), true)?;
+        let k = (r.to_string(), sha.to_string(), path.to_string());
+        Ok(s.files.get(&k).cloned())
+    }
+
+    fn release(&self, r: &str, tag: &str) -> Result<(Option<Release>, i64), ApiError> {
+        let s = self.begin(format!("release {r} {tag}"), true)?;
+        let k = (r.to_string(), tag.to_string());
+        Ok((s.releases.get(&k).cloned(), s.now))
+    }
+
+    fn rules(&self, r: &str, branch: &str) -> Result<Vec<Rule>, ApiError> {
+        let s = self.begin(format!("rules {r} {branch}"), true)?;
+        Ok(s.rules.get(r).cloned().unwrap_or_default())
+    }
+
     fn user(&self) -> Result<String, ApiError> {
         Ok(self.begin("user".into(), true)?.user.clone())
     }
@@ -389,4 +433,170 @@ pub(crate) fn write_exec(path: &std::path::Path, text: &str) {
         .expect("sh starts");
     assert!(done.success(), "cannot write {}", path.display());
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// How the next `create` of `FakeReleases` misbehaves.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CreateFault {
+    /// The release is made, the answer is lost (a timeout after the server acted).
+    NetAfter,
+    /// Nothing is made, no answer.
+    NetBefore,
+    Http(u16),
+}
+
+struct Rel {
+    now: i64,
+    next: u64,
+    rel: std::collections::BTreeMap<String, (u64, String)>,
+    calls: Vec<String>,
+    faults: std::collections::VecDeque<CreateFault>,
+    patch_fails: usize,
+    list_fails: bool,
+    delete_fails: bool,
+    days: Option<i64>,
+}
+
+/// 011 T004: the in-memory `Claims`. A create of a tag that exists answers `Taken`; the lock makes
+/// two racing creates serial, like GitHub. `calls()` holds `lookup <tag>`, `create <tag> <sha> <body>`,
+/// `patch <id> <body>`, `list <project>`, `delete <tag>`.
+pub struct FakeReleases(Mutex<Rel>);
+
+impl FakeReleases {
+    pub fn new(now: i64) -> FakeReleases {
+        FakeReleases(Mutex::new(Rel {
+            now,
+            next: 100,
+            rel: Default::default(),
+            calls: Vec::new(),
+            faults: Default::default(),
+            patch_fails: 0,
+            list_fails: false,
+            delete_fails: false,
+            days: None,
+        }))
+    }
+
+    fn rs(&self) -> MutexGuard<'_, Rel> {
+        self.0.lock().unwrap()
+    }
+
+    pub fn set_now(&self, now: i64) {
+        self.rs().now = now;
+    }
+    /// A release that exists before the code under test runs.
+    pub fn set(&self, tag: &str, body: &str) {
+        let mut s = self.rs();
+        s.next += 1;
+        let id = s.next;
+        s.rel.insert(tag.to_string(), (id, body.to_string()));
+    }
+    pub fn body_of(&self, tag: &str) -> Option<String> {
+        self.rs().rel.get(tag).map(|(_, b)| b.clone())
+    }
+    pub fn tags(&self) -> Vec<String> {
+        self.rs().rel.keys().cloned().collect()
+    }
+    pub fn calls(&self) -> Vec<String> {
+        self.rs().calls.clone()
+    }
+    pub fn fault_next_create(&self, f: CreateFault) {
+        self.rs().faults.push_back(f);
+    }
+    /// The next `n` patches answer `Net`.
+    pub fn fail_patches(&self, n: usize) {
+        self.rs().patch_fails = n;
+    }
+    pub fn fail_list(&self) {
+        self.rs().list_fails = true;
+    }
+    pub fn fail_deletes(&self) {
+        self.rs().delete_fails = true;
+    }
+    /// The token expiry (days left) that create and patch report.
+    pub fn set_days_left(&self, d: Option<i64>) {
+        self.rs().days = d;
+    }
+}
+
+impl crate::ledger::Claims for FakeReleases {
+    fn lookup(&self, tag: &str) -> Result<(Option<Release>, i64), crate::ledger::LedgerError> {
+        let mut s = self.rs();
+        s.calls.push(format!("lookup {tag}"));
+        let r = s.rel.get(tag).map(|(id, b)| Release {
+            id: *id,
+            body: b.clone(),
+        });
+        Ok((r, s.now))
+    }
+
+    fn create(
+        &self,
+        tag: &str,
+        sha: &str,
+        body: &str,
+    ) -> Result<crate::ledger::Created, crate::ledger::LedgerError> {
+        use crate::ledger::{Created, LedgerError};
+        let mut s = self.rs();
+        s.calls.push(format!("create {tag} {sha} {body}"));
+        let fault = s.faults.pop_front();
+        match fault {
+            Some(CreateFault::NetBefore) => return Err(LedgerError::Net),
+            Some(CreateFault::Http(c)) => return Err(LedgerError::Http(c)),
+            _ => {}
+        }
+        if s.rel.contains_key(tag) {
+            return Ok(Created::Taken);
+        }
+        s.next += 1;
+        let id = s.next;
+        s.rel.insert(tag.to_string(), (id, body.to_string()));
+        if fault == Some(CreateFault::NetAfter) {
+            return Err(LedgerError::Net);
+        }
+        Ok(Created::Made {
+            id,
+            days_left: s.days,
+        })
+    }
+
+    fn patch(&self, id: u64, body: &str) -> Result<Option<i64>, crate::ledger::LedgerError> {
+        let mut s = self.rs();
+        s.calls.push(format!("patch {id} {body}"));
+        if s.patch_fails > 0 {
+            s.patch_fails -= 1;
+            return Err(crate::ledger::LedgerError::Net);
+        }
+        let days = s.days;
+        for (i, b) in s.rel.values_mut() {
+            if *i == id {
+                *b = body.to_string();
+            }
+        }
+        Ok(days)
+    }
+
+    fn list(&self, project: &str) -> Result<Vec<String>, crate::ledger::LedgerError> {
+        let mut s = self.rs();
+        s.calls.push(format!("list {project}"));
+        if s.list_fails {
+            return Err(crate::ledger::LedgerError::Net);
+        }
+        let prefix = format!("factory-ci-schedule/{project}/");
+        Ok(s.rel
+            .keys()
+            .filter(|t| t.starts_with(&prefix))
+            .cloned()
+            .collect())
+    }
+
+    fn delete(&self, tag: &str) -> Result<(), crate::ledger::LedgerError> {
+        let mut s = self.rs();
+        s.calls.push(format!("delete {tag}"));
+        if s.delete_fails {
+            return Err(crate::ledger::LedgerError::Net);
+        }
+        s.rel.remove(tag);
+        Ok(())
+    }
 }

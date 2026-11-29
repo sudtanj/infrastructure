@@ -37,6 +37,8 @@ pub struct Limits {
 /// What `run` talks to. Production values come from `Seams::production`; tests point them at stubs.
 pub struct Seams {
     pub bws: String,
+    /// 011: the `bw-list` script a manual `--step` run calls directly.
+    pub bw_list: String,
     pub engine: String,
     pub git: String,
     /// Where `<owner>/<name>.git` is fetched from.
@@ -60,6 +62,7 @@ impl Seams {
     pub fn production() -> Seams {
         Seams {
             bws: "/usr/local/bin/bws".to_string(),
+            bw_list: "/usr/local/bin/bw-list".to_string(),
             engine: "docker".to_string(),
             git: "git".to_string(),
             clone_base: "https://github.com".to_string(),

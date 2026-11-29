@@ -156,3 +156,96 @@ fn bw_and_bitwarden_names_are_refused_in_an_entry_and_a_pipeline() {
         assert!(crate::pipeline::valid_secret_name(n), "{n}");
     }
 }
+
+// ---- 011 T007: the six runner keys, FR-034, FR-037 ----
+
+const SIX_KEYS: [&str; 6] = [
+    "FACTORY_CI_SCHEDULE_TOKEN",
+    "FACTORY_CI_VAULT_CLIENTID",
+    "FACTORY_CI_VAULT_CLIENTSECRET",
+    "FACTORY_CI_VAULT_PASSWORD",
+    "FACTORY_CI_VAULT_ORGID",
+    "FACTORY_CI_VAULT_COLLECTIONID",
+];
+
+#[test]
+fn each_runner_key_is_refused_in_a_watch_list_and_a_pipeline_whatever_the_case() {
+    // FR-034, `Runner keys`: the existing `FACTORY_CI` prefix already covers them; this pins it
+    for k in SIX_KEYS {
+        for n in [k.to_string(), k.to_lowercase(), format!("{k}X")] {
+            let p = parse(&entry_id(&format!("secrets = [{n:?}]"))).unwrap_err();
+            assert_eq!(p, ["entry 1: secret is reserved or malformed"], "{n}");
+            let t = format!("[steps.a]\nimage = \"x\"\ncommands = [\"y\"]\nsecrets = [{n:?}]\n");
+            assert!(crate::pipeline::parse(&t).is_err(), "{n} in a pipeline");
+            assert!(!crate::pipeline::valid_secret_name(&n), "{n}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "test-first"]
+fn each_runner_key_is_refused_as_a_vault_env_name() {
+    // FR-034, contracts "Step vault": `env` follows the secret name rule
+    for k in SIX_KEYS {
+        for n in [k.to_string(), k.to_lowercase()] {
+            let t = format!(
+                "[steps.a]\nschedule = true\nimage = \"x\"\ncommands = [\"y\"]\n\
+                 vault = [{{ domain = \"a.com\", field = \"username\", env = {n:?} }}]\n"
+            );
+            assert!(crate::pipeline::parse(&t).is_err(), "{n}");
+        }
+    }
+}
+
+#[test]
+fn a_name_that_merely_resembles_a_runner_key_is_still_the_secret_name_rule() {
+    // not over-broad: a plain name next to the keys stays valid
+    for n in ["SCHEDULE_TOKEN", "VAULT_PASSWORD", "MY_VAULT_ORGID"] {
+        assert!(crate::pipeline::valid_secret_name(n), "{n}");
+    }
+}
+
+fn fault_text(text: &str) -> String {
+    use crate::log::{tests::Buf, Log};
+    let err = Buf::default();
+    let log = Log::new(
+        Box::new(Buf::default()),
+        crate::redact::Redactor::new([]),
+        u64::MAX,
+    )
+    .with_err(Box::new(err.clone()));
+    log.fault(text);
+    err.text()
+}
+
+#[test]
+#[ignore = "test-first"]
+fn faults_holds_the_three_new_public_lines() {
+    // FR-037: membership, never a count
+    for line in [
+        "vault unavailable",
+        "step not allowed",
+        "main not protected",
+    ] {
+        assert!(crate::log::FAULTS.contains(&line), "{line}");
+        assert_eq!(fault_text(line), format!("[runner] {line}\n"), "{line}");
+    }
+}
+
+#[test]
+#[ignore = "test-first"]
+fn the_new_fault_lines_are_closed_a_near_miss_prints_nothing() {
+    for near in [
+        "vault unavailable: no match",
+        "vault unavailable key",
+        "Vault unavailable",
+        "vault unavailable ",
+        "step not allowed: claim",
+        "step not allowed.",
+        "main not protected\n",
+        "main not protected (o/r)",
+        "schedule token not configured",
+    ] {
+        assert_eq!(fault_text(near), "", "{near:?}");
+    }
+}

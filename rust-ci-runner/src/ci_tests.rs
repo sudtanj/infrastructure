@@ -380,6 +380,7 @@ impl W {
         };
         let seams = Seams {
             bws: self.p("bws.sh"),
+            bw_list: "/nonexistent/bw-list".to_string(),
             engine: self.p("docker.sh"),
             git: self.p("git.sh"),
             clone_base: self.base.clone(),

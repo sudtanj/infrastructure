@@ -26,6 +26,11 @@ pub fn context(path: &str) -> String {
     }
 }
 
+/// 011: the status context of a scheduled run, `factory-ci-schedule` or `factory-ci-schedule/<path>`.
+pub fn schedule_context(_path: &str) -> String {
+    todo!("011 T014")
+}
+
 /// 1 to 100 chars of `[A-Za-z0-9._-]`, not `.` or `..`, not starting with `-`.
 pub fn folder_name_ok(name: &str) -> bool {
     (1..=100).contains(&name.len())

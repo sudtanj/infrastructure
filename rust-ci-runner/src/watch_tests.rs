@@ -948,3 +948,41 @@ fn the_owner_rule_drops_only_the_offending_entries() {
     assert!(e.ends_with("file: no usable entries"), "{e}");
     assert_eq!(e.lines().count(), 4);
 }
+
+// ---- 011 T007: `store_allowed`, FR-037 ----
+
+#[test]
+#[ignore = "test-first"]
+fn store_allowed_needs_private_main_and_secret_branches_exactly_main() {
+    // plan.md D4
+    let entry = |sb: &str| {
+        let extra = if sb.is_empty() {
+            String::new()
+        } else {
+            format!("secret_branches = {sb}\n")
+        };
+        parse(&format!("[[watch]]\nrepo = \"o/r\"\nid = 7\n{extra}"))
+            .unwrap_or_else(|p| panic!("{sb}: {p:?}"))
+    };
+    let main_only = entry("[\"main\"]");
+    assert!(main_only[0].store_allowed("main", true));
+    assert!(!main_only[0].store_allowed("main", false), "a public repo");
+    for branch in ["dev", "main2", "Main", "refs/heads/main", "", "release/1"] {
+        assert!(!main_only[0].store_allowed(branch, true), "{branch:?}");
+    }
+    for sb in [
+        "",
+        "[]",
+        "[\"main\", \"dev\"]",
+        "[\"dev\", \"main\"]",
+        "[\"main\", \"main\"]",
+        "[\"ma*\"]",
+        "[\"m?in\"]",
+        "[\"dev\"]",
+        "[\"Main\"]",
+        "[\"release/*\"]",
+    ] {
+        let e = entry(sb);
+        assert!(!e[0].store_allowed("main", true), "{sb}");
+    }
+}

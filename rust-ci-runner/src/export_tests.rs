@@ -874,6 +874,7 @@ impl X {
     fn seams(&self) -> Seams {
         Seams {
             bws: self.p("bws.sh"),
+            bw_list: "/nonexistent/bw-list".to_string(),
             engine: "/nonexistent/docker".to_string(),
             git: self.p("git.sh"),
             clone_base: "file:///nonexistent/base".to_string(),
