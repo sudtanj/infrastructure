@@ -506,3 +506,47 @@ fn the_image_installs_bw_by_checksum_and_checks_it_runs() {
         "the script the Dockerfile copies"
     );
 }
+
+// ---- 011 review fixes T041, T053, T054: alert filter, integration command, bw lockfile ----
+
+#[test]
+fn the_unprotected_alert_matches_the_manual_and_the_tick_line() {
+    // T041: the tick line is `schedule unprotected accepted <n>`, the manual one `main unprotected accepted`
+    let alert = read("rust-ci-runner/alerts/factory-ci.yaml");
+    assert!(
+        alert.contains(r#"|~ "(main|schedule) unprotected accepted""#),
+        "the alert must be a regex over both prefixes"
+    );
+    assert!(read("rust-ci-runner/src/ci.rs").contains("\"main unprotected accepted\""));
+    assert!(read("rust-ci-runner/src/plan.rs").contains("\"schedule unprotected accepted {}\""));
+}
+
+#[test]
+fn the_integration_step_runs_the_bw_list_test() {
+    // T053
+    let text = read("rust-ci-runner/.factory-ci.toml");
+    assert!(
+        text.contains("--test bw_list"),
+        "bw_list is not in the integration command"
+    );
+}
+
+#[test]
+fn the_bw_dependency_tree_is_locked_and_installed_with_npm_ci() {
+    // T054: a committed lock with integrity hashes, npm ci (not install), no install scripts
+    let lock = read("rust-ci-runner/bw/package-lock.json");
+    assert!(lock.contains("\"lockfileVersion\""), "lockfile");
+    assert!(
+        lock.contains("\"integrity\": \"sha512-"),
+        "pinned by sha512"
+    );
+    let docker = read("rust-ci-runner/Dockerfile");
+    assert!(
+        docker.contains("COPY bw/package.json bw/package-lock.json"),
+        "lock is copied"
+    );
+    assert!(
+        docker.contains("npm ci --omit=dev --omit=optional --ignore-scripts"),
+        "npm ci with no scripts"
+    );
+}
