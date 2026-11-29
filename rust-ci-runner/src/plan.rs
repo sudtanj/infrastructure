@@ -1,18 +1,21 @@
 //! The plan in two phases (contracts/plan-output.md, data-model.md Item and PlanResult).
 //! Phase A (`candidates`) only reads. Phase C (`finish`) refuses, caps, posts, and returns the rows.
 //! No network here: everything goes through `Api`.
-use crate::github::{Api, ApiError, Branch};
-use crate::projects::{self, Project};
+use crate::github::{Api, ApiError, Branch, Repo};
+use crate::projects::{self, Found, Project};
 use crate::redact::Redactor;
 use crate::util::{random_id, short_sha};
 use crate::walk::{self, Decision};
 use crate::watch::WatchEntry;
+use crate::{ledger, pipeline, protection};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_BRANCHES: usize = 100;
+/// Pipeline files a tick reads to look for `[schedule]` (011 D7); over it the repo is unchecked.
+const MAX_BLOBS: usize = 40;
 /// A rate-limited write waits this long once; the answer carries no `retry-after` seconds.
 const LIMIT_WAIT: Duration = Duration::from_secs(30);
 /// A tick that starts in the first 10 minutes of a UTC hour may fail (A12).
@@ -125,6 +128,18 @@ pub struct Candidates {
     pub unchecked: Vec<String>,
     /// Repos reached, whether or not they gave a problem.
     pub checked: usize,
+    pub sched: SchedStats,
+}
+
+/// Counts for the heartbeat of the scheduled side; no name in them.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SchedStats {
+    /// Repos whose ledger or pipeline file could not be read.
+    pub unreadable: usize,
+    /// Projects skipped by the error backoff.
+    pub backoff: usize,
+    pub refused: usize,
+    pub accepted: usize,
 }
 
 #[derive(Debug)]
@@ -183,6 +198,7 @@ pub fn candidates(apis: &Apis, list: &[WatchEntry], o: &Opts) -> Candidates {
     // One cache and one `GET /user` per token, made at the first entry that uses it (FR-050).
     let mut caches: [Option<walk::Cache>; 2] = [None, None];
     let mut failed = [false; 2];
+    let mut reads = 0;
     for (i, e) in list.iter().enumerate() {
         let k = usize::from(e.allow_docker);
         let api = apis.pick(e.allow_docker);
@@ -206,11 +222,17 @@ pub fn candidates(apis: &Apis, list: &[WatchEntry], o: &Opts) -> Candidates {
         let Some(cache) = caches[k].as_mut() else {
             continue;
         };
-        match read_repo(api, e, o, cache) {
+        match read_repo(api, e, o, cache, &mut reads) {
             Ok(p) => {
                 c.rows.extend(p.rows);
                 c.unchanged.extend(p.unchanged);
                 c.invalid.extend(p.invalid);
+                c.problems.extend(p.problems);
+                c.unchecked.extend(p.unchecked);
+                c.sched.unreadable += p.sched.unreadable;
+                c.sched.backoff += p.sched.backoff;
+                c.sched.refused += p.sched.refused;
+                c.sched.accepted += p.sched.accepted;
             }
             Err(Stop::Problem(why)) => {
                 c.problems
@@ -231,6 +253,7 @@ fn read_repo(
     e: &WatchEntry,
     o: &Opts,
     cache: &mut walk::Cache,
+    reads: &mut usize,
 ) -> Result<Candidates, Stop> {
     let repo = api.repo(&e.repo)?;
     if e.id.is_some_and(|id| id != repo.id) {
@@ -243,6 +266,10 @@ fn read_repo(
             "more than {MAX_BRANCHES} matching branches"
         )));
     }
+    let main_sha = tips
+        .iter()
+        .find(|b| b.name == "main")
+        .map(|b| b.sha.clone());
     // Branches sharing a sha plan once (FR-012, R2): under the default branch if it is among
     // them, else the alphabetically first name. The tick passes no secrets (feature 010, T017b).
     tips.sort_by(|a, b| a.name.cmp(&b.name));
@@ -255,6 +282,7 @@ fn read_repo(
         }
     }
     let mut out = Candidates::default();
+    let mut main_tip: Option<Tip> = None;
     for b in &groups {
         let found = projects::discover(api, &e.repo, &b.sha)?;
         let projs: Vec<Project> = found
@@ -268,6 +296,13 @@ fn read_repo(
             continue;
         }
         let d = walk::decide(api, &e.repo, &b.sha, &projs, o.now, cache)?;
+        if main_sha.as_deref() == Some(b.sha.as_str()) {
+            main_tip = Some(Tip {
+                sha: b.sha.clone(),
+                found: found.clone(),
+                date: d.tip_date,
+            });
+        }
         for (f, p) in found.iter().zip(&projs) {
             let Some(dec) = d.by_context.get(&p.context) else {
                 continue;
@@ -321,7 +356,8 @@ fn read_repo(
                     allow_docker: e.allow_docker && crate::image::publishes(&p.path, &b.name),
                     fail_closed: repo.private && !o.b_private,
                     retry: *retry,
-                    secrets_ok: e.allow_docker && crate::image::publishes(&p.path, &b.name),
+                    secrets_ok: e.store_allowed(&b.name, repo.private)
+                        || (e.allow_docker && crate::image::publishes(&p.path, &b.name)),
                     secrets: e.secrets.join(" "),
                     run_id: String::new(),
                     n: 0,
@@ -330,7 +366,216 @@ fn read_repo(
             }
         }
     }
+    if let Some(tip) = main_tip.filter(|_| e.store_allowed("main", repo.private) && !e.allow_docker)
+    {
+        scheduled(api, e, o, cache, (&repo, &tip), reads, &mut out)?;
+    }
     Ok(out)
+}
+
+/// The tip of `main`: its sha and projects, kept from the walk (011 D7).
+struct Tip {
+    sha: String,
+    found: Vec<Found>,
+    date: Option<i64>,
+}
+
+/// Age in seconds of an own `error` status on `ctx` at `sha`; `None` when there is none.
+fn error_age(
+    api: &dyn Api,
+    repo: &str,
+    sha: &str,
+    ctx: &str,
+    now: i64,
+    cache: &mut walk::Cache,
+) -> Result<Option<i64>, Stop> {
+    Ok(match walk::own(api, repo, sha, ctx, cache) {
+        Ok(s) => s
+            .filter(|s| s.state == "error")
+            .and_then(|s| crate::util::parse_rfc3339(&s.updated_at))
+            .map(|t| now - t),
+        Err(ApiError::RateLimited(_)) => return Err(Stop::Limit),
+        Err(_) => None,
+    })
+}
+
+/// 011 D7: the scheduled rows of one entry at the tip of `main`: one per project whose file has
+/// `[schedule]`, whose slot has no live claim, that the merge gate and the error backoff allow, and that
+/// has no push row or `pending` status. A fault gives one problem line and no scheduled row for the repo;
+/// push rows are not touched.
+fn scheduled(
+    api: &dyn Api,
+    e: &WatchEntry,
+    o: &Opts,
+    cache: &mut walk::Cache,
+    (repo, tip): (&Repo, &Tip),
+    reads: &mut usize,
+    out: &mut Candidates,
+) -> Result<(), Stop> {
+    let red = Redactor::new(o.secrets.clone());
+    let label = format!("entry {}", e.number);
+    let mut rows = Vec::new();
+    let mut gate: Option<bool> = None;
+    for f in tip
+        .found
+        .iter()
+        .filter(|f| f.valid && !f.path.starts_with("docker/"))
+    {
+        if *reads >= MAX_BLOBS {
+            out.unchecked.push(label);
+            return Ok(());
+        }
+        *reads += 1;
+        let file = if f.path == "." {
+            ".factory-ci.toml".to_string()
+        } else {
+            format!("{}/.factory-ci.toml", f.path)
+        };
+        let text = match api.file(&e.repo, &tip.sha, &file) {
+            Ok(Some(t)) => t,
+            Ok(None) => continue,
+            Err(ApiError::RateLimited(_)) => return Err(Stop::Limit),
+            Err(err) => {
+                out.sched.unreadable += 1;
+                let why = format!("schedule file unreadable ({})", reason(&err));
+                out.problems.push(problem(&red, &label, &why));
+                return Ok(());
+            }
+        };
+        // The push path reports a refused file of a project that never asked for a schedule.
+        if !text.contains("[schedule]") {
+            continue;
+        }
+        let ctx = projects::schedule_context(&f.path);
+        let backed_off = |age: Option<i64>, wait: i64| age.is_some_and(|a| a < wait);
+        let Ok(parsed) = pipeline::parse(&text) else {
+            out.problems
+                .push(problem(&red, &label, "pipeline file refused"));
+            let age = error_age(api, &e.repo, &tip.sha, &ctx, o.now, cache)?;
+            if !backed_off(age, 3600) {
+                out.invalid.push(Status {
+                    entry: e.number,
+                    repo: e.repo.clone(),
+                    sha: tip.sha.clone(),
+                    context: ctx,
+                    state: "error".into(),
+                    description: "pipeline file refused".into(),
+                    docker: false,
+                });
+            }
+            continue;
+        };
+        let Some(sch) = parsed.schedule else {
+            continue;
+        };
+        if e.id.is_none() {
+            out.problems
+                .push(problem(&red, &label, "scheduling needs an id"));
+            return Ok(());
+        }
+        if gate.is_none() {
+            gate = Some(if e.accept_unprotected_main == Some(true) {
+                out.sched.accepted += 1;
+                true
+            } else if protection::main_protected(api, &e.repo) {
+                true
+            } else {
+                out.sched.refused += 1;
+                out.problems
+                    .push(problem(&red, &label, "main not protected"));
+                false
+            });
+        }
+        if gate == Some(false) {
+            return Ok(());
+        }
+        let age = error_age(api, &e.repo, &tip.sha, &ctx, o.now, cache)?;
+        if backed_off(age, sch.every.min(3600)) {
+            out.sched.backoff += 1;
+            continue;
+        }
+        let push = projects::context(&f.path);
+        if walk::own(api, &e.repo, &tip.sha, &push, cache)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.state == "pending")
+        {
+            continue;
+        }
+        let slot = sch.due(o.now);
+        let Some(tag0) = ledger::tag(&f.path, slot, 0) else {
+            continue;
+        };
+        let look = |tag: &str| match api.release(&e.repo, tag) {
+            Ok((r, date)) => Ok((r.map(|r| r.body), date)),
+            Err(ApiError::RateLimited(_)) => Err(Stop::Limit),
+            Err(err) => Err(Stop::Problem(format!(
+                "schedule ledger unreadable ({})",
+                reason(&err)
+            ))),
+        };
+        let looked = look(&tag0).and_then(|(zero, date)| {
+            let stale = |b: &Option<String>, d| ledger::stale(b.as_deref(), slot, d);
+            if zero.is_some() && stale(&zero, date) {
+                let tag1 = ledger::tag(&f.path, slot, 1).ok_or(Stop::Problem(String::new()))?;
+                let (one, date) = look(&tag1)?;
+                Ok((zero, one, date))
+            } else {
+                Ok((zero, None, date))
+            }
+        });
+        let (zero, one, date) = match looked {
+            Ok(t) => t,
+            Err(Stop::Problem(why)) => {
+                out.sched.unreadable += 1;
+                out.problems.push(problem(&red, &label, &why));
+                return Ok(());
+            }
+            Err(limit) => return Err(limit),
+        };
+        match ledger::decide(zero.as_deref(), one.as_deref(), slot, date) {
+            ledger::Attempt::Create(_) => {}
+            ledger::Attempt::Lost => continue,
+            ledger::Attempt::Dead => {
+                out.invalid.push(Status {
+                    entry: e.number,
+                    repo: e.repo.clone(),
+                    sha: tip.sha.clone(),
+                    context: ctx,
+                    state: "error".into(),
+                    description: "schedule claim failed".into(),
+                    docker: false,
+                });
+                continue;
+            }
+        }
+        rows.push(Item {
+            entry: e.number,
+            repo: e.repo.clone(),
+            repo_id: repo.id.to_string(),
+            sha: tip.sha.clone(),
+            branch: "main".into(),
+            project: f.path.clone(),
+            context: ctx,
+            prev_sha: tip.sha.clone(),
+            allow_docker: false,
+            fail_closed: repo.private && !o.b_private,
+            retry: false,
+            secrets_ok: true,
+            secrets: e.secrets.join(" "),
+            run_id: String::new(),
+            n: 0,
+            date: tip.date,
+        });
+    }
+    // A push row for the same commit and project wins (I6).
+    rows.retain(|r| {
+        !out.rows
+            .iter()
+            .any(|p| p.sha == r.sha && p.project == r.project)
+    });
+    out.rows.extend(rows);
+    Ok(())
 }
 
 /// Oldest commit first within a repo, then branch, then project; repos round-robin, the repo with
@@ -446,7 +691,10 @@ pub fn finish(apis: &Apis, cand: Candidates, o: &Opts) -> Final {
             "private repository, public runner repo and no log store",
         ));
     }
-    let (capped, waiting) = order(rows, o.cap);
+    let (sched, rows): (Vec<Item>, Vec<Item>) = rows.into_iter().partition(|r| r.prev_sha == r.sha);
+    let (capped, mut waiting) = order(rows, o.cap);
+    let (sched, left) = order(sched, o.cap.saturating_sub(capped.len()));
+    waiting += left;
     let mut w = Writer {
         apis,
         o,
@@ -473,6 +721,8 @@ pub fn finish(apis: &Apis, cand: Candidates, o: &Opts) -> Final {
             kept.push(r);
         }
     }
+    // A scheduled row posts no `pending` and uses no write cap (D7).
+    kept.extend(sched);
     let unchanged = cand.unchanged.iter().filter(|s| w.send(s)).count();
     for s in &cand.invalid {
         w.send(s);
@@ -492,6 +742,21 @@ pub fn finish(apis: &Apis, cand: Candidates, o: &Opts) -> Final {
             kept.len(),
             problems.len()
         ));
+        let due = kept.iter().filter(|r| r.prev_sha == r.sha).count();
+        let s = &cand.sched;
+        let lines = [
+            (due, format!("schedule due {due} rows")),
+            (s.unreadable, "schedule ledger unreadable".to_string()),
+            (s.backoff, format!("schedule backoff {}", s.backoff)),
+            (s.refused, format!("schedule gate refused {}", s.refused)),
+            (
+                s.accepted,
+                format!("schedule unprotected accepted {}", s.accepted),
+            ),
+        ];
+        for (_, line) in lines.iter().filter(|(n, _)| *n > 0) {
+            let _ = hb(&format!("run={} {line}", o.run_id));
+        }
     }
     let summary = summary(
         &kept,

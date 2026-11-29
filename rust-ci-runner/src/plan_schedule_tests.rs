@@ -130,7 +130,6 @@ pub(crate) fn count(api: &FakeApi, prefix: &str) -> usize {
 // ---- the row ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_never_ran_schedule_plans_one_scheduled_row_with_the_marker_fields() {
     // FR-002, `Scheduled row`: prev_sha == sha, secrets_ok, no retry, no pending
     let api = fake();
@@ -156,7 +155,6 @@ fn a_never_ran_schedule_plans_one_scheduled_row_with_the_marker_fields() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_context_of_a_folder_project_is_the_schedule_context_with_its_path() {
     let api = fake();
     world_with(&api, &[("main", 1, 100)], &["svc"], &toml());
@@ -179,7 +177,6 @@ fn the_context_of_a_folder_project_is_the_schedule_context_with_its_path() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn an_unchanged_sha_still_gets_the_scheduled_row_when_the_slot_is_due() {
     // push says done for this sha, the slot has no claim
     let api = fake();
@@ -190,7 +187,6 @@ fn an_unchanged_sha_still_gets_the_scheduled_row_when_the_slot_is_due() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_new_commit_gives_a_push_row_and_the_scheduled_row_is_dropped() {
     // D7: push wins; no push row has equal shas (I6)
     let api = fake();
@@ -205,12 +201,11 @@ fn a_new_commit_gives_a_push_row_and_the_scheduled_row_is_dropped() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_012_retry_row_is_never_scheduled_and_has_no_equal_shas() {
     // I6: a stale pending is a retry with prev empty; the scheduled row yields to it
     let api = fake();
     world_with(&api, &[("main", 1, 100)], &["."], &toml());
-    api.set_status(R, &sha(1), "factory-ci", "pending", 4000, "queued");
+    api.set_status(R, &sha(1), "factory-ci", "pending", 7300, "queued");
     let (_, fin) = plan_all(&api, &sched_entry(), &opts());
     let all = rows(&fin);
     assert_eq!(all.len(), 1, "{fin:?}");
@@ -220,12 +215,11 @@ fn a_012_retry_row_is_never_scheduled_and_has_no_equal_shas() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn no_push_row_ever_has_prev_equal_to_sha() {
     // I6 over a spread of worlds
     for (status, age) in [
         (None, 0),
-        (Some("pending"), 4000),
+        (Some("pending"), 7300),
         (Some("error"), 50_000),
         (Some("success"), 10),
     ] {
@@ -242,7 +236,6 @@ fn no_push_row_ever_has_prev_equal_to_sha() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_scheduled_row_uses_no_write_cap() {
     // D7: no pending, no write-cap use
     let api = fake();
@@ -257,7 +250,6 @@ fn a_scheduled_row_uses_no_write_cap() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn scheduled_rows_come_after_push_rows() {
     // D7 order: a push row for `.`, a scheduled row for `svc`
     let api = fake();
@@ -272,7 +264,6 @@ fn scheduled_rows_come_after_push_rows() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_summary_names_items_and_counts_only() {
     // FR-058 style: no repo, project, tag or context in the public summary
     let api = fake();
@@ -288,7 +279,6 @@ fn the_summary_names_items_and_counts_only() {
 // ---- the ledger read ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_plan_looks_up_the_tag_of_the_due_slot_only() {
     // contracts/ledger.md "Calls": one GET for -0 when nothing is claimed
     let api = fake();
@@ -303,7 +293,6 @@ fn the_plan_looks_up_the_tag_of_the_due_slot_only() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_live_or_finished_claim_means_no_row() {
     for body in [
         ledger::body('r', NOW - 100, RUN),
@@ -320,7 +309,6 @@ fn a_live_or_finished_claim_means_no_row() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_404_for_the_tag_is_no_claim() {
     // the fake answers `None` for an unknown tag, like a 404
     let api = fake();
@@ -331,7 +319,6 @@ fn a_404_for_the_tag_is_no_claim() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_stale_first_claim_gives_a_row_and_asks_for_the_second_tag() {
     // FR-064: stale -0 then -1
     let api = fake();
@@ -346,7 +333,6 @@ fn a_stale_first_claim_gives_a_row_and_asks_for_the_second_tag() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_stale_first_claim_with_a_live_second_claim_means_no_row() {
     let api = fake();
     world(&api);
@@ -357,7 +343,6 @@ fn a_stale_first_claim_with_a_live_second_claim_means_no_row() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn two_stale_claims_post_one_error_and_plan_no_row() {
     // FR-064: no third run, one `error` on the schedule context of the tip
     let api = fake();
@@ -386,7 +371,6 @@ fn two_stale_claims_post_one_error_and_plan_no_row() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn ten_ticks_across_a_slot_boundary_plan_the_slot_once() {
     // FR-002, SC-001: ticks every 5 minutes from 10 minutes before S1; the job claims after the first row
     let api = fake();
@@ -408,7 +392,6 @@ fn ten_ticks_across_a_slot_boundary_plan_the_slot_once() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_claim_that_goes_stale_is_planned_again_once_then_closed() {
     // FR-064 across ticks: r at S1 stales after 3600 s, attempt 1 is planned, then it is live
     let api = fake();
@@ -429,7 +412,6 @@ fn a_claim_that_goes_stale_is_planned_again_once_then_closed() {
 // ---- when no row is planned ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_file_without_a_schedule_table_is_never_scheduled_and_never_asks_the_ledger() {
     // FR-002, D2
     let api = fake();
@@ -446,7 +428,6 @@ fn a_file_without_a_schedule_table_is_never_scheduled_and_never_asks_the_ledger(
 }
 
 #[test]
-#[ignore = "test-first"]
 fn only_main_of_the_entry_is_scheduled() {
     // data-model.md Schedule: `main`; another branch carries the table but gets no row
     let api = fake();
@@ -461,7 +442,6 @@ fn only_main_of_the_entry_is_scheduled() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_schedule_is_ignored_unless_the_entry_passes_the_gate() {
     // data-model.md Schedule: private, numeric id, allow_docker false, secret_branches exactly ["main"]
     let entries_table = [
@@ -492,7 +472,6 @@ fn the_schedule_is_ignored_unless_the_entry_passes_the_gate() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn an_entry_without_an_id_and_no_schedule_file_plans_as_before() {
     // regression: the new check reads a file only when it can matter
     let api = fake();
@@ -503,7 +482,6 @@ fn an_entry_without_an_id_and_no_schedule_file_plans_as_before() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_schedule_file_under_an_entry_without_an_id_is_one_problem_line() {
     // D4: the frozen script cannot resolve `<repo>/<NAME>` without an id; the line names the entry by number
     let api = fake();
@@ -520,7 +498,6 @@ fn a_schedule_file_under_an_entry_without_an_id_is_one_problem_line() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_refused_pipeline_file_is_a_problem_and_no_row() {
     // failure-mode table: `pipeline::parse` fails
     let api = fake();
@@ -555,7 +532,6 @@ fn a_refused_pipeline_file_is_a_problem_and_no_row() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_ledger_fault_keeps_the_push_rows_and_plans_no_scheduled_row() {
     // D7, pre-mortem 5: one problem line, push rows still plan
     for fault in [
@@ -576,7 +552,6 @@ fn a_ledger_fault_keeps_the_push_rows_and_plans_no_scheduled_row() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_ledger_fault_still_plans_the_push_row_of_the_same_repo() {
     let api = fake();
     world_with(&api, &[("main", 1, 100)], &["."], &toml());
@@ -590,7 +565,6 @@ fn a_ledger_fault_still_plans_the_push_row_of_the_same_repo() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_ledger_fault_in_one_repo_leaves_the_next_repo_alone() {
     let api = fake();
     world(&api);
@@ -611,7 +585,6 @@ fn a_ledger_fault_in_one_repo_leaves_the_next_repo_alone() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_blob_cap_is_40_reads_a_tick_and_over_it_the_repo_is_unchecked() {
     // D7: 40 reads per tick, then `unchecked`
     let names: Vec<String> = (0..41).map(|i| format!("p{i:02}")).collect();
@@ -639,7 +612,6 @@ fn the_blob_cap_is_40_reads_a_tick_and_over_it_the_repo_is_unchecked() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn one_gate_call_per_repo_per_tick_however_many_projects() {
     // contracts/factory-ci-toml.md: once per repo per tick
     let api = fake();
@@ -655,7 +627,6 @@ fn one_gate_call_per_repo_per_tick_however_many_projects() {
 // ---- backoff ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_recent_error_on_the_schedule_context_backs_the_project_off() {
     // D5: after a pre-claim error the plan waits min(every, 3600 s); every = 1d, so 3600
     for (age, planned) in [(100, 0), (3599, 0), (3601, 1), (50_000, 1)] {
@@ -668,7 +639,6 @@ fn a_recent_error_on_the_schedule_context_backs_the_project_off() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_backoff_is_capped_by_every_when_every_is_shorter_than_an_hour() {
     // every = 15m: 899 s is inside the backoff, 901 s is not
     let file = toml().replace("every = \"1d\"\noffset = \"15m\"", "every = \"15m\"");
@@ -683,7 +653,6 @@ fn the_backoff_is_capped_by_every_when_every_is_shorter_than_an_hour() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_success_on_the_schedule_context_does_not_back_off() {
     let api = fake();
     world(&api);
@@ -695,7 +664,6 @@ fn a_success_on_the_schedule_context_does_not_back_off() {
 // ---- secrets_ok on every row ----
 
 #[test]
-#[ignore = "test-first"]
 fn secrets_ok_is_the_store_gate_on_every_row() {
     // D4: `store_allowed(branch, private)`: private, branch main, secret_branches exactly ["main"]
     let cases = [
@@ -747,7 +715,6 @@ fn secrets_ok_is_the_store_gate_on_every_row() {
 // ---- heartbeat counts ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_heartbeat_reports_counts_only() {
     // loki-lines.md: `schedule due <n> rows`
     let api = fake();
@@ -762,7 +729,6 @@ fn the_heartbeat_reports_counts_only() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_heartbeat_counts_ledger_faults_and_backoffs() {
     let api = fake();
     world(&api);

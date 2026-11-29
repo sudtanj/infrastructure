@@ -27,8 +27,12 @@ pub fn context(path: &str) -> String {
 }
 
 /// 011: the status context of a scheduled run, `factory-ci-schedule` or `factory-ci-schedule/<path>`.
-pub fn schedule_context(_path: &str) -> String {
-    todo!("011 T014")
+pub fn schedule_context(path: &str) -> String {
+    if path == "." {
+        "factory-ci-schedule".to_string()
+    } else {
+        format!("factory-ci-schedule/{path}")
+    }
 }
 
 /// 1 to 100 chars of `[A-Za-z0-9._-]`, not `.` or `..`, not starting with `-`.

@@ -160,7 +160,6 @@ fn every_other_value_is_a_watch_file_error() {
 // ---- the gate inside plan ----
 
 #[test]
-#[ignore = "test-first"]
 fn an_unprotected_main_plans_no_scheduled_row_and_adds_one_problem_line() {
     // FR-086, failure-mode table: `entry N: main not protected`
     let api = fake();
@@ -177,7 +176,6 @@ fn an_unprotected_main_plans_no_scheduled_row_and_adds_one_problem_line() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn each_missing_rule_in_the_plan_gives_the_same_problem_line() {
     for rules in [
         vec![rule("non_fast_forward"), rule("deletion")],
@@ -196,7 +194,6 @@ fn each_missing_rule_in_the_plan_gives_the_same_problem_line() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_403_a_404_or_an_unreadable_answer_is_not_protected_in_the_plan() {
     for e in [
         ApiError::Http(403, "x".into()),
@@ -213,7 +210,6 @@ fn a_403_a_404_or_an_unreadable_answer_is_not_protected_in_the_plan() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_refused_gate_keeps_the_push_rows() {
     let api = fake();
     world_with(&api, &[("main", 1, 100)], &["."], &toml());
@@ -226,7 +222,6 @@ fn a_refused_gate_keeps_the_push_rows() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_override_runs_the_row_makes_no_rules_call_and_counts_the_acceptance() {
     // FR-086: `main unprotected accepted`; the plan counts it in the heartbeat
     let api = fake();
@@ -246,7 +241,6 @@ fn the_override_runs_the_row_makes_no_rules_call_and_counts_the_acceptance() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_heartbeat_counts_refused_gates_without_names() {
     let api = fake();
     world(&api);
@@ -261,7 +255,6 @@ fn the_heartbeat_counts_refused_gates_without_names() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_protected_main_makes_exactly_one_rules_call_per_repo_per_tick() {
     let api: FakeApi = fake();
     world(&api);
@@ -271,7 +264,6 @@ fn a_protected_main_makes_exactly_one_rules_call_per_repo_per_tick() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_done_push_still_gets_the_gate_before_the_scheduled_row() {
     // the gate is checked for scheduled rows even when the push side has nothing to do
     let api = fake();

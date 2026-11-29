@@ -49,7 +49,7 @@ impl Cache {
 }
 
 /// The latest status of `context` on `sha` made by the cache's user, if any.
-fn own(
+pub(crate) fn own(
     api: &dyn Api,
     repo: &str,
     sha: &str,

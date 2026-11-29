@@ -94,12 +94,12 @@ pub struct Rule {
 pub trait Api {
     /// 011 T014: the text of `path` at commit `sha` (64 KiB at most); `Ok(None)` when it is absent.
     fn file(&self, _r: &str, _sha: &str, _path: &str) -> Result<Option<String>, ApiError> {
-        unimplemented!("011 T014")
+        Err(ApiError::Net("file: not supported".into()))
     }
     /// 011 T014: `GET releases/tags/<tag>` with the plan token: the release (404 is `None`) and the
     /// server `Date` as epoch seconds.
     fn release(&self, _r: &str, _tag: &str) -> Result<(Option<Release>, i64), ApiError> {
-        unimplemented!("011 T014")
+        Err(ApiError::Net("release: not supported".into()))
     }
     /// 011 T037: `GET rules/branches/<branch>`.
     fn rules(&self, _r: &str, _branch: &str) -> Result<Vec<Rule>, ApiError> {
@@ -139,6 +139,8 @@ pub struct HttpApi {
     base: String,
     token: String,
     pub(crate) remaining: AtomicI64,
+    /// The server `Date` of the last answer, Unix seconds; 0 when it had none (011 `release`).
+    date: AtomicI64,
     backoff: Duration,
     agent: ureq::Agent,
 }
@@ -149,6 +151,7 @@ impl HttpApi {
             base: base.trim_end_matches('/').to_string(),
             token: token.trim().to_string(),
             remaining: AtomicI64::new(i64::MAX),
+            date: AtomicI64::new(0),
             backoff: Duration::from_secs(1),
             // No redirects: the token must not follow a Location header.
             agent: ureq::AgentBuilder::new()
@@ -186,6 +189,8 @@ impl HttpApi {
         {
             self.remaining.store(n, Ordering::Relaxed);
         }
+        let date = r.header("date").and_then(crate::util::parse_http_date);
+        self.date.store(date.unwrap_or(0), Ordering::Relaxed);
     }
 
     fn classify(&self, r: ureq::Response, what: &str) -> ApiError {
@@ -205,6 +210,16 @@ impl HttpApi {
 
     /// One request with up to `TRIES` attempts; a 5xx and a transport failure are retried.
     fn send(&self, method: &str, path: &str, body: Option<&str>) -> Result<String, ApiError> {
+        self.send_as(method, path, body, "application/vnd.github+json")
+    }
+
+    fn send_as(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        accept: &str,
+    ) -> Result<String, ApiError> {
         let url = format!("{}{}", self.base, path);
         let what = format!("{method} {}", path.split('?').next().unwrap_or(path));
         let mut last = ApiError::Net(format!("{what}: no attempt made"));
@@ -216,7 +231,7 @@ impl HttpApi {
                 .agent
                 .request(method, &url)
                 .set("Authorization", &format!("Bearer {}", self.token))
-                .set("Accept", "application/vnd.github+json")
+                .set("Accept", accept)
                 .set("X-GitHub-Api-Version", "2022-11-28")
                 .set("User-Agent", "rust-ci-runner");
             let res = match body {
@@ -371,6 +386,24 @@ struct WRule {
     parameters: serde_json::Value,
 }
 #[derive(Deserialize)]
+struct WRelease {
+    id: u64,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+/// A file read stays under this many bytes (011 D7).
+const MAX_FILE: usize = 64 * 1024;
+
+/// `[A-Za-z0-9._/-]` only, no `..` part: a path or tag that cannot reshape the URL.
+fn plain_path(p: &str) -> bool {
+    !p.is_empty()
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+        && p.split('/').all(|c| !c.is_empty() && c != "..")
+}
+
+#[derive(Deserialize)]
 struct WFiles {
     #[serde(default)]
     files: Vec<ChangedFile>,
@@ -379,6 +412,44 @@ struct WFiles {
 impl Api for HttpApi {
     fn user(&self) -> Result<String, ApiError> {
         Ok(self.get::<WLogin>("/user")?.login)
+    }
+
+    fn file(&self, r: &str, sha: &str, path: &str) -> Result<Option<String>, ApiError> {
+        check_sha(sha)?;
+        if !plain_path(path) {
+            return Err(ApiError::Http(0, "file: not a plain path".into()));
+        }
+        if self.remaining.load(Ordering::Relaxed) < i64::from(RATE_RESERVE) {
+            return Err(ApiError::RateLimited("local rate reserve reached".into()));
+        }
+        let url = format!("/repos/{r}/contents/{path}?ref={sha}");
+        match self.send_as("GET", &url, None, "application/vnd.github.raw+json") {
+            Ok(t) if t.len() > MAX_FILE => {
+                Err(ApiError::Http(0, "file: larger than 64 KiB".into()))
+            }
+            Ok(t) => Ok(Some(t)),
+            Err(ApiError::Http(404, _)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn release(&self, r: &str, tag: &str) -> Result<(Option<Release>, i64), ApiError> {
+        if !plain_path(tag) {
+            return Err(ApiError::Http(0, "release: not a plain tag".into()));
+        }
+        self.date.store(0, Ordering::Relaxed);
+        let found = match self.get::<WRelease>(&format!("/repos/{r}/releases/tags/{tag}")) {
+            Ok(w) => Some(Release {
+                id: w.id,
+                body: w.body.unwrap_or_default(),
+            }),
+            Err(ApiError::Http(404, _)) => None,
+            Err(e) => return Err(e),
+        };
+        match self.date.load(Ordering::Relaxed) {
+            0 => Err(ApiError::Net("release: no server date".into())),
+            d => Ok((found, d)),
+        }
     }
 
     fn rules(&self, r: &str, branch: &str) -> Result<Vec<Rule>, ApiError> {
