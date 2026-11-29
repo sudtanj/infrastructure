@@ -141,59 +141,6 @@ fn the_entry_check_accepts_both_shapes_and_refuses_the_rest() {
     }
 }
 
-/// A path the 012 change may not touch (FR-022).
-fn frozen(path: &str) -> bool {
-    path.starts_with(".github/workflows/") || path.starts_with(".github/scripts/")
-}
-
-#[test]
-#[ignore = "013 changes workflows and scripts by design (PR-2 to PR-4); FR-022 was feature 012 only. Lead: delete this test and its rule check at T023"]
-fn no_workflow_or_script_changes_against_the_base() {
-    // 012 T022; FR-022, K6: `git diff --name-only <base>...HEAD`, `<base>` from FACTORY_CI_BASE or origin/main.
-    // Without git or the base (a shallow checkout) it prints a skip line: that is not a pass.
-    let base = std::env::var("FACTORY_CI_BASE").unwrap_or_else(|_| "origin/main".to_string());
-    let out = std::process::Command::new("git")
-        .args(["diff", "--name-only", &format!("{base}...HEAD")])
-        .current_dir(root())
-        .output();
-    let out = match out {
-        Ok(o) if o.status.success() => o,
-        _ => {
-            println!(
-                "SKIPPED: git or the base {base} is not available; FR-022 is not checked here"
-            );
-            return;
-        }
-    };
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let bad: Vec<&str> = text.lines().filter(|p| frozen(p)).collect();
-    assert!(
-        bad.is_empty(),
-        "frozen paths changed against {base}: {bad:?}"
-    );
-}
-
-#[test]
-fn the_frozen_path_rule_matches_the_two_directories_only() {
-    // 012 T022
-    for p in [
-        ".github/workflows/factory-ci-tick.yml",
-        ".github/scripts/factory-ci-job.sh",
-        ".github/workflows/new/x.yml",
-    ] {
-        assert!(frozen(p), "{p}");
-    }
-    for p in [
-        ".github/factory-ci-repos.toml",
-        ".github/workflowsx/a",
-        "rust-ci-runner/.github/workflows/a.yml",
-        "docker/hello-static/Dockerfile",
-        "README.md",
-    ] {
-        assert!(!frozen(p), "{p}");
-    }
-}
-
 // ---- docker/hello-static (S3, T018) ----
 
 #[test]
@@ -418,7 +365,6 @@ fn toml_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn committed_watch_file_is_absent() {
     // red while `.github/factory-ci-repos.toml` exists (T025 deletes it)
     assert!(
@@ -428,7 +374,6 @@ fn committed_watch_file_is_absent() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn no_committed_toml_outside_the_fixtures_holds_a_watch_table() {
     let mut all = Vec::new();
     toml_files(&root(), &mut all);
