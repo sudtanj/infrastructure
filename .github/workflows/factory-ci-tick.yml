@@ -322,7 +322,6 @@ jobs:
           [ "$PLAN_RESULT" = success ] || { echo "plan did not succeed" >&2; exit 1; }
           [ "$FAIL_TICK" != 1 ] || { echo "plan found problems, see the plan summary" >&2; exit 1; }
       - name: heartbeat
-        if: always()
         env:
           FACTORY_CI_HEARTBEAT_URL: ${{ secrets.FACTORY_CI_HEARTBEAT_URL }}
         run: |

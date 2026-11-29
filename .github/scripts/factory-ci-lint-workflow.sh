@@ -31,7 +31,7 @@ if [ "${1:-}" = --self-test ]; then
       case $out in *"FAIL $rule:"*) ;; *) echo "FAIL self-test: $rule not named in: $out"; fails=1 ;; esac
     fi
   done <<'MUTATIONS'
-no-schedule|wf|s/^  workflow_dispatch:/&\n  schedule:/
+schedule|wf|s/^  workflow_dispatch:/&\n  schedule:\n    - cron: "1 * * * *"/
 no-pull-request-target|wf|s/^  workflow_dispatch:/&\n  pull_request_target:/
 dispatch|wf|s/workflow_dispatch:/workflow_run:/
 concurrency-group|wf|s/group: factory-ci-tick/group: other/
@@ -59,6 +59,9 @@ verdict-ping|wf|s/GITHUB_REF" = refs\/heads\/main/GITHUB_REF" != x/
 verdict-fail|wf|s/"\$FAIL_TICK" != 1/true/
 verdict-fail|wf|s/"\$PLAN_RESULT" = success/true/
 verdict-always|wf|s/needs: \[plan, run, run-docker\]/needs: [plan, run]/
+heartbeat-gate|wf|s/^      - name: heartbeat$/&\n        if: always()/
+plan-step|wf|s/^        id: plan$/&\n        continue-on-error: true/
+plan-step|wf|s/^        id: plan$/&\n        if: always()/
 matrix-ref|wf|s/^( *)B_PRIVATE: .*/&\n\1X: ${{ matrix.blob }}/
 item-name|wf|s/run: bash .github\/scripts\/factory-ci-status.sh/run: echo "$ITEM_BLOB"/
 run-docker-name|wf|s/fromJSON\(needs.plan.outputs.matrix_docker\)/fromJSON(needs.plan.outputs.matrix)/
@@ -88,8 +91,11 @@ has() { grep -Eq -- "$1" "$wf"; }
 # job NAME: the lines of one job (two-space key under jobs:) up to the next job
 job() { awk -v j="$1" '$0 ~ /^  [A-Za-z0-9_-]+:[ ]*$/ { on = ($1 == j ":") } on' "$wf"; }
 
-# triggers
-has '^  schedule:' && bad no-schedule "a schedule trigger is present"
+# triggers: a schedule is allowed only as the one cron line "*/5 * * * *"
+if has '^  schedule:'; then
+  [ "$(grep -Ec '^  schedule:' "$wf")" -eq 1 ] && [ "$(grep -Ec '^    - cron:' "$wf")" -eq 1 ] && has '^    - cron: "\*/5 \* \* \* \*"$' ||
+    bad schedule "the schedule is not exactly one cron line, */5 * * * *"
+fi
 has '^  pull_request_target:' && bad no-pull-request-target "pull_request_target is present"
 has '^  workflow_dispatch:' || bad dispatch "workflow_dispatch is missing"
 has '^  group: factory-ci-tick$' || bad concurrency-group "group: factory-ci-tick is missing"
@@ -139,6 +145,12 @@ printf '%s\n' "$v" | grep -Eq '(echo|printf|cat).*HEARTBEAT_URL' && bad verdict-
 printf '%s\n' "$v" | grep -q 'GITHUB_REF" = refs/heads/main' || bad verdict-ping "the heartbeat is not limited to main"
 printf '%s\n' "$v" | grep -q 'PLAN_RESULT" = success' || bad verdict-fail "verdict does not fail on a plan that did not succeed"
 printf '%s\n' "$v" | grep -q 'FAIL_TICK" != 1' || bad verdict-fail "verdict does not fail on fail_tick"
+# a step's lines: from its "- name: NAME" line to the next step of the job
+step() { awk -v s="      - name: $2" '/^      - name:/ { on = ($0 == s) } on' <<< "$1"; }
+step "$v" heartbeat | grep -Eq '^ +if:' && bad heartbeat-gate "the heartbeat step has an if:, it must run only after a good plan"
+p=$(step "$(job plan)" plan)
+[ -n "$p" ] || bad plan-step "the plan job has no step named plan"
+printf '%s\n' "$p" | grep -Eq '^ +(continue-on-error|if):' && bad plan-step "the plan step has continue-on-error or an if:"
 
 # secrets
 grep -Ei '^ *(- )?if:' "$wf" | grep -q 'secrets\.' && bad if-secrets "an if: reads secrets."
