@@ -923,7 +923,11 @@ fn a_broken_pipeline_file_fails_only_its_own_folder() {
         ("good", pipeline(&[("build", "")])),
         ("bad", "[steps.x\nimage = ".to_string()),
     ] {
-        let d = root.join(name);
+        let d = if name == "." {
+            root.clone()
+        } else {
+            root.join(name)
+        };
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join(".factory-ci.toml"), text).unwrap();
     }
