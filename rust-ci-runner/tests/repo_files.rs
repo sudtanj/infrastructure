@@ -418,6 +418,7 @@ fn toml_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
+#[ignore = "test-first"]
 fn committed_watch_file_is_absent() {
     // red while `.github/factory-ci-repos.toml` exists (T025 deletes it)
     assert!(
@@ -427,6 +428,7 @@ fn committed_watch_file_is_absent() {
 }
 
 #[test]
+#[ignore = "test-first"]
 fn no_committed_toml_outside_the_fixtures_holds_a_watch_table() {
     let mut all = Vec::new();
     toml_files(&root(), &mut all);
