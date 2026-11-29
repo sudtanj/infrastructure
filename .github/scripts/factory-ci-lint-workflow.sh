@@ -82,6 +82,7 @@ release-tag|rel|s/rust-ci-runner-v\*/x-v*/
 release-targets|rel|s/aarch64-unknown-linux-musl/x/g
 release-platforms|rel|s/linux\/amd64,linux\/arm64/linux\/amd64/
 release-digest|rel|s/RUNNER_IMAGE_DIGEST/X/
+release-downgrade|rel|s/sort -V/sort/g
 selftest-shell|self|s/^  shell:/  other:/
 selftest-shell|self|s/test-factory-ci-hardening.sh/x.sh/
 selftest-shell|self|s/^  list:/      - uses: actions\/upload-artifact@v4\n&/
@@ -256,6 +257,7 @@ if [ -r "$rel" ]; then
   r 'x86_64-unknown-linux-musl' && r 'aarch64-unknown-linux-musl' || bad release-targets "a build target is gone"
   r 'platforms: linux/amd64,linux/arm64' || bad release-platforms "linux/amd64,linux/arm64 is gone"
   r 'RUNNER_IMAGE_DIGEST' || bad release-digest "the RUNNER_IMAGE_DIGEST summary line (optional rollback pin) is gone"
+  r 'sort -V' && r 'not moving it' || bad release-downgrade "the tag latest step no longer refuses a lower version"
 else
   bad release-tag "cannot read $rel"
 fi
