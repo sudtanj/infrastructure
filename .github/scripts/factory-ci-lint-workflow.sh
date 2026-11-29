@@ -62,6 +62,14 @@ verdict-always|wf|s/needs: \[plan, run, run-docker\]/needs: [plan, run]/
 heartbeat-gate|wf|s/^      - name: heartbeat$/&\n        if: always()/
 plan-step|wf|s/^        id: plan$/&\n        continue-on-error: true/
 plan-step|wf|s/^        id: plan$/&\n        if: always()/
+plan-step|wf|s/^    timeout-minutes: 15$/&\n    continue-on-error: true/
+plan-step|wf|s/^      - name: fetch runner$/&\n        continue-on-error: true/
+heartbeat-gate|wf|s/^    timeout-minutes: 5$/&\n    continue-on-error: true/
+heartbeat-gate|wf|s/^      - name: heartbeat$/&\n        continue-on-error: true/
+heartbeat-gate|wf|s/^      - name: fail on a bad plan$/&\n        continue-on-error: true/
+runner-image|wf|s/RUNNER_IMAGE: \$\{\{ needs.plan.outputs.image \}\}/RUNNER_IMAGE: x/
+runner-image|wf|s/^      image: \$\{\{ steps.runner.outputs.image \}\}$/      image: x/
+runner-image|wf|s/^( *)RUNNER_IMAGE: \$\{\{ needs.plan.outputs.image \}\}/&\n\1X: ghcr.io\/o\/rust-ci-runner:latest/
 matrix-ref|wf|s/^( *)B_PRIVATE: .*/&\n\1X: ${{ matrix.blob }}/
 item-name|wf|s/run: bash .github\/scripts\/factory-ci-status.sh/run: echo "$ITEM_BLOB"/
 run-docker-name|wf|s/fromJSON\(needs.plan.outputs.matrix_docker\)/fromJSON(needs.plan.outputs.matrix)/
@@ -129,9 +137,17 @@ for j in plan run run-docker; do
   w=$(printf '%s\n' "$t" | grep -nE 'run: bash \.github/scripts/factory-ci-(plan|job)\.sh' | head -1 | cut -d: -f1)
   { [ -n "$g" ] && [ -n "$w" ] && [ "$g" -lt "$w" ]; } || bad guard-first "job $j: the pinned-image guard is missing or comes after the wrapper"
   printf '%s\n' "$t" | grep -q -- '-ge 32' || bad blob-key-length "job $j: the guard does not refuse a blob key under 32 characters"
-  for v in RUNNER_IMAGE_DIGEST FACTORY_CI_CLONE_IMAGE FACTORY_CI_DIND_IMAGE; do
+  for v in FACTORY_CI_CLONE_IMAGE FACTORY_CI_DIND_IMAGE; do
     printf '%s\n' "$t" | grep -q "$v: \\\${{ vars\\.$v }}" || bad guard-first "job $j: guard does not read $v"
   done
+  # one tick, one runner build: only plan resolves the image, the item jobs pull its output
+  if [ "$j" = plan ]; then
+    printf '%s\n' "$t" | grep -q 'RUNNER_IMAGE_DIGEST: \${{ vars\.RUNNER_IMAGE_DIGEST }}' || bad runner-image "job plan does not read RUNNER_IMAGE_DIGEST"
+    printf '%s\n' "$t" | grep -q 'image: \${{ steps\.runner\.outputs\.image }}' || bad runner-image "job plan does not expose the runner image"
+  else
+    printf '%s\n' "$t" | grep -q 'RUNNER_IMAGE: \${{ needs\.plan\.outputs\.image }}' || bad runner-image "job $j does not take the image from needs.plan.outputs"
+    printf '%s\n' "$t" | grep -q 'ghcr\.io' && bad runner-image "job $j names the runner image instead of using the plan output"
+  fi
 done
 v=$(job verdict)
 [ -n "$v" ] || bad job "job verdict is missing"
@@ -151,6 +167,12 @@ step "$v" heartbeat | grep -Eq '^ +if:' && bad heartbeat-gate "the heartbeat ste
 p=$(step "$(job plan)" plan)
 [ -n "$p" ] || bad plan-step "the plan job has no step named plan"
 printf '%s\n' "$p" | grep -Eq '^ +(continue-on-error|if):' && bad plan-step "the plan step has continue-on-error or an if:"
+for j in plan verdict; do
+  job "$j" | grep -Eq '^ *continue-on-error:' && {
+    bad plan-step "job $j has continue-on-error (job or step level)"
+    bad heartbeat-gate "job $j has continue-on-error (job or step level)"
+  }
+done
 
 # secrets
 grep -Ei '^ *(- )?if:' "$wf" | grep -q 'secrets\.' && bad if-secrets "an if: reads secrets."
