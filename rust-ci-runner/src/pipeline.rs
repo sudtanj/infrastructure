@@ -30,6 +30,9 @@ pub struct Step {
     pub vault: Vec<VaultEntry>,
     #[serde(default)]
     pub results: Vec<String>,
+    /// Set by the tick job, never by a file: the step ships no output but `results` lines.
+    #[serde(skip)]
+    pub dark: bool,
 }
 
 /// One `vault = [{ domain, field, env }]` entry (011 FR-042).

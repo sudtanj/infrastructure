@@ -259,6 +259,15 @@ impl Engine {
         self.capture(&strs(args), &[], Duration::from_secs(60), None)
     }
 
+    /// `pull <image>` with a time limit (011 FR-088); an image named like a flag is refused.
+    pub fn pull(&self, image: &str, limit: Duration) -> Result<(), String> {
+        if image.is_empty() || image.starts_with('-') {
+            return Err(s("image name refused"));
+        }
+        self.capture(&strs(&["pull", image]), &[], limit, None)
+            .map(|_| ())
+    }
+
     pub fn kill(&self, name: &str) {
         let _ = self.quick(&["kill", name]);
         let _ = self.quick(&["rm", "-f", name]);
@@ -365,7 +374,7 @@ impl Engine {
             if ship {
                 log.out(who, stream, l)
             } else if stream == "stdout" && results.iter().any(|r| r == line) {
-                log.out(who, stream, &format!("result {line}"))
+                log.out("ci", stream, &format!("result {line}"))
             } else {
                 log.out_local(who, l)
             }
@@ -610,7 +619,7 @@ fn run_step(ctx: &RunCtx, name: &str, step: &Step, side: Option<&Sidecar>) -> St
         name,
         &container,
         ctx.log,
-        env.is_empty(),
+        env.is_empty() && !step.dark,
         &step.results,
         end,
         &msg,

@@ -565,7 +565,6 @@ fn names(p: &Prep) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn prepare_for_a_scheduled_row_lists_the_token_the_vault_names_and_the_marked_secrets() {
     // FR-066, `Runner keys`: `--prev` equal to `--sha` on main
     let w = W::new(&sched_toml(&format!(
@@ -591,7 +590,6 @@ fn prepare_for_a_scheduled_row_lists_the_token_the_vault_names_and_the_marked_se
 }
 
 #[test]
-#[ignore = "test-first"]
 fn prepare_lists_no_vault_names_without_a_vault_declaration() {
     let w = W::new(&sched_toml("secrets = [\"ALPHA_KEY\"]"));
     let (code, p) = prepare(&w, "main", Some(SHA), &[]);
@@ -603,7 +601,6 @@ fn prepare_lists_no_vault_names_without_a_vault_declaration() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn prepare_with_prev_equal_to_sha_lists_the_token_and_without_it_lists_none() {
     // devops-assessment: `--prev` is passed to the prepare call (factory-ci-job.sh:53); the marker is the sha pair
     let toml = vault_toml();
@@ -620,7 +617,6 @@ fn prepare_with_prev_equal_to_sha_lists_the_token_and_without_it_lists_none() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn prepare_lists_nothing_off_main_even_with_prev_equal_to_sha() {
     // D4: names only when `branch == main` and the row is scheduled
     for branch in ["dev", "release/1", "main2"] {
@@ -636,7 +632,6 @@ fn prepare_lists_nothing_off_main_even_with_prev_equal_to_sha() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn prepare_still_refuses_an_unmarked_step_with_secrets_with_the_fixed_reason() {
     // FR-081: the lift is for marked steps only
     let toml = format!(
@@ -658,7 +653,6 @@ fn prepare_still_refuses_an_unmarked_step_with_secrets_with_the_fixed_reason() {
 // ---- the scheduled run ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_scheduled_run_claims_runs_the_marked_steps_and_finishes_the_claim() {
     // FR-003, FR-004: create, run claim and install only, PATCH to `p`, one status on the schedule context
     let w = W::new(&vault_toml());
@@ -693,7 +687,6 @@ fn a_scheduled_run_claims_runs_the_marked_steps_and_finishes_the_claim() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_failing_step_sets_the_claim_to_f_and_posts_failure() {
     let mut w = W::new(&vault_toml());
     w.fail = Some("-claim");
@@ -707,7 +700,6 @@ fn a_failing_step_sets_the_claim_to_f_and_posts_failure() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_declared_result_is_the_description_of_a_pass_and_the_last_match_wins() {
     // FR-087, FR-004
     let mut w = W::new(&vault_toml());
@@ -728,7 +720,6 @@ fn a_declared_result_is_the_description_of_a_pass_and_the_last_match_wins() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn without_a_declared_line_the_pass_says_all_steps_passed() {
     let mut w = W::new(&vault_toml());
     w.step_out = format!("{NOISE}\n");
@@ -739,7 +730,6 @@ fn without_a_declared_line_the_pass_says_all_steps_passed() {
 // ---- before the claim ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_taken_slot_ends_silently_before_any_pull_or_vault_call() {
     // FR-003, I14: read-only lookup first; exit 0, no status, no create, no bw-list
     let w = W::new(&vault_toml());
@@ -763,7 +753,6 @@ fn a_taken_slot_ends_silently_before_any_pull_or_vault_call() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_finished_claim_also_ends_silently() {
     for state in ['p', 'f'] {
         let w = W::new(&vault_toml());
@@ -774,7 +763,6 @@ fn a_finished_claim_also_ends_silently() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_422_on_create_is_lost_and_silent() {
     // contracts/ledger.md: the lookup said free, the create said taken, the body is not ours
     let w = W::new(&vault_toml());
@@ -793,7 +781,6 @@ fn a_422_on_create_is_lost_and_silent() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_stale_first_claim_leads_to_attempt_1() {
     // FR-064
     let w = W::new(&vault_toml());
@@ -818,7 +805,6 @@ fn a_stale_first_claim_leads_to_attempt_1() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_d5_order_is_lookup_pull_vault_create_steps_patch() {
     // plan.md D5: read-only lookup, pre-pull, vault, create, run, patch
     let w = W::new(&vault_toml());
@@ -837,7 +823,6 @@ fn the_d5_order_is_lookup_pull_vault_create_steps_patch() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_missing_schedule_token_is_a_pre_claim_error_with_a_fixed_text() {
     // FR-066, FR-074
     let w = W::new(&vault_toml());
@@ -860,7 +845,6 @@ fn a_missing_schedule_token_is_a_pre_claim_error_with_a_fixed_text() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_missing_vault_key_is_vault_unavailable_before_any_claim() {
     // FR-074 word `vault`, reason `key`
     for missing in [
@@ -894,7 +878,6 @@ fn a_missing_vault_key_is_vault_unavailable_before_any_claim() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_failing_bw_list_leaves_the_slot_due_with_a_closed_reason() {
     // FR-045, FR-074: no claim, error status, reason word only
     for (code, reason) in [
@@ -926,7 +909,6 @@ fn a_failing_bw_list_leaves_the_slot_due_with_a_closed_reason() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_missing_or_unpinned_runner_image_is_vault_unavailable() {
     // FR-075
     for image in ["", "ghcr.io/o/rust-ci-runner:latest"] {
@@ -940,7 +922,6 @@ fn a_missing_or_unpinned_runner_image_is_vault_unavailable() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_pre_pull_failure_is_a_pipeline_error_and_the_slot_stays_due() {
     // FR-088: before the claim, nothing created, nothing run
     let mut w = W::new(&vault_toml());
@@ -961,7 +942,6 @@ fn a_pre_pull_failure_is_a_pipeline_error_and_the_slot_stays_due() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_results_string_equal_to_a_vault_value_ends_the_row_before_the_claim() {
     // FR-087
     let w = W::new(&sched_toml(&format!(
@@ -980,7 +960,6 @@ fn a_results_string_equal_to_a_vault_value_ends_the_row_before_the_claim() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_failed_create_other_than_422_is_schedule_claim_failed_and_the_slot_stays_due() {
     // contracts/ledger.md: other 4xx
     let w = W::new(&vault_toml());
@@ -1003,7 +982,6 @@ fn a_failed_create_other_than_422_is_schedule_claim_failed_and_the_slot_stays_du
 // ---- after the claim ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_token_expiry_line_is_written_at_14_days_or_less() {
     // FR-089: count only, no status
     for (header, want) in [
@@ -1034,7 +1012,6 @@ fn the_token_expiry_line_is_written_at_14_days_or_less() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_pipeline_is_capped_at_the_schedule_cap() {
     // FR-070: the 10 minute cap, shortened by the debug seam to 1 s against a 4 s step
     let mut w = W::new(&vault_toml());
@@ -1055,7 +1032,6 @@ fn the_pipeline_is_capped_at_the_schedule_cap() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_sweep_keeps_four_claims_after_a_run() {
     // FR-079: the 6 older claims of the project shrink to the 4 newest with the new one among them
     let w = W::new(&vault_toml());
@@ -1078,7 +1054,6 @@ fn a_sweep_keeps_four_claims_after_a_run() {
 // ---- keys never leak (FR-034, FR-035, I10) ----
 
 #[test]
-#[ignore = "test-first"]
 fn none_of_the_six_values_reaches_a_sink_on_a_pass_or_a_failure() {
     // I10: Loki, status posts, GitHub requests, engine argv and every engine child except the one `bw-list`
     let forms = |v: &str| vec![v.to_string(), crate::util::base64(v.as_bytes())];
@@ -1123,7 +1098,6 @@ fn none_of_the_six_values_reaches_a_sink_on_a_pass_or_a_failure() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_schedule_token_goes_to_the_ledger_and_the_clone_token_to_statuses() {
     // FR-063: each token in its own Authorization header and nowhere else
     let w = W::new(&vault_toml());
@@ -1139,7 +1113,6 @@ fn the_schedule_token_goes_to_the_ledger_and_the_clone_token_to_statuses() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_step_containers_get_the_declared_names_only() {
     // FR-047: HG_USER and HG_PASS by name, no runner key, no BW_ name
     let w = W::new(&vault_toml());
@@ -1167,7 +1140,6 @@ fn the_step_containers_get_the_declared_names_only() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn intake_removes_the_six_variables_from_the_process_environment() {
     // plan.md D4: taken once, removed before any thread or child exists. This is the one test that sets the
     // real variables; no other test in this group reads them from the process.
@@ -1190,7 +1162,6 @@ fn intake_removes_the_six_variables_from_the_process_environment() {
 // ---- push rows and other kinds ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_push_row_never_touches_the_ledger_the_vault_or_the_six_keys() {
     // selection table: the marked step is skipped, the push context is written, the keys are not read
     for prev in [None, Some(PREV)] {
@@ -1216,7 +1187,6 @@ fn a_push_row_never_touches_the_ledger_the_vault_or_the_six_keys() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_scheduled_row_on_a_file_without_a_schedule_table_is_not_run() {
     // defence in depth: `--prev` equal to `--sha` and a file the plan would never schedule
     let toml = vault_toml().replace("[schedule]\nevery = \"1d\"\noffset = \"15m\"\n", "");
@@ -1258,7 +1228,6 @@ fn status_env(w: &W) -> impl Fn(&str) -> Option<String> {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn status_goes_to_the_push_context_when_the_push_context_is_pending() {
     // D6: `pending` means a push row
     let w = W::new(&vault_toml());
@@ -1277,7 +1246,6 @@ fn status_goes_to_the_push_context_when_the_push_context_is_pending() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn status_goes_to_the_schedule_context_for_a_scheduled_row() {
     // D6, FR-073: anything but `pending` on the push context
     for preset in [
@@ -1304,7 +1272,6 @@ fn status_goes_to_the_schedule_context_for_a_scheduled_row() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn status_with_an_unreadable_push_context_posts_nothing_and_exits_1() {
     for code in [500, 404, 403] {
         let w = W::new(&vault_toml());
@@ -1319,7 +1286,6 @@ fn status_with_an_unreadable_push_context_posts_nothing_and_exits_1() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_project_folder_gets_its_own_schedule_context() {
     let w = W::new(&vault_toml());
     let mut args = status_args("error");
@@ -1332,7 +1298,6 @@ fn a_project_folder_gets_its_own_schedule_context() {
 // ---- the vault counts ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_vault_read_writes_a_count_line_and_two_matches_take_the_lowest_id() {
     // FR-043, loki-lines.md: `vault read <n> of <m> entries` and `vault domain matched <n> items`, counts only
     let mut w = W::new(&vault_toml());

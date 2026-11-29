@@ -1,18 +1,21 @@
 use crate::engine::{execute, Engine, Outcome, RunCtx, State, DIND_IMAGE, SPAWN_FAIL};
 use crate::github::{compose_description, Api, ApiError, HttpApi};
 use crate::image;
-use crate::log::Log;
+use crate::ledger::{self, Claimed, Claims, HttpClaims, LedgerError, Slot};
+use crate::log::{Log, Sink};
 use crate::pipeline::{self, Pipeline};
 use crate::projects;
 use crate::publish;
 use crate::redact::Redactor;
 use crate::ship::{self, Labels, LogConfig, Meta, Shipper, FLUSH_WINDOW};
+use crate::store;
 use crate::text;
 use crate::util::{base64, random_id};
+use crate::vault;
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Answers the variables a command reads; `main` passes the process environment.
@@ -61,6 +64,14 @@ pub(crate) fn load_pipeline(
     let text = pipeline::read_file(dir).map_err(|e| vec![e])?;
     let p = pipeline::parse(&text)?;
     if scheduled {
+        // 011 FR-081: the tick lifts the secrets refusal for marked steps only.
+        if step.is_none()
+            && p.steps
+                .values()
+                .any(|s| !s.schedule && !s.secrets.is_empty())
+        {
+            return Err(vec![NO_JOB_SECRETS.to_string()]);
+        }
         return p.for_schedule(step).map_err(|e| vec![e]);
     }
     let p = p.for_push();
@@ -274,6 +285,8 @@ pub(crate) struct Target {
     pub(crate) project: String,
     pub(crate) run_id: String,
     retry: bool,
+    /// The status context the final status goes to: the push context, or the schedule context.
+    pub(crate) context: String,
 }
 
 fn target(f: &HashMap<String, String>) -> Result<Target, String> {
@@ -288,6 +301,7 @@ fn target(f: &HashMap<String, String>) -> Result<Target, String> {
         project: get("project")?,
         run_id: get("run-id")?,
         retry: f.contains_key("retry"),
+        context: String::new(),
     };
     let repo_ok = t.repo.split_once('/').is_some_and(|(o, n)| {
         let part = |s: &str| {
@@ -309,7 +323,10 @@ fn target(f: &HashMap<String, String>) -> Result<Target, String> {
     if !pipeline::valid_name(&t.run_id) {
         return Err("--run-id must be 1 to 64 letters, digits, '-' or '_'".to_string());
     }
-    Ok(t)
+    Ok(Target {
+        context: projects::context(&t.project),
+        ..t
+    })
 }
 
 /// At most 140 characters; the retry marker always survives a long reason.
@@ -348,14 +365,7 @@ fn post(
     let reason = text::sanitize(&Redactor::new(secrets).apply(reason), 140);
     let text = describe(&reason, delivered, t.retry);
     let url = link(env, &t.run_id);
-    match api.post_status(
-        &t.repo,
-        &t.sha,
-        &projects::context(&t.project),
-        state,
-        &text,
-        url.as_deref(),
-    ) {
+    match api.post_status(&t.repo, &t.sha, &t.context, state, &text, url.as_deref()) {
         Ok(()) => 0,
         Err(e) => {
             // The path holds repo and sha (FR-024): print the code only.
@@ -389,7 +399,21 @@ pub fn status(args: &[String], env: Env) -> i32 {
             .get("description")
             .cloned()
             .ok_or("--description is required")?;
-        Ok((t, state, text, api(env)?))
+        let api = api(env)?;
+        // D6: a `pending` push context means a push row; anything else is a scheduled row.
+        let list = api
+            .status(&t.repo, &t.sha)
+            .map_err(|_| "cannot read the push status".to_string())?;
+        let push = list.iter().rev().find(|s| s.context == t.context);
+        let t = if push.is_some_and(|s| s.state == "pending") {
+            t
+        } else {
+            Target {
+                context: projects::schedule_context(&t.project),
+                ..t
+            }
+        };
+        Ok((t, state, text, api))
     };
     match go() {
         Ok((t, state, text, api)) => post(env, &api, &t, &state, &text, token_values(env), true),
@@ -480,6 +504,14 @@ pub(crate) fn done(state: &'static str, reason: impl Into<String>) -> Done {
         reason: reason.into(),
         secrets: vec![],
     }
+}
+
+/// Fixed status text of a scheduled row whose file the tick refuses.
+const PIPELINE_REFUSED: &str = "pipeline file refused";
+
+/// 011 D4: a scheduled row is `--prev` equal to `--sha` on `main`.
+fn is_scheduled(o: &Opts) -> bool {
+    o.branch == "main" && o.prev.as_deref() == Some(o.t.sha.as_str())
 }
 
 /// FR-057: an image reference is pinned by digest, `...@sha256:<64 hex>`.
@@ -626,7 +658,342 @@ fn attempt(
     } else {
         "failure"
     };
-    let (state, reason) = match out {
+    let (state, reason) = outcome(out, fail);
+    let finished = Done {
+        state,
+        reason,
+        secrets: vals,
+    };
+    if publishes && state == "success" {
+        let hub = hub_base(env);
+        return Done {
+            secrets: finished.secrets,
+            ..publish::publish(engine, env, api, &o.t, &dir, start + job_len(env), &hub)
+        };
+    }
+    finished
+}
+
+/// The longest a scheduled pipeline runs (011 FR-070). Debug builds let a test shorten it.
+fn schedule_cap(env: Env) -> Duration {
+    let cap = Duration::from_secs(10 * 60);
+    let secs = if cfg!(debug_assertions) {
+        var(env, "FACTORY_CI_SCHEDULE_CAP_SECS").and_then(|s| s.parse::<u64>().ok())
+    } else {
+        None
+    };
+    secs.map_or(cap, |s| Duration::from_secs(s).min(cap))
+}
+
+const CLAIM_FAILED: &str = "schedule claim failed";
+const PULL_LIMIT: Duration = Duration::from_secs(5 * 60);
+const VAULT_LIMIT: Duration = Duration::from_secs(60);
+
+/// The six runner-only variables, taken once and removed from the process (011 D4).
+struct Keys {
+    token: Option<String>,
+    vault: Option<vault::Creds>,
+    /// Every value that was set, plus the clone-header form of the token: for the redactor.
+    values: Vec<String>,
+}
+
+fn intake(env: Env) -> Keys {
+    let names = [
+        store::SCHEDULE_TOKEN,
+        store::VAULT_CLIENTID,
+        store::VAULT_CLIENTSECRET,
+        store::VAULT_PASSWORD,
+        store::VAULT_ORGID,
+        store::VAULT_COLLECTIONID,
+    ];
+    let mut got: Vec<Option<String>> = names.iter().map(|k| var(env, k)).collect();
+    for k in names {
+        std::env::remove_var(k);
+    }
+    let mut values: Vec<String> = got.iter().flatten().cloned().collect();
+    let token = got[0].take();
+    if let Some(t) = &token {
+        values.push(base64(format!("x-access-token:{t}").as_bytes()));
+    }
+    let vault = match &got[1..] {
+        [Some(a), Some(b), Some(c), Some(d), Some(e)] => Some(vault::Creds {
+            client_id: a.clone(),
+            client_secret: b.clone(),
+            password: c.clone(),
+            org: d.clone(),
+            collection: e.clone(),
+        }),
+        _ => None,
+    };
+    Keys {
+        token,
+        vault,
+        values,
+    }
+}
+
+/// Forwards every line to the shipper and keeps the last `result` line the engine shipped (011 D11).
+struct Tee {
+    ship: Option<Arc<Shipper>>,
+    last: Mutex<Option<String>>,
+}
+
+impl Sink for Tee {
+    fn push(&self, who: &str, stream: &str, text: &str) {
+        if let Some(r) = text.strip_prefix("result ").filter(|_| who == "ci") {
+            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.to_string());
+        }
+        if let Some(s) = &self.ship {
+            s.push(who, stream, text);
+        }
+    }
+}
+
+/// How a scheduled run ends: no status at all, or one to post.
+enum Sched {
+    Silent,
+    Post(Done),
+}
+
+/// Read only: the slot due at the server's `Date` and that `Date`, when the slot has no live claim.
+fn free_slot(
+    c: &dyn Claims,
+    project: &str,
+    sch: &crate::schedule::Schedule,
+    local_now: i64,
+) -> Result<Option<(i64, i64)>, LedgerError> {
+    let tag_of = |slot: i64, n: u8| ledger::tag(project, slot, n).ok_or(LedgerError::Http(0));
+    let probe = sch.due(local_now);
+    let (mut zero, mut date) = c.lookup(&tag_of(probe, 0)?)?;
+    let slot = sch.due(date);
+    if slot != probe {
+        (zero, date) = c.lookup(&tag_of(slot, 0)?)?;
+    }
+    let zero = zero.map(|r| r.body);
+    let mut one = None;
+    if zero
+        .as_deref()
+        .is_some_and(|b| ledger::stale(Some(b), slot, date))
+    {
+        let (r, d) = c.lookup(&tag_of(slot, 1)?)?;
+        one = r.map(|r| r.body);
+        date = d;
+    }
+    Ok(
+        match ledger::decide(zero.as_deref(), one.as_deref(), slot, date) {
+            ledger::Attempt::Create(_) => Some((slot, date)),
+            _ => None,
+        },
+    )
+}
+
+/// FR-004: a `success` or `failure` posts only when it differs from the latest status of the context and that
+/// one is 3600 s old or more. The reason of a skip, or `None` to post.
+fn flip_skip(api: &HttpApi, t: &Target, state: &str, now: i64) -> Option<&'static str> {
+    let list = api.status(&t.repo, &t.sha).ok()?;
+    let last = list.iter().rev().find(|s| s.context == t.context)?;
+    if last.state == state {
+        return Some("no flip");
+    }
+    let age = now - crate::util::parse_rfc3339(&last.updated_at)?;
+    (age < 3600).then_some("under one hour")
+}
+
+/// 011 D5: the scheduled row. Everything before the claim is read only or a pre-claim error that leaves the
+/// slot due; the claim is created once the images are pulled and the vault is read.
+#[allow(clippy::too_many_arguments)]
+fn scheduled_attempt(
+    o: &Opts,
+    env: Env,
+    engine: &Engine,
+    ws: &Path,
+    creds: &[String],
+    keys: &Keys,
+    tee: &Arc<Tee>,
+    image: &str,
+    api: &HttpApi,
+) -> Sched {
+    let deadline = Instant::now() + image::JOB_DEADLINE;
+    let log = Log::new(
+        Box::new(std::io::sink()),
+        Redactor::new(creds.to_vec()),
+        MAX_LOG_BYTES,
+    )
+    .quiet(true)
+    .with_sink(tee.clone());
+    let line = |t: &str| log.out("ci", "stdout", t);
+    let pre = |word: &str, reason: &str| {
+        line(&format!("schedule pre-claim error {word}"));
+        Sched::Post(done("error", reason))
+    };
+    let Some(token) = keys.token.clone() else {
+        return pre("token", "schedule token not configured");
+    };
+    let clone_end = (Instant::now() + CLONE_LIMIT).min(deadline);
+    let dir = match checkout(o, env, engine, ws, &log, image, clone_end) {
+        Ok(d) => d,
+        Err(d) => return Sched::Post(d),
+    };
+    let (mut p, mut secrets) = match prepare(&dir, None, true, |n| var(env, n), false, true) {
+        Ok(v) => v,
+        Err(bad) => return pre("pipeline", &bad.join(". ")),
+    };
+    log.add_secrets(secrets.values().cloned().collect());
+    let Some(sch) = p.schedule else {
+        return pre("pipeline", PIPELINE_REFUSED);
+    };
+    let dind = match dind_image(env, &p) {
+        Ok(i) => i,
+        Err(e) => return pre("pipeline", &e),
+    };
+    // The body of a claim carries the run id as 16 hex characters.
+    if ledger::parse_body(&ledger::body('r', 0, &o.t.run_id)).is_none() {
+        return pre("claim", CLAIM_FAILED);
+    }
+    let claims = HttpClaims::new(&ledger::base(env), &o.t.repo, &token);
+    let local = crate::util::now() as i64;
+    let (slot, date) = match free_slot(&claims, &o.t.project, &sch, local) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            line("schedule silent exit claim lost");
+            return Sched::Silent;
+        }
+        Err(_) => return pre("claim", CLAIM_FAILED),
+    };
+    let mut images: Vec<&str> = p.steps.values().map(|s| s.image.as_str()).collect();
+    images.sort_unstable();
+    images.dedup();
+    if images.iter().any(|i| engine.pull(i, PULL_LIMIT).is_err()) {
+        return pre("pipeline", "image pull failed");
+    }
+    let wants = p.vault_pairs();
+    if !wants.is_empty() {
+        let read = keys.vault.as_ref().ok_or(vault::Reason::Key).and_then(|c| {
+            let launch = vault::Launch::Container {
+                engine: engine.bin.clone(),
+                image: vault::runner_image(env)?,
+            };
+            vault::read(&launch, c, &wants, VAULT_LIMIT)
+        });
+        let res = match read {
+            Ok(r) => r,
+            Err(why) => {
+                line(&format!("vault unavailable {why}"));
+                return pre("vault", "vault unavailable");
+            }
+        };
+        let declared: usize = p.steps.values().map(|s| s.vault.len()).sum();
+        line(&format!(
+            "vault read {} of {declared} entries",
+            res.values.len()
+        ));
+        for n in &res.multi {
+            line(&format!("vault domain matched {n} items"));
+        }
+        let mut vals = BTreeMap::new();
+        for v in p.steps.values().flat_map(|s| &s.vault) {
+            if let Some(x) = res.values.get(&(v.domain.clone(), v.field.clone())) {
+                vals.insert(v.env.clone(), x.clone());
+            }
+        }
+        log.add_secrets(vals.values().cloned().collect());
+        // The Actions runner masks these in its own log.
+        for m in vals.values().flat_map(|v| vault::mask_lines(v)) {
+            println!("{m}");
+        }
+        secrets.extend(vals);
+    }
+    let held: Vec<String> = secrets.values().cloned().collect();
+    if p.results_clash(&held) {
+        return pre("pipeline", PIPELINE_REFUSED);
+    }
+    let slot_of = Slot {
+        project: &o.t.project,
+        slot,
+        sha: &o.t.sha,
+        run_id: &o.t.run_id,
+    };
+    let (id, tag, days_left) = match ledger::claim(&claims, &slot_of) {
+        Ok(Claimed::Won {
+            id,
+            tag,
+            attempt,
+            days_left,
+        }) => {
+            if attempt == 1 {
+                line("claim stale break");
+            }
+            line(&format!(
+                "claim created slot {} attempt {attempt}",
+                crate::schedule::stamp(slot)
+            ));
+            (id, tag, days_left)
+        }
+        Ok(Claimed::Lost) => {
+            line("claim exists");
+            return Sched::Silent;
+        }
+        Err(_) => return pre("claim", CLAIM_FAILED),
+    };
+    if let Some(d) = days_left.filter(|d| *d <= 14) {
+        line(&format!("schedule token expires in {d} days"));
+    }
+    for s in p.steps.values_mut() {
+        s.dark = true;
+        s.secrets.extend(s.vault.iter().map(|v| v.env.clone()));
+    }
+    let run = run_env(
+        &o.t.run_id,
+        &o.t.sha,
+        o.prev.as_deref(),
+        &o.branch,
+        "schedule",
+    );
+    let end = (Instant::now() + schedule_cap(env)).min(deadline);
+    let out = run_pipeline(
+        engine,
+        &o.t.run_id,
+        &dir,
+        &p,
+        run,
+        secrets,
+        &log,
+        &dind,
+        end,
+    );
+    let passed = out.as_ref().is_ok_and(Outcome::ok);
+    let (state, reason) = outcome(out, "failure");
+    if ledger::finish(&claims, id, passed, date, &o.t.run_id) {
+        line(if passed {
+            "claim passed"
+        } else {
+            "claim failed"
+        });
+    } else {
+        line("claim finish failed");
+    }
+    let swept = ledger::sweep(&claims, &o.t.project, &tag);
+    if swept > 0 {
+        line(&format!("claim swept {swept}"));
+    }
+    let last = tee.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let reason = last.filter(|_| state == "success").unwrap_or(reason);
+    if state != "error" {
+        if let Some(why) = flip_skip(api, &o.t, state, date) {
+            line(&format!("schedule status skipped {why}"));
+            return Sched::Silent;
+        }
+    }
+    Sched::Post(Done {
+        state,
+        reason,
+        secrets: held,
+    })
+}
+
+/// The state and reason a finished run is posted with; `fail` is the state of a failed step.
+fn outcome(out: Result<Outcome, String>, fail: &'static str) -> (&'static str, String) {
+    match out {
         Err(e) => ("error", format!("runner fault: {e}")),
         // 125 and a failed spawn are the engine's own failure (FR-017); 126 and 127 are the step's.
         Ok(Outcome {
@@ -643,20 +1010,7 @@ fn attempt(
             timed_out: true, ..
         }) => (fail, "run timed out".to_string()),
         Ok(_) => ("success", "all steps passed".to_string()),
-    };
-    let finished = Done {
-        state,
-        reason,
-        secrets: vals,
-    };
-    if publishes && state == "success" {
-        let hub = hub_base(env);
-        return Done {
-            secrets: finished.secrets,
-            ..publish::publish(engine, env, api, &o.t, &dir, start + job_len(env), &hub)
-        };
     }
-    finished
 }
 
 pub(crate) fn remove_ws(engine: &Engine, image: &str, ws: &Path) {
@@ -708,8 +1062,13 @@ fn secret_names(
     .quiet(true);
     let end = Instant::now() + CLONE_LIMIT;
     let dir = checkout(o, env, engine, ws, &log, image, end).map_err(|d| d.reason)?;
-    let p = load_pipeline(&dir, None, false).map_err(|v| v.join(". "))?;
-    if !p.secret_names().is_empty() {
+    let sched = is_scheduled(o);
+    let p = load_pipeline(&dir, None, sched).map_err(|v| v.join(". "))?;
+    if sched {
+        if p.schedule.is_none() {
+            return Err(PIPELINE_REFUSED.to_string());
+        }
+    } else if !p.secret_names().is_empty() {
         return Err(NO_JOB_SECRETS.to_string());
     }
     let bad = p.docker_problems(o.allow_docker);
@@ -717,6 +1076,15 @@ fn secret_names(
         return Err(bad.join(". "));
     }
     dind_image(env, &p)?;
+    if sched {
+        // 011 FR-066: the claim token, the vault keys when a marked step reads the vault, the marked steps' secrets.
+        let mut names = vec![store::SCHEDULE_TOKEN.to_string()];
+        if !p.vault_pairs().is_empty() {
+            names.extend(store::VAULT_KEYS.iter().map(|k| k.to_string()));
+        }
+        names.extend(p.scheduled_secret_names());
+        return Ok(names.iter().map(|n| format!("{n}\n")).collect());
+    }
     let publishes = image::publishes(&o.t.project, &o.branch) && o.allow_docker;
     let clean = publishes && image::check(&dir, false).is_empty();
     Ok(if clean {
@@ -778,15 +1146,26 @@ pub fn job(args: &[String], env: Env) -> i32 {
     if let Some((names, reason)) = &o.prepare {
         return prepare_job(&o, env, image, names, reason);
     }
+    // Taken once and removed before any thread or child exists; a push row never reads them.
+    let keys = is_scheduled(&o).then(|| intake(env));
     #[allow(clippy::type_complexity)]
     let setup = || -> Result<(Opts, HttpApi, Vec<String>, Option<LogConfig>, String), String> {
         let mut o = o;
         let image = image?;
+        // A scheduled row is always private: its log goes to the store only.
+        o.quiet |= keys.is_some();
         let cfg = log_config(env, o.quiet)?;
         // With a log store the step output goes there only (FR-030).
         o.quiet |= cfg.is_some();
+        if keys.is_some() {
+            o.t.context = projects::schedule_context(&o.t.project);
+        }
         let api = api(env)?;
-        Ok((o, api, token_values(env), cfg, image))
+        let creds = token_values(env)
+            .into_iter()
+            .chain(keys.iter().flat_map(|k| k.values.clone()))
+            .collect();
+        Ok((o, api, creds, cfg, image))
     };
     let (o, api, creds, cfg, image) = match setup() {
         Ok(v) => v,
@@ -807,20 +1186,30 @@ pub fn job(args: &[String], env: Env) -> i32 {
         };
         Shipper::start(c, labels, meta)
     });
+    let tee = Arc::new(Tee {
+        ship: shipper.clone(),
+        last: Mutex::default(),
+    });
     let engine =
         Engine::new(&var(env, "FACTORY_CI_ENGINE").unwrap_or_else(|| "docker".to_string()));
     let ws = workspace(&o, env);
     let res = match std::fs::create_dir_all(&ws) {
-        Err(e) => done("error", format!("cannot create the workspace: {e}")),
+        Err(e) => Sched::Post(done("error", format!("cannot create the workspace: {e}"))),
         // A panic must not leave the item without a final status.
-        Ok(()) => catch_unwind(AssertUnwindSafe(|| {
-            attempt(&o, env, &engine, &ws, &creds, &shipper, &image, &api)
+        Ok(()) => catch_unwind(AssertUnwindSafe(|| match &keys {
+            Some(k) => scheduled_attempt(&o, env, &engine, &ws, &creds, k, &tee, &image, &api),
+            None => Sched::Post(attempt(
+                &o, env, &engine, &ws, &creds, &shipper, &image, &api,
+            )),
         }))
-        .unwrap_or_else(|_| done("error", "internal error")),
+        .unwrap_or_else(|_| Sched::Post(done("error", "internal error"))),
     };
     engine.cleanup_run(&o.t.run_id);
     remove_ws(&engine, &image, &ws);
     let delivered = shipper.is_none_or(|s| s.finish(FLUSH_WINDOW));
+    let Sched::Post(res) = res else {
+        return 0;
+    };
     post(
         env,
         &api,
