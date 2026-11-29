@@ -677,7 +677,7 @@ fn no_message_holds_list_text() {
         one(&format!("branches = \"{glob}\"")),
         // values under 4 characters leak just as well
         "[[watch]]\nrepo = \"ab\"\n".to_string(),
-        one("secrets = [\"Q\"]"),
+        one("secrets = [\"Q-\"]"),
     ];
     for t in &inputs {
         let p = problems(t);

@@ -2462,15 +2462,21 @@ mod step_secrets {
         );
         assert_eq!(w.ok(), 1);
         refused(&w, "repository or ref not in the watch list");
-        for sb in ["[\"main\"]", "[\"*\"]"] {
-            let w = world(
-                &req(&[KEY]),
-                &entry(&format!("secret_branches = {sb}\n"), &[KEY]),
-                &[(KEY, VAL)],
-            );
-            assert_eq!(w.ok(), 0, "{sb}: {}", w.stderr());
-            assert!(step_env(&w, "a").contains(&format!("{KEY}={VAL}")), "{sb}");
-        }
+        // 013 FR-006: `secret_branches = ["*"]` is refused by the list rules, so the gate never sees it
+        let w = world(
+            &req(&[KEY]),
+            &entry("secret_branches = [\"*\"]\n", &[KEY]),
+            &[(KEY, VAL)],
+        );
+        assert_eq!(w.ok(), 1);
+        refused(&w, "repository or ref not in the watch list");
+        let w = world(
+            &req(&[KEY]),
+            &entry("secret_branches = [\"main\"]\n", &[KEY]),
+            &[(KEY, VAL)],
+        );
+        assert_eq!(w.ok(), 0, "{}", w.stderr());
+        assert!(step_env(&w, "a").contains(&format!("{KEY}={VAL}")));
     }
 
     #[test]
