@@ -100,15 +100,40 @@ pub fn short_sha(s: &str) -> &str {
     s.get(..8).unwrap_or(s)
 }
 
-/// 011 T013: an HTTP `Date` header (`Thu, 26 Nov 2026 00:00:00 GMT`) to Unix seconds; anything else is `None`.
-pub fn parse_http_date(_s: &str) -> Option<i64> {
-    todo!("011 T013")
+/// An HTTP `Date` header (`Thu, 26 Nov 2026 00:00:00 GMT`) to Unix seconds; anything else is `None`.
+pub fn parse_http_date(s: &str) -> Option<i64> {
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let b = s.as_bytes();
+    let shape = s.is_ascii()
+        && b.len() == 29
+        && DAYS.contains(&&s[..3])
+        && &s[3..5] == ", "
+        && [b[7], b[11], b[16]] == [b' '; 3]
+        && &s[25..] == " GMT";
+    if !shape {
+        return None;
+    }
+    let month = MONTHS.iter().position(|m| *m == &s[8..11])? + 1;
+    parse_rfc3339(&format!(
+        "{}-{month:02}-{}T{}Z",
+        &s[12..16],
+        &s[5..7],
+        &s[17..25]
+    ))
 }
 
-/// 011 T013: whole days from `now` to a `github-authentication-token-expiration` header
+/// Whole days from `now` to a `github-authentication-token-expiration` header
 /// (`2026-12-03 10:00:00 UTC`), rounded down; `None` when it does not parse.
-pub fn days_until(_expiry: &str, _now: i64) -> Option<i64> {
-    todo!("011 T013")
+pub fn days_until(expiry: &str, now: i64) -> Option<i64> {
+    let b = expiry.as_bytes();
+    if !expiry.is_ascii() || b.len() != 23 || b[10] != b' ' || &expiry[19..] != " UTC" {
+        return None;
+    }
+    let at = parse_rfc3339(&format!("{}T{}Z", &expiry[..10], &expiry[11..19]))?;
+    Some((at - now).div_euclid(86_400))
 }
 
 #[cfg(test)]

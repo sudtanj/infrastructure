@@ -64,7 +64,6 @@ fn won(c: &Claimed) -> bool {
 // ---- tag ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_tag_has_the_fixed_shape() {
     // FR-063 `Claim.tag`
     assert_eq!(
@@ -84,7 +83,6 @@ fn the_tag_has_the_fixed_shape() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn tag_names_sort_in_time_order_and_the_retry_follows_the_first_try() {
     let a = t("p", NOW, 0);
     let b = t("p", NOW, 1);
@@ -93,7 +91,6 @@ fn tag_names_sort_in_time_order_and_the_retry_follows_the_first_try() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn an_invalid_project_forms_no_tag() {
     // FR-063: a plan problem, no schedule
     let long = format!("{}/{}", "a".repeat(80), "b".repeat(81));
@@ -133,7 +130,6 @@ fn an_invalid_project_forms_no_tag() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_tag_is_at_most_200_bytes() {
     // FR-063: 39 bytes are fixed, so a 161-byte project is the longest
     let at = format!("{}/{}", "a".repeat(80), "b".repeat(80));
@@ -144,7 +140,6 @@ fn the_tag_is_at_most_200_bytes() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_tag_that_forms_always_matches_the_grammar_and_never_echoes_a_canary() {
     // I2: a spread of hostile strings; whatever forms is in grammar, and a canary never lands in it
     let canary = "ghp_CANARY9A8B7C";
@@ -179,7 +174,6 @@ fn a_tag_that_forms_always_matches_the_grammar_and_never_echoes_a_canary() {
 // ---- body ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_body_round_trips() {
     // `Claim.body`: `^[rpf]\.[0-9]+\.[0-9a-f]{16}$`
     assert_eq!(body('r', NOW, RUN), "r.1795651200.0123456789abcdef");
@@ -192,7 +186,6 @@ fn the_body_round_trips() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_body_that_is_not_the_grammar_does_not_parse() {
     for b in [
         "",
@@ -222,7 +215,6 @@ fn a_body_that_is_not_the_grammar_does_not_parse() {
 // ---- stale ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_missing_or_malformed_body_is_stale() {
     // FR-064
     assert!(stale(None, NOW, NOW + 10));
@@ -232,7 +224,6 @@ fn a_missing_or_malformed_body_is_stale() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_running_claim_goes_stale_at_exactly_3600_seconds() {
     // FR-064: 3599 is live, 3600 is stale
     let slot_at = NOW;
@@ -245,7 +236,6 @@ fn a_running_claim_goes_stale_at_exactly_3600_seconds() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_claim_from_the_future_is_stale_past_120_seconds() {
     // FR-064: 120 is live, 121 is stale
     let epoch = NOW + 500;
@@ -257,7 +247,6 @@ fn a_claim_from_the_future_is_stale_past_120_seconds() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn an_epoch_earlier_than_the_slot_is_a_forgery_and_stale() {
     // FR-064: a real claim is made at or after its slot
     let at = NOW + 900;
@@ -271,7 +260,6 @@ fn an_epoch_earlier_than_the_slot_is_a_forgery_and_stale() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_finished_claim_is_never_stale_by_age() {
     let b = body('p', NOW + 10, RUN);
     assert!(!stale(Some(b.as_str()), NOW, NOW + 10 + 40 * D));
@@ -280,14 +268,14 @@ fn a_finished_claim_is_never_stale_by_age() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn stale_is_monotonic_in_the_date() {
     // I4
     let epoch = NOW + 50;
     for st in ['r', 'p', 'f'] {
         let b = body(st, epoch, RUN);
         let mut went = false;
-        let mut date = epoch - 400;
+        // from 120 s ahead: a claim more than 120 s in the future is stale at once (FR-064), not live later
+        let mut date = epoch - 120;
         while date < epoch + 9000 {
             let now = stale(Some(b.as_str()), NOW, date);
             assert!(!went || now, "{st}: live again at {date}");
@@ -300,7 +288,6 @@ fn stale_is_monotonic_in_the_date() {
 // ---- decide ----
 
 #[test]
-#[ignore = "test-first"]
 fn decide_follows_the_attempt_table() {
     // contracts/ledger.md "Attempt"
     let at = NOW;
@@ -337,7 +324,6 @@ fn decide_follows_the_attempt_table() {
 // ---- claim over FakeReleases ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_first_claim_wins_attempt_0_and_writes_the_running_body() {
     let r = FakeReleases::new(NOW + 1000);
     let c = claim(&r, &slot("p", NOW, RUN)).unwrap();
@@ -365,7 +351,6 @@ fn the_first_claim_wins_attempt_0_and_writes_the_running_body() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_second_claim_for_the_same_slot_is_lost_and_changes_nothing() {
     let r = FakeReleases::new(NOW + 1000);
     assert!(won(&claim(&r, &slot("p", NOW, RUN)).unwrap()));
@@ -377,7 +362,6 @@ fn a_second_claim_for_the_same_slot_is_lost_and_changes_nothing() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_live_claim_ends_before_any_create() {
     let r = FakeReleases::new(NOW + 1000);
     r.set(&t("p", NOW, 0), &body('r', NOW + 990, OTHER));
@@ -386,7 +370,6 @@ fn a_live_claim_ends_before_any_create() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_stale_claim_leads_to_attempt_1() {
     // FR-064
     let r = FakeReleases::new(NOW + 4000);
@@ -402,7 +385,6 @@ fn a_stale_claim_leads_to_attempt_1() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_stale_first_claim_with_a_live_second_one_is_lost() {
     let r = FakeReleases::new(NOW + 4000);
     r.set(&t("p", NOW, 0), &body('r', NOW + 100, OTHER));
@@ -412,7 +394,6 @@ fn a_stale_first_claim_with_a_live_second_one_is_lost() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn two_stale_claims_close_the_slot_with_no_third_run() {
     // FR-064
     let r = FakeReleases::new(NOW + 9000);
@@ -424,7 +405,6 @@ fn two_stale_claims_close_the_slot_with_no_third_run() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn two_racing_claims_give_exactly_one_winner() {
     // I3, SC-004: GitHub serialises the creates; the loser sees 422 and a body that is not its own
     for round in 0..40 {
@@ -445,7 +425,6 @@ fn two_racing_claims_give_exactly_one_winner() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_create_that_timed_out_after_the_server_acted_is_still_ours() {
     // contracts/ledger.md: look the tag up; a body with this run id means created
     let r = FakeReleases::new(NOW + 1000);
@@ -461,7 +440,6 @@ fn a_create_that_timed_out_after_the_server_acted_is_still_ours() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_create_that_never_reached_the_server_is_retried_once() {
     let r = FakeReleases::new(NOW + 1000);
     r.fault_next_create(CreateFault::NetBefore);
@@ -483,7 +461,6 @@ fn a_create_that_never_reached_the_server_is_retried_once() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn another_4xx_is_a_failure_with_no_retry_and_no_lookup_after() {
     // contracts/ledger.md: `schedule claim failed`
     for code in [400, 401, 404, 410] {
@@ -507,7 +484,6 @@ fn another_4xx_is_a_failure_with_no_retry_and_no_lookup_after() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_token_expiry_comes_back_with_the_claim() {
     // FR-089
     let r = FakeReleases::new(NOW + 1000);
@@ -521,7 +497,6 @@ fn the_token_expiry_comes_back_with_the_claim() {
 // ---- finish ----
 
 #[test]
-#[ignore = "test-first"]
 fn finish_sets_p_or_f_and_keeps_the_epoch_and_run_id() {
     for (passed, st) in [(true, 'p'), (false, 'f')] {
         let r = FakeReleases::new(NOW + 1000);
@@ -534,7 +509,6 @@ fn finish_sets_p_or_f_and_keeps_the_epoch_and_run_id() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn finish_tries_three_times() {
     // FR-078: the third try still counts, a fourth never happens
     for (fails, ok, patches) in [
@@ -572,7 +546,6 @@ fn seed(r: &FakeReleases, project: &str, count: i64) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn sweep_keeps_the_four_newest_and_deletes_the_rest() {
     // FR-079, I7
     let r = FakeReleases::new(NOW + 9 * D);
@@ -583,7 +556,6 @@ fn sweep_keeps_the_four_newest_and_deletes_the_rest() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn sweep_deletes_nothing_at_four_or_fewer() {
     let r = FakeReleases::new(NOW + 9 * D);
     let tags = seed(&r, "p", 4);
@@ -593,7 +565,6 @@ fn sweep_deletes_nothing_at_four_or_fewer() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn sweep_never_deletes_the_claim_just_run() {
     // I7: the current claim is among what stays, whatever the order
     let r = FakeReleases::new(NOW + 30 * D);
@@ -608,7 +579,6 @@ fn sweep_never_deletes_the_claim_just_run() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn sweep_deletes_at_most_five_per_run() {
     // contracts/ledger.md
     let r = FakeReleases::new(NOW + 60 * D);
@@ -622,7 +592,6 @@ fn sweep_deletes_at_most_five_per_run() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn sweep_of_x_never_touches_x_slash_y() {
     // the prefix list of `x` also returns `x/y/...`; only exact-project names count
     let r = FakeReleases::new(NOW + 30 * D);
@@ -646,7 +615,6 @@ fn sweep_of_x_never_touches_x_slash_y() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn sweep_ignores_names_that_are_not_the_grammar() {
     let r = FakeReleases::new(NOW + 30 * D);
     let tags = seed(&r, "p", 6);
@@ -659,7 +627,6 @@ fn sweep_ignores_names_that_are_not_the_grammar() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn sweep_keeps_both_tries_of_a_slot_in_name_order() {
     let r = FakeReleases::new(NOW + 30 * D);
     let mut tags = seed(&r, "p", 3);
@@ -674,7 +641,6 @@ fn sweep_keeps_both_tries_of_a_slot_in_name_order() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_failed_list_or_delete_never_fails_the_run() {
     // FR-079: `claim sweep failed`, outcome unchanged
     let r = FakeReleases::new(NOW + 30 * D);
@@ -692,7 +658,6 @@ fn a_failed_list_or_delete_never_fails_the_run() {
 // ---- util parsers ----
 
 #[test]
-#[ignore = "test-first"]
 fn the_date_header_parses_to_epoch_seconds() {
     // FR-003: the server time, not the runner clock
     assert_eq!(parse_http_date("Thu, 26 Nov 2026 00:00:00 GMT"), Some(NOW));
@@ -708,7 +673,6 @@ fn the_date_header_parses_to_epoch_seconds() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_bad_date_header_is_none() {
     for s in [
         "",
@@ -730,7 +694,6 @@ fn a_bad_date_header_is_none() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_token_expiry_counts_whole_days_rounded_down() {
     // FR-089: 14 days or less warns
     assert_eq!(days_until("2026-12-03 10:00:00 UTC", NOW), Some(7));
@@ -742,7 +705,6 @@ fn the_token_expiry_counts_whole_days_rounded_down() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_bad_expiry_header_is_none() {
     for s in [
         "",

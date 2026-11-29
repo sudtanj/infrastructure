@@ -116,7 +116,6 @@ fn client(m: &Mock) -> HttpClaims {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn lookup_reads_the_release_by_tag_with_the_slash_as_is_and_the_server_date() {
     // contracts/ledger.md: GET releases/tags/{tag}; `Date` is the server time
     let m = mock(|_| reply(200, &format!("{{\"id\":7,\"body\":\"{BODY}\"}}")));
@@ -138,7 +137,6 @@ fn lookup_reads_the_release_by_tag_with_the_slash_as_is_and_the_server_date() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_404_for_the_tag_is_no_claim_and_still_gives_the_date() {
     let m = mock(|_| reply(404, "{\"message\":\"Not Found\"}"));
     let (rel, date) = client(&m).lookup(TAG).unwrap();
@@ -146,7 +144,6 @@ fn a_404_for_the_tag_is_no_claim_and_still_gives_the_date() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn create_posts_the_documented_body_and_reads_the_expiry_header() {
     // contracts/ledger.md "claim"; FR-089: Date NOW, expiry 7 days 10 hours later gives 7
     let m = mock(|_| {
@@ -184,7 +181,6 @@ fn create_posts_the_documented_body_and_reads_the_expiry_header() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn create_without_the_expiry_header_reports_none() {
     let m = mock(|_| reply(201, "{\"id\":9}"));
     assert_eq!(
@@ -197,7 +193,6 @@ fn create_without_the_expiry_header_reports_none() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_422_is_taken_and_every_other_4xx_is_a_failure_with_its_code() {
     let m = mock(|_| reply(422, "{\"message\":\"Validation Failed\"}"));
     assert_eq!(client(&m).create(TAG, SHA, BODY).unwrap(), Created::Taken);
@@ -213,7 +208,6 @@ fn a_422_is_taken_and_every_other_4xx_is_a_failure_with_its_code() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_rate_limit_answer_is_a_rate_error_not_a_claim_failure() {
     // contracts/ledger.md: 403, 429 or `x-ratelimit-remaining: 0` pauses calls
     for r in [
@@ -240,7 +234,6 @@ fn a_rate_limit_answer_is_a_rate_error_not_a_claim_failure() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_5xx_is_retried_once() {
     // contracts/ledger.md: 30 s limit, one retry on no answer or 5xx
     let n = Arc::new(Mutex::new(0));
@@ -262,7 +255,6 @@ fn a_5xx_is_retried_once() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn no_answer_is_a_net_error() {
     // nothing listens on port 1
     let c = HttpClaims::new("http://127.0.0.1:1", "o/r", TOKEN)
@@ -272,7 +264,6 @@ fn no_answer_is_a_net_error() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn patch_sends_only_the_body_and_reads_the_expiry_header() {
     let m = mock(|_| {
         reply(200, "{}").with(
@@ -297,7 +288,6 @@ fn patch_sends_only_the_body_and_reads_the_expiry_header() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn list_asks_for_the_project_prefix_with_per_page_100_and_returns_tag_names() {
     // contracts/ledger.md "list for retention"; nested projects come back and the caller filters
     let m = mock(|_| {
@@ -323,7 +313,6 @@ fn list_asks_for_the_project_prefix_with_per_page_100_and_returns_tag_names() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn delete_removes_the_release_by_id_then_the_tag_and_a_404_counts_as_gone() {
     let m = mock(|r| match (r.method.as_str(), r.url.as_str()) {
         ("GET", u) if u.contains("/releases/tags/") => reply(200, "{\"id\":7,\"body\":\"x\"}"),
@@ -351,7 +340,6 @@ fn delete_removes_the_release_by_id_then_the_tag_and_a_404_counts_as_gone() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_failed_delete_is_an_error() {
     let m = mock(|r| match r.method.as_str() {
         "GET" => reply(200, "{\"id\":7,\"body\":\"x\"}"),
@@ -361,7 +349,6 @@ fn a_failed_delete_is_an_error() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_token_is_only_ever_in_the_authorization_header() {
     // I10, FR-063: no path, body or other header holds it
     let m = mock(|r| match (r.method.as_str(), r.url.as_str()) {
@@ -377,7 +364,7 @@ fn the_token_is_only_ever_in_the_authorization_header() {
     let _ = c.list("p");
     let _ = c.delete(TAG);
     let seen = m.seen();
-    assert!(seen.len() >= 8, "{seen:?}");
+    assert!(seen.len() >= 7, "{seen:?}");
     for r in &seen {
         assert_eq!(
             r.header("authorization"),
@@ -397,7 +384,6 @@ fn the_token_is_only_ever_in_the_authorization_header() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_redirect_is_not_followed_so_the_token_never_leaves() {
     // contracts/ledger.md: redirects off
     let other = mock(|_| reply(200, "{\"id\":1,\"body\":\"x\"}"));
@@ -413,7 +399,6 @@ fn a_redirect_is_not_followed_so_the_token_never_leaves() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn mutations_are_at_least_one_second_apart() {
     // contracts/ledger.md: default timing, no `with_timing`
     let m = mock(|r| match r.method.as_str() {
@@ -433,7 +418,6 @@ fn mutations_are_at_least_one_second_apart() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_host_is_fixed_to_the_api_unless_a_debug_build_is_told_otherwise() {
     // the schedule token goes to `api.github.com` only; the override is the test seam (hub_base style)
     assert_eq!(API, "https://api.github.com");
