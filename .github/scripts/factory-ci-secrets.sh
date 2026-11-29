@@ -32,6 +32,7 @@ fci_list() {
   [[ $project =~ ^[0-9A-Za-z][0-9A-Za-z-]{0,63}$ ]] || { FCI_ERR="secret project name is not valid"; return 1; }
   command -v bws > /dev/null 2>&1 || { FCI_ERR="secret store unreachable"; return 1; }
   errf=$(mktemp "${RUNNER_TEMP:-/tmp}/fci-err.XXXXXX") || { FCI_ERR="secret store unreachable"; return 1; }
+  FCI_ERRF=$errf # the caller's EXIT trap removes it if a signal ends the script during bws
   while :; do
     if out=$(BWS_ACCESS_TOKEN=$token timeout 30 bws secret list "$project" -o json 2> "$errf") \
       && printf '%s' "$out" | jq -e 'type == "array"' > /dev/null 2>&1; then

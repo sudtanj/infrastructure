@@ -191,8 +191,6 @@ fn scan(text: &str) -> Scanned {
         if valid_repo(repo) {
             if let Some((_, first)) = seen.iter().find(|(r, _)| r.eq_ignore_ascii_case(repo)) {
                 bad.push(format!("{label}: duplicate of entry {first}"));
-            } else {
-                seen.push((repo.to_string(), n));
             }
         }
         let id = match t.get("id") {
@@ -242,6 +240,7 @@ fn scan(text: &str) -> Scanned {
             ));
         }
         if bad.len() == before {
+            seen.push((repo.to_string(), n));
             out.push(WatchEntry {
                 number: n,
                 repo: repo.to_string(),

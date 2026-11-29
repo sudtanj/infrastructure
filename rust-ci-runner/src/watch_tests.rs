@@ -878,6 +878,19 @@ fn a_duplicate_drops_the_later_entry() {
 }
 
 #[test]
+fn a_bad_entry_does_not_make_a_later_valid_entry_a_duplicate() {
+    let text = format!(
+        "{}{}{}",
+        table("o/a", "bogus = 1"),
+        table("o/b", ""),
+        table("o/a", "")
+    );
+    let l = crate::watch::parse_lenient(&text).unwrap();
+    let numbers: Vec<usize> = l.entries.iter().map(|e| e.number).collect();
+    assert_eq!(numbers, [2, 3]);
+    assert_eq!(l.problems, ["entry 1: unknown key"]);
+}
+#[test]
 fn file_level_problems_stay_fatal_in_the_lenient_parser() {
     let good = table("o/a", "");
     let many: String = (0..101).map(|i| table(&format!("o/r{i}"), "")).collect();

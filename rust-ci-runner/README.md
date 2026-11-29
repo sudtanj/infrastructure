@@ -15,7 +15,7 @@ An outside scheduler dispatches `.github/workflows/factory-ci-tick.yml` in B eve
 Actions minutes are free. A private B is unsupported: an idle tick would bill about 17,000 minutes a month (A25).
 An unset `B_PRIVATE` means B is public, so a private watched repo fails closed: the plan refuses it.
 
-1. `plan` reads `.github/factory-ci-repos.toml`, lists each repo's branch tips and posts nothing for commits that
+1. `plan` reads the watch list from the Bitwarden key `FACTORY_CI_REPOS`, lists each repo's branch tips and posts nothing for commits that
    already have a status. It writes the work as a matrix with an encrypted blob per item.
 2. `run` (repos without `allow_docker`) and `run-docker` (repos with it) start one job per item. Each job clones the
    commit, runs the pipeline and posts the final status. Job names are `item N`.
@@ -51,7 +51,7 @@ holds for about 13 repos with 5 branches each; more repos still work with more c
    docker equivalents with `FACTORY_CI_BLOB_KEY_DOCKER` (never the plain key). Pipeline secrets never go into GitHub.
 6. Release the runner (next section), then set the repository variables
    `FACTORY_CI_CLONE_IMAGE` and `FACTORY_CI_DIND_IMAGE`. `RUNNER_IMAGE_DIGEST` stays empty unless you pin a rollback.
-7. Set up Bitwarden and the log store (below), then list repos in `.github/factory-ci-repos.toml`.
+7. Set up Bitwarden and the log store (below), then list repos in the Bitwarden key `FACTORY_CI_REPOS`.
 8. Dispatch one tick by hand and check the result.
 
 The full setup and its checks are in `specs/002-ci-runner/quickstart.md`. Rotate every token before day 80: replace the secret,
@@ -79,7 +79,7 @@ malformed digest fails the tick before it touches any repo.
 
 ## The watch list
 
-`.github/factory-ci-repos.toml` is public. One `[[watch]]` table per repo; unknown keys are errors.
+The Bitwarden key `FACTORY_CI_REPOS` holds the watch list; the repo holds no copy. One `[[watch]]` table per repo; unknown keys are errors.
 
 ```toml
 [[watch]]
@@ -91,9 +91,9 @@ secrets = ["NPM_TOKEN"]            # shared keys, default none
 allow_docker = false               # default false
 ```
 
-Check a file with `rust-ci-runner plan --repos .github/factory-ci-repos.toml --check`. It reports every problem and
-needs no token or network. The selftest workflow runs it on pull requests. Removing an entry stops all contact with
-that repo; its old statuses stay.
+Check a list with `rust-ci-runner plan --repos FILE --check` (`-` reads standard input). It reports every problem and
+needs no token or network. Removing an entry stops all contact with that repo; its old statuses stay. The manual
+workflow `factory-monorepo-ci` takes `entry`, the 1-based position of the repo in the key.
 
 ## Secrets
 

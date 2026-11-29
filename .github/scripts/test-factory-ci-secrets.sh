@@ -412,7 +412,8 @@ eq "phase C fails: exit 1" 1 "$RC"; eq "phase C fails: A then C ran" "A C" "$(lp
 eq "phase C fails: no list file left" 0 "$(lntmp)"; rm -rf "$W"
 plan_world; cand_row; : > "$W/state/plan.a.term"; run_plan
 eq "SIGTERM in phase A: exit non-zero" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
-eq "SIGTERM in phase A: the exit trap removed the list file" 0 "$(lntmp)"; rm -rf "$W"
+eq "SIGTERM in phase A: the exit trap removed the list file" 0 "$(lntmp)"
+eq "SIGTERM in phase A: no fci-err file left" 0 "$(find "$W/rt" -name 'fci-err.*' | wc -l | tr -d ' ')"; rm -rf "$W"
 
 # the script never traces and never prints the value
 eq "the plan script has no set -x" 0 "$(grep -c '^[^#]*set -x' "$here/factory-ci-plan.sh")"
