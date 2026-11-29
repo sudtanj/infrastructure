@@ -61,12 +61,12 @@ ok "no id-token or pull_request_target" test "$(grep -cE 'id-token|pull_request_
 # FR-002, FR-004: no expression inside a run block, values reach the script through env:
 ok "no \${{ in a run block" test "$(grep -c '\${{' "$tmp/runs.sh")" = 0
 ok "the secret goes through env:" grep -qE '^[[:space:]]+BWS_ACCESS_TOKEN: \$\{\{ secrets\.BWS_ACCESS_TOKEN \}\}' "$tmp/code.yml"
-for v in REPO REF PROJECT; do
+for v in ENTRY REF PROJECT; do
   ok "$v reaches the script through env:" grep -qE "^[[:space:]]+$v: \\$\\{\\{ (inputs|github\\.event\\.inputs)\\.[a-z]+ \\}\\}" "$tmp/code.yml"
 done
 
 # FR-002: dispatch inputs, main guard, Environment, limits
-for i in repo ref project; do
+for i in entry ref project; do
   ok "input $i" grep -qE "^      $i:" "$tmp/code.yml"
 done
 ok "workflow_dispatch trigger" grep -q 'workflow_dispatch:' "$tmp/code.yml"
@@ -74,7 +74,7 @@ ok "main guard" grep -qF "github.ref == 'refs/heads/main'" "$tmp/code.yml"
 ok "environment: factory-ci" grep -qE '^[[:space:]]+environment: factory-ci[[:space:]]*$' "$tmp/code.yml"
 ok "timeout-minutes: 45" grep -qE '^[[:space:]]+timeout-minutes: 45[[:space:]]*$' "$tmp/code.yml"
 grp=$(grep 'group:' "$tmp/code.yml")
-case $grp in *inputs.repo*inputs.ref*inputs.project*) pass ;; *) fail "concurrency group does not name repo, ref and project" ;; esac
+case $grp in *inputs.entry*inputs.ref*inputs.project*) pass ;; *) fail "concurrency group does not name entry, ref and project" ;; esac
 ok "cancel-in-progress is false" grep -qE 'cancel-in-progress: false' "$tmp/code.yml"
 ok "top-level permissions are empty" grep -qE '^permissions: \{\}' "$tmp/code.yml"
 ok "no write permission" test "$(grep -c ': write' "$tmp/code.yml")" = 0
@@ -96,16 +96,44 @@ case $dr in *'BWS_ACCESS_TOKEN='*) fail "BWS_ACCESS_TOKEN= on the docker run lin
 case $dr in *'--allow-docker'*) fail "--allow-docker on the docker run line" ;; *) pass ;; esac
 case $dr in *DOCKER_CONFIG*) fail "DOCKER_CONFIG on the docker run line (-e or mount)" ;; *) pass ;; esac
 for flag in '--rm' '--init' '--cap-drop ALL' '--security-opt no-new-privileges' '--read-only' '--tmpfs /tmp:rw,size=64m' '-e HOME=/tmp' \
-  '-v /var/run/docker.sock:/var/run/docker.sock' 'ci --repos /etc/factory-ci/repos.toml'; do
+  '-v /var/run/docker.sock:/var/run/docker.sock' 'ci --entry' '-e FACTORY_CI_BWS_PROJECT' '-e GITHUB_REPOSITORY_OWNER'; do
   case $dr in *"$flag"*) pass ;; *) fail "docker run line lacks: $flag" ;; esac
 done
-for flag in '--user "$(id -u):$(id -g)"' '--group-add "$(stat -c %g /var/run/docker.sock)"' '--repo "$REPO"' '--ref "$REF"' '--project "$PROJECT"' '--work "$RUNNER_TEMP/ci"' '"$RUNNER_IMAGE"'; do
+for flag in '--user "$(id -u):$(id -g)"' '--group-add "$(stat -c %g /var/run/docker.sock)"' '--entry "$ENTRY"' '--ref "$REF"' '--project "$PROJECT"' '--work "$RUNNER_TEMP/ci"' '"$RUNNER_IMAGE"'; do
   case $dr in *"$flag"*) pass ;; *) fail "docker run line lacks: $flag" ;; esac
 done
 case $dr in *'--privileged'* | *'--network host'* | *'--pid'* | *'--cap-add'*) fail "docker run line has a forbidden flag" ;; *) pass ;; esac
 ok "the work dir is mounted at the identical path" grep -qF -- '-v "$RUNNER_TEMP/ci:$RUNNER_TEMP/ci"' "$tmp/dockerrun.txt"
-ok "the watch list is mounted read-only" grep -qF '/etc/factory-ci/repos.toml:ro' "$tmp/dockerrun.txt"
-eq "mounts on the docker run line (socket, work dir, watch list)" 3 "$(grep -o -- " -v " "$tmp/dockerrun.txt" | wc -l | tr -d " ")"
+eq "mounts on the docker run line (socket, work dir)" 2 "$(grep -o -- " -v " "$tmp/dockerrun.txt" | wc -l | tr -d " ")"
+
+# 013 T024 (FR-009, FR-014): the list comes from Bitwarden inside the image; no repo name enters the dispatch
+ok "no --repo or --repos flag on the docker run line" test "$(grep -cE -- '--repos?([[:space:]=]|$)' "$tmp/dockerrun.txt")" = 0
+ok "no REPO env mapping" test "$(grep -cE '^[[:space:]]+REPO:' "$tmp/code.yml")" = 0
+ok "no repo-file string anywhere in the workflow" test "$(grep -c 'factory-ci-repos' "$wf")" = 0
+ok "no /etc/factory-ci mount or path" test "$(grep -c '/etc/factory-ci' "$wf")" = 0
+ok "no repo input" test "$(grep -cE '^      repo:' "$tmp/code.yml")" = 0
+entry_block=$(sed -n '/^      entry:/,/^      ref:/p' "$tmp/code.yml")
+eq "the entry input exists" 1 "$(grep -cE '^      entry:' <<< "$entry_block")"
+eq "the entry input is required" 1 "$(grep -cE 'required: true' <<< "$entry_block")"
+eq "the entry input has no default" 0 "$(grep -cE 'default:' <<< "$entry_block")"
+eq "the entry input is a string" 1 "$(grep -cE 'type: string' <<< "$entry_block")"
+ok "the entry description" grep -qF 'number of the entry in the watch list, from 1' "$tmp/code.yml"
+ok "no input default looks like owner/name" test "$(sed -n '/^on:/,/^concurrency:/p' "$tmp/code.yml" | grep -E 'default:' | grep -cE '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')" = 0
+ok "no owner/name word in the whole file, comments included" test "$(grep -cE 'sudtanj/factory-monorepo' "$wf")" = 0
+ok "FACTORY_CI_BWS_PROJECT reaches the step through env:" grep -qE '^[[:space:]]+FACTORY_CI_BWS_PROJECT: \$\{\{ vars\.FACTORY_CI_BWS_PROJECT \}\}' "$tmp/code.yml"
+ok "GITHUB_REPOSITORY_OWNER reaches the step through env:" grep -qE '^[[:space:]]+GITHUB_REPOSITORY_OWNER: \$\{\{ github\.repository_owner \}\}' "$tmp/code.yml"
+ok "no ENTRY, REF or PROJECT value is spliced into a run block" test "$(grep -cE 'inputs\.' "$tmp/runs.sh")" = 0
+ok "RUNNER_IMAGE is 0.5.0" grep -qE 'RUNNER_IMAGE: ghcr\.io/sudtanj/rust-ci-runner:0\.5\.0@sha256:[0-9a-f]{64}[[:space:]]*$' <<< "$img"
+
+# the release smoke runs `ci --repo x/y` with no `--repos` and no mount (an empty token prints the unlisted line)
+rel=$here/../workflows/rust-ci-runner-release.yml
+if [ -f "$rel" ]; then
+  grep -v '^[[:space:]]*#' "$rel" > "$tmp/rel.yml"
+  ok "release smoke: no --repos flag" test "$(grep -cE -- '--repos([[:space:]=]|$)' "$tmp/rel.yml")" = 0
+  ok "release smoke: no watch list mount" test "$(grep -c 'factory-ci-repos' "$tmp/rel.yml")" = 0
+  ok "release smoke: ci --repo x/y still runs" grep -qE 'ci --repo x/y --ref main --work' "$tmp/rel.yml"
+fi
+
 
 # FR-005: every `$` on the docker run line sits inside double quotes (single quotes are literal)
 unquoted=$(awk '
