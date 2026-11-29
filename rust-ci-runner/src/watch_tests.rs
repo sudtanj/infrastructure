@@ -418,9 +418,9 @@ fn an_absent_secret_branches_allows_no_ref_whatever_branches_says() {
         ] {
             assert!(!gate(absent, r), "{absent:?} {r}");
         }
-        // `?*` is not `*`: it stays allowed and matches every non-empty ref
-        assert!(gate("secret_branches = [\"?*\"]", r), "{r}");
     }
+    // `?*` is refused now (T014b); a prefix star still allows its refs
+    assert!(gate("secret_branches = [\"main*\"]", "main"));
 }
 
 #[test]
