@@ -116,7 +116,6 @@ fn value(r: &crate::vault::Resolved, d: &str, f: &str) -> String {
 // ---- the call: arguments, environment, launch ----
 
 #[test]
-#[ignore = "test-first"]
 fn org_and_collection_are_arguments_and_the_credentials_are_child_environment_only() {
     // FR-044 contract: argv holds org and collection, never a credential
     let fx = Fx::new();
@@ -142,7 +141,6 @@ fn org_and_collection_are_arguments_and_the_credentials_are_child_environment_on
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_tick_path_runs_the_pinned_image_in_a_locked_down_container() {
     // D3: the exact `docker run` of plan.md; values by name (`-e NAME`), so they travel in the child environment
     let fx = Fx::new();
@@ -184,7 +182,6 @@ fn the_tick_path_runs_the_pinned_image_in_a_locked_down_container() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_missing_empty_or_unpinned_runner_image_is_refused() {
     // FR-075: ends `vault unavailable`, no container
     assert_eq!(
@@ -210,7 +207,6 @@ fn a_missing_empty_or_unpinned_runner_image_is_refused() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn each_exit_code_maps_to_its_reason() {
     // contracts "Failures map to a closed list": 11 login, 12 unlock, 13 list, 14 bw, 15 wipe
     for (code, want) in [
@@ -234,7 +230,6 @@ fn each_exit_code_maps_to_its_reason() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_script_that_does_not_start_or_does_not_finish_is_a_reason_not_a_hang() {
     let missing = direct("/nonexistent/bw-list");
     assert_eq!(fetch(&missing, &creds(), LIMIT).unwrap_err(), Reason::Bw);
@@ -246,7 +241,6 @@ fn a_script_that_does_not_start_or_does_not_finish_is_a_reason_not_a_hang() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn display_is_the_closed_reason_word_and_nothing_else() {
     // FR-076, loki-lines.md
     for (r, w) in [
@@ -266,7 +260,6 @@ fn display_is_the_closed_reason_word_and_nothing_else() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn read_retries_a_list_failure_once_and_never_a_login_or_unlock_failure() {
     // D3: one retry in the runner, never after 11 or 12 (the login throttle)
     for (code, runs) in [(11, 1), (12, 1), (13, 2)] {
@@ -284,7 +277,6 @@ fn read_retries_a_list_failure_once_and_never_a_login_or_unlock_failure() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn read_returns_the_values_of_the_wanted_pairs() {
     let fx = Fx::new();
     let items = [item(
@@ -311,7 +303,6 @@ fn read_returns_the_values_of_the_wanted_pairs() {
 // ---- the match ----
 
 #[test]
-#[ignore = "test-first"]
 fn uris_that_match_the_domain() {
     // contracts "Match:" plus the allowed shapes
     for u in [
@@ -333,7 +324,6 @@ fn uris_that_match_the_domain() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_hostile_uri_table_never_matches() {
     // contracts "No match:", each one a unit test
     for u in [
@@ -370,7 +360,6 @@ fn the_hostile_uri_table_never_matches() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_uri_match_implies_https_no_userinfo_and_a_host_on_the_domain() {
     // I8, over concatenations of hostile pieces
     let oracle = |domain: &str, uri: &str| -> bool {
@@ -446,7 +435,6 @@ fn a_uri_match_implies_https_no_userinfo_and_a_host_on_the_domain() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn only_login_items_with_a_matching_https_uri_are_candidates() {
     // FR-043
     let mut note = item(
@@ -481,7 +469,6 @@ fn only_login_items_with_a_matching_https_uri_are_candidates() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn two_matches_take_the_lowest_id_in_any_input_order_and_report_the_count() {
     // FR-043, I9: `vault domain matched 2 items`
     let a = item(
@@ -527,7 +514,6 @@ fn two_matches_take_the_lowest_id_in_any_input_order_and_report_the_count() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn ids_sort_bytewise_not_by_creation_or_case() {
     let items = [
         item(
@@ -551,7 +537,6 @@ fn ids_sort_bytewise_not_by_creation_or_case() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_subdomain_item_with_a_lower_id_wins_over_the_apex_item() {
     // contracts: by the owner's rule
     let items = [
@@ -575,7 +560,6 @@ fn a_subdomain_item_with_a_lower_id_wins_over_the_apex_item() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn each_domain_picks_its_own_item_and_both_fields_come_from_one_item() {
     let items = [
         item(
@@ -610,7 +594,6 @@ fn each_domain_picks_its_own_item_and_both_fields_come_from_one_item() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_custom_field_is_read_by_its_exact_name() {
     let items = [item(
         "1",
@@ -628,7 +611,6 @@ fn a_custom_field_is_read_by_its_exact_name() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn no_matching_item_is_no_match() {
     let items = [item(
         "1",
@@ -648,7 +630,6 @@ fn no_matching_item_is_no_match() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_missing_or_empty_field_is_field() {
     // FR-045
     let missing = item("1", &["https://a.com/"], "some-user", "some-passw0rd", &[]);
@@ -682,7 +663,6 @@ fn a_missing_or_empty_field_is_field() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_value_with_a_nul_is_field() {
     let items = [item(
         "1",
@@ -698,7 +678,6 @@ fn a_value_with_a_nul_is_field() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_value_with_a_trimmed_line_under_4_characters_is_short() {
     // FR-045: single-line and multi-line values
     for v in ["abc", "  abc  ", "good-line\nabc\nanother-line", "x"] {
@@ -714,7 +693,6 @@ fn a_value_with_a_trimmed_line_under_4_characters_is_short() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn items_that_do_not_match_are_dropped_unread() {
     // contracts rule 1: a broken item that does not match cannot fail the read
     let good = item("1", &["https://a.com/"], "some-user", "some-passw0rd", &[]);
@@ -740,7 +718,6 @@ fn assert_clean(r: Reason) {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn malformed_json_holding_a_canary_leaves_no_trace() {
     // serde's own message would quote the value; the reason must be the one word
     let cases = [
@@ -769,7 +746,6 @@ fn malformed_json_holding_a_canary_leaves_no_trace() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn bw_list_stderr_and_stdout_on_failure_never_reach_the_reason() {
     // FR-076: no text derived from the script's output
     for code in [1, 11, 12, 13, 14, 15] {
@@ -794,7 +770,6 @@ fn bw_list_stderr_and_stdout_on_failure_never_reach_the_reason() {
 // ---- masks ----
 
 #[test]
-#[ignore = "test-first"]
 fn mask_lines_cover_the_value_its_base64_form_and_each_long_line() {
     // FR-046
     let lines = mask_lines("sup3rSecret");
@@ -822,7 +797,6 @@ fn mask_lines_cover_the_value_its_base64_form_and_each_long_line() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn mask_lines_escape_percent_cr_and_lf() {
     // FR-046: a raw newline would end the command and expose the rest
     let lines = mask_lines("50%off-now\r\nsecond-line");
