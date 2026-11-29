@@ -69,6 +69,8 @@ struct St {
     rel: Mutex<BTreeMap<String, (u64, String)>>,
     preset: Mutex<Vec<(String, String)>>,
     create_code: AtomicU16,
+    /// A body a racing run left at the tag when a forced create answers 422.
+    raced: Mutex<Option<String>>,
     list_code: AtomicU16,
     status_get_code: AtomicU16,
     expiry: Mutex<Option<String>>,
@@ -106,6 +108,7 @@ fn gh(seq: PathBuf) -> Gh {
         rel: Mutex::default(),
         preset: Mutex::default(),
         create_code: AtomicU16::new(0),
+        raced: Mutex::default(),
         list_code: AtomicU16::new(0),
         status_get_code: AtomicU16::new(200),
         expiry: Mutex::default(),
@@ -150,6 +153,9 @@ fn gh(seq: PathBuf) -> Gh {
                     let forced = s.create_code.load(Ordering::SeqCst);
                     let mut rel = s.rel.lock().unwrap();
                     if forced != 0 {
+                        if let Some(b) = s.raced.lock().unwrap().take() {
+                            rel.insert(tag, (900, b));
+                        }
                         (forced, "{}".to_string())
                     } else if rel.contains_key(&tag) {
                         (422, "{\"message\":\"Validation Failed\"}".to_string())
@@ -777,16 +783,46 @@ fn a_422_on_create_is_lost_and_silent() {
     // contracts/ledger.md: the lookup said free, the create said taken, the body is not ours
     let w = W::new(&vault_toml());
     w.gh.st.create_code.store(422, Ordering::SeqCst);
+    *w.gh.st.raced.lock().unwrap() = Some(ledger::body('r', S0 + 10, "aaaaaaaaaaaaaaaa"));
     assert_eq!(w.run(&w.sched(), &[]), 0);
     assert!(
         w.ran().is_empty(),
         "no container may start after losing the claim"
     );
     assert!(w.gh.posts().is_empty());
+    let lines = w.gh.ci_lines();
+    for want in ["claim exists", "schedule silent exit claim lost"] {
+        assert!(lines.contains(&want.to_string()), "{want}: {lines:?}");
+    }
+}
+
+#[test]
+fn a_422_on_create_with_no_tag_behind_it_is_schedule_claim_failed() {
+    // reviewer 2: a validation error, not a lost race; the slot stays due
+    let w = W::new(&vault_toml());
+    w.gh.st.create_code.store(422, Ordering::SeqCst);
+    assert_eq!(w.run(&w.sched(), &[]), 0);
+    let (ctx, state, desc) = last(&w.gh);
+    assert_eq!(
+        (ctx.as_str(), state.as_str(), desc.as_str()),
+        (SCHED, "error", "schedule claim failed")
+    );
+    assert!(w.ran().is_empty());
+}
+
+#[test]
+fn a_closed_slot_ends_silently_with_nothing_due() {
+    // both claims stale: the slot is closed, the plan posts the one `error`, the job does nothing
+    let w = W::new(&vault_toml());
+    let tag1 = ledger::tag(".", S0, 1).unwrap();
+    w.gh.set_release(&W::tag0(), &ledger::body('r', S0 + 10, "aaaaaaaaaaaaaaaa"));
+    w.gh.set_release(&tag1, &ledger::body('r', S0 + 20, "bbbbbbbbbbbbbbbb"));
+    assert_eq!(w.run(&w.sched(), &[]), 0);
+    assert!(w.gh.creates().is_empty() && w.gh.posts().is_empty() && w.ran().is_empty());
+    let lines = w.gh.ci_lines();
     assert!(
-        w.gh.ci_lines().contains(&"claim exists".to_string()),
-        "{:?}",
-        w.gh.ci_lines()
+        lines.contains(&"schedule silent exit nothing due".to_string()),
+        "{lines:?}"
     );
 }
 

@@ -371,6 +371,21 @@ fn two_stale_claims_post_one_error_and_plan_no_row() {
 }
 
 #[test]
+fn a_closed_slot_with_an_own_error_on_the_sha_posts_no_second_error() {
+    // reviewer 1: the error is one per sha and context, even when it is older than the backoff
+    for age in [100, 50_000] {
+        let api = fake();
+        world(&api);
+        api.set_release(R, &tag_of(S0, 0), 5, &ledger::body('r', S0 + 10, RUN));
+        api.set_release(R, &tag_of(S0, 1), 6, &ledger::body('r', S0 + 20, RUN));
+        api.set_status(R, &sha(1), SCHED, "error", age, "schedule claim failed");
+        let (_, fin) = plan_all(&api, &sched_entry(), &opts());
+        assert!(scheduled(&fin).is_empty());
+        assert!(api.posts().is_empty(), "age {age}: {:?}", api.posts());
+    }
+}
+
+#[test]
 fn ten_ticks_across_a_slot_boundary_plan_the_slot_once() {
     // FR-002, SC-001: ticks every 5 minutes from 10 minutes before S1; the job claims after the first row
     let api = fake();

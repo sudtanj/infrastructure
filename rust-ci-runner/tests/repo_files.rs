@@ -471,7 +471,6 @@ fn the_root_readme_points_at_the_schedule_docs() {
 }
 
 #[test]
-#[ignore = "gap: FR-041 words missing from rust-ci-runner/README.md (tick latency 5 to 10 minutes and 45 minutes, slot coalescing, GitHub-hosted tick, calendar reminder 14 days before the 90-day expiry)"]
 fn the_runner_readme_has_the_remaining_fr_041_wording() {
     let text = read("rust-ci-runner/README.md");
     let wanted = [

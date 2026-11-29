@@ -544,7 +544,7 @@ fn run_checkout(
     };
     if a.step.is_some() {
         if !p.vault_pairs().is_empty() {
-            match manual_vault(a, &p, s) {
+            match manual_vault(a, &p, s, &log) {
                 Ok((vals, multi, declared)) => {
                     log.out(
                         "ci",
@@ -619,6 +619,7 @@ fn manual_vault(
     a: &Args,
     p: &crate::pipeline::Pipeline,
     s: &Seams,
+    log: &Log,
 ) -> Result<(BTreeMap<String, String>, Vec<usize>, usize), vault::Reason> {
     let name = |k: &str| format!("{}/{k}", a.repo);
     let keys: Vec<String> = store::VAULT_KEYS.iter().map(|k| name(k)).collect();
@@ -631,6 +632,13 @@ fn manual_vault(
         org: get(store::VAULT_ORGID)?,
         collection: get(store::VAULT_COLLECTIONID)?,
     };
+    log.add_secrets(vec![
+        creds.client_id.clone(),
+        creds.client_secret.clone(),
+        creds.password.clone(),
+        creds.org.clone(),
+        creds.collection.clone(),
+    ]);
     let launch = vault::Launch::Direct {
         script: s.bw_list.clone(),
     };

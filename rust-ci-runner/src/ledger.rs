@@ -198,7 +198,11 @@ pub fn claim(c: &dyn Claims, s: &Slot) -> Result<Claimed, LedgerError> {
                 })
             }
             Ok(Created::Taken) => {
-                return Ok(match ours(c.lookup(&tag)?.0) {
+                // A 422 with no tag behind it is a validation error, not a lost race.
+                let Some(found) = c.lookup(&tag)?.0 else {
+                    return Err(LedgerError::Http(422));
+                };
+                return Ok(match ours(Some(found)) {
                     Some(id) => Claimed::Won {
                         id,
                         tag,
@@ -206,7 +210,7 @@ pub fn claim(c: &dyn Claims, s: &Slot) -> Result<Claimed, LedgerError> {
                         days_left: None,
                     },
                     None => Claimed::Lost,
-                })
+                });
             }
             Err(e @ (LedgerError::Net | LedgerError::Http(500..))) => {
                 let (found, _) = c.lookup(&tag)?;

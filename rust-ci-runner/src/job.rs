@@ -768,13 +768,14 @@ enum Sched {
     Post(Done),
 }
 
-/// Read only: the slot due at the server's `Date` and that `Date`, when the slot has no live claim.
+/// Read only: the slot due at the server's `Date` and that `Date`, when the slot has no live claim;
+/// otherwise the `schedule silent exit` reason: `claim lost` (a live claim) or `nothing due` (the slot is closed).
 fn free_slot(
     c: &dyn Claims,
     project: &str,
     sch: &crate::schedule::Schedule,
     local_now: i64,
-) -> Result<Option<(i64, i64)>, LedgerError> {
+) -> Result<Result<(i64, i64), &'static str>, LedgerError> {
     let tag_of = |slot: i64, n: u8| ledger::tag(project, slot, n).ok_or(LedgerError::Http(0));
     let probe = sch.due(local_now);
     let (mut zero, mut date) = c.lookup(&tag_of(probe, 0)?)?;
@@ -794,8 +795,9 @@ fn free_slot(
     }
     Ok(
         match ledger::decide(zero.as_deref(), one.as_deref(), slot, date) {
-            ledger::Attempt::Create(_) => Some((slot, date)),
-            _ => None,
+            ledger::Attempt::Create(_) => Ok((slot, date)),
+            ledger::Attempt::Lost => Err("claim lost"),
+            ledger::Attempt::Dead => Err("nothing due"),
         },
     )
 }
@@ -866,9 +868,9 @@ fn scheduled_attempt(
     let claims = HttpClaims::new(&ledger::base(env), &o.t.repo, &token);
     let local = crate::util::now() as i64;
     let (slot, date) = match free_slot(&claims, &o.t.project, &sch, local) {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            line("schedule silent exit claim lost");
+        Ok(Ok(v)) => v,
+        Ok(Err(why)) => {
+            line(&format!("schedule silent exit {why}"));
             return Sched::Silent;
         }
         Err(_) => return pre("claim", CLAIM_FAILED),
@@ -944,6 +946,7 @@ fn scheduled_attempt(
         }
         Ok(Claimed::Lost) => {
             line("claim exists");
+            line("schedule silent exit claim lost");
             return Sched::Silent;
         }
         Err(_) => return pre("claim", CLAIM_FAILED),

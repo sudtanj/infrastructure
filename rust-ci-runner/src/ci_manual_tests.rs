@@ -572,6 +572,21 @@ fn the_values_are_masked_with_add_mask_lines_on_stdout() {
 }
 
 #[test]
+fn the_five_vault_credentials_are_redacted_in_what_the_manual_run_ships() {
+    // reviewer 3: a declared result equal to a credential still reaches Loki only redacted
+    let results = format!("results = [\"claimed\", \"{V_MASTER}\", \"{V_CLIENT}\"]");
+    let toml = fixture(false, &format!("vault = [{USER}, {PASS}]\n{results}"));
+    let mut m = M::new(&toml);
+    m.step_out = format!("claimed\n{V_MASTER}\n{V_CLIENT}\n");
+    assert_eq!(m.step("claim"), 0, "{}", m.err.text());
+    let blob = m.hub.bodies();
+    assert!(blob.contains("claimed"), "{blob}");
+    for v in [V_MASTER, V_CLIENT] {
+        assert!(!blob.contains(v), "{v} shipped");
+    }
+}
+
+#[test]
 fn the_output_is_dark_except_the_results_line() {
     // contracts "Manual run": matching lines go to Loki, nothing else of the step's output
     let m = M::new(&vault_claim());

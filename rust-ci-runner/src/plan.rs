@@ -544,15 +544,18 @@ fn scheduled(
             ledger::Attempt::Create(_) => {}
             ledger::Attempt::Lost => continue,
             ledger::Attempt::Dead => {
-                out.invalid.push(Status {
-                    entry: e.number,
-                    repo: e.repo.clone(),
-                    sha: tip.sha.clone(),
-                    context: ctx,
-                    state: "error".into(),
-                    description: "schedule claim failed".into(),
-                    docker: false,
-                });
+                // One `error` per sha and context: an own one already there means the slot was reported.
+                if age.is_none() {
+                    out.invalid.push(Status {
+                        entry: e.number,
+                        repo: e.repo.clone(),
+                        sha: tip.sha.clone(),
+                        context: ctx,
+                        state: "error".into(),
+                        description: "schedule claim failed".into(),
+                        docker: false,
+                    });
+                }
                 continue;
             }
         }
