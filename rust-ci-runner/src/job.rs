@@ -851,7 +851,13 @@ fn scheduled_attempt(
     };
     let (mut p, mut secrets) = match prepare(&dir, None, true, |n| var(env, n), false, true) {
         Ok(v) => v,
-        Err(bad) => return pre("pipeline", &bad.join(". ")),
+        Err(bad) => {
+            // The detail may name a secret: Loki only, never the public status.
+            for b in &bad {
+                line(b);
+            }
+            return pre("pipeline", PIPELINE_REFUSED);
+        }
     };
     log.add_secrets(secrets.values().cloned().collect());
     let Some(sch) = p.schedule else {
@@ -859,7 +865,10 @@ fn scheduled_attempt(
     };
     let dind = match dind_image(env, &p) {
         Ok(i) => i,
-        Err(e) => return pre("pipeline", &e),
+        Err(e) => {
+            line(&e);
+            return pre("pipeline", PIPELINE_REFUSED);
+        }
     };
     // The body of a claim carries the run id as 16 hex characters.
     if ledger::parse_body(&ledger::body('r', 0, &o.t.run_id)).is_none() {

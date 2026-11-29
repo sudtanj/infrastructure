@@ -988,6 +988,28 @@ fn a_pre_pull_failure_is_a_pipeline_error_and_the_slot_stays_due() {
 }
 
 #[test]
+fn a_prepare_error_posts_the_fixed_text_and_keeps_the_detail_for_loki() {
+    // FR-072: the public status never holds a secret name
+    let w = W::new(&sched_toml("secrets = [\"ALPHA_KEY\"]"));
+    assert_eq!(w.run(&w.sched(), &[]), 0);
+    let (ctx, state, desc) = last(&w.gh);
+    assert_eq!(
+        (ctx.as_str(), state.as_str(), desc.as_str()),
+        (SCHED, "error", "pipeline file refused")
+    );
+    let lines = w.gh.ci_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("ALPHA_KEY")),
+        "the detail goes to Loki: {lines:?}"
+    );
+    assert!(
+        lines.contains(&"schedule pre-claim error pipeline".to_string()),
+        "{lines:?}"
+    );
+    assert!(w.gh.creates().is_empty() && w.ran().is_empty());
+}
+
+#[test]
 fn a_results_string_equal_to_a_vault_value_ends_the_row_before_the_claim() {
     // FR-087
     let w = W::new(&sched_toml(&format!(
