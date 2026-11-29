@@ -26,9 +26,8 @@ concurrency:
 permissions: {}
 
 env:
-  # Pinned by digest; bump this line after each release, by a reviewed commit.
-  # PLACEHOLDER digest (deadbeef x8): 0.5.0 is not released yet; the lead replaces it at T015 with the release digest.
-  RUNNER_IMAGE: ghcr.io/sudtanj/rust-ci-runner:0.5.0@sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+  # `latest` moves only after the release smoke test passes.
+  RUNNER_IMAGE: ghcr.io/sudtanj/rust-ci-runner:latest
 
 jobs:
   ci:

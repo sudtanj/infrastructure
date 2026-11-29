@@ -32,7 +32,7 @@ Variables:
 
 | Name | Use |
 | --- | --- |
-| `RUNNER_IMAGE_DIGEST` | Runner image, `sha256:<64 hex>`; printed by the release workflow |
+| `RUNNER_IMAGE_DIGEST` | Optional rollback pin, `sha256:<64 hex>`; the release workflow prints it. Empty means the tick pulls `:latest` |
 | `FACTORY_CI_CLONE_IMAGE` | Clone image, from `factory-ci-mirror-images` |
 | `FACTORY_CI_DIND_IMAGE` | Docker-in-docker image, from `factory-ci-mirror-images` |
 | `FACTORY_CI_BWS_SERVER_URL` | Bitwarden server URL |
@@ -52,13 +52,13 @@ Setup: the Bitwarden project `FACTORY_CI_BWS_PROJECT_DOCKER` holds the keys `DOC
 
 After the first publish of an image, run the post-publish check: pull `sudtanj/<folder>:latest` without a login, then confirm that both tags list exactly `linux/amd64` and `linux/arm64` with equal digests. Repeat it after any later tick that published.
 
-Rollback: set `RUNNER_IMAGE_DIGEST` back to the previous value, revert the watch-entry change in its own pull request, delete the tags and any repository the runner created on Docker Hub by hand, and revoke the Docker Hub token.
+Rollback: pin `RUNNER_IMAGE_DIGEST` to the previous release digest (clear it later to follow `:latest` again), revert the watch-entry change in its own pull request, delete the tags and any repository the runner created on Docker Hub by hand, and revoke the Docker Hub token.
 
 Residual risk: whoever controls a build step on `main` can reach the host through the privileged docker sidecar, so that person is effectively a token holder. Only the owner merges to `main`. The static check helps a reviewer and does not stop a determined author. Rootless BuildKit would remove the sidecar and is out of scope.
 
 ## Run factory-monorepo CI by hand
 
-`.github/workflows/factory-monorepo-ci.yml` runs the `.factory-ci.toml` pipeline of one repo with the released `rust-ci-runner` image. The workflow checks out this repo and starts one container, `docker run` of `RUNNER_IMAGE` (the env line at the top, pinned by tag and digest) with the host docker socket and a work directory mounted. The runner's `ci` command does the rest: it checks the repo and branch against `.github/factory-ci-repos.toml`, reads four settings from Bitwarden, probes Grafana Loki, checks the repo id against the GitHub API, fetches the branch, refuses docker steps and runs the pipeline. After each release, set the `RUNNER_IMAGE` line to the new digest in a reviewed commit.
+`.github/workflows/factory-monorepo-ci.yml` runs the `.factory-ci.toml` pipeline of one repo with the released `rust-ci-runner` image. The workflow checks out this repo and starts one container, `docker run` of `RUNNER_IMAGE` (the env line at the top, the `:latest` tag) with the host docker socket and a work directory mounted. The runner's `ci` command does the rest: it checks the repo and branch against `.github/factory-ci-repos.toml`, reads four settings from Bitwarden, probes Grafana Loki, checks the repo id against the GitHub API, fetches the branch, refuses docker steps and runs the pipeline.
 
 To run it, open Actions, pick `factory-monorepo-ci`, choose `main` as the workflow branch and fill in the inputs. Runs started from any other branch do nothing. The inputs, and `FACTORY_CI_BWS_SERVER_URL` when set, show on the public run page and in the step header, so never put anything private in them. The by-hand tick (`factory-ci-tick.yml`) is the only other workflow that holds `BWS_ACCESS_TOKEN`; it is not in use and is due to be retired.
 

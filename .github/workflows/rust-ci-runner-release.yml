@@ -185,6 +185,5 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           {
-            echo "Set the repository variable RUNNER_IMAGE_DIGEST to $DIGEST"
-            echo "Set RUNNER_IMAGE in factory-monorepo-ci.yml to $IMAGE@$DIGEST"
+            echo "Optional rollback pin: set the repository variable RUNNER_IMAGE_DIGEST to $DIGEST; leave it empty to follow latest"
           } >> "$GITHUB_STEP_SUMMARY"

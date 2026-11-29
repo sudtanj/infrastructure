@@ -48,8 +48,8 @@ holds for about 13 repos with 5 branches each; more repos still work with more c
    `factory-ci-plan` holds all of these.
    `factory-ci` holds `FACTORY_CI_TOKEN`, `BWS_ACCESS_TOKEN` and `FACTORY_CI_BLOB_KEY`; `factory-ci-docker` holds the
    docker equivalents with `FACTORY_CI_BLOB_KEY_DOCKER` (never the plain key). Pipeline secrets never go into GitHub.
-6. Release the runner (next section), then set the repository variables `RUNNER_IMAGE_DIGEST`,
-   `FACTORY_CI_CLONE_IMAGE` and `FACTORY_CI_DIND_IMAGE`.
+6. Release the runner (next section), then set the repository variables
+   `FACTORY_CI_CLONE_IMAGE` and `FACTORY_CI_DIND_IMAGE`. `RUNNER_IMAGE_DIGEST` stays empty unless you pin a rollback.
 7. Set up Bitwarden and the log store (below), then list repos in `.github/factory-ci-repos.toml`.
 8. Dispatch one tick by hand and check the result.
 
@@ -64,17 +64,17 @@ then builds and pushes the multi-arch image (runner, docker CLI, `git`, `bws`) w
 runs the pushed digest with the flags of the manual workflow: it checks `git`, `docker` and `bws`, runs the arm64 image,
 runs `ci` against a repo outside the watch list (it must print `[runner] repository or ref not in the watch list` and exit 1)
 and copies the binary out. Only then does the workflow move `:latest`, create the GitHub release (a rerun skips an
-existing one) and print two lines in the run summary: set the repository variable `RUNNER_IMAGE_DIGEST` to the digest
-alone, `sha256:<64 hex>`, and set `RUNNER_IMAGE` in `factory-monorepo-ci.yml` to `<image>:X.Y.Z@<digest>`.
+existing one) and print one line in the run summary: the digest, `sha256:<64 hex>`. Set the repository variable
+`RUNNER_IMAGE_DIGEST` to it only to pin a rollback. The tick and the manual workflow follow `:latest`, which moves only after the smoke step passes.
 
 Bootstrap order for a release that changes the image: land the runner and image changes, check that the `rust-ci-runner`
-pipeline passes, push the tag, verify the digest with `docker pull` and `docker run --entrypoint docker <image>@<digest>
---version`, then land the workflow commit that carries the new digest. The old digest keeps working until then; never
-delete a published package version.
+pipeline passes, push the tag, then verify the digest with `docker pull` and `docker run --entrypoint docker <image>@<digest>
+--version`. Never delete a published package version. To roll back, set `RUNNER_IMAGE_DIGEST` to the previous digest;
+clear it to follow `:latest` again.
 
 Run the manual workflow `factory-ci-mirror-images` once for the clone and docker-in-docker images, and make the
-GHCR packages public. A tick pulls the runner by digest. When `RUNNER_IMAGE_DIGEST` is unset, the tick fails before
-it touches any repo.
+GHCR packages public. A tick pulls `:latest` with `docker pull`, or the pinned digest when `RUNNER_IMAGE_DIGEST` is set; a
+malformed digest fails the tick before it touches any repo.
 
 ## The watch list
 

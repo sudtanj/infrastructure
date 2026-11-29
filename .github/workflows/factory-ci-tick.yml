@@ -39,9 +39,11 @@ jobs:
           FACTORY_CI_DIND_IMAGE: ${{ vars.FACTORY_CI_DIND_IMAGE }}
         run: |
           set -eu
-          case $RUNNER_IMAGE_DIGEST in sha256:*) ;; *) RUNNER_IMAGE_DIGEST=bad ;; esac
-          printf '%s' "${RUNNER_IMAGE_DIGEST#sha256:}" | grep -Eqx '[0-9a-f]{64}' \
-            || { echo "RUNNER_IMAGE_DIGEST is not a pinned sha256 digest" >&2; exit 1; }
+          if [ -n "$RUNNER_IMAGE_DIGEST" ]; then
+            case $RUNNER_IMAGE_DIGEST in sha256:*) ;; *) RUNNER_IMAGE_DIGEST=bad ;; esac
+            printf '%s' "${RUNNER_IMAGE_DIGEST#sha256:}" | grep -Eqx '[0-9a-f]{64}' \
+              || { echo "RUNNER_IMAGE_DIGEST is set but not a sha256 digest" >&2; exit 1; }
+          fi
           for v in FACTORY_CI_CLONE_IMAGE FACTORY_CI_DIND_IMAGE; do
             val=${!v}
             printf '%s' "$val" | grep -Eq '@sha256:[0-9a-f]{64}$' \
@@ -59,7 +61,10 @@ jobs:
           set -eu
           owner=$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')
           mkdir -p "$RUNNER_TEMP/bin"
-          id=$(docker create "ghcr.io/$owner/rust-ci-runner@$RUNNER_IMAGE_DIGEST")
+          ref="ghcr.io/$owner/rust-ci-runner:latest"
+          [ -z "$RUNNER_IMAGE_DIGEST" ] || ref="ghcr.io/$owner/rust-ci-runner@$RUNNER_IMAGE_DIGEST"
+          docker pull -q "$ref" > /dev/null
+          id=$(docker create "$ref")
           docker cp "$id:/rust-ci-runner" "$RUNNER_TEMP/bin/rust-ci-runner"
           docker rm "$id" > /dev/null
           chmod +x "$RUNNER_TEMP/bin/rust-ci-runner"
@@ -135,9 +140,11 @@ jobs:
           FACTORY_CI_DIND_IMAGE: ${{ vars.FACTORY_CI_DIND_IMAGE }}
         run: |
           set -eu
-          case $RUNNER_IMAGE_DIGEST in sha256:*) ;; *) RUNNER_IMAGE_DIGEST=bad ;; esac
-          printf '%s' "${RUNNER_IMAGE_DIGEST#sha256:}" | grep -Eqx '[0-9a-f]{64}' \
-            || { echo "RUNNER_IMAGE_DIGEST is not a pinned sha256 digest" >&2; exit 1; }
+          if [ -n "$RUNNER_IMAGE_DIGEST" ]; then
+            case $RUNNER_IMAGE_DIGEST in sha256:*) ;; *) RUNNER_IMAGE_DIGEST=bad ;; esac
+            printf '%s' "${RUNNER_IMAGE_DIGEST#sha256:}" | grep -Eqx '[0-9a-f]{64}' \
+              || { echo "RUNNER_IMAGE_DIGEST is set but not a sha256 digest" >&2; exit 1; }
+          fi
           for v in FACTORY_CI_CLONE_IMAGE FACTORY_CI_DIND_IMAGE; do
             val=${!v}
             printf '%s' "$val" | grep -Eq '@sha256:[0-9a-f]{64}$' \
@@ -153,7 +160,10 @@ jobs:
           set -eu
           owner=$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')
           mkdir -p "$RUNNER_TEMP/bin"
-          id=$(docker create "ghcr.io/$owner/rust-ci-runner@$RUNNER_IMAGE_DIGEST")
+          ref="ghcr.io/$owner/rust-ci-runner:latest"
+          [ -z "$RUNNER_IMAGE_DIGEST" ] || ref="ghcr.io/$owner/rust-ci-runner@$RUNNER_IMAGE_DIGEST"
+          docker pull -q "$ref" > /dev/null
+          id=$(docker create "$ref")
           docker cp "$id:/rust-ci-runner" "$RUNNER_TEMP/bin/rust-ci-runner"
           docker rm "$id" > /dev/null
           chmod +x "$RUNNER_TEMP/bin/rust-ci-runner"
@@ -233,9 +243,11 @@ jobs:
           FACTORY_CI_DIND_IMAGE: ${{ vars.FACTORY_CI_DIND_IMAGE }}
         run: |
           set -eu
-          case $RUNNER_IMAGE_DIGEST in sha256:*) ;; *) RUNNER_IMAGE_DIGEST=bad ;; esac
-          printf '%s' "${RUNNER_IMAGE_DIGEST#sha256:}" | grep -Eqx '[0-9a-f]{64}' \
-            || { echo "RUNNER_IMAGE_DIGEST is not a pinned sha256 digest" >&2; exit 1; }
+          if [ -n "$RUNNER_IMAGE_DIGEST" ]; then
+            case $RUNNER_IMAGE_DIGEST in sha256:*) ;; *) RUNNER_IMAGE_DIGEST=bad ;; esac
+            printf '%s' "${RUNNER_IMAGE_DIGEST#sha256:}" | grep -Eqx '[0-9a-f]{64}' \
+              || { echo "RUNNER_IMAGE_DIGEST is set but not a sha256 digest" >&2; exit 1; }
+          fi
           for v in FACTORY_CI_CLONE_IMAGE FACTORY_CI_DIND_IMAGE; do
             val=${!v}
             printf '%s' "$val" | grep -Eq '@sha256:[0-9a-f]{64}$' \
@@ -251,7 +263,10 @@ jobs:
           set -eu
           owner=$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')
           mkdir -p "$RUNNER_TEMP/bin"
-          id=$(docker create "ghcr.io/$owner/rust-ci-runner@$RUNNER_IMAGE_DIGEST")
+          ref="ghcr.io/$owner/rust-ci-runner:latest"
+          [ -z "$RUNNER_IMAGE_DIGEST" ] || ref="ghcr.io/$owner/rust-ci-runner@$RUNNER_IMAGE_DIGEST"
+          docker pull -q "$ref" > /dev/null
+          id=$(docker create "$ref")
           docker cp "$id:/rust-ci-runner" "$RUNNER_TEMP/bin/rust-ci-runner"
           docker rm "$id" > /dev/null
           chmod +x "$RUNNER_TEMP/bin/rust-ci-runner"

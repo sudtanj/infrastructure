@@ -233,7 +233,7 @@ if [ -r "$rel" ]; then
   r 'tags: \["rust-ci-runner-v\*"\]' || bad release-tag "the rust-ci-runner-v* tag trigger is gone"
   r 'x86_64-unknown-linux-musl' && r 'aarch64-unknown-linux-musl' || bad release-targets "a build target is gone"
   r 'platforms: linux/amd64,linux/arm64' || bad release-platforms "linux/amd64,linux/arm64 is gone"
-  r 'RUNNER_IMAGE_DIGEST' || bad release-digest "the RUNNER_IMAGE_DIGEST summary line is gone"
+  r 'RUNNER_IMAGE_DIGEST' || bad release-digest "the RUNNER_IMAGE_DIGEST summary line (optional rollback pin) is gone"
 else
   bad release-tag "cannot read $rel"
 fi

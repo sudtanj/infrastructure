@@ -84,10 +84,9 @@ unpinned=$(grep -E '^[[:space:]]*(- )?uses:' "$tmp/code.yml" | grep -vE '@[0-9a-
 eq "unpinned uses:" "" "$unpinned"
 ok "at least one uses: (the checkout)" grep -qE '^[[:space:]]*(- )?uses: actions/checkout@' "$tmp/code.yml"
 
-# the image: pinned by a real digest, no placeholder
+# the image: the release-tested `latest` tag, no digest pin
 img=$(grep -E '^[[:space:]]+RUNNER_IMAGE:' "$tmp/code.yml" | head -n 1)
-ok "RUNNER_IMAGE pinned by digest" grep -qE 'RUNNER_IMAGE: ghcr\.io/sudtanj/rust-ci-runner:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}[[:space:]]*$' <<< "$img"
-ok "no placeholder digest" test "$(grep -ciE 'TODO|<digest>|0{64}' "$tmp/code.yml")" = 0
+ok "RUNNER_IMAGE is the latest tag" grep -qE 'RUNNER_IMAGE: ghcr\.io/sudtanj/rust-ci-runner:latest[[:space:]]*$' <<< "$img"
 
 # FR-005 and I10: what the docker run line holds
 dr=$(cat "$tmp/dockerrun.txt")
@@ -123,7 +122,7 @@ ok "no owner/name word in the whole file, comments included" test "$(grep -cE 's
 ok "FACTORY_CI_BWS_PROJECT reaches the step through env:" grep -qE '^[[:space:]]+FACTORY_CI_BWS_PROJECT: \$\{\{ vars\.FACTORY_CI_BWS_PROJECT \}\}' "$tmp/code.yml"
 ok "GITHUB_REPOSITORY_OWNER reaches the step through env:" grep -qE '^[[:space:]]+GITHUB_REPOSITORY_OWNER: \$\{\{ github\.repository_owner \}\}' "$tmp/code.yml"
 ok "no ENTRY, REF or PROJECT value is spliced into a run block" test "$(grep -cE 'inputs\.' "$tmp/runs.sh")" = 0
-ok "RUNNER_IMAGE is 0.5.0" grep -qE 'RUNNER_IMAGE: ghcr\.io/sudtanj/rust-ci-runner:0\.5\.0@sha256:[0-9a-f]{64}[[:space:]]*$' <<< "$img"
+ok "RUNNER_IMAGE has no digest pin" test "$(grep -c 'RUNNER_IMAGE:.*@sha256' "$tmp/code.yml")" = 0
 
 # the release smoke runs `ci --repo x/y` with no `--repos` and no mount (an empty token prints the unlisted line)
 rel=$here/../workflows/rust-ci-runner-release.yml
