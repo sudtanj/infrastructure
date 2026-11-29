@@ -72,8 +72,12 @@ impl Seams {
 }
 
 struct Args {
-    repos: String,
+    /// A development list file; without it the list comes from the secret store.
+    repos: Option<String>,
+    /// `--repo`, or the repo of entry `entry` once `job` has resolved it.
     repo: String,
+    /// `--entry`: the 1-based position in the list, 0 with `--repo`.
+    entry: usize,
     git_ref: String,
     project: String,
     work: String,
@@ -88,7 +92,8 @@ struct Args {
 
 /// Strict: no unknown flag, no repeated flag, no value that starts with `--`, no stray word.
 fn parse_args(args: &[String]) -> Option<Args> {
-    let (mut repos, mut repo, mut git_ref, mut project, mut work) = (None, None, None, None, None);
+    let (mut repos, mut repo, mut entry) = (None, None, None);
+    let (mut git_ref, mut project, mut work) = (None, None, None);
     let mut allow_docker = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -101,6 +106,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         let slot = match flag.as_str() {
             "--repos" => &mut repos,
             "--repo" => &mut repo,
+            "--entry" => &mut entry,
             "--ref" => &mut git_ref,
             "--project" => &mut project,
             "--work" => &mut work,
@@ -111,8 +117,16 @@ fn parse_args(args: &[String]) -> Option<Args> {
             return None;
         }
     }
-    let (repos, repo, git_ref, work): (String, String, String, String) =
-        (repos?, repo?, git_ref?, work?);
+    let (git_ref, work): (String, String) = (git_ref?, work?);
+    // Exactly one of `--repo` and `--entry`; an entry is digits only, 1 to 100.
+    let (repo, entry) = match (repo, entry) {
+        (Some(r), None) => (r, 0),
+        (None, Some(n)) if n.bytes().all(|b| b.is_ascii_digit()) => (
+            String::new(),
+            n.parse::<usize>().ok().filter(|n| (1..=100).contains(n))?,
+        ),
+        _ => return None,
+    };
     let project = project.unwrap_or_else(|| ".".to_string());
     let ref_ok = (1..=200).contains(&git_ref.len())
         && !git_ref.starts_with('-')
@@ -210,10 +224,49 @@ fn job(
     let Some(mut a) = parse_args(args) else {
         return fail("bad arguments");
     };
-    let listed = watch::read(Path::new(&a.repos)).ok().and_then(|list| {
+    // Without a token nothing can be read, listed or not: the smoke test relies on this line.
+    if token.is_empty() {
+        return fail("repository or ref not in the watch list");
+    }
+    let server = env("FACTORY_CI_BWS_SERVER_URL").filter(|v| !v.is_empty());
+    let project = env("FACTORY_CI_BWS_PROJECT").filter(|v| !v.is_empty());
+    let fetch = || {
+        store::fetch_json(
+            &s.bws,
+            token,
+            server.as_deref(),
+            s.limits.bws,
+            project.as_deref(),
+        )
+    };
+    // One `bws` call per run: it brings the four runner values and, from the store source, the list.
+    let mut json = None;
+    let list = match a.repos.as_deref() {
+        Some(path) => watch::read(Path::new(path)).ok(),
+        None => {
+            let j = match fetch() {
+                Ok(j) => j,
+                Err(e) => return fail(&e.to_string()),
+            };
+            let owner = env("GITHUB_REPOSITORY_OWNER").unwrap_or_default();
+            let list = store::watch_text(&j)
+                .ok()
+                .and_then(|text| watch::parse(&text).ok())
+                .filter(|l| watch::check_owner(l, &owner).is_empty());
+            json = Some(j);
+            match list {
+                Some(l) => Some(l),
+                None => return fail("watch list unusable"),
+            }
+        }
+    };
+    let listed = list.and_then(|list| {
         list.into_iter().find(|e| {
-            e.repo == a.repo
-                && e.id.is_some()
+            (if a.entry > 0 {
+                e.number == a.entry
+            } else {
+                e.repo == a.repo
+            }) && e.id.is_some()
                 && e.matches_branch(&a.git_ref)
                 && (!a.allow_docker || e.allow_docker)
         })
@@ -223,13 +276,9 @@ fn job(
     };
     a.id = entry.id.unwrap_or_default(); // `listed` only holds entries with an id
     a.ref_may_hold_secrets = entry.secrets_allowed_on(&a.git_ref);
+    a.repo = entry.repo;
     a.allowed = entry.secrets;
-    if token.is_empty() {
-        return fail("BWS_ACCESS_TOKEN is not set");
-    }
-    let server = env("FACTORY_CI_BWS_SERVER_URL").filter(|v| !v.is_empty());
-    // The one call also brings the four runner values, so it cannot be skipped; a ref that may not hold
-    // secrets keeps no step-secret row from it.
+    // A ref that may not hold secrets keeps no step-secret row from the answer.
     // The Docker Hub names are for the tick's publish step only: a manual run never fetches them.
     let hub = [image::TOKEN_NAME, image::USERNAME_NAME];
     let may = a.ref_may_hold_secrets;
@@ -239,7 +288,10 @@ fn job(
         .filter(|n| may && !hub.contains(&n.as_str()))
         .cloned()
         .collect();
-    let fetched = match store::fetch_with(&s.bws, token, server.as_deref(), s.limits.bws, &keep) {
+    let fetched = match json
+        .map_or_else(fetch, Ok)
+        .and_then(|j| store::parse_list_with(&j, &keep))
+    {
         Ok(v) => v,
         Err(e) => return fail(&e.to_string()),
     };

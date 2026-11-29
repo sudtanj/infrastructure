@@ -11,7 +11,7 @@ const CUT_TEXT: &str = "log cut off at the size limit";
 pub const FAULTS: &[&str] = &[
     "bad arguments",
     "repository or ref not in the watch list",
-    "BWS_ACCESS_TOKEN is not set",
+    "watch list unusable",
     "secret store unreachable",
     "secret store rejected the access token",
     LOG_STORE_HINT,
