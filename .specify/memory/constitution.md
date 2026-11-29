@@ -1,3 +1,13 @@
+<!--
+Sync Impact Report (feature 013, T026)
+Version change: 1.1.1 -> 1.2.0 (MINOR: guidance materially expanded)
+Modified principles: I (the watch list is the Bitwarden key FACTORY_CI_REPOS, no committed file; a
+schedule on the tick is permitted), II (the watch list is a Bitwarden value read by the plan script
+and by `ci`)
+Modified sections: Repository Structure and Constraints (no watched-repo list under .github/)
+Added sections: none. Removed sections: none. Deferred TODOs: none.
+-->
+
 # Infrastructure Constitution
 
 This repository is public. It holds the factory CI runner (`rust-ci-runner`) and every GitHub
@@ -12,7 +22,9 @@ their checks run through the runner from here.
   `.github/workflows/`. Scripts that only workflows use live in `.github/scripts/`.
 - The factory CI runner lives in `rust-ci-runner/`. It builds, lints and tests other repositories
   as pipeline steps declared in each repository's `.factory-ci.toml`.
-- Which repositories the runner watches is declared in `.github/factory-ci-repos.toml`.
+- Which repositories the runner watches is declared in the Bitwarden key `FACTORY_CI_REPOS`. No
+  committed file holds the list.
+- The tick workflow MAY run on a schedule (cron) as well as on dispatch; the main-only guard stays.
 
 Rationale: one place owns all automation, so checks do not depend on whose machine ran them.
 
@@ -21,6 +33,8 @@ Rationale: one place owns all automation, so checks do not depend on whose machi
 - Bootstrap secrets are the minimum the runner needs before it can read anything else: the
   Bitwarden access token, Grafana and Loki credentials, runner tokens and blob keys. They come
   from GitHub Actions secrets and variables of this repository, and from nowhere else.
+- The watch list is a Bitwarden value (`FACTORY_CI_REPOS`), read at run time by the plan script of
+  the tick and by `ci`, never committed and never printed.
 - Pipeline secrets, the ones the watched repositories' steps use, come from Bitwarden, read at
   run time with the Bitwarden access token.
 - A manually started pipeline workflow (`factory-monorepo-ci`) may hold only the Bitwarden
@@ -90,8 +104,8 @@ and stops agents from building what nobody specified.
 ## Repository Structure and Constraints
 
 - Top-level layout: `rust-ci-runner/` (the runner), `docker/` (one folder per public image the runner
-  publishes, feature 012), `.github/` (workflows, scripts and the
-  watched-repo list), `specs/` (Spec Kit feature specs), `.specify/` and `.claude/` (Spec Kit
+  publishes, feature 012), `.github/` (workflows and scripts),
+  `specs/` (Spec Kit feature specs), `.specify/` and `.claude/` (Spec Kit
   tooling and agent skills).
 - Repository secrets and variables are the only bootstrap channel (Principle II). The README
   lists every one the workflows read, and a workflow change that reads a new one updates that
@@ -116,4 +130,4 @@ and stops agents from building what nobody specified.
 - Reviewers check pull requests against these principles; violations need either a fix or a
   justified exception recorded in the feature's `plan.md`.
 
-**Version**: 1.1.1 | **Ratified**: 2026-11-27 | **Last Amended**: 2026-11-28
+**Version**: 1.2.0 | **Ratified**: 2026-11-27 | **Last Amended**: 2026-11-29
