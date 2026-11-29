@@ -720,6 +720,33 @@ fn ref_table() {
 }
 
 #[test]
+fn entry_is_a_plain_number_from_1_to_100() {
+    // refused by the argument check; accepted values get past it (to the unlisted line)
+    for (entry, ok) in [
+        ("7", true),
+        ("100", true),
+        ("007", false),
+        ("01", false),
+        ("0", false),
+        ("101", false),
+        ("1000", false),
+        ("", false),
+        ("+7", false),
+        ("7\n", false),
+    ] {
+        let w = W::new(&pipe(&["a"]));
+        let args = set(set(w.args(), "--repo", None), "--entry", Some(entry));
+        w.go(&args);
+        assert_eq!(
+            w.stderr().contains("bad arguments"),
+            !ok,
+            "{entry:?}: {}",
+            w.stderr()
+        );
+    }
+}
+
+#[test]
 fn project_table() {
     let w = W::new(&pipe(&["a"]));
     let long = "p".repeat(101);

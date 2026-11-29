@@ -118,10 +118,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
         }
     }
     let (git_ref, work): (String, String) = (git_ref?, work?);
-    // Exactly one of `--repo` and `--entry`; an entry is digits only, 1 to 100.
+    // Exactly one of `--repo` and `--entry`; an entry is digits only, no leading zero, 1 to 100.
     let (repo, entry) = match (repo, entry) {
         (Some(r), None) => (r, 0),
-        (None, Some(n)) if n.bytes().all(|b| b.is_ascii_digit()) => (
+        (None, Some(n)) if !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()) => (
             String::new(),
             n.parse::<usize>().ok().filter(|n| (1..=100).contains(n))?,
         ),
