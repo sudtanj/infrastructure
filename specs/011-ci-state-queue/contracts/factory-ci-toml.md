@@ -33,7 +33,7 @@ The step also takes every key it takes today (`image`, `commands`, `depends_on`,
 
 - At most one `[schedule]` table per file. No other key. A `[schedule]` with no `every`, a bad value or unit, a value outside the range, `offset` not smaller than `every`, or a second table: `pipeline file refused`.
 - UTC only. A slot is an instant `t` in seconds since the Unix epoch with `t = offset (mod every)`. `due(now) = now - ((now - offset) mod every)`. No cron text, no time zone, no daylight saving.
-- Examples: `every = "1d"`, `offset = "15m"` is 00:15 UTC daily (the Lucky Pot schedule). `every = "6h"` is 00, 06, 12, 18 UTC. `every = "7d"` lands on Thursday 00:00 UTC (the epoch was a Thursday); Monday 09:00 UTC weekly is `every = "7d"`, `offset = "4d9h"`.
+- Examples: `every = "1d"`, `offset = "15m"` is 00:15 UTC daily (the Lucky Pot schedule). `every = "6h"` is 00, 06, 12, 18 UTC. `every = "7d"` lands on Thursday 00:00 UTC (the epoch was a Thursday); Monday 09:00 UTC weekly is `every = "7d"`, `offset = "105h"`.
 - Missed slots run once. The tick runs a due slot on its next run: usually within 5 to 10 minutes of the slot, at worst behind the longest tick (job limit 45 minutes). A due slot stays due until the next slot starts.
 - Honoured only for `main` of a private repo whose watch entry has a numeric `id`, `allow_docker = false` and `secret_branches = ["main"]`, and for a project that is not `docker/<name>`. Anywhere else the table is parsed and checked, then ignored.
 - A scheduled pipeline is capped at 10 minutes from its start. Make the marked steps finish well inside that.

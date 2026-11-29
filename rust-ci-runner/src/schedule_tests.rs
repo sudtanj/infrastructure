@@ -13,7 +13,6 @@ fn ok(every: &str, offset: Option<&str>) -> Schedule {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn every_accepts_the_regex_and_the_range_edges() {
     // FR-001 `Schedule.every`
     for (text, secs) in [
@@ -33,7 +32,6 @@ fn every_accepts_the_regex_and_the_range_edges() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn every_refuses_below_the_15_minute_floor_and_above_31_days() {
     // FR-001: 14m and 44641m are the first values outside the range
     for text in [
@@ -44,7 +42,6 @@ fn every_refuses_below_the_15_minute_floor_and_above_31_days() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn every_refuses_text_that_is_not_the_regex() {
     // FR-001: no cron, no zone, no spaces, no leading zero, no second unit, 5 digits at most
     for text in [
@@ -75,7 +72,6 @@ fn every_refuses_text_that_is_not_the_regex() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn offset_defaults_to_zero_and_accepts_the_regex() {
     // FR-001 `Schedule.offset`
     assert_eq!(ok("1d", None).offset, 0);
@@ -87,7 +83,6 @@ fn offset_defaults_to_zero_and_accepts_the_regex() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn offset_must_be_smaller_than_every() {
     // FR-001: equal is refused, one second less is not
     for (every, offset) in [
@@ -105,7 +100,6 @@ fn offset_must_be_smaller_than_every() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn offset_refuses_text_that_is_not_the_regex() {
     for text in [
         "", "00", "0m", "0d", "01m", "-1m", "1", "15M", "15 m", " 15m", "15m ", "4d9h", "1.5h",
@@ -116,7 +110,6 @@ fn offset_refuses_text_that_is_not_the_regex() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn one_day_with_15_minutes_is_00_15_utc() {
     // contracts/factory-ci-toml.md: the Lucky Pot schedule
     let s = ok("1d", Some("15m"));
@@ -128,7 +121,6 @@ fn one_day_with_15_minutes_is_00_15_utc() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn due_at_the_slot_boundary_flips_on_the_exact_second() {
     let s = ok("1d", Some("15m"));
     let before = s.due(NOW + 899);
@@ -141,7 +133,6 @@ fn due_at_the_slot_boundary_flips_on_the_exact_second() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn six_hours_gives_00_06_12_18() {
     let s = ok("6h", None);
     for (now, want) in [
@@ -157,7 +148,6 @@ fn six_hours_gives_00_06_12_18() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn seven_days_lands_on_thursday_00_00_utc() {
     let s = ok("7d", None);
     assert_eq!(s.due(NOW), NOW);
@@ -172,7 +162,6 @@ fn seven_days_lands_on_thursday_00_00_utc() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn weekly_monday_09_00_is_every_7d_with_offset_105h() {
     // 4d9h written as one unit, because `offset` takes one unit
     let s = ok("7d", Some("105h"));
@@ -183,7 +172,6 @@ fn weekly_monday_09_00_is_every_7d_with_offset_105h() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn stamp_has_the_fixed_shape_and_sorts_like_time() {
     assert_eq!(stamp(0), "19700101T000000Z");
     assert_eq!(stamp(NOW), "20261126T000000Z");
@@ -202,7 +190,6 @@ fn stamp_has_the_fixed_shape_and_sorts_like_time() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn due_invariants_hold_over_a_spread_of_inputs() {
     // I1: due <= now, now - due < every, due = offset (mod every)
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;

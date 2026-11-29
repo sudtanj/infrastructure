@@ -37,7 +37,7 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 
 ## Phase 3: Code (after T001 and each file's tests)
 
-- [ ] T010 [P] [US1] Implement `parse`, `due` and `stamp` in `rust-ci-runner/src/schedule.rs`; cite `data-model.md` `Schedule.every`, `Schedule.offset`; after T002 (FR-001)
+- [x] T010 [P] [US1] Implement `parse`, `due` and `stamp` in `rust-ci-runner/src/schedule.rs`; cite `data-model.md` `Schedule.every`, `Schedule.offset`; after T002 (FR-001)
 - [ ] T012 [P] [US3] Add the six key-name constants and `WatchEntry::store_allowed` in `rust-ci-runner/src/store.rs` and `rust-ci-runner/src/watch.rs`, and `vault unavailable`, `step not allowed`, `main not protected` to `FAULTS` in `rust-ci-runner/src/log.rs`; cite `data-model.md` `Runner keys`; after T007 (FR-034, FR-037, FR-066)
 - [ ] T034 [P] [US2] Add `rust-ci-runner/bw-list.sh` (login, unlock, list, logout and wipe in one process, stderr discarded, exits 11 to 15) and, in `rust-ci-runner/Dockerfile` only, `nodejs` at a pinned apk version, the pinned `bw` npm-build bundle (`ADD --checksum`, re-verify the pin), the wrapper `/usr/local/bin/bw`, `COPY bw-list.sh`, and `RUN bw --version` on amd64; keep `USER 65532:65532` and `/rust-ci-runner`; record image size and pull time; confirm the release workflow's build context includes `bw-list.sh` (FR-084)
 - [ ] T020 [P] [US2] Add `FACTORY_CI_RUNNER_IMAGE: ${{ needs.plan.outputs.image }}` to the `env:` of the `job` step of the `run` job in `.github/workflows/factory-ci-tick.yml`; run the lint and the shell tests before the pull request; if a frozen test pins that list, stop and amend the plan to the fallback `install bw` step (FR-039, FR-075)
