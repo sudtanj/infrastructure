@@ -1,5 +1,6 @@
 //! The watch list file (`contracts/watch-list.md`, `data-model.md WatchEntry`): parsed and
-//! validated completely, every problem reported at once.
+//! validated completely, every problem reported at once. A file-level problem is fatal; a problem in
+//! one entry drops that entry only (`parse_lenient`), the strict `parse` refuses the whole list.
 
 use crate::pipeline::valid_secret_name;
 use std::io::Read;
@@ -130,7 +131,11 @@ fn globs(v: &Value, key: &str, label: &str, bad: &mut Vec<String>) -> Vec<String
     list
 }
 
-pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
+/// The entries that have no problem, and one `entry N: ...` line per problem of the others (numbers are
+/// original positions). `Err` holds every line when a file-level problem leaves nothing readable.
+type Scanned = Result<(Vec<WatchEntry>, Vec<String>), Vec<String>>;
+
+fn scan(text: &str) -> Scanned {
     if text.len() > MAX_BYTES {
         return Err(vec![format!("file: larger than {} KB", MAX_BYTES / 1024)]);
     }
@@ -159,10 +164,12 @@ pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
     if tables.len() > MAX_ENTRIES {
         bad.push(format!("file: more than {MAX_ENTRIES} entries"));
     }
+    let fatal = !bad.is_empty();
     let mut out: Vec<WatchEntry> = Vec::new();
     let mut seen: Vec<(String, usize)> = Vec::new();
     for (i, t) in tables.iter().enumerate() {
         let n = i + 1;
+        let before = bad.len();
         let label = format!("entry {n}");
         let Some(t) = t.as_table() else {
             bad.push(format!("{label}: must be a table"));
@@ -234,41 +241,103 @@ pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
                 "{label}: id is required with allow_docker or secrets"
             ));
         }
-        out.push(WatchEntry {
-            number: n,
-            repo: repo.to_string(),
-            id,
-            branches,
-            secret_branches,
-            secrets,
-            allow_docker,
-        });
+        if bad.len() == before {
+            out.push(WatchEntry {
+                number: n,
+                repo: repo.to_string(),
+                id,
+                branches,
+                secret_branches,
+                secrets,
+                allow_docker,
+            });
+        }
     }
-    if bad.is_empty() {
-        Ok(out)
-    } else {
+    if fatal {
         Err(bad)
+    } else {
+        Ok((out, bad))
     }
+}
+
+/// Strict: any problem refuses the whole list.
+pub fn parse(text: &str) -> Result<Vec<WatchEntry>, Vec<String>> {
+    match scan(text)? {
+        (out, bad) if bad.is_empty() => Ok(out),
+        (_, bad) => Err(bad),
+    }
+}
+
+/// The valid entries and the problems of the dropped ones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub entries: Vec<WatchEntry>,
+    pub problems: Vec<String>,
+}
+
+impl Listed {
+    /// How many entries were dropped: the distinct `entry N` prefixes of the problems.
+    pub fn skipped(&self) -> usize {
+        let mut seen: Vec<&str> = self
+            .problems
+            .iter()
+            .filter_map(|p| p.split_once(':').map(|(head, _)| head))
+            .filter(|head| head.starts_with("entry "))
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen.len()
+    }
+}
+
+/// One bad entry never takes the others down: it is dropped and reported. A file-level problem, or no
+/// valid entry left, is an `Err` with every line.
+pub fn parse_lenient(text: &str) -> Result<Listed, Vec<String>> {
+    let (entries, mut problems) = scan(text)?;
+    if entries.is_empty() {
+        problems.push("file: no usable entries".to_string());
+        return Err(problems);
+    }
+    Ok(Listed { entries, problems })
 }
 
 /// Reads and parses the watch list at `path`.
 pub fn read(path: &Path) -> Result<Vec<WatchEntry>, String> {
-    let f =
-        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    read_from(f)
+    read_from(open(path)?)
+}
+
+/// `read`, dropping each bad entry instead of refusing the list.
+pub fn read_lenient(path: &Path) -> Result<Listed, String> {
+    read_from_lenient(open(path)?)
+}
+
+fn open(path: &Path) -> Result<std::fs::File, String> {
+    std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
 /// Reads and parses a watch list from `input` (a file or stdin).
 pub fn read_from(input: impl Read) -> Result<Vec<WatchEntry>, String> {
+    parse(&read_text(input)?).map_err(|p| p.join("\n"))
+}
+
+/// `read_from`, dropping each bad entry instead of refusing the list.
+pub fn read_from_lenient(input: impl Read) -> Result<Listed, String> {
+    parse_lenient(&read_text(input)?).map_err(|p| p.join("\n"))
+}
+
+fn read_text(input: impl Read) -> Result<String, String> {
     // One byte over the limit is enough for parse to refuse the list without reading all of it.
     let mut buf = Vec::new();
     if let Err(e) = input.take(MAX_BYTES as u64 + 1).read_to_end(&mut buf) {
         return Err(format!("cannot read the watch list: {e}"));
     }
-    let Ok(text) = String::from_utf8(buf) else {
-        return Err("watch list is not valid UTF-8".to_string());
-    };
-    parse(&text).map_err(|p| p.join("\n"))
+    String::from_utf8(buf).map_err(|_| "watch list is not valid UTF-8".to_string())
+}
+
+fn owner_matches(e: &WatchEntry, owner: &str) -> bool {
+    e.repo
+        .split_once('/')
+        .is_some_and(|(o, _)| o.eq_ignore_ascii_case(owner))
 }
 
 /// One `entry N: repo owner differs from the repository owner` line per entry whose owner differs
@@ -280,11 +349,7 @@ pub fn check_owner(entries: &[WatchEntry], owner: &str) -> Vec<String> {
     }
     entries
         .iter()
-        .filter(|e| {
-            !e.repo
-                .split_once('/')
-                .is_some_and(|(o, _)| o.eq_ignore_ascii_case(owner))
-        })
+        .filter(|e| !owner_matches(e, owner))
         .map(|e| {
             format!(
                 "entry {}: repo owner differs from the repository owner",
@@ -292,4 +357,24 @@ pub fn check_owner(entries: &[WatchEntry], owner: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The owner rule for one entry at a time: entries of another owner are dropped and reported. An
+/// unknown owner, or no entry left, is an `Err` with every line.
+pub fn keep_owner(list: Listed, owner: &str) -> Result<Listed, String> {
+    if owner.is_empty() {
+        return Err(check_owner(&[], owner).join("\n"));
+    }
+    let mut problems = list.problems;
+    problems.extend(check_owner(&list.entries, owner));
+    let entries: Vec<WatchEntry> = list
+        .entries
+        .into_iter()
+        .filter(|e| owner_matches(e, owner))
+        .collect();
+    if entries.is_empty() {
+        problems.push("file: no usable entries".to_string());
+        return Err(problems.join("\n"));
+    }
+    Ok(Listed { entries, problems })
 }

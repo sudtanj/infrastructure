@@ -51,20 +51,12 @@ fn run(args: &[String]) -> ExitCode {
 }
 
 /// Reads and validates the watch list (`-` is stdin) and the log settings.
-fn load_list(repos: &str) -> Result<Vec<watch::WatchEntry>, String> {
+fn load_list(repos: &str) -> Result<watch::Listed, String> {
     ship::LogConfig::from_env(&|n| std::env::var(n).ok()).map_err(|e| e.join(". "))?;
     if repos == "-" {
-        watch::read_from(std::io::stdin())
+        watch::read_from_lenient(std::io::stdin())
     } else {
-        watch::read(Path::new(repos))
-    }
-}
-
-/// The owner rule: every problem is `entry N` or `file`, never a name.
-fn owner_rule(list: &[watch::WatchEntry], owner: &str) -> Result<(), String> {
-    match watch::check_owner(list, owner) {
-        p if p.is_empty() => Ok(()),
-        p => Err(p.join("\n")),
+        watch::read_lenient(Path::new(repos))
     }
 }
 
@@ -129,8 +121,8 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
 }
 
 fn plan_a(repos: &str, out: &Path, owner: &str) -> Result<(), String> {
-    let list = load_list(repos)?;
-    owner_rule(&list, owner)?;
+    let listed = watch::keep_owner(load_list(repos)?, owner)?;
+    let (list, dropped) = (listed.entries, listed.problems);
     let api = HttpApi::from_env("FACTORY_CI_TOKEN")?;
     let docker = docker_api();
     let mut opts = plan_opts();
@@ -149,6 +141,7 @@ fn plan_a(repos: &str, out: &Path, owner: &str) -> Result<(), String> {
         None => plan::Apis::same(&api),
     };
     let mut c = plan::candidates(&apis, &list, &opts);
+    c.problems.extend(dropped);
     c.problems.extend(
         skipped
             .iter()
@@ -259,13 +252,21 @@ fn plan(args: &[String]) -> ExitCode {
     match (repos, rows_in, rows_out, summary) {
         (Some(r), None, None, None) if check => {
             let list = load_list(&r).and_then(|v| match owner.as_deref() {
-                Some(o) => owner_rule(&v, o).map(|()| v),
+                Some(o) => watch::keep_owner(v, o),
                 None => Ok(v),
             });
             match list {
                 Ok(v) => {
-                    println!("{} entries ok", v.len());
-                    ExitCode::SUCCESS
+                    for p in &v.problems {
+                        eprintln!("{p}");
+                    }
+                    if v.problems.is_empty() {
+                        println!("{} entries ok", v.entries.len());
+                        ExitCode::SUCCESS
+                    } else {
+                        println!("{} entries ok, {} skipped", v.entries.len(), v.skipped());
+                        ExitCode::FAILURE
+                    }
                 }
                 Err(e) => fail(&e),
             }

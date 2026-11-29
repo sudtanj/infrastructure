@@ -3419,4 +3419,32 @@ mod list_store {
             .all(|c| !c.join(" ").contains(ACCESS)));
         assert_eq!(w.bws_calls(), 1);
     }
+
+    // 013 T036: a bad entry elsewhere in the list never stops the entry that was asked for.
+    const BAD_FIRST: &str = "[[watch]]\nrepo = \"o/bad\"\nzzz = 1\n\n\
+        [[watch]]\nrepo = \"o/r\"\nid = 42\nbranches = [\"*\"]\n\n\
+        [[watch]]\nrepo = \"x/other\"\nid = 7\n";
+
+    #[test]
+    fn an_unrelated_bad_entry_does_not_stop_the_entry_that_was_asked_for() {
+        // entry 2 keeps its number although entry 1 is dropped; entry 3 is dropped by the owner rule
+        let w = world_with(BAD_FIRST);
+        assert_eq!(w.go(&entry_args(&w, "2")), 0, "{}", w.stderr());
+        assert_eq!(w.bws_calls(), 1);
+    }
+
+    #[test]
+    fn a_dropped_entry_asked_for_prints_its_number_only() {
+        for n in ["1", "3"] {
+            let w = world_with(BAD_FIRST);
+            assert_eq!(w.go(&entry_args(&w, n)), 1, "{n}");
+            assert_eq!(w.stderr(), format!("[runner] entry {n}: unusable\n"));
+            assert!(!w.stderr().contains("bad") && !w.stderr().contains("other"));
+            quiet(&w);
+        }
+        // an entry past the end is still the unlisted line
+        let w = world_with(BAD_FIRST);
+        assert_eq!(w.go(&entry_args(&w, "4")), 1);
+        assert_eq!(w.stderr(), UNLISTED);
+    }
 }

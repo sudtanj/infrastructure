@@ -808,3 +808,130 @@ fn any_provider_other_than_the_string_github_is_unsupported_and_never_shown() {
         assert_eq!(p, ["entry 1: unsupported provider"], "{v}");
     }
 }
+
+// ---- 013 T036: one bad entry never takes the list down ----
+
+fn table(repo: &str, body: &str) -> String {
+    format!("[[watch]]\nrepo = \"{repo}\"\nid = 1\n{body}\n")
+}
+
+#[test]
+fn one_bad_entry_between_two_good_ones_is_dropped_and_numbering_holds() {
+    let text = format!(
+        "{}{}{}",
+        table("o/a", ""),
+        table("o/b", "provider = \"bitbucket\""),
+        table("o/c", "")
+    );
+    let l = crate::watch::parse_lenient(&text).unwrap();
+    let numbers: Vec<usize> = l.entries.iter().map(|e| e.number).collect();
+    assert_eq!(numbers, [1, 3]);
+    assert_eq!(l.problems, ["entry 2: unsupported provider"]);
+    assert_eq!(l.skipped(), 1);
+    // the strict parser still refuses the same list as a whole
+    assert_eq!(problems(&text), ["entry 2: unsupported provider"]);
+}
+
+#[test]
+fn each_per_entry_problem_drops_only_that_entry() {
+    for (body, want) in [
+        ("provider = \"bitbucket\"", "unsupported provider"),
+        (
+            "secrets = [\"GITHUB_X\"]",
+            "secret is reserved or malformed",
+        ),
+        ("branches = [\"a[b\"]", "malformed glob"),
+        ("zzz = 1", "unknown key"),
+        (
+            "allow_docker = \"yes\"",
+            "allow_docker must be true or false",
+        ),
+    ] {
+        let text = format!(
+            "{}{}{}",
+            table("o/a", ""),
+            table("o/b", body),
+            table("o/c", "")
+        );
+        let l = crate::watch::parse_lenient(&text).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        assert_eq!(l.entries.len(), 2, "{body}");
+        assert!(
+            l.problems.iter().all(|p| p.starts_with("entry 2: ")) && mentions(&l.problems, want),
+            "{body}: {:?}",
+            l.problems
+        );
+    }
+}
+
+#[test]
+fn a_duplicate_drops_the_later_entry() {
+    let text = format!(
+        "{}{}{}",
+        table("o/a", ""),
+        table("o/b", ""),
+        table("O/A", "")
+    );
+    let l = crate::watch::parse_lenient(&text).unwrap();
+    let numbers: Vec<usize> = l.entries.iter().map(|e| e.number).collect();
+    assert_eq!(numbers, [1, 2]);
+    assert_eq!(l.problems, ["entry 3: duplicate of entry 1"]);
+}
+
+#[test]
+fn file_level_problems_stay_fatal_in_the_lenient_parser() {
+    let good = table("o/a", "");
+    let many: String = (0..101).map(|i| table(&format!("o/r{i}"), "")).collect();
+    let big = format!("{good}{}", "#".repeat(crate::watch::MAX_BYTES));
+    for (text, want) in [
+        ("[[watch\nrepo = ".to_string(), "line 1: invalid TOML"),
+        (big, "file: larger than 64 KB"),
+        ("watch = 1\n".to_string(), "file: watch must be a list"),
+        (String::new(), "file: no entries"),
+        (many, "file: more than 100 entries"),
+        (format!("bogus = 1\n{good}"), "file: unknown top-level key"),
+    ] {
+        let e = crate::watch::parse_lenient(&text).expect_err(want);
+        assert!(mentions(&e, want), "{want}: {e:?}");
+    }
+}
+
+#[test]
+fn no_valid_entry_left_is_fatal() {
+    let text = format!("{}{}", table("o/a", "zzz = 1"), table("o/b", "zzz = 1"));
+    let e = crate::watch::parse_lenient(&text).unwrap_err();
+    assert_eq!(
+        e,
+        [
+            "entry 1: unknown key",
+            "entry 2: unknown key",
+            "file: no usable entries"
+        ]
+    );
+}
+
+#[test]
+fn the_owner_rule_drops_only_the_offending_entries() {
+    use crate::watch::keep_owner;
+    let text = format!(
+        "{}{}{}",
+        table("o/a", ""),
+        table("x/b", ""),
+        table("o/c", "")
+    );
+    let l = keep_owner(crate::watch::parse_lenient(&text).unwrap(), "O").unwrap();
+    let numbers: Vec<usize> = l.entries.iter().map(|e| e.number).collect();
+    assert_eq!(numbers, [1, 3]);
+    assert_eq!(
+        l.problems,
+        ["entry 2: repo owner differs from the repository owner"]
+    );
+    // an unknown owner and an owner that matches nothing are fatal
+    let again = crate::watch::parse_lenient(&text).unwrap();
+    assert_eq!(
+        keep_owner(again.clone(), "").unwrap_err(),
+        "file: repository owner is not known"
+    );
+    let e = keep_owner(again, "z").unwrap_err();
+    assert!(e.ends_with("file: no usable entries"), "{e}");
+    assert_eq!(e.lines().count(), 4);
+}

@@ -101,6 +101,7 @@ description: "Task list for the Bitwarden watch list, the 5-minute schedule and 
   - j. `rust-ci-runner/README.md`: an unset `B_PRIVATE` means public (fails closed).
   - k. Rewrite the T015 rollout order in tasks.md and plan.md; note `RUNNER_IMAGE_DIGEST` is unset.
   Accept: selftest green (list, shell, pipeline, workflow). Depends on T034.
+- [ ] T036 [US2] [Owner request 2026-11-29] Per-entry fault isolation: one bad `[[watch]]` entry must not stop the tick. Edit `rust-ci-runner/src/watch.rs` (`parse_lenient`, `Listed`, `keep_owner`; strict `parse` kept), `rust-ci-runner/src/main.rs` (`plan_a` carries the dropped entries into `c.problems`; `plan --check` prints every problem, then `N entries ok, M skipped`, exit 1 when any entry was dropped), `rust-ci-runner/src/ci.rs` and `rust-ci-runner/src/log.rs` (`ci --entry N` runs when entry N is valid; a dropped entry prints `entry N: unusable`), and the spec FR-002 and `contracts/runner-cli.md`. Tests: `watch_tests.rs` (bad entry between two good ones, each per-entry problem, duplicate, every fatal case, no valid entry, owner rule), `ci_tests.rs` `list_store`, `tests/cli.rs` (`--check`, phase A). Accept: selftest green (list, shell, pipeline, workflow). Depends on T035.
 
 ## Dependencies and order
 
@@ -108,7 +109,7 @@ description: "Task list for the Bitwarden watch list, the 5-minute schedule and 
 - PR-2: T017, T019 in parallel; T018 after T017; T020 after T018 and T019; T021.
 - PR-3: T022 and T023 in parallel; T024 parallel with them; T025 after all three; T026; T027.
 - PR-4: T028, T029. Then T030 to T032 in order. T033 last.
-- Task count: 37 (T001 to T033 plus T009a, placed after T009, plus T020a, T034 and T035; T009a depends on T009 and runs in PR-1; US2). By story: US1 5 (T001, T017, T018, T020 and T021 shared), US2 8, US3 4, US4 3, US5 5, US6 2, US7 2, US8 4 (T030, T031, T033 and T027 in part); tasks without a story are setup, release and docs (T002, T003, T014, T015, T016, T022, T026, T029, T032).
+- Task count: 38 (T001 to T033 plus T009a, placed after T009, plus T020a, T034, T035 and T036; T009a depends on T009 and runs in PR-1; US2). By story: US1 5 (T001, T017, T018, T020 and T021 shared), US2 8, US3 4, US4 3, US5 5, US6 2, US7 2, US8 4 (T030, T031, T033 and T027 in part); tasks without a story are setup, release and docs (T002, T003, T014, T015, T016, T022, T026, T029, T032).
 
 ## MVP
 

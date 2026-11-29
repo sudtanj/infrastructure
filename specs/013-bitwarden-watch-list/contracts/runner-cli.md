@@ -4,6 +4,8 @@
 
 Same keys and limits as before, plus the reserved optional `provider` (`repo`, `provider`, `id`, `branches`, `secret_branches`, `secrets`, `allow_docker`; 64 KiB; 100 entries; 20 items per list; unknown keys refused). It returns `Err(Vec<String>)` with every problem at once. **Messages never contain list text.** `N` is the 1-based position of the table; `K` a line number.
 
+**Per-entry isolation (T036).** `parse` stays strict (any problem refuses the list); `parse_lenient` is what `plan`, `plan --check` and `ci` call. It returns the valid entries (original numbers) and one `entry N: ...` line per problem of the dropped ones. Fatal, with every line in `Err`: `invalid TOML`, `larger than 64 KB`, `watch must be a list`, `no entries`, `more than 100 entries`, `unknown top-level key`, and `file: no usable entries` when nothing valid is left. A duplicate drops the later entry. `keep_owner` applies the owner rule per entry the same way; an unknown owner is fatal. `plan --check` prints `N entries ok` when nothing was dropped, otherwise the problems on stderr, `N entries ok, M skipped` on stdout, and exits 1. `ci --entry N` prints `entry N: unusable` (the only new public line, a number and no name) when entry N was dropped.
+
 | Message | When |
 |---|---|
 | `line K: invalid TOML` | syntax error (K from the parser span; no snippet) |

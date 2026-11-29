@@ -362,7 +362,10 @@ fn check_from_stdin_refuses_an_invalid_empty_or_zero_entry_list() {
     let sb = Sandbox::new();
     let o = check_stdin(&sb, &[], b"[[watch]]\nrepo = \"nope\"\n");
     assert_eq!(o.status.code(), Some(1));
-    assert_eq!(stderr(&o), "entry 1: repo is not owner/name\n");
+    assert_eq!(
+        stderr(&o),
+        "entry 1: repo is not owner/name\nfile: no usable entries\n"
+    );
     assert_eq!(stdout(&o), "");
     for text in [&b""[..], b"# nothing\n", b"\n"] {
         let o = check_stdin(&sb, &[], text);
@@ -451,7 +454,7 @@ fn check_with_owner_applies_the_owner_rule_and_only_then() {
     let o = check_stdin(&sb, &["--owner", "z"], ENTRY.as_bytes());
     assert_eq!(
         stderr(&o),
-        "entry 1: repo owner differs from the repository owner\n"
+        "entry 1: repo owner differs from the repository owner\nfile: no usable entries\n"
     );
 }
 
@@ -471,7 +474,7 @@ fn check_never_reads_the_ambient_owner_variable() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         stderr(&o),
-        "entry 1: repo owner differs from the repository owner\n"
+        "entry 1: repo owner differs from the repository owner\nfile: no usable entries\n"
     );
 }
 
@@ -527,7 +530,7 @@ fn phase_a_refuses_a_different_owner_and_accepts_the_fixture_owner_in_any_case()
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         stderr(&o),
-        "entry 1: repo owner differs from the repository owner\n"
+        "entry 1: repo owner differs from the repository owner\nfile: no usable entries\n"
     );
     assert!(!out.exists() && gh.requests().is_empty());
     for owner in ["o", "O"] {
@@ -558,7 +561,10 @@ fn phase_a_prints_entry_n_for_a_list_problem_and_no_repo() {
     let gh = Gh::start(1, false);
     let (o, out) = phase_a(&sb, &f, &gh.url, Some("o"));
     assert_eq!(o.status.code(), Some(1));
-    assert_eq!(stderr(&o), "entry 1: unknown key\n");
+    assert_eq!(
+        stderr(&o),
+        "entry 1: unknown key\nfile: no usable entries\n"
+    );
     assert!(!out.exists());
 }
 
@@ -852,4 +858,37 @@ fn a_corrupted_candidates_file_prints_only_the_fixed_line() {
     assert_eq!(stderr(&o), "bad candidates file\n");
     assert_eq!(stdout(&o), "");
     assert!(!rows.exists());
+}
+
+// ---- 013 T036: one bad entry never takes the tick down ----
+
+const GOOD_BAD_GOOD: &str =
+    "[[watch]]\nrepo = \"o/a\"\n[[watch]]\nrepo = \"o/b\"\nzzz = 1\n[[watch]]\nrepo = \"o/c\"\n";
+
+#[test]
+fn check_reports_a_bad_entry_between_good_ones_and_exits_1() {
+    let sb = Sandbox::new();
+    let f = sb.write("list.toml", GOOD_BAD_GOOD);
+    let o = run_ok(&sb, &["plan", "--repos", dir_str(&f), "--check"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(stderr(&o), "entry 2: unknown key\n");
+    assert_eq!(stdout(&o), "2 entries ok, 1 skipped\n");
+}
+
+#[test]
+fn phase_a_plans_the_good_entries_and_reports_the_bad_one_as_a_problem() {
+    let sb = Sandbox::new();
+    let f = sb.write("list.toml", GOOD_BAD_GOOD);
+    let gh = Gh::start(1, false);
+    let (o, out) = phase_a(&sb, &f, &gh.url, Some("o"));
+    assert!(o.status.success(), "{}", out_text(&o));
+    let cand: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let problems = cand["problems"].to_string();
+    assert!(problems.contains("entry 2: unknown key"), "{problems}");
+    assert!(!problems.contains("o/b"), "{problems}");
+    assert!(
+        !gh.requests().is_empty(),
+        "the good entries were still looked up"
+    );
 }

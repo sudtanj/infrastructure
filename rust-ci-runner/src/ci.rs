@@ -243,7 +243,7 @@ fn job(
     // One `bws` call per run: it brings the four runner values and, from the store source, the list.
     let mut json = None;
     let list = match a.repos.as_deref() {
-        Some(path) => watch::read(Path::new(path)).ok(),
+        Some(path) => watch::read_lenient(Path::new(path)).ok(),
         None => {
             let j = match fetch() {
                 Ok(j) => j,
@@ -256,8 +256,8 @@ fn job(
             let owner = env("GITHUB_REPOSITORY_OWNER").unwrap_or_default();
             let list = store::watch_text(&j)
                 .ok()
-                .and_then(|text| watch::parse(&text).ok())
-                .filter(|l| watch::check_owner(l, &owner).is_empty());
+                .and_then(|text| watch::parse_lenient(&text).ok())
+                .and_then(|l| watch::keep_owner(l, &owner).ok());
             json = Some(j);
             match list {
                 Some(l) => Some(l),
@@ -265,18 +265,26 @@ fn job(
             }
         }
     };
-    let listed = list.and_then(|list| {
-        list.into_iter().find(|e| {
-            (if a.entry > 0 {
-                e.number == a.entry
-            } else {
-                e.repo == a.repo
-            }) && e.id.is_some()
-                && e.matches_branch(&a.git_ref)
-                && (!a.allow_docker || e.allow_docker)
+    let listed = list
+        .as_ref()
+        .and_then(|l| {
+            l.entries.iter().find(|e| {
+                (if a.entry > 0 {
+                    e.number == a.entry
+                } else {
+                    e.repo == a.repo
+                }) && e.id.is_some()
+                    && e.matches_branch(&a.git_ref)
+                    && (!a.allow_docker || e.allow_docker)
+            })
         })
-    });
+        .cloned();
     let Some(entry) = listed else {
+        // One bad entry never takes the others down; the caller asked for this one, so name it.
+        let head = format!("entry {}:", a.entry);
+        if a.entry > 0 && list.is_some_and(|l| l.problems.iter().any(|p| p.starts_with(&head))) {
+            return fail(&format!("{head} unusable"));
+        }
         return fail("repository or ref not in the watch list");
     };
     a.id = entry.id.unwrap_or_default(); // `listed` only holds entries with an id

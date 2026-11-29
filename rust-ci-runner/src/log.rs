@@ -34,6 +34,14 @@ fn is_fault(text: &str) -> bool {
     if FAULTS.contains(&text) {
         return true;
     }
+    // `entry N: unusable`: the list rejected the entry the caller asked for (a number, no name).
+    if text
+        .strip_prefix("entry ")
+        .and_then(|r| r.strip_suffix(": unusable"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
     let Some((key, rest)) = text
         .strip_prefix("secret ")
         .and_then(|r| r.split_once(": "))
