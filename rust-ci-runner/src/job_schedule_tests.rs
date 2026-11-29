@@ -388,8 +388,8 @@ impl W {
         }
         let script = r#"#!/bin/sh
 d='@D@'; FIX='@FIX@'
-printf '%s\n' "$@" >> "$d/calls"; echo -- >> "$d/calls"
-/usr/bin/env >> "$d/envs"; echo -- >> "$d/envs"
+out=$(printf '%s\n' "$@"; echo --); printf '%s\n' "$out" >> "$d/calls"
+out=$(/usr/bin/env; echo --); printf '%s\n' "$out" >> "$d/envs"
 case "$*" in
   *bw-list*) echo bw-list >> "$d/seq"; code=$(cat "$d/bwl.code"); [ "$code" != 0 ] && exit "$code"; cat "$d/bwl.list"; exit 0;;
   *-clone*) prev=""; for a in "$@"; do [ "$prev" = "-v" ] && ws="${a%%:/workspace}"; prev="$a"; done; cp -a "$FIX"/. "$ws/"; exit 0;;
