@@ -6,7 +6,8 @@
 |---|---|
 | Name | exactly `FACTORY_CI_REPOS`, exact case, one row per project |
 | Value | UTF-8 TOML, at most 64 KiB, at least one `[[watch]]` table, comments allowed |
-| Format | `repo` (required, `owner/name`), `id`, `branches`, `secret_branches`, `secrets`, `allow_docker`; unknown keys refused |
+| Format | `repo` (required, `owner/name`), `provider` (optional, only `"github"`, default `"github"`), `id`, `branches`, `secret_branches`, `secrets`, `allow_docker`; unknown keys refused |
+| Reserved key `provider` | missing means `github`; `github` is accepted; any other value or type is refused as `entry N: unsupported provider`; the parser keeps no field for it |
 | Limits | 100 entries, 20 items per list (`watch.rs`); Bitwarden's own value limit is unverified (T002) |
 | Rules added here | owner equals the repository owner (`check_owner`, given the owner as an argument; the environment is read once at the edge); `id` required with `allow_docker` or non-empty `secrets`; `*` and `**` refused in `secret_branches`; zero entries refused |
 | Reserved | `FACTORY_CI*` names are refused in `secrets` (`pipeline::valid_secret_name`), so no step can request this key |

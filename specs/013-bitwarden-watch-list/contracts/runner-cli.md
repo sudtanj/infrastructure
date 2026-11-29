@@ -2,7 +2,7 @@
 
 ## `watch::parse` (every caller: `plan` phase A, `plan --check`, `ci`)
 
-Same keys and limits as before (`repo`, `id`, `branches`, `secret_branches`, `secrets`, `allow_docker`; 64 KiB; 100 entries; 20 items per list; unknown keys refused). It returns `Err(Vec<String>)` with every problem at once. **Messages never contain list text.** `N` is the 1-based position of the table; `K` a line number.
+Same keys and limits as before, plus the reserved optional `provider` (`repo`, `provider`, `id`, `branches`, `secret_branches`, `secrets`, `allow_docker`; 64 KiB; 100 entries; 20 items per list; unknown keys refused). It returns `Err(Vec<String>)` with every problem at once. **Messages never contain list text.** `N` is the 1-based position of the table; `K` a line number.
 
 | Message | When |
 |---|---|
@@ -15,7 +15,8 @@ Same keys and limits as before (`repo`, `id`, `branches`, `secret_branches`, `se
 | `entry N: must be a table` | an item is not a table |
 | `entry N: missing repo` / `repo must be a string` / `repo is not owner/name` | repo problems |
 | `entry N: duplicate of entry M` | repo repeated (case-insensitive) |
-| `entry N: unknown key` | key outside the six |
+| `entry N: unknown key` | key outside the seven (`repo`, `provider`, `id`, `branches`, `secret_branches`, `secrets`, `allow_docker`) |
+| `entry N: unsupported provider` | `provider` is any value other than the string `github`; the value is never shown |
 | `entry N: id is not a number` | id problem |
 | `entry N: id is required with allow_docker or secrets` | new rule |
 | `entry N: branches must be a list of strings` / `branches has more than 20 items` | same two forms for `secret_branches` and `secrets` |
