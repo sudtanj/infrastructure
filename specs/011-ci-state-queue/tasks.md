@@ -64,6 +64,23 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 - [ ] T035 Supervised manual runs (quickstart section 6): the scratch project and the refusal cases first, then the Lucky Pot `claim` step once with its vault, never printing a value; owner or approved agent; after T021 (SC-012)
 - [ ] T025 First real runs (quickstart section 5, in order: script test with the vault out of the loop, `results` per outcome, the supervised run, then `every = "1d"` with `offset = "15m"`): SC-001 and SC-010 measured, the 10-minute budget recorded (accepted under 7 minutes); owner or approved agent; after T035
 
+## Phase 5: Review fixes
+
+- [ ] T041 Alert `main unprotected accepted` also matches tick rows: expr filter `|~ "(main|schedule) unprotected accepted"` in `alerts/factory-ci.yaml` (reviewer B1)
+- [ ] T042 `ledger::sweep` returns a failure result and `job.rs` writes `claim sweep failed` (FR-079, B2)
+- [ ] T043 Plan heartbeat emits `schedule ignored <n>` (FR-071)
+- [ ] T044 `rust-ci-runner/README.md` gets the remaining FR-041 wording: tick latency, slot coalescing, tick on GitHub-hosted runners, 14-day token reminder (FR-041)
+- [ ] T045 Emit `schedule silent exit nothing due` and `schedule silent exit` on the `Claimed::Lost` exit, with tests (qa gap 6, reviewer 8)
+- [ ] T046 Stale `-1` `Dead` branch in `plan.rs` skips posting `error` when an own `error` status exists on the sha and context, with a test (reviewer 1)
+- [ ] T047 `ledger.rs`: a 422 on create whose lookup finds no tag returns `Http(422)`, with a test (reviewer 2)
+- [ ] T048 Manual path redactor in `ci.rs` also holds the five vault credentials, with a test (reviewer 3)
+- [ ] T049 Vault container gets a unique `--name` and `docker rm -f` on timeout in `vault.rs`, with a fake-engine test (security F5, reviewer 4)
+- [ ] T050 `github.rs` `file()` cap raised from 64 KiB to 256 KiB to match the pipeline limit, with a test (reviewer 5)
+- [ ] T051 Scheduled prepare errors post the fixed `PIPELINE_REFUSED` text to the public status, detail to Loki only, with a test (FR-072, reviewer 7)
+- [ ] T052 Merge gate in `protection.rs` also requires `dismiss_stale_reviews_on_push` and `require_last_push_approval`; no CODEOWNERS fetch; spec, contracts, tests and quickstart (empty ruleset bypass list) updated (security F1)
+- [ ] T053 Add `--test bw_list` to the integration command in `rust-ci-runner/.factory-ci.toml` (qa)
+- [ ] T054 Pin `@bitwarden/cli` transitive dependencies: committed `package-lock.json`, Dockerfile `npm ci --ignore-scripts --omit=dev` (security F2); before the first live vault run
+
 ## Final Phase: Docs (last task)
 
 - [x] T026 Update `README.md`, `rust-ci-runner/README.md` and the GitHub repository description (`gh repo edit`) as listed in FR-041: the six keys, the least-privilege wording for the schedule token, the claim releases and tags and the 4-claim retention, the `[schedule]`, `schedule = true`, `results` and `vault` syntax, the domain-match order and warning, the tick behaviour, the merge gate and `accept_unprotected_main` with the GitHub Pro caveat, `CODEOWNERS` and no agent merge rights, the entry `id`, the `bw` image copy and its single pin, the manual `step` input and its write-access boundary, the runbooks, the 10-minute budget table, the dispatcher, the pin-first release and the single rollback, the rollback order, what is deferred and why, and the risks; stop-slop applies (FR-041)
