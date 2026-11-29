@@ -145,6 +145,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     Some(Args {
         repos,
         repo,
+        entry,
         git_ref,
         project,
         work,
