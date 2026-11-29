@@ -213,6 +213,7 @@ jobs:
           FACTORY_CI_BWS_SERVER_URL: ${{ vars.FACTORY_CI_BWS_SERVER_URL }}
           FACTORY_CI_CLONE_IMAGE: ${{ vars.FACTORY_CI_CLONE_IMAGE }}
           FACTORY_CI_DIND_IMAGE: ${{ vars.FACTORY_CI_DIND_IMAGE }}
+          FACTORY_CI_RUNNER_IMAGE: ${{ needs.plan.outputs.image }}
         run: bash .github/scripts/factory-ci-job.sh
       - name: status fallback
         if: always() && steps.job.outcome != 'success'
