@@ -84,9 +84,14 @@ unpinned=$(grep -E '^[[:space:]]*(- )?uses:' "$tmp/code.yml" | grep -vE '@[0-9a-
 eq "unpinned uses:" "" "$unpinned"
 ok "at least one uses: (the checkout)" grep -qE '^[[:space:]]*(- )?uses: actions/checkout@' "$tmp/code.yml"
 
-# the image: the release-tested `latest` tag, no digest pin
-img=$(grep -E '^[[:space:]]+RUNNER_IMAGE:' "$tmp/code.yml" | head -n 1)
-ok "RUNNER_IMAGE is the latest tag" grep -qE 'RUNNER_IMAGE: ghcr\.io/sudtanj/rust-ci-runner:latest[[:space:]]*$' <<< "$img"
+# the image: built from the repository owner; `latest` unless a valid RUNNER_IMAGE_DIGEST pins it
+ok "image owner is the repository owner" grep -qF 'RUNNER_IMAGE=ghcr.io/$owner/rust-ci-runner:latest' "$tmp/code.yml"
+ok "no hard-coded image owner" test "$(grep -cE 'ghcr\.io/[a-z0-9-]+/rust-ci-runner' "$tmp/code.yml")" = 0
+ok "a set digest builds an @digest ref" grep -qF 'RUNNER_IMAGE=ghcr.io/$owner/rust-ci-runner@$RUNNER_IMAGE_DIGEST' "$tmp/code.yml"
+ok "RUNNER_IMAGE_DIGEST reaches the step through env:" grep -qE '^[[:space:]]+RUNNER_IMAGE_DIGEST: \$\{\{ vars\.RUNNER_IMAGE_DIGEST \}\}' "$tmp/code.yml"
+ok "the digest is checked with a bash regex" grep -qF '[[ $RUNNER_IMAGE_DIGEST =~ $re ]]' "$tmp/code.yml"
+ok "the digest regex is anchored sha256 and 64 hex" grep -qF "re='^sha256:[0-9a-f]{64}\$'" "$tmp/code.yml"
+ok "no grep -x digest check" test "$(grep -c 'grep -Eqx' "$tmp/code.yml")" = 0
 
 # FR-005 and I10: what the docker run line holds
 dr=$(cat "$tmp/dockerrun.txt")
@@ -122,7 +127,6 @@ ok "no owner/name word in the whole file, comments included" test "$(grep -cE 's
 ok "FACTORY_CI_BWS_PROJECT reaches the step through env:" grep -qE '^[[:space:]]+FACTORY_CI_BWS_PROJECT: \$\{\{ vars\.FACTORY_CI_BWS_PROJECT \}\}' "$tmp/code.yml"
 ok "GITHUB_REPOSITORY_OWNER reaches the step through env:" grep -qE '^[[:space:]]+GITHUB_REPOSITORY_OWNER: \$\{\{ github\.repository_owner \}\}' "$tmp/code.yml"
 ok "no ENTRY, REF or PROJECT value is spliced into a run block" test "$(grep -cE 'inputs\.' "$tmp/runs.sh")" = 0
-ok "RUNNER_IMAGE has no digest pin" test "$(grep -c 'RUNNER_IMAGE:.*@sha256' "$tmp/code.yml")" = 0
 
 # the release smoke runs `ci --repo x/y` with no `--repos` and no mount (an empty token prints the unlisted line)
 rel=$here/../workflows/rust-ci-runner-release.yml

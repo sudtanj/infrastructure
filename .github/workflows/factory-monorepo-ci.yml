@@ -25,10 +25,6 @@ concurrency:
 
 permissions: {}
 
-env:
-  # `latest` moves only after the release smoke test passes.
-  RUNNER_IMAGE: ghcr.io/sudtanj/rust-ci-runner:latest
-
 jobs:
   ci:
     if: github.ref == 'refs/heads/main'
@@ -49,6 +45,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FACTORY_CI_BWS_PROJECT: ${{ vars.FACTORY_CI_BWS_PROJECT }}
           GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          RUNNER_IMAGE_DIGEST: ${{ vars.RUNNER_IMAGE_DIGEST }}
           ENTRY: ${{ inputs.entry }}
           REF: ${{ inputs.ref }}
           PROJECT: ${{ inputs.project }}
@@ -57,6 +54,15 @@ jobs:
           DOCKER_CONFIG=$(mktemp -d); export DOCKER_CONFIG; trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null 2>&1 \
             || { echo "ghcr.io login failed" >&2; exit 1; }
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr 'A-Z' 'a-z')
+          # `latest` moves only after the release smoke test passes.
+          RUNNER_IMAGE=ghcr.io/$owner/rust-ci-runner:latest
+          if [ -n "$RUNNER_IMAGE_DIGEST" ]; then
+            re='^sha256:[0-9a-f]{64}$'
+            [[ $RUNNER_IMAGE_DIGEST =~ $re ]] \
+              || { echo "RUNNER_IMAGE_DIGEST is set but not a sha256 digest" >&2; exit 1; }
+            RUNNER_IMAGE=ghcr.io/$owner/rust-ci-runner@$RUNNER_IMAGE_DIGEST
+          fi
           mkdir -p "$RUNNER_TEMP/ci"
           docker run -q --rm --init --name "factory-ci-runner-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" \
