@@ -182,6 +182,19 @@ pub fn local_with(
     let cfg = log_config(env, quiet)?;
     let ws =
         std::fs::canonicalize(dir).map_err(|e| format!("cannot use {}: {e}", dir.display()))?;
+    // 011: `local` never reads the vault, so a marked step that declares it cannot run here.
+    let vault_step = step.is_some_and(|n| {
+        let text = pipeline::read_file(&ws).ok();
+        let p = text.and_then(|t| pipeline::parse(&t).ok());
+        p.is_some_and(|p| {
+            p.steps
+                .get(n)
+                .is_some_and(|s| s.schedule && !s.vault.is_empty())
+        })
+    });
+    if vault_step {
+        return Err("vault unavailable".to_string());
+    }
     // When FACTORY_CI_SECRETS is set (a comma-separated list), only those names are
     // looked up: a CI system can expose a short list instead of its whole environment.
     let allow: Option<Vec<String>> =

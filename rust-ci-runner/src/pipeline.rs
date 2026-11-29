@@ -5,6 +5,8 @@ use std::path::Path;
 
 pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_STEPS: usize = 100;
+/// 011: why `for_schedule` refuses a name; `ci --step` turns it into `step not allowed`.
+pub const NO_SUCH_STEP: &str = "no such step with schedule = true";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -438,7 +440,7 @@ impl Pipeline {
     pub fn for_schedule(&self, name: Option<&str>) -> Result<Pipeline, String> {
         let roots: Vec<String> = match name {
             Some(n) if self.steps.get(n).is_some_and(|s| s.schedule) => vec![n.to_string()],
-            Some(_) => return Err("no such step with schedule = true".to_string()),
+            Some(_) => return Err(NO_SUCH_STEP.to_string()),
             None => self
                 .steps
                 .iter()

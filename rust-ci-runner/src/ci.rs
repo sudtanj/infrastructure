@@ -4,6 +4,7 @@
 //! of lines (`Log` in public mode); every detail goes to the log store only.
 
 use crate::engine::{run_capped, Engine};
+use crate::github::HttpApi;
 use crate::image;
 use crate::job::{
     dind_image, load_pipeline, pipeline_deadline, project_dir, remove_ws, run_env, run_pipeline,
@@ -12,10 +13,12 @@ use crate::job::{
 use crate::log::{Log, LOG_STORE_HINT};
 use crate::pipeline::valid_name;
 use crate::projects::folder_name_ok;
+use crate::protection;
 use crate::redact::Redactor;
 use crate::ship::{self, Labels, LogConfig, Meta, Shipper, FLUSH_WINDOW};
 use crate::store::{self, Held, NamedError, StoreError};
 use crate::util::{base64, random_id};
+use crate::vault;
 use crate::watch;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -96,6 +99,10 @@ struct Args {
     allowed: Vec<String>,
     held: Held,
     ref_may_hold_secrets: bool,
+    /// `--step NAME`: run one marked step (011 D9); `None` for no flag or an empty value.
+    step: Option<String>,
+    /// The entry's `accept_unprotected_main = true`, filled by `job`.
+    accept_unprotected: bool,
 }
 
 /// A branch name the runner passes to `git fetch`: 1 to 200 characters of `[A-Za-z0-9._/-]`, no leading `-`, no `..`.
@@ -120,6 +127,7 @@ pub(crate) fn work_ok(work: &str) -> bool {
 fn parse_args(args: &[String]) -> Option<Args> {
     let (mut repos, mut repo, mut entry) = (None, None, None);
     let (mut git_ref, mut project, mut work) = (None, None, None);
+    let mut step = None;
     let mut allow_docker = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -136,6 +144,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--ref" => &mut git_ref,
             "--project" => &mut project,
             "--work" => &mut work,
+            "--step" => &mut step,
             _ => return None,
         };
         let v = it.next().filter(|v| !v.starts_with("--"))?;
@@ -153,6 +162,12 @@ fn parse_args(args: &[String]) -> Option<Args> {
         ),
         _ => return None,
     };
+    let step = match step {
+        Some(s) if s.is_empty() => None,
+        Some(s) if valid_name(&s) => Some(s),
+        Some(_) => return None,
+        None => None,
+    };
     let project = project.unwrap_or_else(|| ".".to_string());
     if !(ref_ok(&git_ref) && work_ok(&work) && (project == "." || folder_name_ok(&project))) {
         return None;
@@ -169,6 +184,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
         allowed: Vec::new(),
         held: Held::default(),
         ref_may_hold_secrets: false,
+        step,
+        accept_unprotected: false,
     })
 }
 
@@ -303,6 +320,11 @@ fn job(
         return fail("repository or ref not in the watch list");
     };
     a.id = entry.id.unwrap_or_default(); // `listed` only holds entries with an id
+                                         // 011 D9, I15: the runner is the one place that refuses every ref but `main` and a literal `secret_branches`.
+    if a.step.is_some() && !(a.git_ref == "main" && entry.store_allowed("main", true)) {
+        return fail("step not allowed");
+    }
+    a.accept_unprotected = entry.accept_unprotected_main == Some(true);
     a.ref_may_hold_secrets = entry.secrets_allowed_on(&a.git_ref);
     a.repo = entry.repo;
     a.allowed = entry.secrets;
@@ -310,12 +332,16 @@ fn job(
     // The Docker Hub names are for the tick's publish step only: a manual run never fetches them.
     let hub = [image::TOKEN_NAME, image::USERNAME_NAME];
     let may = a.ref_may_hold_secrets;
-    let keep: Vec<String> = a
+    let mut keep: Vec<String> = a
         .allowed
         .iter()
         .filter(|n| may && !hub.contains(&n.as_str()))
         .cloned()
         .collect();
+    // 011 FR-044: a `--step` run past the gate above may read the five vault rows of its own repo.
+    if a.step.is_some() {
+        keep.extend(store::VAULT_KEYS.iter().map(|k| format!("{}/{k}", a.repo)));
+    }
     let fetched = match json
         .map_or_else(fetch, Ok)
         .and_then(|j| store::parse_list_with(&j, &keep))
@@ -367,7 +393,7 @@ fn job(
         sec.log_token.clone(),
     ]);
     let log = w.log(red, &Some(shipper.clone()));
-    let passed = steps(&a, &sec.token, &run_id, env, s, &log);
+    let passed = steps(&a, &sec.token, &run_id, env, s, &log, w);
     let delivered = shipper.finish(FLUSH_WINDOW);
     if passed && !delivered {
         log.event("runner", "log lines were dropped");
@@ -384,6 +410,7 @@ fn steps(
     env: &dyn Fn(&str) -> Option<String>,
     s: &Seams,
     log: &Log,
+    w: &Streams,
 ) -> bool {
     let detail = |text: &str| log.out("ci", "stderr", text);
     let engine = Engine::new(&s.engine);
@@ -392,10 +419,26 @@ fn steps(
         log.fault("cannot reach the container engine");
         return false;
     }
-    if let Err(e) = check_id(&a.repo, a.id, token, s) {
-        detail(&format!("identity check: {e}"));
-        log.fault("repository identity check failed");
-        return false;
+    let private = match repo_info(&a.repo, a.id, token, s) {
+        Ok((_, private)) => private,
+        Err(e) => {
+            detail(&format!("identity check: {e}"));
+            log.fault("repository identity check failed");
+            return false;
+        }
+    };
+    if a.step.is_some() {
+        // The rest of the gate is in `job` (ref, literal `secret_branches`) and below (the marked step).
+        if !private {
+            log.fault("step not allowed");
+            return false;
+        }
+        if a.accept_unprotected {
+            log.out("ci", "stdout", "main unprotected accepted");
+        } else if !protection::main_protected(&HttpApi::new(&s.api_base, token), &a.repo) {
+            log.fault("main not protected");
+            return false;
+        }
     }
     let (src, sha) = match fetch_ref(&a.repo, &a.git_ref, run_id, &a.work, token, s) {
         Ok(v) => v,
@@ -406,7 +449,7 @@ fn steps(
         }
     };
     log.out("ci", "stdout", &format!("checked out {sha}"));
-    let (passed, image) = run_checkout(a, &src, &sha, run_id, env, &engine, log);
+    let (passed, image) = run_checkout(a, &src, &sha, run_id, env, &engine, (log, w, s));
     if s.remove_work {
         // Steps run as root, so what they wrote needs root to go: remove it through the container.
         if let Some(root) = src.parent() {
@@ -425,22 +468,30 @@ fn run_checkout(
     run_id: &str,
     env: &dyn Fn(&str) -> Option<String>,
     engine: &Engine,
-    log: &Log,
+    (log, w, s): (&Log, &Streams, &Seams),
 ) -> (bool, Option<String>) {
     let detail = |text: &str| log.out("ci", "stderr", text);
     let loaded = project_dir(src, &a.project).and_then(|dir| {
-        load_pipeline(&dir, None, false)
+        load_pipeline(&dir, a.step.as_deref(), a.step.is_some())
             .map(|p| (dir, p))
             .map_err(|bad| bad.join("\n"))
     });
-    let (dir, p) = match loaded {
+    let (dir, mut p) = match loaded {
         Ok(v) => v,
+        // An unmarked or unknown name is refused before any vault call.
+        Err(e) if a.step.is_some() && e == crate::pipeline::NO_SUCH_STEP => {
+            log.fault("step not allowed");
+            return (false, None);
+        }
         Err(e) => {
             detail(&e);
             log.fault("pipeline file refused");
             return (false, None);
         }
     };
+    if a.step.is_some() {
+        log.out("ci", "stdout", "manual run");
+    }
     let image = p.steps.values().next().map(|st| st.image.clone());
     let mut bad = p.docker_problems(a.allow_docker);
     bad.extend(p.docker_secret_problems());
@@ -468,7 +519,7 @@ fn run_checkout(
         return (false, image);
     }
     let names = p.secret_names();
-    let secrets = if names.is_empty() {
+    let mut secrets = if names.is_empty() {
         BTreeMap::new()
     } else if !a.ref_may_hold_secrets {
         detail("secrets need secret_branches in the watch entry, and the ref must match it");
@@ -491,6 +542,43 @@ fn run_checkout(
             }
         }
     };
+    if a.step.is_some() {
+        if !p.vault_pairs().is_empty() {
+            match manual_vault(a, &p, s) {
+                Ok((vals, multi, declared)) => {
+                    log.out(
+                        "ci",
+                        "stdout",
+                        &format!("vault read {} of {declared} entries", vals.len()),
+                    );
+                    for n in multi {
+                        log.out("ci", "stdout", &format!("vault domain matched {n} items"));
+                    }
+                    log.add_secrets(vals.values().cloned().collect());
+                    // The Actions runner masks these in its own log.
+                    let mut out = w.out.clone();
+                    for m in vals.values().flat_map(|v| vault::mask_lines(v)) {
+                        let _ = writeln!(out, "{m}");
+                    }
+                    secrets.extend(vals);
+                }
+                Err(why) => {
+                    detail(&format!("vault unavailable {why}"));
+                    log.fault("vault unavailable");
+                    return (false, image);
+                }
+            }
+        }
+        if p.results_clash(&secrets.values().cloned().collect::<Vec<_>>()) {
+            log.fault("pipeline file refused");
+            return (false, image);
+        }
+        // Output stays dark but for declared results; the vault names ride the step-secret route.
+        for st in p.steps.values_mut() {
+            st.dark = true;
+            st.secrets.extend(st.vault.iter().map(|v| v.env.clone()));
+        }
+    }
     log.add_secrets(secrets.values().cloned().collect());
     let mut step_env = run_env(run_id, sha, None, &a.git_ref, "manual");
     // The checkout belongs to the runner's user, not to root in the step: let git use it.
@@ -524,6 +612,39 @@ fn run_checkout(
     (passed, image)
 }
 
+/// 011 D3, manual path: the five vault values from the store call of this run, `bw-list` called directly.
+/// Returns env name to value, the counts of domains that matched several items, and the declared entries.
+#[allow(clippy::type_complexity)]
+fn manual_vault(
+    a: &Args,
+    p: &crate::pipeline::Pipeline,
+    s: &Seams,
+) -> Result<(BTreeMap<String, String>, Vec<usize>, usize), vault::Reason> {
+    let name = |k: &str| format!("{}/{k}", a.repo);
+    let keys: Vec<String> = store::VAULT_KEYS.iter().map(|k| name(k)).collect();
+    let held = a.held.take(&keys).map_err(|_| vault::Reason::Key)?.0;
+    let get = |k: &str| held.get(&name(k)).cloned().ok_or(vault::Reason::Key);
+    let creds = vault::Creds {
+        client_id: get(store::VAULT_CLIENTID)?,
+        client_secret: get(store::VAULT_CLIENTSECRET)?,
+        password: get(store::VAULT_PASSWORD)?,
+        org: get(store::VAULT_ORGID)?,
+        collection: get(store::VAULT_COLLECTIONID)?,
+    };
+    let launch = vault::Launch::Direct {
+        script: s.bw_list.clone(),
+    };
+    let res = vault::read(&launch, &creds, &p.vault_pairs(), Duration::from_secs(60))?;
+    let mut vals = BTreeMap::new();
+    for v in p.steps.values().flat_map(|st| &st.vault) {
+        if let Some(x) = res.values.get(&(v.domain.clone(), v.field.clone())) {
+            vals.insert(v.env.clone(), x.clone());
+        }
+    }
+    let declared = p.steps.values().map(|st| st.vault.len()).sum();
+    Ok((vals, res.multi, declared))
+}
+
 /// `GET <api>/repos/<repo>`: the numeric id must be the one in the watch entry. Returns the default branch as the
 /// API gave it, if any, unchecked. Errors are fixed text.
 pub(crate) fn check_id(
@@ -532,6 +653,16 @@ pub(crate) fn check_id(
     token: &str,
     s: &Seams,
 ) -> Result<Option<String>, String> {
+    repo_info(repo, want, token, s).map(|(branch, _)| branch)
+}
+
+/// `check_id` and the repo's `private` flag (011 D9: a manual step run is for private repos only).
+fn repo_info(
+    repo: &str,
+    want: u64,
+    token: &str,
+    s: &Seams,
+) -> Result<(Option<String>, bool), String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(s.limits.identity)
         .redirects(0)
@@ -556,7 +687,13 @@ pub(crate) fn check_id(
     if json.as_ref().and_then(|v| v["id"].as_u64()) != Some(want) {
         return Err("id differs from the watch entry".to_string());
     }
-    Ok(json.and_then(|v| v["default_branch"].as_str().map(String::from)))
+    let private = json
+        .as_ref()
+        .is_some_and(|v| v["private"].as_bool() == Some(true));
+    Ok((
+        json.and_then(|v| v["default_branch"].as_str().map(String::from)),
+        private,
+    ))
 }
 
 /// `check_id`, and the default branch must be ref-shaped: the export fetches it. `ci` takes its ref from the

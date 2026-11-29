@@ -467,7 +467,6 @@ impl Drop for M {
 // ---- the happy path ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_marked_step_runs_with_its_needs_and_not_the_rest() {
     // FR-082: run set is the step and its needs; `check` is unmarked and not in it
     let m = M::new(&vault_claim());
@@ -478,7 +477,6 @@ fn a_marked_step_runs_with_its_needs_and_not_the_rest() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_marked_step_runs_in_a_project_with_no_schedule_table() {
     // D9: `plan` never schedules the file, `ci --step` runs it
     for table in [false, true] {
@@ -492,7 +490,6 @@ fn a_marked_step_runs_in_a_project_with_no_schedule_table() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_marked_step_without_vault_runs_and_never_calls_bw_list() {
     let m = M::new(&fixture(false, ""));
     assert_eq!(m.step("claim"), 0, "{}", m.err.text());
@@ -501,7 +498,6 @@ fn a_marked_step_without_vault_runs_and_never_calls_bw_list() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_vault_is_read_through_bw_list_directly_with_the_five_store_values() {
     // FR-044 to FR-047 manual path: org and collection as arguments, the credentials in the child environment
     let m = M::new(&vault_claim());
@@ -543,7 +539,6 @@ fn the_vault_is_read_through_bw_list_directly_with_the_five_store_values() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_step_environment_holds_the_declared_names_and_no_runner_key() {
     let m = M::new(&vault_claim());
     assert_eq!(m.step("claim"), 0, "{}", m.err.text());
@@ -562,7 +557,6 @@ fn the_step_environment_holds_the_declared_names_and_no_runner_key() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_values_are_masked_with_add_mask_lines_on_stdout() {
     // FR-046
     let m = M::new(&vault_claim());
@@ -578,7 +572,6 @@ fn the_values_are_masked_with_add_mask_lines_on_stdout() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_output_is_dark_except_the_results_line() {
     // contracts "Manual run": matching lines go to Loki, nothing else of the step's output
     let m = M::new(&vault_claim());
@@ -595,7 +588,6 @@ fn the_output_is_dark_except_the_results_line() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn one_manual_run_line_with_no_names_and_nothing_else_about_the_run() {
     // loki-lines.md: `manual run`, no repo, project or step name; step `ci`
     let m = M::new(&vault_claim());
@@ -611,7 +603,6 @@ fn one_manual_run_line_with_no_names_and_nothing_else_about_the_run() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn no_claim_no_status_no_schedule_token() {
     // FR-082: no ledger or status call, and the schedule token is never read
     let m = M::new(&vault_claim());
@@ -643,7 +634,6 @@ fn no_claim_no_status_no_schedule_token() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_rules_call_is_made_once_by_the_run_itself() {
     let m = M::new(&vault_claim());
     assert_eq!(m.step("claim"), 0, "{}", m.err.text());
@@ -665,7 +655,6 @@ fn the_rules_call_is_made_once_by_the_run_itself() {
 // ---- plain ci and an empty step ----
 
 #[test]
-#[ignore = "test-first"]
 fn plain_ci_and_an_empty_step_skip_marked_steps_and_touch_no_vault() {
     // FR-005, selection table: `ci` without `--step`, and `--step ""` means none
     for step in [None, Some("")] {
@@ -686,7 +675,6 @@ fn plain_ci_and_an_empty_step_skip_marked_steps_and_touch_no_vault() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_step_that_is_not_a_valid_name_is_a_bad_argument() {
     // FR-082: 64 characters at most, the step name alphabet; a repeat or a missing value is bad too
     let long = "a".repeat(65);
@@ -713,7 +701,6 @@ fn a_step_that_is_not_a_valid_name_is_a_bad_argument() {
 // ---- the gate table: every refusal before any bw-list call ----
 
 #[test]
-#[ignore = "test-first"]
 fn every_ref_except_main_is_refused_when_a_step_is_set() {
     // I15, D9: the runner is the single enforcement point for the ref
     for r in [
@@ -737,7 +724,6 @@ fn every_ref_except_main_is_refused_when_a_step_is_set() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_pull_request_or_fork_style_ref_is_not_a_way_around_the_gate() {
     // refs the arg parser rejects stay `bad arguments`, and none reaches a vault call
     for r in ["someone:main", "refs/pull/1/merge:x", "main..dev", "-x", ""] {
@@ -750,7 +736,6 @@ fn a_pull_request_or_fork_style_ref_is_not_a_way_around_the_gate() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn an_unmarked_or_unknown_name_is_refused_not_run_without_secrets() {
     for name in [
         "check", "install", "nope", "CLAIM", "claim2", "clai", "ci", "runner",
@@ -762,7 +747,6 @@ fn an_unmarked_or_unknown_name_is_refused_not_run_without_secrets() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_repo_that_is_not_private_is_refused() {
     let m = M::new(&vault_claim());
     m.hub.private.store(false, Ordering::SeqCst);
@@ -771,7 +755,6 @@ fn a_repo_that_is_not_private_is_refused() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn secret_branches_must_be_exactly_main() {
     for extra in [
         "secret_branches = [\"main\", \"dev\"]",
@@ -792,7 +775,6 @@ fn secret_branches_must_be_exactly_main() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn an_unprotected_main_ends_main_not_protected_before_any_bw_list_call() {
     // FR-086, T036: `ci --step` ends `[runner] main not protected`
     let cases: [(&str, u16, &str); 8] = [
@@ -815,7 +797,6 @@ fn an_unprotected_main_ends_main_not_protected_before_any_bw_list_call() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_override_runs_the_step_writes_the_warning_and_skips_the_rules_call() {
     // FR-086: `main unprotected accepted`
     let mut m = M::new(&vault_claim());
@@ -831,7 +812,6 @@ fn the_override_runs_the_step_writes_the_warning_and_skips_the_rules_call() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_override_does_not_lift_the_other_checks() {
     let mut m = M::new(&vault_claim());
     m.watch_extra = format!("{MAIN_ONLY}\naccept_unprotected_main = true");
@@ -849,7 +829,6 @@ fn the_override_does_not_lift_the_other_checks() {
 // ---- the vault read inside a manual run ----
 
 #[test]
-#[ignore = "test-first"]
 fn a_failing_bw_list_ends_vault_unavailable_with_no_container_and_no_leak() {
     // FR-076, FR-045: every exit 11 to 15 and a missing script end the same fixed line
     for code in [11, 12, 13, 14, 15, 1] {
@@ -868,7 +847,6 @@ fn a_failing_bw_list_ends_vault_unavailable_with_no_container_and_no_leak() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_missing_vault_key_in_the_store_ends_vault_unavailable_before_bw_list() {
     // FR-045: reason `key`
     let mut m = M::new(&vault_claim());
@@ -880,7 +858,6 @@ fn a_missing_vault_key_in_the_store_ends_vault_unavailable_before_bw_list() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn a_results_string_equal_to_a_vault_value_refuses_the_pipeline_after_the_read() {
     // FR-087: overlap, no container
     let toml = fixture(
@@ -918,7 +895,6 @@ fn local_dir(toml: &str) -> (PathBuf, PathBuf) {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn local_with_a_marked_vault_step_ends_vault_unavailable_and_starts_nothing() {
     // contracts "Manual run": `local` never reads the vault
     let (root, engine) = local_dir(&vault_claim());
@@ -937,7 +913,6 @@ fn local_with_a_marked_vault_step_ends_vault_unavailable_and_starts_nothing() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn plain_local_skips_marked_steps_and_reads_neither_vault_nor_secrets() {
     let (root, engine) = local_dir(&fixture(
         false,
