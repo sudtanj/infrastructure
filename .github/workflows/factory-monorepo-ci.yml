@@ -1,6 +1,7 @@
 # Starts the CI job of rust-ci-runner by hand: one container from the pinned release image. The runner does the rest (watch list check, Bitwarden, Loki probe, fetch, docker refusal, pipeline) and prints only fixed lines; see rust-ci-runner/README.md.
 # Owner exception of 2026-11-27: this workflow holds BWS_ACCESS_TOKEN (in the Environment factory-ci) and reaches Bitwarden through the image, so the constitution was amended to 1.1.0. It supersedes parts of specs/005-plain-actions-ci/, specs/006-runner-unit-tests/ and specs/007-runner-image/ (feature 008).
 # Never switch this job to a self-hosted runner: the runner container holds the host docker socket and the access token, and only the ephemeral GitHub-hosted VM contains that.
+# The optional input `step` runs one step marked `schedule = true` (feature 011): it reads the vault, so the runner alone decides (ref `main`, a private repo, the watch entry with `secret_branches = ["main"]`, a protected `main`) and refuses anything else before any vault call. Who may start it is who may dispatch this workflow: write access to this repository, from `main`, in the Environment factory-ci.
 name: factory-monorepo-ci
 
 on:
@@ -18,9 +19,13 @@ on:
         description: "project folder, or . for the repository root"
         type: string
         default: .
+      step:
+        description: "name of one step marked schedule = true to run with its vault; empty runs the normal steps"
+        type: string
+        default: ""
 
 concurrency:
-  group: factory-monorepo-ci-${{ inputs.entry }}-${{ inputs.ref }}-${{ inputs.project }}
+  group: factory-monorepo-ci-${{ inputs.entry }}-${{ inputs.ref }}-${{ inputs.project }}-${{ inputs.step }}
   cancel-in-progress: false
 
 permissions: {}
@@ -49,6 +54,7 @@ jobs:
           ENTRY: ${{ inputs.entry }}
           REF: ${{ inputs.ref }}
           PROJECT: ${{ inputs.project }}
+          STEP: ${{ inputs.step }}
         run: |
           set -eu
           DOCKER_CONFIG=$(mktemp -d); export DOCKER_CONFIG; trap 'rm -rf "$DOCKER_CONFIG"' EXIT
@@ -71,4 +77,4 @@ jobs:
             -e BWS_ACCESS_TOKEN -e GITHUB_RUN_ID -e FACTORY_CI_BWS_SERVER_URL -e FACTORY_CI_BWS_PROJECT -e GITHUB_REPOSITORY_OWNER \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$RUNNER_TEMP/ci:$RUNNER_TEMP/ci" \
-            "$RUNNER_IMAGE" ci --entry "$ENTRY" --ref "$REF" --project "$PROJECT" --work "$RUNNER_TEMP/ci"
+            "$RUNNER_IMAGE" ci --entry "$ENTRY" --ref "$REF" --project "$PROJECT" --step "$STEP" --work "$RUNNER_TEMP/ci"
