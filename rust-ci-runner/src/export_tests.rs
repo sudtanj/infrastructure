@@ -2411,8 +2411,8 @@ fn a_hung_list_call_is_unreachable_and_nothing_else_runs() {
         assert_eq!(x.gits() > 0, git_calls > 0, "{pattern}");
         assert_eq!(
             x.calls().iter().filter(|c| c.verb() == "list").count(),
-            if git_calls == 0 { 1 } else { 2 },
-            "{pattern}: a list call was repeated"
+            if git_calls == 0 { 2 } else { 3 }, // a list is tried once more (store.rs), never a third time
+            "{pattern}: wrong number of list calls"
         );
     }
 }
