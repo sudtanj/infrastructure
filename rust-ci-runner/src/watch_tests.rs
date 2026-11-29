@@ -231,7 +231,7 @@ fn limits_on_entries_and_file_size() {
 #[test]
 fn every_problem_is_reported_at_once_one_per_line() {
     // AS 9.3, contracts/watch-list.md format
-    let t = "[[watch]]\nrepo = \"a/b/c\"\n[[watch]]\nrepo = \"x/y\"\nsecrets = [\"GITHUB_X\"]\nbranches = [\"a[\"]\n[[watch]]\nrepo = \"x/y\"\n";
+    let t = "[[watch]]\nrepo = \"a/b/c\"\n[[watch]]\nrepo = \"x/y\"\nsecrets = [\"GITHUB_X\"]\nbranches = [\"a[\"]\n[[watch]]\nrepo = \"x/z\"\n[[watch]]\nrepo = \"x/z\"\n";
     let p = problems(t);
     assert!(p.len() >= 4, "{p:?}");
     assert!(p.iter().all(|l| !l.contains('\n')), "{p:?}");
@@ -245,7 +245,7 @@ fn every_problem_is_reported_at_once_one_per_line() {
         "{p:?}"
     );
     assert!(
-        p.iter().any(|l| l == "entry 3: duplicate of entry 2"),
+        p.iter().any(|l| l == "entry 4: duplicate of entry 3"),
         "{p:?}"
     );
     assert!(
