@@ -103,7 +103,7 @@ pub trait Api {
     }
     /// 011 T037: `GET rules/branches/<branch>`.
     fn rules(&self, _r: &str, _branch: &str) -> Result<Vec<Rule>, ApiError> {
-        unimplemented!("011 T037")
+        Err(ApiError::Net("rules: not supported".into()))
     }
     /// Login of the token's user.
     fn user(&self) -> Result<String, ApiError>;
@@ -362,6 +362,14 @@ struct WStatus {
 struct WLogin {
     login: String,
 }
+/// One rule of `GET rules/branches/<b>`; `parameters` differ per kind and stay a value.
+#[derive(Deserialize)]
+struct WRule {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    parameters: serde_json::Value,
+}
 #[derive(Deserialize)]
 struct WFiles {
     #[serde(default)]
@@ -371,6 +379,30 @@ struct WFiles {
 impl Api for HttpApi {
     fn user(&self) -> Result<String, ApiError> {
         Ok(self.get::<WLogin>("/user")?.login)
+    }
+
+    fn rules(&self, r: &str, branch: &str) -> Result<Vec<Rule>, ApiError> {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/');
+        if branch.is_empty() || !branch.bytes().all(plain) {
+            return Err(ApiError::Http(0, "rules: not a plain branch name".into()));
+        }
+        let rows: Vec<WRule> = self.get(&format!("/repos/{r}/rules/branches/{branch}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|w| Rule {
+                approvals: w
+                    .parameters
+                    .get("required_approving_review_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                code_owner: w
+                    .parameters
+                    .get("require_code_owner_review")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                kind: w.kind,
+            })
+            .collect())
     }
 
     fn repo(&self, r: &str) -> Result<Repo, ApiError> {

@@ -10,7 +10,7 @@ use toml::{Table, Value};
 pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 100;
 const MAX_LIST: usize = 20;
-const ENTRY_KEYS: [&str; 7] = [
+const ENTRY_KEYS: [&str; 8] = [
     "repo",
     "provider",
     "id",
@@ -18,6 +18,7 @@ const ENTRY_KEYS: [&str; 7] = [
     "secret_branches",
     "secrets",
     "allow_docker",
+    "accept_unprotected_main",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -243,6 +244,14 @@ fn scan(text: &str) -> Scanned {
                 false
             }
         };
+        let accept_unprotected_main = match t.get("accept_unprotected_main") {
+            None => None,
+            Some(Value::Boolean(true)) => Some(true),
+            Some(_) => {
+                bad.push(format!("{label}: accept_unprotected_main must be true"));
+                None
+            }
+        };
         if t.get("id").is_none() && (allow_docker || !secrets.is_empty()) {
             bad.push(format!(
                 "{label}: id is required with allow_docker or secrets"
@@ -258,7 +267,7 @@ fn scan(text: &str) -> Scanned {
                 secret_branches,
                 secrets,
                 allow_docker,
-                accept_unprotected_main: None,
+                accept_unprotected_main,
             });
         }
     }

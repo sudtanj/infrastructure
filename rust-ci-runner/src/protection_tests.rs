@@ -30,7 +30,6 @@ fn gate(rules: Vec<Rule>) -> bool {
 // ---- main_protected ----
 
 #[test]
-#[ignore = "test-first"]
 fn all_three_rules_pass_with_one_call_and_no_other() {
     // D10: one `GET rules/branches/main`
     let api = fake();
@@ -40,7 +39,6 @@ fn all_three_rules_pass_with_one_call_and_no_other() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn each_missing_rule_fails_the_gate() {
     assert!(gate(protected()));
     for (label, rules) in [
@@ -65,7 +63,6 @@ fn each_missing_rule_fails_the_gate() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_pull_request_rule_needs_one_approval_and_a_code_owner_review() {
     for (label, a, owner, want) in [
         ("0 approvals", 0, true, false),
@@ -80,7 +77,6 @@ fn the_pull_request_rule_needs_one_approval_and_a_code_owner_review() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn extra_rules_and_duplicates_do_not_change_the_answer() {
     let mut rules = protected();
     rules.push(rule("creation"));
@@ -90,7 +86,6 @@ fn extra_rules_and_duplicates_do_not_change_the_answer() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn any_error_is_not_protected() {
     // FR-086: a 403, a 404 or an unreadable answer
     for e in [
@@ -108,7 +103,6 @@ fn any_error_is_not_protected() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn the_gate_is_true_only_when_all_three_are_present() {
     // I11 over every subset, strong and weak review rules
     for mask in 0u8..8 {
@@ -136,7 +130,6 @@ fn entry(extra: &str) -> String {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn accept_unprotected_main_is_the_literal_true_or_absent() {
     // data-model.md `WatchEntry.accept_unprotected_main`
     let on = parse(&entry("accept_unprotected_main = true")).unwrap();
@@ -146,7 +139,6 @@ fn accept_unprotected_main_is_the_literal_true_or_absent() {
 }
 
 #[test]
-#[ignore = "test-first"]
 fn every_other_value_is_a_watch_file_error() {
     for bad in [
         "false",
