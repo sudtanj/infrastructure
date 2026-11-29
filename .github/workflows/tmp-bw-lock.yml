@@ -1,0 +1,32 @@
+name: tmp-bw-lock
+on:
+  push:
+    branches: ['011-ci-state-queue']
+    paths: ['.github/workflows/tmp-bw-lock.yml']
+permissions:
+  contents: read
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Lock the transitive dependencies of the pinned CLI tarball
+        run: |
+          set -eu
+          mkdir /tmp/bw && cd /tmp/bw
+          curl -fsSL --max-time 120 -o cli.tgz https://registry.npmjs.org/@bitwarden/cli/-/cli-2026.10.1.tgz
+          echo "79607f1362efca6fe1951dce7fee79bbfa7bb8f08a0d91715dece80bc1896168  cli.tgz" | sha256sum -c
+          printf '{\n  "name": "bw-runner",\n  "version": "0.0.0",\n  "private": true,\n  "dependencies": {\n    "@bitwarden/cli": "file:cli.tgz"\n  }\n}\n' > package.json
+          node --version; npm --version
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          npm ci --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund
+          test -x node_modules/.bin/bw
+          node_modules/.bin/bw --version
+          wc -l package-lock.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bw-lock
+          path: |
+            /tmp/bw/package.json
+            /tmp/bw/package-lock.json
+          retention-days: 1
