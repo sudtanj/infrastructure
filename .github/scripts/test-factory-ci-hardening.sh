@@ -395,5 +395,117 @@ eq "the plan script has no set -x" 0 "$(grep -c '^[^#]*set -x' "$here/factory-ci
 eq "the secrets library has no set -x" 0 "$(grep -c '^[^#]*set -x' "$here/factory-ci-secrets.sh")"
 has "fci_watch_list exists" "$(cat "$here/factory-ci-secrets.sh")" "fci_watch_list"
 
+
+# ---- 013 T035 a, b, h: the real workflow steps run against fake docker and gh ----
+# step_run FILE NAME: the body of the `run: |` block of the step called NAME, unindented.
+step_run() {
+  awk -v want="      - name: $2" '
+    $0 == want { on = 1; next }
+    on && /^      - / { exit }
+    on && /^        run: \|$/ { body = 1; next }
+    body { if ($0 ~ /^$/) { print ""; next } if (match($0, /^ */) && RLENGTH < 10) exit; print substr($0, 11) }
+  ' "$1"
+}
+wfdir=$here/../workflows
+mk_fakes() {
+  S=$(mktemp -d); mkdir -p "$S/bin" "$S/dg" "$S/rt"
+  cat > "$S/bin/docker" << 'EOF'
+#!/bin/bash
+d=$(dirname "$0")/..
+printf '%s\n' "$*" >> "$d/docker.calls"
+key() { printf '%s' "$1" | tr '/:@' '___'; }
+case "$1 $2 $3" in
+  "buildx imagetools inspect")
+    if [ -e "$d/dg/$(key "$4")" ]; then cat "$d/dg/$(key "$4")"; exit 0; fi
+    if [ -e "$d/inspect.other" ]; then echo "boom" >&2; exit 1; fi
+    echo "ERROR: ghcr.io/o/x: not found" >&2; exit 1 ;;
+  "buildx imagetools create") exit 0 ;;
+esac
+case "$1" in
+  pull) exit 0 ;;
+  image) cat "$d/repodigest"; exit 0 ;;
+  create) echo cid; exit 0 ;;
+  cp) : > "$3"; exit 0 ;;
+  rm) exit 0 ;;
+esac
+exit 0
+EOF
+  cat > "$S/bin/gh" << 'EOF'
+#!/bin/bash
+cat "$(dirname "$0")/../tags" 2> /dev/null
+EOF
+  chmod +x "$S/bin/docker" "$S/bin/gh"
+}
+# run_step FILE NAME [VAR=value ...]: RC, OUT (stdout and stderr), runs under bash -e like Actions.
+run_step() {
+  local f=$1 n=$2; shift 2
+  step_run "$f" "$n" > "$S/step.sh"
+  OUT=$(cd "$S" && env -i PATH="$S/bin:/usr/bin:/bin" RUNNER_TEMP="$S/rt" GITHUB_OUTPUT="$S/out" GITHUB_PATH="$S/path" "$@" bash -e "$S/step.sh" 2>&1); RC=$?
+}
+creates() { cat "$S/docker.calls" 2> /dev/null | grep -c 'imagetools create' || true; }
+
+# h: `tag latest` never moves latest to a lower semver; a missing latest may be created
+rel=$wfdir/rust-ci-runner-release.yml
+img=ghcr.io/o/rust-ci-runner
+tag_latest() { run_step "$rel" "tag latest" REPO=o/r IMAGE=$img DIGEST=sha256:new "VERSION=$1" GH_TOKEN=x; }
+setup_latest() { # setup_latest LATEST_VERSION|none TAGS...
+  mk_fakes; : > "$S/tags"; local lv=$1; shift
+  for t in "$@"; do
+    printf 'refs/tags/rust-ci-runner-v%s\n' "$t" >> "$S/tags"
+    printf 'sha256:d%s\n' "$t" > "$S/dg/$(printf '%s' "$img:$t" | tr '/:@' '___')"
+  done
+  [ "$lv" = none ] || printf 'sha256:d%s\n' "$lv" > "$S/dg/$(printf '%s' "$img:latest" | tr '/:@' '___')"
+}
+[ -n "$(step_run "$rel" "tag latest")" ] || fail "tag latest: the step body was not extracted"
+setup_latest none; tag_latest 0.5.0
+eq "latest missing: allowed" 0 "$RC"; eq "latest missing: moved once" 1 "$(creates)"; rm -rf "$S"
+setup_latest 0.5.0 0.4.0 0.5.0; tag_latest 0.5.1
+eq "upgrade 0.5.0 to 0.5.1: allowed" 0 "$RC"; eq "upgrade: moved once" 1 "$(creates)"; rm -rf "$S"
+setup_latest 0.5.0 0.4.0 0.5.0; tag_latest 0.4.0
+eq "downgrade 0.5.0 to 0.4.0: refused" 1 "$RC"; eq "downgrade: latest not moved" 0 "$(creates)"; has "downgrade: says why" "$OUT" "not moving it"; rm -rf "$S"
+setup_latest 0.5.0 0.4.0 0.5.0; tag_latest 0.5.0
+eq "re-run of the held version: allowed" 0 "$RC"; eq "re-run: moved once" 1 "$(creates)"; rm -rf "$S"
+setup_latest 0.9.0 0.9.0 0.10.0; tag_latest 0.10.0
+eq "0.9.0 to 0.10.0 compares as versions, not text" 0 "$RC"; rm -rf "$S"
+setup_latest 0.10.0 0.9.0 0.10.0; tag_latest 0.9.0
+eq "0.10.0 to 0.9.0: refused" 1 "$RC"; eq "0.10.0 to 0.9.0: latest not moved" 0 "$(creates)"; rm -rf "$S"
+setup_latest 0.5.0 0.4.0; tag_latest 0.6.0
+eq "latest matches no released tag: refused" 1 "$RC"; eq "latest matches no tag: not moved" 0 "$(creates)"; rm -rf "$S"
+setup_latest 0.5.0 0.5.0; : > "$S/inspect.other"; rm -f "$S/dg/"*latest; tag_latest 0.6.0
+eq "latest unreadable for another reason: refused" 1 "$RC"; eq "latest unreadable: not moved" 0 "$(creates)"; rm -rf "$S"
+for v in 0.5 v0.5.0 0.5.0-rc1 ''; do
+  setup_latest none; tag_latest "$v"
+  eq "version [$v] is not x.y.z: refused" 1 "$RC"; eq "version [$v]: not moved" 0 "$(creates)"; rm -rf "$S"
+done
+
+# a: `fetch runner` resolves latest to a digest ref and logs it; a set pin is used as is
+tick=$wfdir/factory-ci-tick.yml
+fetch() { run_step "$tick" "fetch runner" "OWNER=$1" "RUNNER_IMAGE_DIGEST=$2"; }
+dg=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+[ -n "$(step_run "$tick" "fetch runner")" ] || fail "fetch runner: the step body was not extracted"
+mk_fakes; echo "ghcr.io/o/rust-ci-runner@$dg" > "$S/repodigest"; fetch O ""
+eq "resolve latest: exit" 0 "$RC"; eq "resolve latest: output is the digest ref" "image=ghcr.io/o/rust-ci-runner@$dg" "$(cat "$S/out")"
+has "resolve latest: the digest is logged" "$OUT" "runner image ghcr.io/o/rust-ci-runner@$dg"
+has "resolve latest: the owner is lowercased in the pull" "$(cat "$S/docker.calls")" "pull -q ghcr.io/o/rust-ci-runner:latest"; rm -rf "$S"
+for bad in "" "<no value>" "docker.io/o/x@$dg" "ghcr.io/o/x@sha256:abc" "ghcr.io/o/x:latest" "ghcr.io/o/x@$dg"$'\n'"extra"; do
+  mk_fakes; printf '%s\n' "$bad" > "$S/repodigest"; fetch o ""
+  eq "inspect answer [$bad]: refused" 1 "$RC"; eq "inspect answer [$bad]: no image output" "" "$(cat "$S/out" 2> /dev/null)"; rm -rf "$S"
+done
+mk_fakes; echo "ghcr.io/o/rust-ci-runner@sha256:ffff" > "$S/repodigest"; fetch o "$dg"
+eq "a set pin: exit" 0 "$RC"; eq "a set pin: output is the pin" "image=ghcr.io/o/rust-ci-runner@$dg" "$(cat "$S/out")"
+eq "a set pin: latest is never inspected" 0 "$(grep -c '^image inspect' "$S/docker.calls")"
+has "a set pin: pulled by digest" "$(cat "$S/docker.calls")" "pull -q ghcr.io/o/rust-ci-runner@$dg"; rm -rf "$S"
+
+# b: the guard refuses a multi-line or malformed RUNNER_IMAGE_DIGEST
+pin=r/i@sha256:0000000000000000000000000000000000000000000000000000000000000000
+guard() { run_step "$tick" "guard, pinned images" "RUNNER_IMAGE_DIGEST=$1" "FACTORY_CI_BLOB_KEY=$KEY" FACTORY_CI_BLOB_KEY_DOCKER= "FACTORY_CI_CLONE_IMAGE=$pin" "FACTORY_CI_DIND_IMAGE=$pin"; }
+mk_fakes
+guard ""; eq "guard: empty digest passes" 0 "$RC"
+guard "$dg"; eq "guard: a valid digest passes" 0 "$RC"
+for bad in "${dg}"$'\n'"x" "x"$'\n'"${dg}" "${dg}x" "sha256:ABC" "${dg} " "latest" "sha256:${dg#sha256:}0"; do
+  guard "$bad"; eq "guard: digest [$bad] refused" 1 "$RC"
+done
+rm -rf "$S"
+
 printf '%s checks, %s failed\n' "$total" "$failed"
 [ "$failed" -eq 0 ]
