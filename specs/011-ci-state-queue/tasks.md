@@ -66,7 +66,7 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 
 ## Final Phase: Docs (last task)
 
-- [ ] T026 Update `README.md`, `rust-ci-runner/README.md` and the GitHub repository description (`gh repo edit`) as listed in FR-041: the six keys, the least-privilege wording for the schedule token, the claim releases and tags and the 4-claim retention, the `[schedule]`, `schedule = true`, `results` and `vault` syntax, the domain-match order and warning, the tick behaviour, the merge gate and `accept_unprotected_main` with the GitHub Pro caveat, `CODEOWNERS` and no agent merge rights, the entry `id`, the `bw` image copy and its single pin, the manual `step` input and its write-access boundary, the runbooks, the 10-minute budget table, the dispatcher, the pin-first release and the single rollback, the rollback order, what is deferred and why, and the risks; stop-slop applies (FR-041)
+- [x] T026 Update `README.md`, `rust-ci-runner/README.md` and the GitHub repository description (`gh repo edit`) as listed in FR-041: the six keys, the least-privilege wording for the schedule token, the claim releases and tags and the 4-claim retention, the `[schedule]`, `schedule = true`, `results` and `vault` syntax, the domain-match order and warning, the tick behaviour, the merge gate and `accept_unprotected_main` with the GitHub Pro caveat, `CODEOWNERS` and no agent merge rights, the entry `id`, the `bw` image copy and its single pin, the manual `step` input and its write-access boundary, the runbooks, the 10-minute budget table, the dispatcher, the pin-first release and the single rollback, the rollback order, what is deferred and why, and the risks; stop-slop applies (FR-041)
 
 ## Dependencies
 

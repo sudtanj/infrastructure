@@ -1,10 +1,11 @@
 # infrastructure
 
-The factory CI runner (`rust-ci-runner`) and every GitHub Actions workflow for sudtanj's repositories. The runner is a Rust binary. A scheduled tick finds new commits in the repos listed in the Bitwarden key `FACTORY_CI_REPOS`, runs the steps each repo declares in its `.factory-ci.toml` inside containers, and posts commit statuses. Logs go to Grafana Loki. Folders under `docker/` become public multi-arch Docker Hub images.
+The factory CI runner (`rust-ci-runner`) and every GitHub Actions workflow for sudtanj's repositories. The runner is a Rust binary. A scheduled tick finds new commits in the repos listed in the Bitwarden key `FACTORY_CI_REPOS`, runs the steps each repo declares in its `.factory-ci.toml` inside containers, and posts commit statuses. A project can also run on a schedule, once per slot, and read logins from a Bitwarden vault. Logs go to Grafana Loki. Folders under `docker/` become public multi-arch Docker Hub images.
 
 Docs:
 
-- `rust-ci-runner/README.md`: how the runner works, setup, release, limits.
+- `rust-ci-runner/README.md`: how the runner works, setup, release, limits, scheduled runs and the vault.
+- `specs/011-ci-state-queue/`: the spec, plan, tasks and quickstart of scheduled runs and the vault login.
 - `specs/014-secrets-exporter/`: the spec, plan, tasks and quickstart of the secrets exporter.
 - `docker/README.md`: how to add a public Docker image and refresh its pins.
 - `specs/002-ci-runner/`: the spec, plan, tasks and quickstart.

@@ -290,6 +290,34 @@ The pipeline never lists a secret. The token reaches only the Hub login request 
 
 The sidecar is privileged. Whoever controls a `main` build step can reach the host through it and is effectively a token holder. `main` is owner-merged, and the check is review help, not a barrier. Rootless BuildKit is the future fix and is out of scope. After a publish, pull the image without a login and confirm both tags list the two platforms (the post-publish check in the root `README.md`).
 
+## Scheduled runs and the vault (0.7.0)
+
+A project can run on a clock and log in to a vault. Nothing changes for a project that does not ask.
+
+**`[schedule]`.** `every = "1d"` (15m to 31d, units m, h, d) and an optional `offset = "15m"`. A slot starts at `offset` plus a multiple of `every`, UTC, by the server clock. The table needs at least one step with `schedule = true`. A marked step never runs on a push, under plain `ci` or under `local`; it runs on a scheduled row and on `ci --step NAME`. It may `depends_on` an unmarked step, which then runs with it. A marked step in a file with no `[schedule]` is allowed: the tick never schedules it, `ci --step` can run it.
+
+**Who is scheduled.** Only `main` of a private repo whose watch entry has an `id`, `allow_docker` off and `secret_branches = ["main"]`. An entry with a schedule file and no `id` gets one problem line, `entry N: scheduling needs an id`. A push row for the same commit wins; the scheduled row waits for the next tick. A `pending` status, or an `error` on the schedule context newer than `min(every, 1 hour)`, also holds it back.
+
+**The claim.** One run per slot, kept in the watched repo as a prerelease with the tag `factory-ci-schedule/<project>/<slot>-<n>` (`.` is written `-`). The body is `r`, `p` or `f`, the server time and the run id. The job creates it after the checks and the vault read; a second create answers 422 and ends silently. A claim stuck in `r` for an hour is stale and the slot gets one more try (`-1`), then one `error` and no third run. The 4 newest claims of a project stay; the job deletes older ones. They show on the Releases page of the watched repo. To rerun a slot by hand: `gh release delete factory-ci-schedule/<project>/<slot>-0 --cleanup-tag --yes`.
+
+**Keys.** Six keys join the four runner keys, resolved as `<repo>/<NAME>` and taken once by the job. `FACTORY_CI_SCHEDULE_TOKEN` is a fine-grained token for that one repo, Contents read and write, nothing else; it goes only in the `Authorization` header of `api.github.com` calls. Rotate it before its 90 days end; the job logs `schedule token expires in <n> days` at 14 or fewer. The other five are `FACTORY_CI_VAULT_CLIENTID`, `_CLIENTSECRET`, `_PASSWORD`, `_ORGID` and `_COLLECTIONID`. None may appear in a `secrets` list or a vault `env`.
+
+**Vault.** A marked step lists `vault = [{ domain = "example.com", field = "username", env = "SITE_USER" }]`. `field` is `username`, `password` or a custom field name; at most 20 entries per step and 50 per file. The runner reads the collection through `bw-list` (in the runner image, one pin) and, per domain, takes the login item whose https URI is the domain or a subdomain, lowest item id first. Keep one item per domain: when several match, the job writes `vault domain matched <n> items` and an alert fires. The step gets only the names it declares. A failure ends the row with `vault unavailable` and a closed reason; the slot stays due and the plan backs off for `min(every, 1 hour)`.
+
+**Output.** A step with secrets or vault names ships nothing. A scheduled run is dark entirely, except lines equal to a string of `results = ["claimed", "not ready"]` (up to 8 strings of 1 to 80 printable ASCII characters). They go to Loki as `result <string>`, and the last one is the description of a passing status. A declared string that overlaps a secret or vault value refuses the row before the claim.
+
+**Status.** One status per run on `factory-ci-schedule` (root) or `factory-ci-schedule/<project>`. An `error` always posts. A `success` or `failure` posts only when it differs from the last one and that one is at least an hour old. Test gates read named contexts, never the combined state.
+
+**Tick behaviour and budget.** The job looks the slot up read only, pulls the step images, reads the vault, then creates the claim, so a taken slot costs no vault login. The pipeline gets 10 minutes from its start (under 7 is the target); the pull is outside that.
+
+**Merge gate.** `plan` and `ci --step` call `GET /repos/{o}/{r}/rules/branches/main` once. `main` needs a pull-request rule with one approval and code-owner review, no force push and no deletion; otherwise no scheduled row and no manual run (`main not protected`). Private-repo rulesets need GitHub Pro on a personal account. Without it set `accept_unprotected_main = true` in the entry, which runs with a warning (`main unprotected accepted`). Add a `CODEOWNERS` file, keep the bypass list empty and give no agent merge rights. 0.6.0 refuses the key: remove it before a rollback.
+
+**Manual run of one step.** `factory-monorepo-ci` has an optional input `step`. `ci --step claim` runs that marked step and its needs on ref `main` of a private repo under the same entry rules and gate, and writes no claim and no status. The runner refuses any other ref (`step not allowed`) before a vault call. Anyone who can dispatch the workflow (write access to this repo, from `main`, in the Environment `factory-ci`) can start it. Do not start one inside a slot window; no lock exists. `local --step` on a vault step ends `vault unavailable`.
+
+**Release and rollback.** Pin first: record the 0.6.0 digest, set `RUNNER_IMAGE_DIGEST` to it, tag `rust-ci-runner-v0.7.0`, pin the new digest, watch two ticks, clear the variable. Roll back to the recorded digest, never an empty value. Before that remove `[schedule]`, `schedule = true`, `results` and `vault` from project files and `accept_unprotected_main` from the entry, because 0.6.0 refuses them. Alerts are in `rust-ci-runner/alerts/factory-ci.yaml`.
+
+**Deferred, and risks.** The queue, state files and artifacts of the earlier design are not built (`specs/011-ci-state-queue/deferred/`). Known limits: a cancelled job leaves its claim in `r` until it goes stale (one retry after an hour); a manual and a scheduled run can overlap; the first matching item by id can be a subdomain item; every `run` item now pulls an image with `bw` (about 70 to 90 MB more); a free GitHub plan cannot pass the merge gate.
+
 ## Run a pipeline locally
 
 ```sh
