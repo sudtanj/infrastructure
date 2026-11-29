@@ -64,6 +64,28 @@ fci_key_value() {
   [ -n "$FCI_VALUE" ]
 }
 
+# fci_watch_list FILE: the value of FACTORY_CI_REPOS from FCI_JSON into FILE, with no added newline.
+# 0 written. 1 on failure, with FCI_ERR a fixed line: the value is never printed. Clears FCI_JSON
+# and FCI_VALUE on every path. Over 65536 bytes (LC_ALL=C counts bytes) is refused before the write,
+# the same limit as watch.rs.
+fci_watch_list() {
+  local rc=0
+  FCI_ERR=
+  fci_key_value FACTORY_CI_REPOS || rc=$?
+  case $rc in
+    0) ;;
+    2) FCI_ERR="watch list key FACTORY_CI_REPOS found more than once" ;;
+    *) FCI_ERR="watch list key FACTORY_CI_REPOS not found or empty" ;;
+  esac
+  if [ "$rc" -eq 0 ] && [ "${#FCI_VALUE}" -gt 65536 ]; then
+    FCI_ERR="watch list is larger than 64 KiB"
+  elif [ "$rc" -eq 0 ]; then
+    printf '%s' "$FCI_VALUE" > "$1" || FCI_ERR="cannot write the watch list"
+  fi
+  FCI_JSON= FCI_VALUE=
+  [ -z "$FCI_ERR" ]
+}
+
 # fci_lookup NAME: sources in the order of FR-040, first match wins. Needs FCI_REPO, FCI_REPO_ID (may
 # be empty) and FCI_SHARED (space-separated shared names). Returns as fci_key_value.
 fci_lookup() {

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # The plan step (contracts/tick-workflow.md, plan-output.md; FR-045, FR-059). Run from B's checkout.
-#   A  rust-ci-runner plan --repos ... --rows-out CAND     GitHub reads only
+#   A  rust-ci-runner plan --repos LIST --rows-out CAND     GitHub reads only
 #   B  only when CAND holds rows: check the store, fetch the log credentials
 #   C  rust-ci-runner plan --rows-in CAND ...               refusals, cap, posts
 # then each final row is encrypted and only {n, blob}, counts and fail_tick reach $GITHUB_OUTPUT.
-# A failure appends its reason to $GITHUB_STEP_SUMMARY, writes no output and exits 1. An idle tick
-# makes no store call.
+# 013: LIST is the Bitwarden key FACTORY_CI_REPOS, written to a mode 0600 temp file that every exit
+# path removes. A failure appends its reason to $GITHUB_STEP_SUMMARY, writes no output and exits 1.
+# An idle tick makes one store call (the list), a tick with work two.
 set +x
 umask 077
 export LC_ALL=C
@@ -20,11 +21,12 @@ tmp=${RUNNER_TEMP:-/tmp}
 cand=$tmp/fci-cand.json
 rows=$tmp/fci-rows.json
 summary=$tmp/fci-summary.md
+list=
 rm -f "$cand" "$rows" "$summary"
 
 fail() {
   [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '%s\n' "$(fci_clean "$1")" >> "$GITHUB_STEP_SUMMARY"
-  rm -f "$cand" "$rows" "$summary"
+  rm -f "$cand" "$rows" "$summary" "$list"
   exit 1
 }
 
@@ -36,7 +38,12 @@ run() {
   env -u BWS_ACCESS_TOKEN -u BWS_ACCESS_TOKEN_DOCKER -u FACTORY_CI_BLOB_KEY -u FACTORY_CI_BLOB_KEY_DOCKER "$runner" "$@"
 }
 
-run plan --repos .github/factory-ci-repos.toml --rows-out "$cand" || fail "plan failed before any status was posted"
+[ -n "${BWS_ACCESS_TOKEN:-}" ] || fail "BWS_ACCESS_TOKEN is not set"
+list=$(mktemp "$tmp/fci-list.XXXXXX" 2> /dev/null) || fail "cannot create a temp file"
+fci_list "${FACTORY_CI_BWS_PROJECT:-}" "$BWS_ACCESS_TOKEN" || fail "$FCI_ERR"
+fci_watch_list "$list" || fail "$FCI_ERR"
+run plan --repos "$list" --rows-out "$cand" || fail "plan failed before any status was posted"
+rm -f "$list"
 total=$(jq '.rows | length' "$cand") || fail "plan wrote an unreadable candidate file"
 
 if [ "$total" -gt 0 ]; then
