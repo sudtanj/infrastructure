@@ -128,6 +128,7 @@ pub struct Candidates {
     pub unchecked: Vec<String>,
     /// Repos reached, whether or not they gave a problem.
     pub checked: usize,
+    #[serde(default)]
     pub sched: SchedStats,
 }
 
