@@ -703,9 +703,11 @@ fn hostile_check_prints_numbers_only_from_a_file_and_from_stdin() {
 
 #[test]
 fn hostile_phase_a_refuses_the_invalid_list_for_every_owner_value() {
+    // 013 T036: with the right owner the valid entries (1 and 7) are planned and the five bad ones are
+    // numbered problems; with a missing or wrong owner no entry is usable, so nothing is planned
     let sb = Sandbox::new();
     let f = sb.write("hostile.toml", &hostile_invalid());
-    for owner in [Some(OWN), None, Some("somebody-else"), Some("")] {
+    for owner in [None, Some("somebody-else"), Some("")] {
         let gh = Gh::start(424_242, false);
         let (o, out) = phase_a(&sb, &f, &gh.url, owner);
         assert_eq!(o.status.code(), Some(1), "{owner:?}");
@@ -713,6 +715,22 @@ fn hostile_phase_a_refuses_the_invalid_list_for_every_owner_value() {
         assert!(!out.exists(), "{owner:?}");
         assert!(gh.requests().is_empty(), "{owner:?}");
     }
+    let gh = Gh::start(424_242, false);
+    let (o, out) = phase_a(&sb, &f, &gh.url, Some(OWN));
+    assert!(o.status.success(), "{}", out_text(&o));
+    marker_free(&format!("{}{}", stdout(&o), stderr(&o)));
+    let cand: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let problems: Vec<String> = cand["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().to_string())
+        .collect();
+    for want in EXPECTED_INVALID {
+        assert!(problems.iter().any(|p| p == want), "{want}: {problems:?}");
+    }
+    marker_free(&format!("{problems:?}{}", cand["unchecked"]));
 }
 
 #[test]
