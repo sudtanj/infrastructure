@@ -151,8 +151,8 @@ jobs:
           docker run --rm --platform linux/arm64 --entrypoint sh "$ref" -c 'bws --version'
           # The watch gate runs before Bitwarden, so a repo outside the list needs no token.
           set +e
-          err=$(docker run "${flags[@]}" -v "$GITHUB_WORKSPACE/.github/factory-ci-repos.toml:/etc/factory-ci/repos.toml:ro" \
-            "$ref" ci --repos /etc/factory-ci/repos.toml --repo x/y --ref main --work "$RUNNER_TEMP/ci" 2>&1 >/dev/null)
+          err=$(docker run "${flags[@]}" \
+            "$ref" ci --repo x/y --ref main --work "$RUNNER_TEMP/ci" 2>&1 >/dev/null)
           code=$?
           set -e
           [ "$code" = 1 ] && [ "$err" = "[runner] repository or ref not in the watch list" ] \

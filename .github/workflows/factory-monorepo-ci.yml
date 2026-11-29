@@ -6,10 +6,10 @@ name: factory-monorepo-ci
 on:
   workflow_dispatch:
     inputs:
-      repo:
-        description: repository to run, owner/name; it must be in .github/factory-ci-repos.toml
+      entry:
+        description: number of the entry in the watch list, from 1
         type: string
-        default: sudtanj/factory-monorepo
+        required: true
       ref:
         description: branch to run; it must match the branches of its watch entry
         type: string
@@ -20,14 +20,15 @@ on:
         default: .
 
 concurrency:
-  group: factory-monorepo-ci-${{ inputs.repo }}-${{ inputs.ref }}-${{ inputs.project }}
+  group: factory-monorepo-ci-${{ inputs.entry }}-${{ inputs.ref }}-${{ inputs.project }}
   cancel-in-progress: false
 
 permissions: {}
 
 env:
   # Pinned by digest; bump this line after each release, by a reviewed commit.
-  RUNNER_IMAGE: ghcr.io/sudtanj/rust-ci-runner:0.3.0@sha256:4eabc0b839c1e41912523b6499db2701d2242a2ea104df9cad38b66d9f4bd3d7
+  # PLACEHOLDER digest (deadbeef x8): 0.5.0 is not released yet; the lead replaces it at T015 with the release digest.
+  RUNNER_IMAGE: ghcr.io/sudtanj/rust-ci-runner:0.5.0@sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
 
 jobs:
   ci:
@@ -47,7 +48,9 @@ jobs:
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           FACTORY_CI_BWS_SERVER_URL: ${{ vars.FACTORY_CI_BWS_SERVER_URL }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ inputs.repo }}
+          FACTORY_CI_BWS_PROJECT: ${{ vars.FACTORY_CI_BWS_PROJECT }}
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          ENTRY: ${{ inputs.entry }}
           REF: ${{ inputs.ref }}
           PROJECT: ${{ inputs.project }}
         run: |
@@ -60,8 +63,7 @@ jobs:
             --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" \
             --cap-drop ALL --security-opt no-new-privileges --read-only \
             --tmpfs /tmp:rw,size=64m -e HOME=/tmp \
-            -e BWS_ACCESS_TOKEN -e GITHUB_RUN_ID -e FACTORY_CI_BWS_SERVER_URL \
+            -e BWS_ACCESS_TOKEN -e GITHUB_RUN_ID -e FACTORY_CI_BWS_SERVER_URL -e FACTORY_CI_BWS_PROJECT -e GITHUB_REPOSITORY_OWNER \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$RUNNER_TEMP/ci:$RUNNER_TEMP/ci" \
-            -v "$GITHUB_WORKSPACE/.github/factory-ci-repos.toml:/etc/factory-ci/repos.toml:ro" \
-            "$RUNNER_IMAGE" ci --repos /etc/factory-ci/repos.toml --repo "$REPO" --ref "$REF" --project "$PROJECT" --work "$RUNNER_TEMP/ci"
+            "$RUNNER_IMAGE" ci --entry "$ENTRY" --ref "$REF" --project "$PROJECT" --work "$RUNNER_TEMP/ci"
