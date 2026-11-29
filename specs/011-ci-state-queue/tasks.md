@@ -66,7 +66,7 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 
 ## Phase 5: Review fixes
 
-- [ ] T041 Alert `main unprotected accepted` also matches tick rows: expr filter `|~ "(main|schedule) unprotected accepted"` in `alerts/factory-ci.yaml` (reviewer B1)
+- [x] T041 Alert `main unprotected accepted` also matches tick rows: expr filter `|~ "(main|schedule) unprotected accepted"` in `alerts/factory-ci.yaml` (reviewer B1)
 - [ ] T042 `ledger::sweep` returns a failure result and `job.rs` writes `claim sweep failed` (FR-079, B2)
 - [ ] T043 Plan heartbeat emits `schedule ignored <n>` (FR-071)
 - [ ] T044 `rust-ci-runner/README.md` gets the remaining FR-041 wording: tick latency, slot coalescing, tick on GitHub-hosted runners, 14-day token reminder (FR-041)
@@ -78,7 +78,7 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 - [ ] T050 `github.rs` `file()` cap raised from 64 KiB to 256 KiB to match the pipeline limit, with a test (reviewer 5)
 - [ ] T051 Scheduled prepare errors post the fixed `PIPELINE_REFUSED` text to the public status, detail to Loki only, with a test (FR-072, reviewer 7)
 - [ ] T052 Merge gate in `protection.rs` also requires `dismiss_stale_reviews_on_push` and `require_last_push_approval`; no CODEOWNERS fetch; spec, contracts, tests and quickstart (empty ruleset bypass list) updated (security F1)
-- [ ] T053 Add `--test bw_list` to the integration command in `rust-ci-runner/.factory-ci.toml` (qa)
+- [x] T053 Add `--test bw_list` to the integration command in `rust-ci-runner/.factory-ci.toml` (qa)
 - [ ] T054 Pin `@bitwarden/cli` transitive dependencies: committed `package-lock.json`, Dockerfile `npm ci --ignore-scripts --omit=dev` (security F2); before the first live vault run
 
 ## Final Phase: Docs (last task)

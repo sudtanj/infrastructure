@@ -183,7 +183,7 @@ groups:
           - refId: A
             datasourceUid: loki
             relativeTimeRange: { from: 3600, to: 0 }
-            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |= "main unprotected accepted" [24h]))' }
+            model: { refId: A, queryType: instant, expr: 'sum(count_over_time({service_name="factory-ci"} |~ "(main|schedule) unprotected accepted" [24h]))' }
           - refId: C
             datasourceUid: __expr__
             model: { refId: C, type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }] }
