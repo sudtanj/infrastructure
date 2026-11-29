@@ -13,7 +13,9 @@ Two features ride the existing tick, as runner 0.7.0 and 0.8.0, on top of `main`
 1. **Schedule.** A project's `.factory-ci.toml` gets `[schedule]` (`every`, `offset`, UTC, 15-minute floor) and one or more steps marked `schedule = true`. `plan` reads the project's pipeline at the tip of `main`, computes the due slot and looks up one release in the watched repo itself, tag `factory-ci-schedule/<project>/<slot-UTC>-<n>`. No claim for the slot (or a stale one) gives a scheduled row (`prev_sha == sha`). The run job creates that release with `FACTORY_CI_SCHEDULE_TOKEN`; GitHub answers 422 to a second create of one tag, which is the atomic claim. The job runs only the marked steps and what they need, sets the release body to `p` or `f`, posts one status to `factory-ci-schedule/<project>`, and keeps the 4 newest claims of the project.
 2. **Vault.** A marked step declares `vault = [{ domain, field, env }]`. On a scheduled `main` row the runner reads five keys from the names file, unlocks the Bitwarden Password Manager with `bw`, lists the one dedicated collection, picks per domain the lowest-id login with an https URI on that domain or a subdomain, reads only the declared fields, logs out, deletes the `bw` data directory, and starts the steps with those values. `bw` is installed on the tick VM by one new workflow step (the runner image does not reach the tick VM).
 
-Everything is Rust and toml except that one workflow step. No script, Dockerfile, manual workflow or watch file changes.
+Everything is Rust and toml except two workflow edits: one added `install bw` step in the tick (0.8.0) and one added input `step` in the manual workflow (0.7.0), plus the `bw` bundle in the Dockerfile (0.8.0).
+
+3. **Manual run.** `ci --step NAME` (a new optional input of the manual workflow) runs one marked step and its needs on demand, under the same gates as a scheduled row, with no claim and no status (D9). Marked steps without `vault` run from 0.7.0; a real Honeygain test run needs the vault in the manual container and works from 0.8.0.
 
 ## Architecture decisions and rejected alternatives
 
@@ -75,6 +77,18 @@ A push row is untouched: steps 1, 3 (`for_push()`), then the usual run and post.
 
 0.7.0 then 0.8.0, each tagged on a green `main`; the tick takes each by `gh variable set RUNNER_IMAGE_DIGEST`. The `bw` workflow step merges with 0.8.0 (it is inert before: nothing calls `bw`). The manual `ci` runs the same variable or `:latest`, so it gets each release too; it skips marked steps.
 
+
+### D9 Manual run of one marked step
+
+Owner requirement of 2026-11-29. The manual workflow `factory-monorepo-ci.yml` gets an optional input `step`; `ci` gets `--step NAME`. With a step, `ci` runs `Pipeline::only(NAME)` (the step and its needs) after the same checks a scheduled row passes: the entry matches, the repo is private, the ref is exactly `main`, `secret_branches` is exactly `["main"]` (`store_allowed`), and `NAME` is marked `schedule = true`. Anything else ends `[runner] step not allowed` before a `bw` call or container (new fixed line in `FAULTS`). No claim, no schedule status, no schedule token; one Loki line `manual run`. Step output is as dark as on a scheduled run because the engine already withholds the output of a step that holds secrets.
+
+Authorization: `workflow_dispatch` is open only to users with write access to the infrastructure repo, runs only from `main` of that repo (the job's `if`) and in the Environment `factory-ci`. The runner adds the data gates; it cannot know who clicked. This boundary is stated in the README and the workflow comment.
+
+Unmarked step: refused. Rejected alternative: run it without secrets. It would make `--step` mean two things, the plain `ci` run already covers unmarked steps, and the mark stays the one place that says a step may touch secrets.
+
+Vault in the manual container: the manual `ci` runs the image in a container, so the tick VM's `bw` does not reach it. 0.8.0 adds `bw` to the image (Node bundle, owner's original wording) and `ci` reads the five vault keys in its one `bws` call as `<repo>/<NAME>` rows added to the allowed names for this run only. Rejected: mount the VM's glibc `bw` into the Alpine container (musl cannot run it), run the manual job on the VM like the tick (a rewrite of the manual workflow).
+
+Release: flag, gate and input need no vault, so they ship in 0.7.0 and run marked steps without `vault`. A real Honeygain test run needs the vault, so it works from 0.8.0. `local --step` on a marked step with `vault` ends `vault unavailable`; `local` never reads the vault.
 ## Technical Context
 
 **Language/Version**: Rust 2021, `rust:1.90` in the pipeline, musl static binary in the release.
@@ -142,16 +156,18 @@ rust-ci-runner/src/ schedule.rs ledger.rs vault.rs (+ *_tests.rs), changes below
 | `github.rs`, `fake.rs` | `Api::file`, `Api::release`, `TreeEntry.sha`, fake files, releases, clock |
 | `plan.rs`, `projects.rs` | D7; `schedule_context(project)` next to `context` |
 | `job.rs` | `load_pipeline` run kind; prepare names; intake; scheduled flow; `status` routing; deadline cap; vault wiring (0.8.0) |
-| `ci.rs` | `for_push()` (skip marked steps) |
+| `ci.rs` | `for_push()` (skip marked steps without `--step`); `--step NAME` gate and run set; the vault read in 0.8.0 (T031, T033) |
 | `engine.rs` | only if vault names need a hook beyond `ctx.secrets`; otherwise unchanged |
 | `rust-ci-runner/.factory-ci.toml` | process groups for `ledger_http_tests::` and `job_schedule_tests::` with `--skip` flags |
 | `rust-ci-runner/Cargo.toml`, `Cargo.lock` | version 0.7.0, later 0.8.0 (root package entry only) |
 | `.github/workflows/factory-ci-tick.yml` | one `install bw` step in `run` (0.8.0) |
+| `.github/workflows/factory-monorepo-ci.yml` | optional input `step`, concurrency group, `--step` argument, comment (0.7.0, T032) |
+| `rust-ci-runner/Dockerfile` | `nodejs` and the pinned `bw` bundle with a wrapper (0.8.0, T034) |
 | `README.md`, `rust-ci-runner/README.md`, GitHub description | last task |
 
 ### Not changed
 
-`.github/scripts/*`, `rust-ci-runner/Dockerfile`, `factory-monorepo-ci.yml`, the other workflows, `rust-ci-runner/scripts`, the watch file (it is a Bitwarden value).
+`.github/scripts/*`, the other workflows, `rust-ci-runner/scripts`, the watch file (it is a Bitwarden value). `rust-ci-runner/Dockerfile` and `factory-monorepo-ci.yml` change only as listed above (image 0.8.0, workflow input 0.7.0).
 
 ## Data and API contracts
 
@@ -173,6 +189,7 @@ rust-ci-runner/src/ schedule.rs ledger.rs vault.rs (+ *_tests.rs), changes below
 Not supplied by the lead in this brief; recorded here as my own assessment.
 
 - One workflow step is added to the `run` job (0.8.0). It runs on every `run` item that has `BWS_ACCESS_TOKEN`: about 46 MB download, 143 MB unpacked, a few seconds. Mitigation if it hurts: a plan output that gates the step (needs a script edit, so not now).
+- The manual workflow gains one input; the step value travels in an env var and is passed only when non-empty. The image grows by about 70 to 90 MB in 0.8.0 (`nodejs` plus the bundle); the selftest builds it and records the size. `RUN bw --version` guards amd64.
 - The pin lives in the workflow step, not in a script, so the shell tests do not change. `factory-ci-lint-workflow.sh` is line based; the step must keep the layout of `install bws` (the engineer runs the lint and the shell tests; they are cheap shell, not cargo).
 - Rate and budget: a daily project costs about 290 GETs a day on `FACTORY_CI_TOKEN` (one per tick), far under 5,000 an hour. Claims cost about 4 calls a day.
 - Releases and tags accumulate at most 4 per project.
@@ -188,6 +205,7 @@ Not supplied by the lead in this brief; recorded here as my own assessment.
 - Vault: `bw` runs with a cleared environment per call; the data directory is 0700 and removed before any step; the session key lives in memory only; only the declared values leave `vault.rs`, and only to the steps that declared them. The list call does bring every item of the collection (including other passwords) into runner memory; they are parsed for id, type and URIs and dropped. Item and domain names never reach a log, status or argv.
 - Domain match: https only, no userinfo, host equal or a dot-bounded suffix, so `evilhoneygain.com` and `honeygain.com.evil.test` fail. A subdomain item with a lower id wins over the apex item (R13).
 - Abuse by a branch author: only code on `main` of an entry with the literal `secret_branches` can mark steps that read the vault; a marked step cannot run on a push row; `vault` on an unmarked step is refused.
+- Manual dispatch: `workflow_dispatch` is the authorization boundary (write access to the infrastructure repo, `main`, Environment `factory-ci`); the runner gates are data checks only. A marked step reached by hand reads the vault like a scheduled run; the step is reviewed code on `main`, the run leaves a `manual run` Loki line, no claim, no status.
 - Forged claim bodies need write access to the repo; the stale rule bounds the harm to two extra runs of one slot.
 
 ## Engineer briefs (ordered)
@@ -196,7 +214,7 @@ Common constraints for every brief: no cargo, docker or builds on the agent VM (
 
 Parallelism: T001 first and alone. Then T002 to T008 in parallel (one file each). Then T010 to T013 in parallel; T014 after T013 and T010; T015 after T011 to T014; T016 after T015; T017 closes 0.7.0. The 0.8.0 phase T020 to T025 starts after T018 (tag) and runs T020 and T022 in parallel.
 
-- **T001 Skeleton.** Goal: modules compile with empty bodies so tests can be written. Files: `lib.rs`, empty `schedule.rs`, `ledger.rs` (declare `trait Claims` and its types), empty test files. Accept: `cargo test --no-run` compiles in CI; no behaviour. Constraint: no dependency change.
+- **T001 Skeleton.** Goal: modules compile with empty bodies so tests can be written. Files: `lib.rs`, empty `schedule.rs`, `ledger.rs` (declare `trait Claims` and its types), empty test files including `ci_manual_tests.rs`. Accept: `cargo test --no-run` compiles in CI; no behaviour. Constraint: no dependency change.
 - **T002 Schedule tests (FR-001).** File `schedule_tests.rs`: regex table (`15m`, `31d`, `14m`, `32d`, `0m`, `1d`, unit and spacing errors), `offset` rules, `due` at slot boundaries, `1d/15m` is 00:15 UTC, `7d` Thursday, `stamp` format.
 - **T003 Pipeline tests (FR-001, FR-042, FR-080, FR-081).** File `pipeline_schedule_tests.rs`: every refusal of the contract, the selection table (push, scheduled, `ci`, `local`), vault entry validation (domain shapes, env names across `env`/`secrets`/vault, 20 and 50 limits, same env same pair across steps allowed), `docker = true` combinations.
 - **T004 Ledger tests (FR-003, FR-063, FR-064, FR-079).** Files `ledger_tests.rs` (over `FakeReleases` with a fake clock) and `ledger_http_tests.rs` (tiny_http): tag grammar and canary search (no secret, domain, field in any tag, name, body or request path), body parse and stale boundaries (3599/3600, 120/121), `decide` table, two racing creates (one 201, one 422), create timeout then lookup, other 4xx, `PATCH` retries and pause, sweep keeps 4 and never the current slot, list and delete failures never change the outcome, host fixed and redirects off.
@@ -211,7 +229,7 @@ Parallelism: T001 first and alone. Then T002 to T008 in parallel (one file each)
 - **T014 Plan and API (FR-002, FR-065, FR-068).** `Api::file`, `Api::release`, `TreeEntry.sha`, `Date` parse in `util.rs`, plan logic of D7, `secrets_ok`; after T005, T010, T013.
 - **T015 Job (FR-003, FR-004, FR-066 to FR-074).** Prepare names, intake, scheduled flow of D5 (without the vault until T023), status routing, deadline, `ci` and `local` skip marked steps; after T006, T011 to T014.
 - **T016 `ci` and docs of behaviour:** folded into T015 (no separate step).
-- **T017 Version 0.7.0 and groups (FR-038).** `Cargo.toml`, `Cargo.lock` root entry, process groups in `rust-ci-runner/.factory-ci.toml`; run `git diff --stat origin/main -- .github` (empty) and the pre-merge checks; after T015.
+- **T017 Version 0.7.0 and groups (FR-038).** `Cargo.toml`, `Cargo.lock` root entry, process groups in `rust-ci-runner/.factory-ci.toml`; run `git diff --stat origin/main -- .github` (lists only `factory-monorepo-ci.yml`, from T032) and the pre-merge checks; after T015, T031, T032.
 - **T018 Release 0.7.0 (FR-038).** Tag `rust-ci-runner-v0.7.0` on the passing `main` commit, wait for the release workflow, record the digest, `docker pull` check (owner or approved agent).
 - **T019 Tick variable (FR-038).** Record `gh variable get RUNNER_IMAGE_DIGEST`, set the new digest, watch two ticks (`fail_tick=0`, same statuses, no scheduled row, no new public line), roll back on any failure; owner-run or approved in writing.
 - **T020 Workflow step (FR-075).** Add `install bw` to the `run` job of `factory-ci-tick.yml` after `install bws`; re-verify the pin against the release; run `factory-ci-lint-workflow.sh` and the shell tests; `git diff --stat origin/main -- .github` lists that one file; parallel with T022.
@@ -222,6 +240,15 @@ Parallelism: T001 first and alone. Then T002 to T008 in parallel (one file each)
 - **T025 First real Lucky Pot run (quickstart section 5);** owner or approved agent; after T021, T024.
 - **T026 Docs (last).** `README.md`, `rust-ci-runner/README.md`, repo description (`gh repo edit`) as listed in FR-041; stop-slop applies.
 
+Manual step run (owner requirement of 2026-11-29; D9). IDs T030 to T035 keep the numbering of T001 to T026 stable.
+
+- **T030 Manual-run tests (FR-082, FR-083, SC-012).** File `ci_manual_tests.rs` (module declared in T001), in the ordinary no-server group: `--step` parse (valid name, empty, over 64 characters, bad characters), the gate table (private repo and ref `main` and literal `secret_branches` and marked step runs; ref `feature-x`, a pull-request-style ref and a fork-style ref are refused; unmarked name refused; unknown name refused; non-private repo refused; `secret_branches = ["main", "dev"]` refused), the run set (only the step and its needs), no `FACTORY_CI_SCHEDULE_TOKEN` read, no ledger or status call (fake `Api` and `Claims` record zero calls), one Loki line `manual run` with no repo, project or step name, a marked step with `vault` ends `vault unavailable` in 0.7.0, `ci` without `--step` skips marked steps, `local --step` on a marked vault step ends `vault unavailable`, output dark for a step that holds secrets. Parallel with T002 to T008.
+- **T031 `ci --step` (FR-082, FR-083).** In `rust-ci-runner/src/ci.rs`: `Args.step`, `parse_args`, the gate (reuse `WatchEntry::store_allowed(branch, private)` and read `private` from the repo lookup `check_id` already makes), select with `Pipeline::only(step)` after checking the step is marked, refuse everything else with the new fixed line `step not allowed` (add it to `FAULTS` in `log.rs` with its test), print the Loki line `manual run`, no claim, no status, no schedule token. Keep `ci` without `--step` on the T015 path. After T030, T011, T012.
+- **T032 Workflow input (FR-039, FR-083).** In `.github/workflows/factory-monorepo-ci.yml` add input `step` (string, default empty, description says marked steps only), add it to the concurrency group, pass it through an `env:` entry `STEP`, and append `${STEP:+--step "$STEP"}` to the `ci` argument list; extend the first comment with the authorization boundary sentence. Run `.github/scripts/factory-ci-lint-workflow.sh` and the shell tests; `git diff --stat origin/main -- .github` lists only this file. Parallel with T031. Constraint: the input never appears inline in `run:` text.
+- **T033 Manual vault read (0.8.0; FR-082, FR-083, FR-044 to FR-047).** In `ci.rs` add the five `<repo>/FACTORY_CI_VAULT_*` names to the allowed names of the one `bws` call when `--step` names a marked step with `vault`, take them with `Held::take`, redact first, call `vault.rs` (T022), wipe, then run; tests extend `ci_manual_tests.rs` and `vault_tests.rs`. After T022, T031.
+- **T034 `bw` in the image (0.8.0; FR-084).** In `rust-ci-runner/Dockerfile` add `nodejs` and the pinned npm-build bundle of `bitwarden/clients` (candidate from the 2026-11-28 research: release `cli-v2026.10.1`, `bitwarden-cli-2026.10.1-npm-build.zip`, sha256 `43401c3e27cb009a28035dc8f9bea43ae78880e0549490762542f55af0e6b2e3`, re-verify) with `ADD --checksum`, a two-line wrapper `/usr/local/bin/bw`, and `RUN bw --version` on amd64; record image size and pull time in the pull request. Parallel with T022. Constraint: the final image keeps `USER 65532:65532` and the binary at `/rust-ci-runner` (the tick's `docker cp`).
+- **T035 Supervised manual run (quickstart section 5b).** Owner or approved agent: on 0.7.0 dispatch a marked step without `vault` on a scratch project (refusal cases first); on 0.8.0 dispatch the Lucky Pot `claim` step once under supervision, never printing a value. After T024, T034.
+
 ## Test plan (qa)
 
 | Level | What | Where |
@@ -231,6 +258,7 @@ Parallelism: T001 first and alone. Then T002 to T008 in parallel (one file each)
 | Integration | scheduled `job` against fakes, ten-tick plan walk, status routing, hostile-list test with the new lines | `job_schedule_tests` (own group), `plan_schedule_tests`, 013's `plan_hostile_tests` |
 | Lint and shell | workflow lint and shell tests with the new step | `.github/scripts/factory-ci-lint-workflow.sh`, `test-factory-ci-*.sh` |
 | Canary (quickstart) | real repo: tag lookup with `/`, 422 on duplicate, patch body, `matching-refs`, `bw` version and a read with no value printed | owner or approved agent |
+| Unit and fixture | `ci --step` gate table, run set, no ledger or status call, `manual run` line, dark output, `local` refusal | `ci_manual_tests` |
 
 ## Failure-mode table
 
@@ -248,6 +276,7 @@ Parallelism: T001 first and alone. Then T002 to T008 in parallel (one file each)
 | status post | 422 cap or fallback path | status code, push context read | 422 ignored; `error` routed by D6 | `job_schedule_tests` |
 | cancel or timeout of the job | no handler | claim stays `r` | stale after 3600 s, one retry (spec FR-064) | `ledger_tests` stale |
 | workflow step | digest mismatch, download fails, archive lists more than `bw` | `exit 1` in the step | the `run` item fails before the job; push rows of that tick fail with it | lint and a mutation of the digest |
+| manual `ci --step` | ref not `main`, repo not private, no literal `secret_branches`, name unknown or unmarked, vault in 0.7.0 | gate checks in `ci.rs` | `[runner] step not allowed` or `vault unavailable` before any `bw` call or container, no claim, no status | `ci_manual_tests` |
 
 ## Pre-mortem (assume it shipped and broke)
 
@@ -256,6 +285,7 @@ Parallelism: T001 first and alone. Then T002 to T008 in parallel (one file each)
 3. **The vault picked the wrong item.** Cause: two items for one domain or a subdomain with a lower id. Prevented by the fixed id order, the candidate count in Loki, the README rule of one item per domain.
 4. **A secret reached a log, tag or status.** Cause: a new `format!` quoting a domain, item or key. Prevented by the 013 hostile-list test extended with all six canaries and domain, field and item canaries, and by tag grammar tests.
 5. **The tick stopped planning other repos.** Cause: a ledger fault or a slow `bw` install made the plan or run job fail. Prevented by the ledger fault rule (push rows still plan), the 30 s read limit, the `HAVE_BWS` gate on the install, the two-tick watch and one-command rollback.
+6. **A manual dispatch ran a secret step off the gate.** Cause: a ref other than `main`, an unmarked step name or a non-private repo accepted by `ci --step`. Prevented by the gate table of T030 (every refusal returns `step not allowed` before a `bw` call), the write-access boundary of `workflow_dispatch` stated in README and workflow, and the `main` guard of the job.
 
 ## Invariants (qa turns into property tests)
 
@@ -288,7 +318,7 @@ Parallelism: T001 first and alone. Then T002 to T008 in parallel (one file each)
 2. T019: record the old digest, set the new one, watch two ticks. Rollback: `gh variable set RUNNER_IMAGE_DIGEST --body <old>`.
 3. Owner actions 1 to 6; canaries C1 to C5.
 4. Add `[schedule]`, the marked step and (after 0.8.0) `vault` to the Lucky Pot project; first scheduled run.
-5. 0.8.0: merge T020 (workflow step) and T022 to T023, tag, bump the variable again, watch two ticks, canary C6 (`bw` call), then add `vault` to the project toml.
+5. 0.8.0: merge T020 (tick workflow step), T022 to T023, T033 and T034 (manual vault read and the image `bw`), tag, bump the variable again, watch two ticks, canary C6 (`bw` call on the VM) and the supervised manual run T035, then add `vault` to the project toml.
 Rollback in reverse: remove the toml keys; set the old digest; revert the workflow step and the Rust commits. Claims stay as releases and tags in the watched repo; delete them by hand (`gh release delete` with `--cleanup-tag`) if wanted.
 
 ## Open risks
@@ -299,6 +329,8 @@ Rollback in reverse: remove the toml keys; set the old digest; revert the workfl
 - R13: first-match by id can pick a subdomain item.
 - R25: `bw` installs on every `run` item.
 - Cancel and timeout are not handled in code; a cancel can repeat a slot once after an hour.
+- Manual dispatch is the authorization boundary of `ci --step`: write access to the infrastructure repo, `main` only, Environment `factory-ci` (R30). Anyone with that access can trigger a vault read on demand.
+- `bw` is installed twice: the VM step for the tick and the Node bundle in the image for the manual run (R31); two pins to refresh.
 - A push to the Lucky Pot project runs its unmarked steps; only the claim is scheduled-only.
 - 012's `docker/` rows and 014's export workflow are not touched; a clash would show in the plan tests.
 

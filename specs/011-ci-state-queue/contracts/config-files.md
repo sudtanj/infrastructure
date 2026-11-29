@@ -45,3 +45,16 @@ See the last section of [factory-ci-toml.md](factory-ci-toml.md). The watch entr
 ## Files that do not change
 
 `.github/scripts/*`, `rust-ci-runner/Dockerfile`, `factory-monorepo-ci.yml`, every other workflow.
+
+## Manual workflow (added 2026-11-29)
+
+`.github/workflows/factory-monorepo-ci.yml` gains one optional input and one argument:
+
+```yaml
+      step:
+        description: "run only this step, which must have schedule = true; leave empty for the whole pipeline"
+        type: string
+        default: ""
+```
+
+The concurrency group adds `${{ inputs.step }}`; the `run the job` step gets `STEP: ${{ inputs.step }}` in `env:` and the `ci` argument list ends with `${STEP:+--step "$STEP"}`. The value never appears inline in the script. `rust-ci-runner ci --step NAME` is new (FR-082): the runner validates `NAME` as a step name and applies the gate of the manual-run section of [factory-ci-toml.md](factory-ci-toml.md). In 0.8.0 the image also carries `bw` (Dockerfile, FR-084); the tick still uses its own VM copy.

@@ -78,7 +78,7 @@ Test rows (each is one runner test; fixture pipeline: unmarked `check`, unmarked
 | push row on `main` | `install` and `check` run (both unmarked); `claim` skipped; no vault or secret read |
 | push row on a feature branch | same as above; row passes; the vault is never touched |
 | pull-request style row (non-`main`) | same as above |
-| manual `ci` and `local` | `install` and `check` run; `claim` skipped; no `bw` call |
+| manual `ci` without `--step`, and `local` | `install` and `check` run; `claim` skipped; no `bw` call |
 | scheduled `main` row, gate passes | `install` and `claim` run; `check` does not; vault and secrets read |
 | scheduled row, gate fails (no `secret_branches` literal or no `id`) | no row planned (the schedule is ignored) |
 | `[schedule]`, no marked step | file refused |
@@ -124,7 +124,7 @@ Runtime rules:
 - Refused with the fixed text `vault unavailable` (no name, no count): no matching item, the field is missing or empty or holds a NUL, a value has a trimmed line under 4 characters, a vault key is missing from Bitwarden, `bw` is missing or fails, logout or cleanup fails. No container starts.
 - Not supported: TOTP codes, attachments, notes, more than one account, `uri` as a field.
 - Values are masked in every output like step secrets. A step that prints one in a transformed form (reversed, split) is not masked; the step is reviewed code on `main`.
-- The vault is read only for scheduled `main` rows of an entry with `secret_branches = ["main"]` and an `id`. A push row never reads it.
+- The vault is read only for scheduled `main` rows of an entry with `secret_branches = ["main"]` and an `id`, and for a manual `ci --step` run under the gate of the manual-run section (0.8.0). A push row never reads it.
 
 ## Bitwarden keys the tick reads (owner-created)
 
@@ -137,3 +137,19 @@ Stored in the plain lane's Bitwarden project as `<repo>/<NAME>` where `<repo>` i
 | `FACTORY_CI_VAULT_ORGID`, `FACTORY_CI_VAULT_COLLECTIONID` | a `vault` row, `--organizationid` and `--collectionid` |
 
 The watch entry needs a numeric `id`, or the frozen script cannot resolve the per-repo names.
+
+## Manual run of one marked step
+
+Added 2026-11-29 (owner requirement). The manual workflow `factory-monorepo-ci.yml` has an optional input `step` (empty by default); a non-empty value becomes `ci --step NAME`.
+
+| Case | Expect |
+|---|---|
+| `ci --step claim`, private repo, ref `main`, entry `secret_branches` exactly `["main"]`, `claim` marked | runs `claim` and its needs only (`install`, not `check`); no claim written, no schedule status; Loki line `manual run`; vault and secrets read as on a scheduled row (0.8.0 for `vault`) |
+| ref other than `main`, a pull-request or fork ref | `[runner] step not allowed`, no `bw` call, no container |
+| `NAME` unmarked or unknown | `[runner] step not allowed` (refused, not run without secrets) |
+| repo not private, or `secret_branches` not the literal `["main"]` | `[runner] step not allowed` |
+| marked step with `vault` on 0.7.0 | `[runner] vault unavailable` |
+| `local --step claim` where `claim` has `vault` | `[runner] vault unavailable`; `local` never reads the vault |
+| `ci` without `--step` | marked steps skipped, as in the table above |
+
+Authorization: `workflow_dispatch` is limited to users with write access to the infrastructure repo, and the job runs only from `main` of that repo in the Environment `factory-ci`. A manual run writes no claim, posts no schedule status and never reads `FACTORY_CI_SCHEDULE_TOKEN`. Step output stays dark as on a scheduled run. A real Honeygain test run needs the vault, so it works from runner 0.8.0.

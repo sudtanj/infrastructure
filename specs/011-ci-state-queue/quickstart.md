@@ -46,3 +46,11 @@ Loki: `{service_name="factory-ci", repo="sudtanj/factory-monorepo"}`, step `ci`.
 ## 6. Rollback check
 
 Remove the project keys; set the recorded digest back; confirm one tick passes; revert the workflow step and the Rust commits; delete claim releases by hand if wanted.
+
+## 5b. Supervised manual run (owner or approved agent; no value printed)
+
+Actions, workflow `factory-monorepo-ci`, Run workflow from `main` (write access to the infrastructure repo is required; that is the boundary).
+
+1. 0.7.0, scratch project with a marked step that has no `vault`: inputs `entry`, `ref = main`, `project`, `step = <marked name>`. Expect: only that step and its needs run, a `manual run` Loki line, no claim release and no `factory-ci-schedule` status.
+2. Refusals: the same with `ref` set to another branch, with an unmarked step name, and with an unknown name. Expect `step not allowed` and no container each time.
+3. 0.8.0, Lucky Pot: `step = claim`. Expect the vault read (`vault candidates 1`), the step runs once, no value in the Actions log or Loki, no claim, no status.
