@@ -68,7 +68,11 @@ jobs:
           echo "::add-mask::$pat"
           owner=$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')
           printf '%s' "$pat" | docker login ghcr.io -u "$owner" --password-stdin > /dev/null 2>&1 \
-            || { echo "GHCR login with GH_RUNNER_PAT failed" >&2; exit 1; }
+            || { echo "GHCR login with GH_RUNNER_PAT failed; the token's status and classic scopes follow" >&2
+                 # Status line and scope names only; GHCR needs a classic token with write:packages.
+                 curl -sS -o /dev/null -D - --max-time 30 -H @<(printf 'Authorization: token %s\n' "$pat") \
+                   https://api.github.com/user | grep -iE '^(HTTP/|x-oauth-scopes:)' >&2 || true
+                 exit 1; }
           trap 'docker logout ghcr.io > /dev/null 2>&1 || true' EXIT
           export GH_TOKEN=$pat
           unset pat
