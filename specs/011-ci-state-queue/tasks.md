@@ -95,6 +95,7 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 - [x] T063 Security F5: the clone `http.extraHeader` in `engine.rs` is scoped to `https://github.com/` as in `ci.rs`, with a test
 - [x] T064 Both READMEs: no dedicated-token wording, token permissions and mitigations listed, never for an `allow_docker` entry; `repo_files.rs` test renamed `runner_version_is_0_7_1`
 - [x] T065 Stale-text sweep: ledger contract auth column and rules, the dead `schedule token not configured` status and `schedule pre-claim error token` line removed from plan, quickstart, contracts, data-model, FR-072 and FR-074, wording moved to `FACTORY_CI_TOKEN`, superseded notes in the assessments; `job.rs` comment on the github.com-scoped clone header and a guard for an empty token
+- [x] T066 Release 0.7.1: reviewer PASS, QA READY, CI 46342478511 green; main fast-forwarded to 1d9b1f2, tag `rust-ci-runner-v0.7.1`, release run 46343038529 green (verify, amd64, arm64, publish to `:latest`). Manifest digest `sha256:1cf3149a4abc48f95ac66048ec4b675355f02413339a39f3574f8b7e256ba1a1`; rollback pin 0.7.0 `sha256:ae3a6b108ec5d3cc57110973c21c03efb6f7d175ffd72d916c1d31480a5b0815`. Owner widens `FACTORY_CI_TOKEN` to Contents read and write before the first scheduled run
 
 ## Final Phase: Docs (last task)
 
