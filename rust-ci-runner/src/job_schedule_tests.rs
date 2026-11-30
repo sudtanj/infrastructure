@@ -878,7 +878,6 @@ fn without_the_clone_token_nothing_is_claimed_posted_or_run() {
     assert!(w.ran().is_empty());
 }
 
-
 #[test]
 fn the_clone_token_carries_the_claim_sweep_and_the_run_proceeds() {
     let w = W::new(&vault_toml());
