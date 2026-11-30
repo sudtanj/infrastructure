@@ -36,8 +36,8 @@ Variables:
 
 | Name | Use |
 | --- | --- |
-| `RUNNER_IMAGE_DIGEST` | Optional rollback pin, `sha256:<64 hex>`; the release workflow prints it. Empty means the tick and the manual workflow pull `:latest`; one tick uses one runner build, resolved to its digest by the `plan` job |
-| `FACTORY_CI_CLONE_IMAGE` | Clone image, from `factory-ci-mirror-images` |
+| `FACTORY_CI_CLONE_IMAGE` | Optional clone image pinned `@sha256`. Empty means the `plan` job pins `alpine/git:latest` to its digest for that tick |
+| `FACTORY_CI_DIND_IMAGE` | Optional docker-in-docker image pinned `@sha256`. Empty means the `plan` job pins `docker:dind` to its digest for that tick |
 | `FACTORY_CI_DIND_IMAGE` | Docker-in-docker image, from `factory-ci-mirror-images` |
 | `FACTORY_CI_BWS_SERVER_URL` | Bitwarden server URL |
 | `FACTORY_CI_BWS_PROJECT` | Bitwarden project holding pipeline secrets |

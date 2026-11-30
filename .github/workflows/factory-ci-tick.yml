@@ -27,11 +27,14 @@ jobs:
       count_docker: ${{ steps.plan.outputs.count_docker }}
       fail_tick: ${{ steps.plan.outputs.fail_tick }}
       image: ${{ steps.runner.outputs.image }}
+      clone_image: ${{ steps.guard.outputs.FACTORY_CI_CLONE_IMAGE }}
+      dind_image: ${{ steps.guard.outputs.FACTORY_CI_DIND_IMAGE }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: guard, pinned images
+        id: guard
         env:
           FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY }}
           FACTORY_CI_BLOB_KEY_DOCKER: ${{ secrets.FACTORY_CI_BLOB_KEY_DOCKER }}
@@ -47,8 +50,17 @@ jobs:
           fi
           for v in FACTORY_CI_CLONE_IMAGE FACTORY_CI_DIND_IMAGE; do
             val=${!v}
-            printf '%s' "$val" | grep -Eq '@sha256:[0-9a-f]{64}$' \
-              || { echo "$v is not pinned with @sha256" >&2; exit 1; }
+            if [ -z "$val" ]; then
+              # No variable set: pin the upstream latest image to its digest for this tick.
+              case $v in FACTORY_CI_CLONE_IMAGE) up=alpine/git:latest ;; *) up=docker:dind ;; esac
+              dg=$(docker buildx imagetools inspect "$up" --format '{{.Manifest.Digest}}') \
+                || { echo "could not resolve $up" >&2; exit 1; }
+              val="${up%%:*}@$dg"
+            fi
+            re='^[^@[:space:]]+@sha256:[0-9a-f]{64}$'
+            [[ $val =~ $re ]] || { echo "$v is not pinned with @sha256" >&2; exit 1; }
+            echo "$v $val"
+            echo "$v=$val" >> "$GITHUB_OUTPUT"
           done
           [ "${#FACTORY_CI_BLOB_KEY}" -ge 32 ] \
             || { echo "the blob key is shorter than 32 characters" >&2; exit 1; }
@@ -148,13 +160,15 @@ jobs:
           RUNNER_IMAGE: ${{ needs.plan.outputs.image }}
           FACTORY_CI_CLONE_IMAGE: ${{ vars.FACTORY_CI_CLONE_IMAGE }}
           FACTORY_CI_DIND_IMAGE: ${{ vars.FACTORY_CI_DIND_IMAGE }}
+          PLANNED_CLONE_IMAGE: ${{ needs.plan.outputs.clone_image }}
+          PLANNED_DIND_IMAGE: ${{ needs.plan.outputs.dind_image }}
         run: |
           set -eu
           re='^ghcr\.io/[^@]+@sha256:[0-9a-f]{64}$'
           [[ $RUNNER_IMAGE =~ $re ]] \
             || { echo "the plan job gave no pinned runner image" >&2; exit 1; }
           for v in FACTORY_CI_CLONE_IMAGE FACTORY_CI_DIND_IMAGE; do
-            val=${!v}
+            p=PLANNED_${v#FACTORY_CI_}; val=${!v}; [ -n "$val" ] || val=${!p}
             printf '%s' "$val" | grep -Eq '@sha256:[0-9a-f]{64}$' \
               || { echo "$v is not pinned with @sha256" >&2; exit 1; }
           done
@@ -211,8 +225,8 @@ jobs:
           FACTORY_CI_LOG_LINK: ${{ vars.FACTORY_CI_LOG_LINK }}
           FACTORY_CI_BWS_PROJECT: ${{ vars.FACTORY_CI_BWS_PROJECT }}
           FACTORY_CI_BWS_SERVER_URL: ${{ vars.FACTORY_CI_BWS_SERVER_URL }}
-          FACTORY_CI_CLONE_IMAGE: ${{ vars.FACTORY_CI_CLONE_IMAGE }}
-          FACTORY_CI_DIND_IMAGE: ${{ vars.FACTORY_CI_DIND_IMAGE }}
+          FACTORY_CI_CLONE_IMAGE: ${{ needs.plan.outputs.clone_image }}
+          FACTORY_CI_DIND_IMAGE: ${{ needs.plan.outputs.dind_image }}
           FACTORY_CI_RUNNER_IMAGE: ${{ needs.plan.outputs.image }}
         run: bash .github/scripts/factory-ci-job.sh
       - name: status fallback
@@ -246,13 +260,15 @@ jobs:
           RUNNER_IMAGE: ${{ needs.plan.outputs.image }}
           FACTORY_CI_CLONE_IMAGE: ${{ vars.FACTORY_CI_CLONE_IMAGE }}
           FACTORY_CI_DIND_IMAGE: ${{ vars.FACTORY_CI_DIND_IMAGE }}
+          PLANNED_CLONE_IMAGE: ${{ needs.plan.outputs.clone_image }}
+          PLANNED_DIND_IMAGE: ${{ needs.plan.outputs.dind_image }}
         run: |
           set -eu
           re='^ghcr\.io/[^@]+@sha256:[0-9a-f]{64}$'
           [[ $RUNNER_IMAGE =~ $re ]] \
             || { echo "the plan job gave no pinned runner image" >&2; exit 1; }
           for v in FACTORY_CI_CLONE_IMAGE FACTORY_CI_DIND_IMAGE; do
-            val=${!v}
+            p=PLANNED_${v#FACTORY_CI_}; val=${!v}; [ -n "$val" ] || val=${!p}
             printf '%s' "$val" | grep -Eq '@sha256:[0-9a-f]{64}$' \
               || { echo "$v is not pinned with @sha256" >&2; exit 1; }
           done
@@ -309,8 +325,8 @@ jobs:
           FACTORY_CI_LOG_LINK: ${{ vars.FACTORY_CI_LOG_LINK }}
           FACTORY_CI_BWS_PROJECT: ${{ vars.FACTORY_CI_BWS_PROJECT_DOCKER }}
           FACTORY_CI_BWS_SERVER_URL: ${{ vars.FACTORY_CI_BWS_SERVER_URL }}
-          FACTORY_CI_CLONE_IMAGE: ${{ vars.FACTORY_CI_CLONE_IMAGE }}
-          FACTORY_CI_DIND_IMAGE: ${{ vars.FACTORY_CI_DIND_IMAGE }}
+          FACTORY_CI_CLONE_IMAGE: ${{ needs.plan.outputs.clone_image }}
+          FACTORY_CI_DIND_IMAGE: ${{ needs.plan.outputs.dind_image }}
         run: bash .github/scripts/factory-ci-job.sh
       - name: status fallback
         if: always() && steps.job.outcome != 'success'
