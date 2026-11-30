@@ -30,7 +30,7 @@ Boundaries, in the order a value crosses them:
 5. The step container (root, open bridge network, workspace mounted), then the step's own children.
 6. Sinks: Loki, Actions log (public), commit statuses, the claim release, the Releases page.
 
-Attacker profiles: a PR author or fork; an agent with push access to a branch; an agent or person who can merge to `main`; a holder of a leaked schedule token; a Bitwarden collection member; someone with write on the public infrastructure repo.
+Attacker profiles: a PR author or fork; an agent with push access to a branch; an agent or person who can merge to `main`; a holder of a leaked `FACTORY_CI_TOKEN`; a Bitwarden collection member; someone with write on the public infrastructure repo.
 
 ## Findings, ranked
 
@@ -42,7 +42,7 @@ Attacker profiles: a PR author or fork; an agent with push access to a branch; a
 - Likelihood: medium if agents can merge on green tests (the memory note "test gate before main" suggests tests, not a human, are the gate). Impact: critical (vault item, Tailscale key, scope list).
 - Fix, in the plan:
   1. `plan` plans a scheduled row only when `GET /repos/{o}/{r}/rules/branches/main` (read access, `FACTORY_CI_TOKEN`) shows rules `pull_request` with `required_approving_review_count >= 1` and `require_code_owner_review: true`, `dismiss_stale_reviews_on_push: true` and `require_last_push_approval: true`, plus `non_fast_forward` and `deletion`. If the call fails or a rule is missing: no scheduled row, one problem line `schedule gate: branch rules`. Add a canary (C8) to confirm that endpoint and permission before relying on it; I did not run it.
-  2. Ruleset has an empty bypass list. The schedule token is the owner's PAT identity, so a ruleset that "blocks the token's user" (R1) also blocks the owner; the owner lands changes through a PR. Canary C8b: with the token, `PATCH git/refs/heads/main` and a direct push both fail.
+  2. Ruleset has an empty bypass list. `FACTORY_CI_TOKEN` is the owner's PAT identity, so a ruleset that "blocks the token's user" (R1) also blocks the owner; the owner lands changes through a PR. Canary C8b: with the token, `PATCH git/refs/heads/main` and a direct push both fail.
   3. A `CODEOWNERS` file in the watched repo, owned by the human owner only, covering `.factory-ci.toml` of every scheduled project, the project folder of each marked step, and `CODEOWNERS` itself.
   4. Task: a README paragraph stating that an agent must never hold merge rights on this repo while a vault declaration exists.
 
@@ -64,7 +64,7 @@ Attacker profiles: a PR author or fork; an agent with push access to a branch; a
 
 **M3. The run job's environment protection is assumed, not checked.** `BWS_ACCESS_TOKEN` and `FACTORY_CI_BLOB_KEY` sit in the `factory-ci` Environment of a public repo. The `if: github.ref == 'refs/heads/main'` in the workflow is not a control: a write-access user can edit the workflow on a branch and drop it. T021's "Environment check" must require: deployment branches restricted to `main`, no secret at repository level, "approve fork PR workflows" on, and a short list of people with write access. Record the result in the PR.
 
-**M4. The schedule token is the owner's identity, with more power than a claim needs.** Contents write lets it create or delete any tag or release and push any branch (not workflow files: confirm the token has no Workflows permission). A leaked token can delete release history or push branches that other tooling trusts. Fixes: ruleset on tags with `~ALL` excluding `factory-ci-schedule/**` to block delete and update (the token then cannot touch other tags); expiry 30 days with a calendar reminder; canary C1 also asserts `POST git/refs` for `refs/heads/main` is refused. Accept and state the residual: anyone holding the token can forge claims.
+**M4. `FACTORY_CI_TOKEN` is the owner's identity, with more power than a claim needs.** Contents write lets it create or delete any tag or release and push any branch (not workflow files: confirm the token has no Workflows permission). A leaked token can delete release history or push branches that other tooling trusts. Fixes: ruleset on tags with `~ALL` excluding `factory-ci-schedule/**` to block delete and update (the token then cannot touch other tags); expiry 30 days with a calendar reminder; canary C1 also asserts `POST git/refs` for `refs/heads/main` is refused. Accept and state the residual: anyone holding the token can forge claims.
 
 **M5. The scheduled row is recognised by `prev_sha == sha`.** The only thing separating a push row from a row that gets the token, vault and secrets is equality of two sha fields in the plan blob. A bug that yields equal shas on a push row (retry, new branch, force-push of the same sha) hands secrets to a push row on `main`. Fix: an explicit `kind: "schedule"` field in the encrypted row; `job` refuses to list any name, and `prepare` refuses `allow_secrets`, unless `kind` is `schedule` and `branch == "main"`; keep the equality as a second check, not the only one. Add a plan test: no push row of any kind sets `kind`.
 
@@ -98,7 +98,7 @@ Attacker profiles: a PR author or fork; an agent with push access to a branch; a
 | 3 | Subdomain item wins | medium | medium | documented (R13) | refuse ambiguity (M2) |
 | 3 | Item added by someone else | low | medium | dedicated account and collection | view-only role, ambiguity refusal (M2) |
 | 3 | URI not https | low | low | `http` and other schemes never match | none |
-| 4 | Schedule token abuse: push code | low | high | ruleset on `main` (owner action, R1) | not verified by the runner (B1); other branches still writable |
+| 4 | Claim token (`FACTORY_CI_TOKEN`) abuse: push code | low | high | ruleset on `main` (owner action, R1) | not verified by the runner (B1); other branches still writable |
 | 4 | Delete tags | medium | medium | sweep deletes only the grammar | token itself can delete any tag (M4) |
 | 4 | Trigger workflows | low | medium | no Workflows scope (assumed) | state it as a requirement and canary it; owner check for `release` and tag triggers (R29) |
 | 5 | Tag injection via project name | low | low | strict component regex, no `..`, no `.lock`, no slot-like name, grammar-checked sweep | length bound, `x` vs `x/y` test (m5) |

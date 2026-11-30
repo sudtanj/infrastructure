@@ -241,7 +241,6 @@ fn the_new_fault_lines_are_closed_a_near_miss_prints_nothing() {
         "step not allowed.",
         "main not protected\n",
         "main not protected (o/r)",
-        "schedule token not configured",
     ] {
         assert_eq!(fault_text(near), "", "{near:?}");
     }

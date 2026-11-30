@@ -42,7 +42,7 @@ New key `accept_unprotected_main = true` (literal only), read by `plan` and `ci 
 
 ## Public lines
 
-Fixed fault lines: `step not allowed`, `main not protected`, `vault unavailable`. Status texts: `schedule token not configured`, `schedule claim failed`, `vault unavailable`, plus the 010 and 012 reasons.
+Fixed fault lines: `step not allowed`, `main not protected`, `vault unavailable`. Status texts: `schedule claim failed`, `vault unavailable`, plus the 010 and 012 reasons.
 
 ## Rollout
 

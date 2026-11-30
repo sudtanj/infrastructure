@@ -21,13 +21,13 @@ Shipped by `log.out("ci", ...)` after redaction. `ci` is a reserved step name, s
 | `manual run` | 0.7.0 | a `ci --step` run started; no repo, project or step name |
 | `vault unavailable <reason>` | 0.7.0 | the read failed; reason without names (`no match`, `field`, `bw`, `wipe`, `key`) |
 
-Public fault lines (FR-037): `vault unavailable`, `step not allowed`. Public status texts of the tick: `schedule token not configured`, `schedule claim failed`, `vault unavailable`, plus the existing 010 and 012 reasons.
+Public fault lines (FR-037): `vault unavailable`, `step not allowed`. Public status texts of the tick: `schedule claim failed`, `vault unavailable`, plus the existing 010 and 012 reasons.
 
 ## Added 2026-11-29
 
 | String | Release | When |
 |---|---|---|
-| `schedule pre-claim error <token\|claim\|vault\|pipeline>` | 0.7.0 | a failure before the claim, next to the `error` status; `token` the schedule token, `claim` a failed create, `vault` the vault, `pipeline` a refused file or failed image pull |
+| `schedule pre-claim error <claim\|vault\|pipeline>` | 0.7.0 | a failure before the claim, next to the `error` status; `claim` a failed create, `vault` the vault, `pipeline` a refused file or failed image pull |
 | `schedule token expires in <n> days` | 0.7.0 | the token has 14 days or less left (count only) |
 | `main unprotected accepted` | 0.7.0 | `accept_unprotected_main = true` let a row or manual run proceed |
 | `schedule gate refused <n>` / `schedule unprotected accepted <n>` (plan) | 0.7.0 | counts in the heartbeat |

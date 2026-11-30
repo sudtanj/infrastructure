@@ -94,6 +94,7 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 - [x] T062 Security F4: `FACTORY_CI_TOKEN` stays in the process variables (the status API and the clone read it through `env`; removing it is not small), so the comment in `job.rs` says so
 - [x] T063 Security F5: the clone `http.extraHeader` in `engine.rs` is scoped to `https://github.com/` as in `ci.rs`, with a test
 - [x] T064 Both READMEs: no dedicated-token wording, token permissions and mitigations listed, never for an `allow_docker` entry; `repo_files.rs` test renamed `runner_version_is_0_7_1`
+- [x] T065 Stale-text sweep: ledger contract auth column and rules, the dead `schedule token not configured` status and `schedule pre-claim error token` line removed from plan, quickstart, contracts, data-model, FR-072 and FR-074, wording moved to `FACTORY_CI_TOKEN`, superseded notes in the assessments; `job.rs` comment on the github.com-scoped clone header and a guard for an empty token
 
 ## Final Phase: Docs (last task)
 

@@ -105,7 +105,7 @@ Fix: test the script first with the vault out of the loop (an unmarked `check` s
 
 ## What I checked and found sound
 
-- Token handling: the schedule token and vault keys travel the frozen script's names path and `secrets_ok`; the script unsets the `bws` token before `exec`; the runner removes the six variables before any thread.
+- Token handling: (superseded 2026-11-30: no schedule token any more) the vault keys travel the frozen script's names path and `secrets_ok`; the script unsets the `bws` token before `exec`; the runner removes the vault variables before any thread.
 - `--prev` reaches the prepare call and the final `exec` through the shared `args` array in `factory-ci-job.sh`.
 - `load_pipeline(dir, step)` and `Pipeline::only` already exist, so `for_schedule()` reuses the dependency walk.
 - Lint: `continue-on-error` on a `run` job step is allowed (the lint bans it on `plan`, `verdict` and named steps); `sha256sum -c` and `unzip -Z1` are satisfied once by the existing `install bws`.

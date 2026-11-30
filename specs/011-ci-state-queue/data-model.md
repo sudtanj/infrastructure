@@ -43,7 +43,7 @@ Input: the distinct `(domain, field)` pairs of the marked steps. Output: a map f
 
 ## Public texts
 
-Status descriptions: `schedule token not configured`, `schedule claim failed`, `vault unavailable`, a declared `results` string on a pass, plus the 010 and 012 reasons. Stderr fault lines: `vault unavailable`, `step not allowed`, `main not protected`.
+Status descriptions: `schedule claim failed`, `vault unavailable`, a declared `results` string on a pass, plus the 010 and 012 reasons. Stderr fault lines: `vault unavailable`, `step not allowed`, `main not protected`.
 
 ## Field names cited by tasks
 

@@ -419,7 +419,7 @@ fn mutations_are_at_least_one_second_apart() {
 
 #[test]
 fn the_host_is_fixed_to_the_api_unless_a_debug_build_is_told_otherwise() {
-    // the schedule token goes to `api.github.com` only; the override is the test seam (hub_base style)
+    // the claim token goes to `api.github.com` only; the override is the test seam (hub_base style)
     assert_eq!(API, "https://api.github.com");
     assert_eq!(base(&|_| None), API);
     assert_eq!(

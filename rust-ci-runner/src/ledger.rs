@@ -30,7 +30,7 @@ pub enum Created {
     Taken,
 }
 
-/// The calls of contracts/ledger.md with the schedule token.
+/// The calls of contracts/ledger.md with `FACTORY_CI_TOKEN`.
 pub trait Claims {
     /// `GET releases/tags/<tag>`: the release (404 is `None`) and the server `Date` as epoch.
     fn lookup(&self, tag: &str) -> Result<(Option<Release>, i64), LedgerError>;
@@ -268,7 +268,7 @@ pub fn sweep(c: &dyn Claims, project: &str, current: &str) -> Result<usize, Ledg
     Ok(deleted)
 }
 
-/// The only host the schedule token is sent to.
+/// The only host the claim calls go to.
 pub const API: &str = "https://api.github.com";
 
 /// `API`; a debug build (tests) lets `FACTORY_CI_LEDGER_URL` point at a fake, a release build never reads it.
@@ -290,7 +290,7 @@ struct Answer {
     body: String,
 }
 
-/// `Claims` over HTTP with the schedule token: `Authorization` header only, redirects off, 30 s per
+/// `Claims` over HTTP with `FACTORY_CI_TOKEN`: `Authorization` header only, redirects off, 30 s per
 /// call, one retry on no answer or 5xx, a pause on 403, 429 or an empty rate limit (at most 120 s),
 /// mutations at least 1 s apart.
 pub struct HttpClaims {

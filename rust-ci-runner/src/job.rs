@@ -561,6 +561,7 @@ fn checkout(
     image: &str,
     end: Instant,
 ) -> Result<PathBuf, Done> {
+    // The clone header is scoped to https://github.com/, so this assumes GITHUB_SERVER_URL is https://github.com.
     let server = var(env, "GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".to_string());
     let url = format!("{}/{}.git", server.trim_end_matches('/'), o.t.repo);
     let token = var(env, "FACTORY_CI_TOKEN").unwrap_or_default();
@@ -726,7 +727,9 @@ fn intake(env: Env) -> Keys {
     // FACTORY_CI_TOKEN stays in the process env: the status API and the clone read it too. A missing
     // token already ended the run in `api()`, so the empty default is never used.
     let token = var(env, "FACTORY_CI_TOKEN").unwrap_or_default();
-    values.push(base64(format!("x-access-token:{token}").as_bytes()));
+    if !token.is_empty() {
+        values.push(base64(format!("x-access-token:{token}").as_bytes()));
+    }
     let vault = match &got[..] {
         [Some(a), Some(b), Some(c), Some(d), Some(e)] => Some(vault::Creds {
             client_id: a.clone(),
