@@ -22,7 +22,7 @@ Adds scheduled rows (`prev_sha == sha`, `secrets_ok = true`, `retry = false`) fo
 
 ## `rust-ci-runner job` (changed behaviour, same flags)
 
-Prepare mode (`--names-file`, `--reason-file`) lists, for a scheduled row on `main`: `FACTORY_CI_SCHEDULE_TOKEN`; the five vault names when a marked step declares `vault`; the `secrets` names of the marked steps; and 012's names for image rows. For any other row it lists none of these. A scheduled row (`--prev` equals `--sha`) ends silently with exit 0 when the slot is taken. Exit 0 still means the status was delivered. No new flag.
+Prepare mode (`--names-file`, `--reason-file`) lists, for a scheduled row on `main`: the five vault names when a marked step declares `vault`; the `secrets` names of the marked steps; and 012's names for image rows. For any other row it lists none of these. A scheduled row (`--prev` equals `--sha`) ends silently with exit 0 when the slot is taken. Exit 0 still means the status was delivered. No new flag.
 
 ## `rust-ci-runner ci`
 

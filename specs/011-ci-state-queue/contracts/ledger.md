@@ -7,7 +7,7 @@ The ledger is the watched repo itself. One claimed slot is one GitHub release an
 | Who | Purpose | Call | Token |
 |---|---|---|---|
 | plan | find the claim of slot `due` | `GET /repos/{o}/{r}/releases/tags/{tag}` for `-0`, then `-1` only after a stale `-0`; 404 is "no claim"; the `Date` header is the server time | `FACTORY_CI_TOKEN` (read) |
-| job | read before create | the same GET | `FACTORY_CI_SCHEDULE_TOKEN` |
+| job | read before create | the same GET | `FACTORY_CI_TOKEN` |
 | job | claim | `POST /repos/{o}/{r}/releases` `{"tag_name":T,"target_commitish":SHA,"name":T,"body":"r.<epoch>.<runid>","draft":false,"prerelease":true,"make_latest":"false"}`; 201 claimed, 422 taken | schedule token |
 | job | finish | `PATCH /repos/{o}/{r}/releases/{id}` `{"body":"p.<epoch>.<runid>"}` or `f.`; 3 tries | schedule token |
 | job | list for retention | `GET /repos/{o}/{r}/git/matching-refs/tags/factory-ci-schedule/{project}/?per_page=100`; keep only names that match the grammar for exactly that project | schedule token |

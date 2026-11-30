@@ -14,8 +14,7 @@ pub const REQUIRED_KEYS: [&str; 4] = [
     "FACTORY_CI_LOG_TOKEN",
 ];
 
-/// 011: the six runner-only keys, each stored as `<repo>/<NAME>` and handed over as a process variable.
-pub const SCHEDULE_TOKEN: &str = "FACTORY_CI_SCHEDULE_TOKEN";
+/// 011: the five vault keys, each stored as `<repo>/<NAME>` and handed over as a process variable.
 pub const VAULT_CLIENTID: &str = "FACTORY_CI_VAULT_CLIENTID";
 pub const VAULT_CLIENTSECRET: &str = "FACTORY_CI_VAULT_CLIENTSECRET";
 pub const VAULT_PASSWORD: &str = "FACTORY_CI_VAULT_PASSWORD";

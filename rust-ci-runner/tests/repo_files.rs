@@ -426,7 +426,7 @@ fn the_fixture_uses_fake_names_under_the_owner_and_passes_the_owner_rule() {
 }
 
 #[test]
-fn runner_version_is_0_7_0() {
+fn runner_version_is_0_7_1() {
     // 011 T017: scheduled runs (0.6.0 added the export-secrets command, 014 T015); `cargo_toml_and_lock_versions_match` keeps the two files in step
     assert_eq!(package_version(&read("rust-ci-runner/Cargo.toml")), "0.7.1");
     assert_eq!(locked_version(&read("rust-ci-runner/Cargo.lock")), "0.7.1");
@@ -439,7 +439,6 @@ fn the_runner_readme_documents_the_schedule_the_vault_and_the_gate() {
     // FR-041; phrases are the runner's own words, so a rename in the code or the README shows up here
     let text = read("rust-ci-runner/README.md");
     let wanted = [
-        "FACTORY_CI_SCHEDULE_TOKEN",
         "factory-ci-schedule",
         "schedule = true",
         "results = [",
@@ -447,7 +446,7 @@ fn the_runner_readme_documents_the_schedule_the_vault_and_the_gate() {
         "lowest item id",
         "The 4 newest claims",
         "schedule token expires in",
-        "Contents read and write, nothing else",
+        "Contents read and write",
         "accept_unprotected_main",
         "main unprotected accepted",
         "CODEOWNERS",

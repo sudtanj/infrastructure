@@ -42,7 +42,7 @@ const GIT_AUTH: &str = r#"
 git config --global --add safe.directory '*'
 if [ -n "$FCI_TOKEN" ]; then
   h=$(printf 'x-access-token:%s' "$FCI_TOKEN" | base64 | tr -d '\n')
-  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader "GIT_CONFIG_VALUE_0=Authorization: Basic $h"
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader "GIT_CONFIG_VALUE_0=Authorization: Basic $h"
 fi
 "#;
 
@@ -741,7 +741,7 @@ pub fn execute(ctx: &RunCtx, p: &Pipeline) -> Result<Outcome, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::pump;
+    use super::{pump, GIT_AUTH};
     use crate::redact::Redactor;
     use crate::util::base64;
     use std::io::{Cursor, Read};
@@ -752,6 +752,11 @@ mod tests {
     // inside an occurrence of a form (`Redactor::forms`), and the cut-off text opens the next piece.
     const V: &str = "canary-Zq81-value-key-0123456789";
     const CUT: usize = 65536;
+
+    #[test]
+    fn the_clone_header_is_scoped_to_github() {
+        assert!(GIT_AUTH.contains("GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader"));
+    }
 
     fn pieces(input: &[u8], forms: &[String]) -> Vec<String> {
         let mut got = Vec::new();

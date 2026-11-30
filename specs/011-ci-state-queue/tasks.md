@@ -89,6 +89,11 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 - [x] T057 `job.rs`: `intake` falls back to `FACTORY_CI_TOKEN`; prepare stops listing `FACTORY_CI_SCHEDULE_TOKEN` (a missing Bitwarden key would fail the frozen fetch)
 - [x] T058 Version 0.7.1 in `Cargo.toml` and `Cargo.lock`
 - [x] T059 `rust-ci-runner/README.md`: token permissions and Keys paragraph
+- [x] T060 Review fixes: drop the dedicated token (supersedes T055 and T057): `FACTORY_CI_TOKEN` is the only ledger token, `Keys.token` is a `String`, the `schedule token not configured` branch and `store::SCHEDULE_TOKEN` are gone, a `FACTORY_CI_SCHEDULE_TOKEN` variable is ignored and never sent (tests rewritten)
+- [x] T061 Spec, plan, data-model, contracts and threat-model say the ledger uses `FACTORY_CI_TOKEN` (Contents read and write); a missing token exits 1 before any claim with `FACTORY_CI_TOKEN is not set` and no status; R1 and the threat model add that every row holds the widened token, the owner mitigations, and the GitHub Free accepted risk
+- [x] T062 Security F4: `FACTORY_CI_TOKEN` stays in the process variables (the status API and the clone read it through `env`; removing it is not small), so the comment in `job.rs` says so
+- [x] T063 Security F5: the clone `http.extraHeader` in `engine.rs` is scoped to `https://github.com/` as in `ci.rs`, with a test
+- [x] T064 Both READMEs: no dedicated-token wording, token permissions and mitigations listed, never for an `allow_docker` entry; `repo_files.rs` test renamed `runner_version_is_0_7_1`
 
 ## Final Phase: Docs (last task)
 

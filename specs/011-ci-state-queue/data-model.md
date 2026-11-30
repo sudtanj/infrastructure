@@ -31,7 +31,7 @@ One new key: `WatchEntry.accept_unprotected_main`, a bool that must be the liter
 
 ## Runner keys
 
-The four 008 keys plus six, resolved as `<repo>/<NAME>`: `FACTORY_CI_SCHEDULE_TOKEN`, `FACTORY_CI_VAULT_CLIENTID`, `FACTORY_CI_VAULT_CLIENTSECRET`, `FACTORY_CI_VAULT_PASSWORD`, `FACTORY_CI_VAULT_ORGID`, `FACTORY_CI_VAULT_COLLECTIONID`. They arrive as process variables from the frozen names route, only for scheduled `main` rows that need them; the runner takes each once and removes it. Value rule as 010 (`Held::take`).
+The four 008 keys plus five, resolved as `<repo>/<NAME>`: `FACTORY_CI_VAULT_CLIENTID`, `FACTORY_CI_VAULT_CLIENTSECRET`, `FACTORY_CI_VAULT_PASSWORD`, `FACTORY_CI_VAULT_ORGID`, `FACTORY_CI_VAULT_COLLECTIONID`. They arrive as process variables from the frozen names route, only for scheduled `main` rows that need them; the runner takes each once and removes it. Value rule as 010 (`Held::take`).
 
 ## Scheduled row
 

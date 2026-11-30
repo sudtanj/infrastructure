@@ -18,7 +18,7 @@ Reading used here: (1) no agent, log, status or artifact may show a Bitwarden cr
 |---|---|---|
 | Vault API key, master password, org and collection ids | Bitwarden Secrets Manager (BWS), key `<repo>/FACTORY_CI_VAULT_*` | Anyone with write on the BWS project (accepted trust root, spec Assumptions). The run job via the frozen script. |
 | Lucky Pot login (username, password) | dedicated Bitwarden account, one collection | Runner process memory for about one `bw` call; then the step env of `honeygain` only |
-| `FACTORY_CI_SCHEDULE_TOKEN` | BWS, then the `job` process env, then runner memory | Contents read and write on the private watched repo (owner PAT identity) |
+| `FACTORY_CI_TOKEN` (widened 2026-11-30) | GitHub Actions secret, then the `plan`, `job` and clone process env | Contents read and write on the private watched repo; held by every row (prepare, plan, clone, any branch), so a leak reaches a write token. Mitigation: owner PAT scoped to the one repo, Contents RW, Commit statuses RW, Metadata R, expiry at most 90 days, a main ruleset with no bypass actors, a tag ruleset protecting `refs/tags/*` except `factory-ci-schedule/**`. GitHub Free may not offer rulesets on a private repo: `accept_unprotected_main` applies and the risk is accepted |
 | `BWS_ACCESS_TOKEN`, `FACTORY_CI_BLOB_KEY` | GitHub Environment secrets of the public repo `sudtanj/infrastructure` | the `plan` and `run` jobs |
 
 Boundaries, in the order a value crosses them:

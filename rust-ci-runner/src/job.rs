@@ -702,9 +702,9 @@ const CLAIM_FAILED: &str = "schedule claim failed";
 const PULL_LIMIT: Duration = Duration::from_secs(5 * 60);
 const VAULT_LIMIT: Duration = Duration::from_secs(60);
 
-/// The six runner-only variables (the first may be absent), taken once and removed from the process (011 D4).
+/// The runner-only keys, taken once and removed from the process (011 D4), and the clone token that carries the ledger.
 struct Keys {
-    token: Option<String>,
+    token: String,
     vault: Option<vault::Creds>,
     /// Every value that was set, plus the clone-header form of the token: for the redactor.
     values: Vec<String>,
@@ -712,24 +712,22 @@ struct Keys {
 
 fn intake(env: Env) -> Keys {
     let names = [
-        store::SCHEDULE_TOKEN,
         store::VAULT_CLIENTID,
         store::VAULT_CLIENTSECRET,
         store::VAULT_PASSWORD,
         store::VAULT_ORGID,
         store::VAULT_COLLECTIONID,
     ];
-    let mut got: Vec<Option<String>> = names.iter().map(|k| var(env, k)).collect();
+    let got: Vec<Option<String>> = names.iter().map(|k| var(env, k)).collect();
     for k in names {
         std::env::remove_var(k);
     }
     let mut values: Vec<String> = got.iter().flatten().cloned().collect();
-    // The clone token carries the ledger when no dedicated schedule token is set (011 FR-066).
-    let token = got[0].take().or_else(|| var(env, "FACTORY_CI_TOKEN"));
-    if let Some(t) = &token {
-        values.push(base64(format!("x-access-token:{t}").as_bytes()));
-    }
-    let vault = match &got[1..] {
+    // FACTORY_CI_TOKEN stays in the process env: the status API and the clone read it too. A missing
+    // token already ended the run in `api()`, so the empty default is never used.
+    let token = var(env, "FACTORY_CI_TOKEN").unwrap_or_default();
+    values.push(base64(format!("x-access-token:{token}").as_bytes()));
+    let vault = match &got[..] {
         [Some(a), Some(b), Some(c), Some(d), Some(e)] => Some(vault::Creds {
             client_id: a.clone(),
             client_secret: b.clone(),
@@ -842,9 +840,7 @@ fn scheduled_attempt(
         line(&format!("schedule pre-claim error {word}"));
         Sched::Post(done("error", reason))
     };
-    let Some(token) = keys.token.clone() else {
-        return pre("token", "schedule token not configured");
-    };
+    let token = keys.token.clone();
     let clone_end = (Instant::now() + CLONE_LIMIT).min(deadline);
     let dir = match checkout(o, env, engine, ws, &log, image, clone_end) {
         Ok(d) => d,
@@ -1173,7 +1169,8 @@ pub fn job(args: &[String], env: Env) -> i32 {
     if let Some((names, reason)) = &o.prepare {
         return prepare_job(&o, env, image, names, reason);
     }
-    // Taken once and removed before any thread or child exists; a push row never reads them.
+    // The vault keys are taken once and removed before any thread or child exists; a push row never reads
+    // them. FACTORY_CI_TOKEN is not removed: the status API and the clone read it too.
     let keys = is_scheduled(&o).then(|| intake(env));
     #[allow(clippy::type_complexity)]
     let setup = || -> Result<(Opts, HttpApi, Vec<String>, Option<LogConfig>, String), String> {

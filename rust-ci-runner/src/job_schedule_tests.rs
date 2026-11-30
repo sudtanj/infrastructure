@@ -7,7 +7,7 @@
 //!
 //! Assumed interface (from plan.md D5, D6 and contracts/factory-ci-toml.md):
 //! - A scheduled row is `--prev` equal to `--sha` on `--branch main`.
-//! - The six keys arrive as the variables `FACTORY_CI_SCHEDULE_TOKEN` and `FACTORY_CI_VAULT_CLIENTID`,
+//! - The five vault keys arrive as the variables `FACTORY_CI_VAULT_CLIENTID`,
 //!   `_CLIENTSECRET`, `_PASSWORD`, `_ORGID`, `_COLLECTIONID`; `FACTORY_CI_RUNNER_IMAGE` is the pinned image
 //!   the tick starts `bw-list` in; the step images are pulled with `<engine> pull <image>`.
 //! - Debug-build seams, like `FACTORY_CI_HUB_URL`: `FACTORY_CI_LEDGER_URL` (the ledger host, release builds
@@ -37,8 +37,7 @@ const K_SECRET: &str = "vault-client-secret-canary-03";
 const K_MASTER: &str = "vault-master-password-canary-04";
 const K_ORG: &str = "vault-org-id-canary-05";
 const K_COL: &str = "vault-collection-id-canary-06";
-const SIX: [(&str, &str); 6] = [
-    ("FACTORY_CI_SCHEDULE_TOKEN", K_TOKEN),
+const FIVE: [(&str, &str); 5] = [
     ("FACTORY_CI_VAULT_CLIENTID", K_CLIENT),
     ("FACTORY_CI_VAULT_CLIENTSECRET", K_SECRET),
     ("FACTORY_CI_VAULT_PASSWORD", K_MASTER),
@@ -447,6 +446,7 @@ exit 0
         let engine = self.engine();
         let mut all: Vec<(String, String)> = vec![
             ("FACTORY_CI_TOKEN".into(), TOKEN.into()),
+            ("FACTORY_CI_SCHEDULE_TOKEN".into(), K_TOKEN.into()),
             ("GITHUB_API_URL".into(), self.gh.url.clone()),
             ("FACTORY_CI_LEDGER_URL".into(), self.gh.url.clone()),
             ("FACTORY_CI_ENGINE".into(), engine),
@@ -461,7 +461,7 @@ exit 0
             ("FACTORY_CI_LOG_TOKEN".into(), "loki-pass-77".into()),
         ];
         if with_six {
-            all.extend(SIX.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            all.extend(FIVE.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         }
         for (k, v) in vars {
             all.retain(|(n, _)| n != k);
@@ -868,29 +868,22 @@ fn the_d5_order_is_lookup_pull_vault_create_steps_patch() {
 }
 
 #[test]
-fn with_neither_token_nothing_is_claimed_and_nothing_runs() {
-    // FR-066: job() needs FACTORY_CI_TOKEN for its status API, so it ends before any claim
+fn without_the_clone_token_nothing_is_claimed_posted_or_run() {
+    // FR-066: job() needs FACTORY_CI_TOKEN for its status API, so it exits 1 before any claim
     let w = W::new(&vault_toml());
-    let env = w.env_fn(
-        &[("FACTORY_CI_SCHEDULE_TOKEN", ""), ("FACTORY_CI_TOKEN", "")],
-        true,
-    );
+    let env = w.env_fn(&[("FACTORY_CI_TOKEN", "")], true);
     assert_eq!(crate::job::job(&w.sched(), &env), 1);
+    assert!(w.gh.posts().is_empty(), "no status without the token");
     assert_eq!(w.gh.ledger_calls(), 0);
     assert!(w.ran().is_empty());
 }
 
-/// A scheduled run with the schedule token empty: the clone token carries the ledger (T056).
-fn clone_token_run(w: &W) -> i32 {
-    let env = w.env_fn(&[("FACTORY_CI_SCHEDULE_TOKEN", "")], true);
-    crate::job::job(&w.sched(), &env)
-}
 
 #[test]
-fn without_a_schedule_token_the_clone_token_carries_the_ledger_and_the_run_proceeds() {
+fn the_clone_token_carries_the_claim_sweep_and_the_run_proceeds() {
     let w = W::new(&vault_toml());
     seed_old_claims(&w, 6);
-    assert_eq!(clone_token_run(&w), 0);
+    assert_eq!(w.run(&w.sched(), &[]), 0);
     let reqs = w.gh.reqs();
     assert!(!w.gh.creates().is_empty());
     assert!(reqs.iter().any(|r| r.method == "DELETE"), "a sweep ran");
@@ -906,10 +899,10 @@ fn without_a_schedule_token_the_clone_token_carries_the_ledger_and_the_run_proce
 }
 
 #[test]
-fn the_expiry_line_is_written_for_the_clone_token_too() {
+fn the_expiry_line_is_written() {
     let w = W::new(&vault_toml());
     *w.gh.st.expiry.lock().unwrap() = Some("2026-12-03 10:00:00 UTC".into());
-    assert_eq!(clone_token_run(&w), 0);
+    assert_eq!(w.run(&w.sched(), &[]), 0);
     assert!(
         w.gh.ci_lines()
             .contains(&"schedule token expires in 7 days".to_string()),
@@ -919,7 +912,7 @@ fn the_expiry_line_is_written_for_the_clone_token_too() {
 }
 
 #[test]
-fn the_clone_token_never_reaches_a_sink_on_the_fallback_path() {
+fn the_clone_token_never_reaches_a_sink_in_a_scheduled_run() {
     let banned = [
         crate::util::base64(TOKEN.as_bytes()),
         crate::util::base64(format!("x-access-token:{TOKEN}").as_bytes()),
@@ -929,7 +922,7 @@ fn the_clone_token_never_reaches_a_sink_on_the_fallback_path() {
         if fail {
             w.bwl_code = 13;
         }
-        assert_eq!(clone_token_run(&w), 0);
+        assert_eq!(w.run(&w.sched(), &[]), 0);
         let mut text = w.gh.loki_text();
         for r in w.gh.reqs() {
             if !r.url.ends_with("/loki/api/v1/push") {
@@ -1176,10 +1169,12 @@ fn a_sweep_keeps_four_claims_after_a_run() {
 // ---- keys never leak (FR-034, FR-035, I10) ----
 
 #[test]
-fn none_of_the_six_values_reaches_a_sink_on_a_pass_or_a_failure() {
+fn none_of_the_key_values_reach_a_sink_on_a_pass_or_a_failure() {
     // I10: Loki, status posts, GitHub requests, engine argv and every engine child except the one `bw-list`
     let forms = |v: &str| vec![v.to_string(), crate::util::base64(v.as_bytes())];
-    let mut banned: Vec<String> = SIX.iter().flat_map(|(_, v)| forms(v)).collect();
+    // the schedule token variable is set in every run and must never be read or sent
+    let mut banned: Vec<String> = FIVE.iter().flat_map(|(_, v)| forms(v)).collect();
+    banned.extend(forms(K_TOKEN));
     banned.push(crate::util::base64(
         format!("x-access-token:{K_TOKEN}").as_bytes(),
     ));
@@ -1220,17 +1215,16 @@ fn none_of_the_six_values_reaches_a_sink_on_a_pass_or_a_failure() {
 }
 
 #[test]
-fn the_schedule_token_goes_to_the_ledger_and_the_clone_token_to_statuses() {
-    // FR-063: each token in its own Authorization header and nowhere else
+fn the_clone_token_is_the_only_token_sent_and_a_schedule_token_variable_is_ignored() {
+    // FR-063: the ledger and the statuses use FACTORY_CI_TOKEN; FACTORY_CI_SCHEDULE_TOKEN is set and never sent
     let w = W::new(&vault_toml());
     assert_eq!(w.run(&w.sched(), &[]), 0);
     for r in w.gh.reqs() {
         if r.url.ends_with("/loki/api/v1/push") {
             continue;
         }
-        let ledger_call = r.url.contains("/releases") || r.url.contains("/git/");
-        let want = if ledger_call { K_TOKEN } else { TOKEN };
-        assert_eq!(r.auth, format!("Bearer {want}"), "{} {}", r.method, r.url);
+        assert_eq!(r.auth, format!("Bearer {TOKEN}"), "{} {}", r.method, r.url);
+        assert!(!r.body.contains(K_TOKEN));
     }
 }
 
@@ -1262,22 +1256,22 @@ fn the_step_containers_get_the_declared_names_only() {
 }
 
 #[test]
-fn intake_removes_the_six_variables_from_the_process_environment() {
+fn intake_removes_the_five_variables_from_the_process_environment() {
     // plan.md D4: taken once, removed before any thread or child exists. This is the one test that sets the
     // real variables; no other test in this group reads them from the process.
     let w = W::new(&vault_toml());
-    for (k, v) in SIX {
+    for (k, v) in FIVE {
         std::env::set_var(k, v);
     }
     let env = w.env_fn(&[], false);
-    // Only the six keys come from the process: the runner sets GITHUB_API_URL and the like itself.
-    let real = move |k: &str| match SIX.iter().any(|(n, _)| *n == k) {
+    // Only the five keys come from the process: the runner sets GITHUB_API_URL and the like itself.
+    let real = move |k: &str| match FIVE.iter().any(|(n, _)| *n == k) {
         true => std::env::var(k).ok(),
         false => env(k),
     };
     let code = crate::job::job(&w.sched(), &real);
     assert_eq!(code, 0);
-    for (k, _) in SIX {
+    for (k, _) in FIVE {
         assert!(
             std::env::var(k).is_err(),
             "{k} is still in the process environment"
@@ -1288,7 +1282,7 @@ fn intake_removes_the_six_variables_from_the_process_environment() {
 // ---- push rows and other kinds ----
 
 #[test]
-fn a_push_row_never_touches_the_ledger_the_vault_or_the_six_keys() {
+fn a_push_row_never_touches_the_ledger_the_vault_or_the_keys() {
     // selection table: the marked step is skipped, the push context is written, the keys are not read
     for prev in [None, Some(PREV)] {
         let w = W::new(&vault_toml());

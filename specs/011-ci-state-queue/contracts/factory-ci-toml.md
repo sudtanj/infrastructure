@@ -133,7 +133,7 @@ Stored in the plain lane's Bitwarden project as `<repo>/<NAME>` where `<repo>` i
 
 | Key | Needed for |
 |---|---|
-| `FACTORY_CI_SCHEDULE_TOKEN` | a scheduled row (the claim write): a fine-grained token for the watched repo only, Contents read and write, nothing else |
+| `FACTORY_CI_TOKEN` | the claim write of a scheduled row (and every other call): fine-grained, watched repo only, Contents read and write, Commit statuses read and write, Metadata read; a `FACTORY_CI_SCHEDULE_TOKEN` variable is ignored |
 | `FACTORY_CI_VAULT_CLIENTID`, `FACTORY_CI_VAULT_CLIENTSECRET`, `FACTORY_CI_VAULT_PASSWORD` | a `vault` row, handed to the `bw` child only as `BW_CLIENTID`, `BW_CLIENTSECRET`, `BW_PASSWORD` |
 | `FACTORY_CI_VAULT_ORGID`, `FACTORY_CI_VAULT_COLLECTIONID` | a `vault` row, `--organizationid` and `--collectionid` |
 
