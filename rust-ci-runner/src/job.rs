@@ -702,7 +702,7 @@ const CLAIM_FAILED: &str = "schedule claim failed";
 const PULL_LIMIT: Duration = Duration::from_secs(5 * 60);
 const VAULT_LIMIT: Duration = Duration::from_secs(60);
 
-/// The six runner-only variables, taken once and removed from the process (011 D4).
+/// The six runner-only variables (the first may be absent), taken once and removed from the process (011 D4).
 struct Keys {
     token: Option<String>,
     vault: Option<vault::Creds>,
@@ -724,7 +724,8 @@ fn intake(env: Env) -> Keys {
         std::env::remove_var(k);
     }
     let mut values: Vec<String> = got.iter().flatten().cloned().collect();
-    let token = got[0].take();
+    // The clone token carries the ledger when no dedicated schedule token is set (011 FR-066).
+    let token = got[0].take().or_else(|| var(env, "FACTORY_CI_TOKEN"));
     if let Some(t) = &token {
         values.push(base64(format!("x-access-token:{t}").as_bytes()));
     }
@@ -1103,8 +1104,8 @@ fn secret_names(
     }
     dind_image(env, &p)?;
     if sched {
-        // 011 FR-066: the claim token, the vault keys when a marked step reads the vault, the marked steps' secrets.
-        let mut names = vec![store::SCHEDULE_TOKEN.to_string()];
+        // 011 FR-066: the vault keys when a marked step reads the vault, the marked steps' secrets.
+        let mut names = Vec::new();
         if !p.vault_pairs().is_empty() {
             names.extend(store::VAULT_KEYS.iter().map(|k| k.to_string()));
         }

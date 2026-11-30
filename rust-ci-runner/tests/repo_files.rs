@@ -428,8 +428,8 @@ fn the_fixture_uses_fake_names_under_the_owner_and_passes_the_owner_rule() {
 #[test]
 fn runner_version_is_0_7_0() {
     // 011 T017: scheduled runs (0.6.0 added the export-secrets command, 014 T015); `cargo_toml_and_lock_versions_match` keeps the two files in step
-    assert_eq!(package_version(&read("rust-ci-runner/Cargo.toml")), "0.7.0");
-    assert_eq!(locked_version(&read("rust-ci-runner/Cargo.lock")), "0.7.0");
+    assert_eq!(package_version(&read("rust-ci-runner/Cargo.toml")), "0.7.1");
+    assert_eq!(locked_version(&read("rust-ci-runner/Cargo.lock")), "0.7.1");
 }
 
 // ---- 011 FR-041, FR-084: the docs and the image recipe say what the runner does ----

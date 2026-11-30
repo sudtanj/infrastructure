@@ -81,6 +81,14 @@ description: "Task list for scheduled tick runs (repo-tag ledger), the step key 
 - [x] T053 Add `--test bw_list` to the integration command in `rust-ci-runner/.factory-ci.toml` (qa)
 - [x] T054 Pin `@bitwarden/cli` transitive dependencies: committed `package-lock.json`, Dockerfile `npm ci --ignore-scripts --omit=dev` (security F2); lock built by a temporary CI step on this branch (run 46288665582, artifact downloaded, step removed); also stages `bw/` in the release and selftest image context
 
+## Phase 6: Clone token for the claim ledger (0.7.1, owner decision 2026-11-30)
+
+- [x] T055 Amend FR-036, FR-066 and the scope and token rows of `spec.md`: the claim token is `FACTORY_CI_SCHEDULE_TOKEN` when set, else `FACTORY_CI_TOKEN` (Contents read and write)
+- [x] T056 Tests first in `job_schedule_tests.rs`: fallback to the clone token for ledger calls, the dedicated token still wins, neither token ends before any claim, no leak on the fallback path, prepare lists no schedule token, expiry line on the fallback; `repo_files.rs` pins 0.7.1
+- [x] T057 `job.rs`: `intake` falls back to `FACTORY_CI_TOKEN`; prepare stops listing `FACTORY_CI_SCHEDULE_TOKEN` (a missing Bitwarden key would fail the frozen fetch)
+- [x] T058 Version 0.7.1 in `Cargo.toml` and `Cargo.lock`
+- [x] T059 `rust-ci-runner/README.md`: token permissions and Keys paragraph
+
 ## Final Phase: Docs (last task)
 
 - [x] T026 Update `README.md`, `rust-ci-runner/README.md` and the GitHub repository description (`gh repo edit`) as listed in FR-041: the six keys, the least-privilege wording for the schedule token, the claim releases and tags and the 4-claim retention, the `[schedule]`, `schedule = true`, `results` and `vault` syntax, the domain-match order and warning, the tick behaviour, the merge gate and `accept_unprotected_main` with the GitHub Pro caveat, `CODEOWNERS` and no agent merge rights, the entry `id`, the `bw` image copy and its single pin, the manual `step` input and its write-access boundary, the runbooks, the 10-minute budget table, the dispatcher, the pin-first release and the single rollback, the rollback order, what is deferred and why, and the risks; stop-slop applies (FR-041)

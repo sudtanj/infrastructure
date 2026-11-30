@@ -581,7 +581,7 @@ fn names(p: &Prep) -> Vec<String> {
 }
 
 #[test]
-fn prepare_for_a_scheduled_row_lists_the_token_the_vault_names_and_the_marked_secrets() {
+fn prepare_for_a_scheduled_row_lists_the_vault_names_and_the_marked_secrets() {
     // FR-066, `Runner keys`: `--prev` equal to `--sha` on main
     let w = W::new(&sched_toml(&format!(
         "vault = [{U}]\nsecrets = [\"ZED_KEY\", \"ALPHA_KEY\"]"
@@ -590,7 +590,6 @@ fn prepare_for_a_scheduled_row_lists_the_token_the_vault_names_and_the_marked_se
     assert_eq!(code, 0);
     let mut want = vec![
         "ALPHA_KEY",
-        "FACTORY_CI_SCHEDULE_TOKEN",
         "FACTORY_CI_VAULT_CLIENTID",
         "FACTORY_CI_VAULT_CLIENTSECRET",
         "FACTORY_CI_VAULT_COLLECTIONID",
@@ -610,20 +609,20 @@ fn prepare_lists_no_vault_names_without_a_vault_declaration() {
     let w = W::new(&sched_toml("secrets = [\"ALPHA_KEY\"]"));
     let (code, p) = prepare(&w, "main", Some(SHA), &[]);
     assert_eq!(code, 0);
-    assert_eq!(names(&p), ["ALPHA_KEY", "FACTORY_CI_SCHEDULE_TOKEN"]);
+    assert_eq!(names(&p), ["ALPHA_KEY"]);
     let w = W::new(&sched_toml(""));
     let (_, p) = prepare(&w, "main", Some(SHA), &[]);
-    assert_eq!(names(&p), ["FACTORY_CI_SCHEDULE_TOKEN"]);
+    assert!(names(&p).is_empty());
 }
 
 #[test]
-fn prepare_with_prev_equal_to_sha_lists_the_token_and_without_it_lists_none() {
+fn prepare_with_prev_equal_to_sha_lists_names_and_without_it_lists_none() {
     // devops-assessment: `--prev` is passed to the prepare call (factory-ci-job.sh:53); the marker is the sha pair
     let toml = vault_toml();
     let w = W::new(&toml);
     let (c1, scheduled) = prepare(&w, "main", Some(SHA), &[]);
     assert_eq!(c1, 0);
-    assert!(names(&scheduled).contains(&"FACTORY_CI_SCHEDULE_TOKEN".to_string()));
+    assert!(!names(&scheduled).contains(&"FACTORY_CI_SCHEDULE_TOKEN".to_string()));
     for prev in [None, Some(PREV)] {
         let w = W::new(&toml);
         let (code, p) = prepare(&w, "main", prev, &[]);
@@ -869,25 +868,80 @@ fn the_d5_order_is_lookup_pull_vault_create_steps_patch() {
 }
 
 #[test]
-fn a_missing_schedule_token_is_a_pre_claim_error_with_a_fixed_text() {
-    // FR-066, FR-074
+fn with_neither_token_nothing_is_claimed_and_nothing_runs() {
+    // FR-066: job() needs FACTORY_CI_TOKEN for its status API, so it ends before any claim
     let w = W::new(&vault_toml());
-    let env = w.env_fn(&[("FACTORY_CI_SCHEDULE_TOKEN", "")], true);
-    assert_eq!(crate::job::job(&w.sched(), &env), 0);
-    let (ctx, state, desc) = last(&w.gh);
-    assert_eq!(
-        (ctx.as_str(), state.as_str(), desc.as_str()),
-        (SCHED, "error", "schedule token not configured")
+    let env = w.env_fn(
+        &[("FACTORY_CI_SCHEDULE_TOKEN", ""), ("FACTORY_CI_TOKEN", "")],
+        true,
     );
+    assert_eq!(crate::job::job(&w.sched(), &env), 1);
+    assert_eq!(w.gh.ledger_calls(), 0);
+    assert!(w.ran().is_empty());
+}
+
+/// A scheduled run with the schedule token empty: the clone token carries the ledger (T056).
+fn clone_token_run(w: &W) -> i32 {
+    let env = w.env_fn(&[("FACTORY_CI_SCHEDULE_TOKEN", "")], true);
+    crate::job::job(&w.sched(), &env)
+}
+
+#[test]
+fn without_a_schedule_token_the_clone_token_carries_the_ledger_and_the_run_proceeds() {
+    let w = W::new(&vault_toml());
+    seed_old_claims(&w, 6);
+    assert_eq!(clone_token_run(&w), 0);
+    let reqs = w.gh.reqs();
+    assert!(!w.gh.creates().is_empty());
+    assert!(reqs.iter().any(|r| r.method == "DELETE"), "a sweep ran");
+    let mine = |r: &&Rq| !r.url.ends_with("/loki/api/v1/push");
+    for r in reqs.iter().filter(mine) {
+        assert_eq!(r.auth, format!("Bearer {TOKEN}"), "{} {}", r.method, r.url);
+    }
+    let (ctx, state, desc) = last(&w.gh);
+    assert_eq!(state, "success", "{ctx} {desc}");
+    assert_eq!(ctx, SCHED);
+    let lines = w.gh.ci_lines();
+    assert!(!lines.iter().any(|l| l.contains("pre-claim error")));
+}
+
+#[test]
+fn the_expiry_line_is_written_for_the_clone_token_too() {
+    let w = W::new(&vault_toml());
+    *w.gh.st.expiry.lock().unwrap() = Some("2026-12-03 10:00:00 UTC".into());
+    assert_eq!(clone_token_run(&w), 0);
     assert!(
         w.gh.ci_lines()
-            .contains(&"schedule pre-claim error token".to_string()),
+            .contains(&"schedule token expires in 7 days".to_string()),
         "{:?}",
         w.gh.ci_lines()
     );
-    assert_eq!(w.gh.ledger_calls(), 0);
-    assert!(w.ran().is_empty());
-    assert!(w.gh.posts().iter().all(|p| p.0 != "factory-ci"));
+}
+
+#[test]
+fn the_clone_token_never_reaches_a_sink_on_the_fallback_path() {
+    let banned = [
+        crate::util::base64(TOKEN.as_bytes()),
+        crate::util::base64(format!("x-access-token:{TOKEN}").as_bytes()),
+    ];
+    for fail in [false, true] {
+        let mut w = W::new(&vault_toml());
+        if fail {
+            w.bwl_code = 13;
+        }
+        assert_eq!(clone_token_run(&w), 0);
+        let mut text = w.gh.loki_text();
+        for r in w.gh.reqs() {
+            if !r.url.ends_with("/loki/api/v1/push") {
+                text.push_str(&format!("\n{} {} {}", r.method, r.url, r.body));
+            }
+        }
+        text.push_str(&std::fs::read_to_string(w.dir.join("calls")).unwrap_or_default());
+        assert!(!text.contains(TOKEN), "fail={fail}: token in a sink");
+        for b in &banned {
+            assert!(!text.contains(b.as_str()), "fail={fail}: {b} in a sink");
+        }
+    }
 }
 
 #[test]

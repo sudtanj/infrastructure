@@ -24,7 +24,7 @@ Secrets:
 | `BWS_ACCESS_TOKEN_DOCKER` | Same, for repos with `allow_docker` |
 | `BWS_ACCESS_TOKEN_EXPORT` | Write token of the export workflow, Environment `factory-ci-export` only |
 | `EXPORT_01` to `EXPORT_50` | Values the export workflow copies into Bitwarden, Environment `factory-ci-export` only |
-| `FACTORY_CI_TOKEN` | Fine-grained GitHub token: read code, write commit statuses |
+| `FACTORY_CI_TOKEN` | Fine-grained GitHub token: read code, write commit statuses (also write code for a repo with `[schedule]`: the claim ledger) |
 | `FACTORY_CI_TOKEN_DOCKER` | Same, for `allow_docker` repos |
 | `FACTORY_CI_BLOB_KEY` | Encrypts job state, 32 characters or more |
 | `FACTORY_CI_BLOB_KEY_DOCKER` | Same, for `allow_docker`, a different value |
