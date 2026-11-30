@@ -1,39 +1,111 @@
 name: factory-ci-mirror-images
 
-# Manual. Copies the clone and dind images to GHCR with their digests intact and prints the
-# references to paste into FACTORY_CI_CLONE_IMAGE and FACTORY_CI_DIND_IMAGE (research.md D8).
-# Make both GHCR packages public afterwards.
+# Manual. Copies the clone and dind images to GHCR with their digests intact, then sets the
+# repository variables FACTORY_CI_CLONE_IMAGE and FACTORY_CI_DIND_IMAGE to the pinned references
+# (research.md D8). It also creates the secret FACTORY_CI_BLOB_KEY, from 32 random bytes, when no
+# such secret exists yet. All three calls use GH_RUNNER_PAT, a classic token read from Bitwarden
+# Secrets Manager with the factory-ci-plan token; it needs write:packages and repo. The token and
+# the blob key are masked and never printed. Make both GHCR packages public afterwards: the
+# summary says whether an anonymous pull works.
 on:
   workflow_dispatch:
+
+concurrency: factory-ci-mirror-images
 
 permissions: {}
 
 jobs:
   mirror:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    environment: factory-ci-plan
     permissions:
       contents: read
-      packages: write
     steps:
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: copy and print digests
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: install bws
         env:
-          OWNER: ${{ github.repository_owner }}
+          FACTORY_CI_BWS_SERVER_URL: ${{ vars.FACTORY_CI_BWS_SERVER_URL }}
         run: |
           set -eu
+          . .github/scripts/factory-ci-secrets.sh
+          printf '%s' "$BWS_SHA256" | grep -Eqx '[0-9a-f]{64}' \
+            || { echo "BWS_SHA256 is not a pinned digest" >&2; exit 1; }
+          base=https://github.com/bitwarden/sdk-sm/releases/download/bws-v2.1.0
+          asset=bws-x86_64-unknown-linux-musl-2.1.0.zip
+          dir=$RUNNER_TEMP/bws-install
+          mkdir -p "$dir" "$RUNNER_TEMP/bin"
+          cd "$dir"
+          curl -fsSL --max-time 120 -O "$base/$asset"
+          [ "$(sha256sum "$asset" | cut -d ' ' -f 1)" = "$BWS_SHA256" ] \
+            || { echo "the bws archive does not match BWS_SHA256" >&2; exit 1; }
+          unzip -q "$asset" bws
+          install -m 0755 bws "$RUNNER_TEMP/bin/bws"
+          if [ -n "$FACTORY_CI_BWS_SERVER_URL" ]; then
+            "$RUNNER_TEMP/bin/bws" config server-base "$FACTORY_CI_BWS_SERVER_URL" > /dev/null
+          fi
+      - name: mirror, set variables
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          [ -n "$BWS_ACCESS_TOKEN" ] || { echo "BWS_ACCESS_TOKEN is not set in factory-ci-plan" >&2; exit 1; }
+          # One list call; it holds values, so it stays in a variable and is never printed.
+          list=$("$RUNNER_TEMP/bin/bws" secret list --output json 2> /dev/null) \
+            || { echo "bws could not list secrets" >&2; exit 1; }
+          unset BWS_ACCESS_TOKEN
+          n=$(jq '[.[] | select(.key == "GH_RUNNER_PAT")] | length' <<< "$list")
+          [ "$n" = 1 ] || { echo "expected one GH_RUNNER_PAT visible to the factory-ci-plan token, found $n" >&2; exit 1; }
+          pat=$(jq -r '.[] | select(.key == "GH_RUNNER_PAT") | .value' <<< "$list")
+          unset list
+          [ -n "$pat" ] || { echo "GH_RUNNER_PAT is empty" >&2; exit 1; }
+          echo "::add-mask::$pat"
           owner=$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')
+          printf '%s' "$pat" | docker login ghcr.io -u "$owner" --password-stdin > /dev/null 2>&1 \
+            || { echo "GHCR login with GH_RUNNER_PAT failed" >&2; exit 1; }
+          trap 'docker logout ghcr.io > /dev/null 2>&1 || true' EXIT
+          export GH_TOKEN=$pat
+          unset pat
           mirror() {
             docker buildx imagetools create -t "$2" "$1"
             digest=$(docker buildx imagetools inspect "$2" --format '{{.Manifest.Digest}}')
             printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}' \
               || { echo "no digest for $2" >&2; exit 1; }
-            echo "$3 = ${2%%:*}@$digest" >> "$GITHUB_STEP_SUMMARY"
+            ref="${2%%:*}@$digest"
+            gh variable set "$3" -R "$REPO" --body "$ref" \
+              || { echo "could not set $3 (GH_RUNNER_PAT needs repo scope)" >&2; exit 1; }
+            echo "$3 = $ref" >> "$GITHUB_STEP_SUMMARY"
           }
           mirror alpine/git:latest "ghcr.io/$owner/alpine-git:latest" FACTORY_CI_CLONE_IMAGE
           mirror docker:27.5.1-dind "ghcr.io/$owner/docker-dind:27.5.1" FACTORY_CI_DIND_IMAGE
+          # Only when absent everywhere: a new key would not match one already set in an environment.
+          names=$(gh secret list -R "$REPO" --json name -q '.[].name') \
+            || { echo "could not list repository secrets" >&2; exit 1; }
+          for e in factory-ci-plan factory-ci; do
+            names+=$'\n'$(gh secret list -R "$REPO" -e "$e" --json name -q '.[].name') \
+              || { echo "could not list the $e secrets" >&2; exit 1; }
+          done
+          if ! grep -qx FACTORY_CI_BLOB_KEY <<< "$names"; then
+            key=$(openssl rand -hex 32)
+            echo "::add-mask::$key"
+            printf '%s' "$key" | gh secret set FACTORY_CI_BLOB_KEY -R "$REPO" > /dev/null \
+              || { echo "could not create FACTORY_CI_BLOB_KEY" >&2; exit 1; }
+            unset key
+            echo "FACTORY_CI_BLOB_KEY created (repository secret)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "FACTORY_CI_BLOB_KEY already exists, left as is" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          docker logout ghcr.io > /dev/null
+          for img in alpine-git:latest docker-dind:27.5.1; do
+            if docker buildx imagetools inspect "ghcr.io/$owner/$img" > /dev/null 2>&1; then
+              echo "ghcr.io/$owner/$img: anonymous pull works" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "ghcr.io/$owner/$img: private, make the package public" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
