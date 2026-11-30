@@ -4,7 +4,7 @@ name: factory-ci-mirror-images
 # repository variables FACTORY_CI_CLONE_IMAGE and FACTORY_CI_DIND_IMAGE to the pinned references
 # (research.md D8). It also creates the secret FACTORY_CI_BLOB_KEY, from 32 random bytes, when no
 # such secret exists yet. All three calls use GH_RUNNER_PAT, a classic token read from Bitwarden
-# Secrets Manager with the factory-ci-plan token; it needs write:packages and repo. The token and
+# Secrets Manager with the factory-ci token; it needs write:packages and repo. The token and
 # the blob key are masked and never printed. Make both GHCR packages public afterwards: the
 # summary says whether an anonymous pull works.
 on:
@@ -19,7 +19,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    environment: factory-ci-plan
+    environment: factory-ci
     permissions:
       contents: read
     steps:
@@ -55,13 +55,13 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -eu
-          [ -n "$BWS_ACCESS_TOKEN" ] || { echo "BWS_ACCESS_TOKEN is not set in factory-ci-plan" >&2; exit 1; }
+          [ -n "$BWS_ACCESS_TOKEN" ] || { echo "BWS_ACCESS_TOKEN is not set in factory-ci" >&2; exit 1; }
           # One list call; it holds values, so it stays in a variable and is never printed.
           list=$("$RUNNER_TEMP/bin/bws" secret list --output json 2> /dev/null) \
             || { echo "bws could not list secrets" >&2; exit 1; }
           unset BWS_ACCESS_TOKEN
           n=$(jq '[.[] | select(.key == "GH_RUNNER_PAT")] | length' <<< "$list")
-          [ "$n" = 1 ] || { echo "expected one GH_RUNNER_PAT visible to the factory-ci-plan token, found $n" >&2; exit 1; }
+          [ "$n" = 1 ] || { echo "expected one GH_RUNNER_PAT visible to the factory-ci token, found $n" >&2; exit 1; }
           pat=$(jq -r '.[] | select(.key == "GH_RUNNER_PAT") | .value' <<< "$list")
           unset list
           [ -n "$pat" ] || { echo "GH_RUNNER_PAT is empty" >&2; exit 1; }
