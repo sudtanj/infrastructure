@@ -60,27 +60,31 @@ jobs:
           if [ -n "$FACTORY_CI_BWS_SERVER_URL" ]; then
             "$RUNNER_TEMP/bin/bws" config server-base "$FACTORY_CI_BWS_SERVER_URL"
           fi
-      - name: blob key
+      - name: blob key and token
         env:
           FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY }}
+          FACTORY_CI_TOKEN: ${{ secrets.FACTORY_CI_TOKEN }}
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           FACTORY_CI_BWS_PROJECT: ${{ vars.FACTORY_CI_BWS_PROJECT }}
         run: |
           set -eu
-          # Owner decision 2026-12-01: the key lives in Bitwarden, in FACTORY_CI_BWS_PROJECT. A GitHub
-          # secret of the same name still wins. The value is masked and goes only to GITHUB_ENV.
-          [ -z "$FACTORY_CI_BLOB_KEY" ] || exit 0
+          # Owner decision 2026-12-01: both live in Bitwarden, in FACTORY_CI_BWS_PROJECT. A GitHub
+          # secret of the same name still wins. Values are masked and go only to GITHUB_ENV.
+          [ -z "$FACTORY_CI_BLOB_KEY" ] || [ -z "$FACTORY_CI_TOKEN" ] || exit 0
           [ -n "$BWS_ACCESS_TOKEN" ] || { echo "BWS_ACCESS_TOKEN is not set" >&2; exit 1; }
           export PATH="$RUNNER_TEMP/bin:$PATH" # install bws does not touch GITHUB_PATH
           . .github/scripts/factory-ci-secrets.sh
-          fci_list "$FACTORY_CI_BWS_PROJECT" "$BWS_ACCESS_TOKEN" || { echo "blob key: $FCI_ERR" >&2; exit 1; }
-          rc=0; fci_key_value FACTORY_CI_BLOB_KEY || rc=$?
-          [ "$rc" = 0 ] || { echo "FACTORY_CI_BLOB_KEY is missing, empty or listed twice in the Bitwarden project" >&2; exit 1; }
-          re='^[!-~]{32,}$'
-          [[ $FCI_VALUE =~ $re ]] \
-            || { echo "FACTORY_CI_BLOB_KEY in Bitwarden must be one line of at least 32 printable characters" >&2; exit 1; }
-          echo "::add-mask::$FCI_VALUE"
-          echo "FACTORY_CI_BLOB_KEY=$FCI_VALUE" >> "$GITHUB_ENV"
+          fci_list "$FACTORY_CI_BWS_PROJECT" "$BWS_ACCESS_TOKEN" || { echo "Bitwarden: $FCI_ERR" >&2; exit 1; }
+          for n in FACTORY_CI_BLOB_KEY FACTORY_CI_TOKEN; do
+            [ -z "${!n}" ] || continue
+            rc=0; fci_key_value "$n" || rc=$?
+            [ "$rc" = 0 ] || { echo "$n is missing, empty or listed twice in the Bitwarden project" >&2; exit 1; }
+            re='^[!-~]+$'; [ "$n" != FACTORY_CI_BLOB_KEY ] || re='^[!-~]{32,}$'
+            [[ $FCI_VALUE =~ $re ]] \
+              || { echo "$n in Bitwarden must be one line of printable characters, 32 or more for the blob key" >&2; exit 1; }
+            echo "::add-mask::$FCI_VALUE"
+            echo "$n=$FCI_VALUE" >> "$GITHUB_ENV"
+          done
       - name: guard, pinned images
         id: guard
         env:
@@ -142,7 +146,7 @@ jobs:
       - name: plan
         id: plan
         env:
-          FACTORY_CI_TOKEN: ${{ secrets.FACTORY_CI_TOKEN }}
+          FACTORY_CI_TOKEN: ${{ secrets.FACTORY_CI_TOKEN || env.FACTORY_CI_TOKEN }}
           FACTORY_CI_TOKEN_DOCKER: ${{ secrets.FACTORY_CI_TOKEN_DOCKER }}
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           BWS_ACCESS_TOKEN_DOCKER: ${{ secrets.BWS_ACCESS_TOKEN_DOCKER }}
@@ -202,27 +206,31 @@ jobs:
           if [ -n "$FACTORY_CI_BWS_SERVER_URL" ]; then
             "$RUNNER_TEMP/bin/bws" config server-base "$FACTORY_CI_BWS_SERVER_URL"
           fi
-      - name: blob key
+      - name: blob key and token
         env:
           FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY }}
+          FACTORY_CI_TOKEN: ${{ secrets.FACTORY_CI_TOKEN }}
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           FACTORY_CI_BWS_PROJECT: ${{ vars.FACTORY_CI_BWS_PROJECT }}
         run: |
           set -eu
-          # Owner decision 2026-12-01: the key lives in Bitwarden, in FACTORY_CI_BWS_PROJECT. A GitHub
-          # secret of the same name still wins. The value is masked and goes only to GITHUB_ENV.
-          [ -z "$FACTORY_CI_BLOB_KEY" ] || exit 0
+          # Owner decision 2026-12-01: both live in Bitwarden, in FACTORY_CI_BWS_PROJECT. A GitHub
+          # secret of the same name still wins. Values are masked and go only to GITHUB_ENV.
+          [ -z "$FACTORY_CI_BLOB_KEY" ] || [ -z "$FACTORY_CI_TOKEN" ] || exit 0
           [ -n "$BWS_ACCESS_TOKEN" ] || { echo "BWS_ACCESS_TOKEN is not set" >&2; exit 1; }
           export PATH="$RUNNER_TEMP/bin:$PATH" # install bws does not touch GITHUB_PATH
           . .github/scripts/factory-ci-secrets.sh
-          fci_list "$FACTORY_CI_BWS_PROJECT" "$BWS_ACCESS_TOKEN" || { echo "blob key: $FCI_ERR" >&2; exit 1; }
-          rc=0; fci_key_value FACTORY_CI_BLOB_KEY || rc=$?
-          [ "$rc" = 0 ] || { echo "FACTORY_CI_BLOB_KEY is missing, empty or listed twice in the Bitwarden project" >&2; exit 1; }
-          re='^[!-~]{32,}$'
-          [[ $FCI_VALUE =~ $re ]] \
-            || { echo "FACTORY_CI_BLOB_KEY in Bitwarden must be one line of at least 32 printable characters" >&2; exit 1; }
-          echo "::add-mask::$FCI_VALUE"
-          echo "FACTORY_CI_BLOB_KEY=$FCI_VALUE" >> "$GITHUB_ENV"
+          fci_list "$FACTORY_CI_BWS_PROJECT" "$BWS_ACCESS_TOKEN" || { echo "Bitwarden: $FCI_ERR" >&2; exit 1; }
+          for n in FACTORY_CI_BLOB_KEY FACTORY_CI_TOKEN; do
+            [ -z "${!n}" ] || continue
+            rc=0; fci_key_value "$n" || rc=$?
+            [ "$rc" = 0 ] || { echo "$n is missing, empty or listed twice in the Bitwarden project" >&2; exit 1; }
+            re='^[!-~]+$'; [ "$n" != FACTORY_CI_BLOB_KEY ] || re='^[!-~]{32,}$'
+            [[ $FCI_VALUE =~ $re ]] \
+              || { echo "$n in Bitwarden must be one line of printable characters, 32 or more for the blob key" >&2; exit 1; }
+            echo "::add-mask::$FCI_VALUE"
+            echo "$n=$FCI_VALUE" >> "$GITHUB_ENV"
+          done
       - name: guard, pinned images
         env:
           FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY || env.FACTORY_CI_BLOB_KEY }}
@@ -260,7 +268,7 @@ jobs:
         env:
           ITEM_BLOB: ${{ matrix.blob }}
           FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY || env.FACTORY_CI_BLOB_KEY }}
-          FACTORY_CI_TOKEN: ${{ secrets.FACTORY_CI_TOKEN }}
+          FACTORY_CI_TOKEN: ${{ secrets.FACTORY_CI_TOKEN || env.FACTORY_CI_TOKEN }}
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           HAVE_BWS: ${{ secrets.BWS_ACCESS_TOKEN != '' }}
           B_PRIVATE: ${{ github.event.repository.private }}
@@ -276,7 +284,7 @@ jobs:
         env:
           ITEM_BLOB: ${{ matrix.blob }}
           FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY || env.FACTORY_CI_BLOB_KEY }}
-          FACTORY_CI_TOKEN: ${{ secrets.FACTORY_CI_TOKEN }}
+          FACTORY_CI_TOKEN: ${{ secrets.FACTORY_CI_TOKEN || env.FACTORY_CI_TOKEN }}
         run: bash .github/scripts/factory-ci-status.sh
 
   run-docker:
