@@ -17,7 +17,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    environment: factory-ci-plan
+    environment: factory-ci
     permissions:
       contents: read
     outputs:
@@ -33,10 +33,57 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: install bws
+        env:
+          HAVE_BWS: ${{ secrets.BWS_ACCESS_TOKEN != '' }}
+          FACTORY_CI_BWS_SERVER_URL: ${{ vars.FACTORY_CI_BWS_SERVER_URL }}
+        run: |
+          set -eu
+          [ "$HAVE_BWS" = true ] || exit 0
+          . .github/scripts/factory-ci-secrets.sh
+          printf '%s' "$BWS_SHA256" | grep -Eqx '[0-9a-f]{64}' \
+            || { echo "BWS_SHA256 is not a pinned digest" >&2; exit 1; }
+          base=https://github.com/bitwarden/sdk-sm/releases/download/bws-v2.1.0
+          asset=bws-x86_64-unknown-linux-musl-2.1.0.zip
+          dir=$RUNNER_TEMP/bws-install
+          mkdir -p "$dir" "$RUNNER_TEMP/bin"
+          cd "$dir"
+          curl -fsSL --max-time 120 -O "$base/bws-sha256-checksums-2.1.0.txt"
+          curl -fsSL --max-time 120 -O "$base/$asset"
+          grep " $asset\$" bws-sha256-checksums-2.1.0.txt | sha256sum -c -
+          [ "$(sha256sum "$asset" | cut -d ' ' -f 1)" = "$BWS_SHA256" ] \
+            || { echo "the bws archive does not match BWS_SHA256" >&2; exit 1; }
+          [ "$(unzip -Z1 "$asset")" = bws ] \
+            || { echo "the bws archive must list exactly bws" >&2; exit 1; }
+          unzip -q "$asset" bws
+          install -m 0755 bws "$RUNNER_TEMP/bin/bws"
+          if [ -n "$FACTORY_CI_BWS_SERVER_URL" ]; then
+            "$RUNNER_TEMP/bin/bws" config server-base "$FACTORY_CI_BWS_SERVER_URL"
+          fi
+      - name: blob key
+        env:
+          FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY }}
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+          FACTORY_CI_BWS_PROJECT: ${{ vars.FACTORY_CI_BWS_PROJECT }}
+        run: |
+          set -eu
+          # Owner decision 2026-12-01: the key lives in Bitwarden, in FACTORY_CI_BWS_PROJECT. A GitHub
+          # secret of the same name still wins. The value is masked and goes only to GITHUB_ENV.
+          [ -z "$FACTORY_CI_BLOB_KEY" ] || exit 0
+          [ -n "$BWS_ACCESS_TOKEN" ] || { echo "BWS_ACCESS_TOKEN is not set" >&2; exit 1; }
+          . .github/scripts/factory-ci-secrets.sh
+          fci_list "$FACTORY_CI_BWS_PROJECT" "$BWS_ACCESS_TOKEN" || { echo "blob key: $FCI_ERR" >&2; exit 1; }
+          rc=0; fci_key_value FACTORY_CI_BLOB_KEY || rc=$?
+          [ "$rc" = 0 ] || { echo "FACTORY_CI_BLOB_KEY is missing, empty or listed twice in the Bitwarden project" >&2; exit 1; }
+          re='^[!-~]{32,}$'
+          [[ $FCI_VALUE =~ $re ]] \
+            || { echo "FACTORY_CI_BLOB_KEY in Bitwarden must be one line of at least 32 printable characters" >&2; exit 1; }
+          echo "::add-mask::$FCI_VALUE"
+          echo "FACTORY_CI_BLOB_KEY=$FCI_VALUE" >> "$GITHUB_ENV"
       - name: guard, pinned images
         id: guard
         env:
-          FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY }}
+          FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY || env.FACTORY_CI_BLOB_KEY }}
           FACTORY_CI_BLOB_KEY_DOCKER: ${{ secrets.FACTORY_CI_BLOB_KEY_DOCKER }}
           RUNNER_IMAGE_DIGEST: ${{ vars.RUNNER_IMAGE_DIGEST }}
           FACTORY_CI_CLONE_IMAGE: ${{ vars.FACTORY_CI_CLONE_IMAGE }}
@@ -91,33 +138,6 @@ jobs:
           docker rm "$id" > /dev/null
           chmod +x "$RUNNER_TEMP/bin/rust-ci-runner"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: install bws
-        env:
-          HAVE_BWS: ${{ secrets.BWS_ACCESS_TOKEN != '' }}
-          FACTORY_CI_BWS_SERVER_URL: ${{ vars.FACTORY_CI_BWS_SERVER_URL }}
-        run: |
-          set -eu
-          [ "$HAVE_BWS" = true ] || exit 0
-          . .github/scripts/factory-ci-secrets.sh
-          printf '%s' "$BWS_SHA256" | grep -Eqx '[0-9a-f]{64}' \
-            || { echo "BWS_SHA256 is not a pinned digest" >&2; exit 1; }
-          base=https://github.com/bitwarden/sdk-sm/releases/download/bws-v2.1.0
-          asset=bws-x86_64-unknown-linux-musl-2.1.0.zip
-          dir=$RUNNER_TEMP/bws-install
-          mkdir -p "$dir" "$RUNNER_TEMP/bin"
-          cd "$dir"
-          curl -fsSL --max-time 120 -O "$base/bws-sha256-checksums-2.1.0.txt"
-          curl -fsSL --max-time 120 -O "$base/$asset"
-          grep " $asset\$" bws-sha256-checksums-2.1.0.txt | sha256sum -c -
-          [ "$(sha256sum "$asset" | cut -d ' ' -f 1)" = "$BWS_SHA256" ] \
-            || { echo "the bws archive does not match BWS_SHA256" >&2; exit 1; }
-          [ "$(unzip -Z1 "$asset")" = bws ] \
-            || { echo "the bws archive must list exactly bws" >&2; exit 1; }
-          unzip -q "$asset" bws
-          install -m 0755 bws "$RUNNER_TEMP/bin/bws"
-          if [ -n "$FACTORY_CI_BWS_SERVER_URL" ]; then
-            "$RUNNER_TEMP/bin/bws" config server-base "$FACTORY_CI_BWS_SERVER_URL"
-          fi
       - name: plan
         id: plan
         env:
@@ -125,7 +145,7 @@ jobs:
           FACTORY_CI_TOKEN_DOCKER: ${{ secrets.FACTORY_CI_TOKEN_DOCKER }}
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           BWS_ACCESS_TOKEN_DOCKER: ${{ secrets.BWS_ACCESS_TOKEN_DOCKER }}
-          FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY }}
+          FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY || env.FACTORY_CI_BLOB_KEY }}
           FACTORY_CI_BLOB_KEY_DOCKER: ${{ secrets.FACTORY_CI_BLOB_KEY_DOCKER }}
           B_PRIVATE: ${{ github.event.repository.private }}
           HAVE_BWS: ${{ secrets.BWS_ACCESS_TOKEN != '' }}
@@ -154,9 +174,56 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: guard, pinned images
+      - name: install bws
+        env:
+          HAVE_BWS: ${{ secrets.BWS_ACCESS_TOKEN != '' }}
+          FACTORY_CI_BWS_SERVER_URL: ${{ vars.FACTORY_CI_BWS_SERVER_URL }}
+        run: |
+          set -eu
+          [ "$HAVE_BWS" = true ] || exit 0
+          . .github/scripts/factory-ci-secrets.sh
+          printf '%s' "$BWS_SHA256" | grep -Eqx '[0-9a-f]{64}' \
+            || { echo "BWS_SHA256 is not a pinned digest" >&2; exit 1; }
+          base=https://github.com/bitwarden/sdk-sm/releases/download/bws-v2.1.0
+          asset=bws-x86_64-unknown-linux-musl-2.1.0.zip
+          dir=$RUNNER_TEMP/bws-install
+          mkdir -p "$dir" "$RUNNER_TEMP/bin"
+          cd "$dir"
+          curl -fsSL --max-time 120 -O "$base/bws-sha256-checksums-2.1.0.txt"
+          curl -fsSL --max-time 120 -O "$base/$asset"
+          grep " $asset\$" bws-sha256-checksums-2.1.0.txt | sha256sum -c -
+          [ "$(sha256sum "$asset" | cut -d ' ' -f 1)" = "$BWS_SHA256" ] \
+            || { echo "the bws archive does not match BWS_SHA256" >&2; exit 1; }
+          [ "$(unzip -Z1 "$asset")" = bws ] \
+            || { echo "the bws archive must list exactly bws" >&2; exit 1; }
+          unzip -q "$asset" bws
+          install -m 0755 bws "$RUNNER_TEMP/bin/bws"
+          if [ -n "$FACTORY_CI_BWS_SERVER_URL" ]; then
+            "$RUNNER_TEMP/bin/bws" config server-base "$FACTORY_CI_BWS_SERVER_URL"
+          fi
+      - name: blob key
         env:
           FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY }}
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+          FACTORY_CI_BWS_PROJECT: ${{ vars.FACTORY_CI_BWS_PROJECT }}
+        run: |
+          set -eu
+          # Owner decision 2026-12-01: the key lives in Bitwarden, in FACTORY_CI_BWS_PROJECT. A GitHub
+          # secret of the same name still wins. The value is masked and goes only to GITHUB_ENV.
+          [ -z "$FACTORY_CI_BLOB_KEY" ] || exit 0
+          [ -n "$BWS_ACCESS_TOKEN" ] || { echo "BWS_ACCESS_TOKEN is not set" >&2; exit 1; }
+          . .github/scripts/factory-ci-secrets.sh
+          fci_list "$FACTORY_CI_BWS_PROJECT" "$BWS_ACCESS_TOKEN" || { echo "blob key: $FCI_ERR" >&2; exit 1; }
+          rc=0; fci_key_value FACTORY_CI_BLOB_KEY || rc=$?
+          [ "$rc" = 0 ] || { echo "FACTORY_CI_BLOB_KEY is missing, empty or listed twice in the Bitwarden project" >&2; exit 1; }
+          re='^[!-~]{32,}$'
+          [[ $FCI_VALUE =~ $re ]] \
+            || { echo "FACTORY_CI_BLOB_KEY in Bitwarden must be one line of at least 32 printable characters" >&2; exit 1; }
+          echo "::add-mask::$FCI_VALUE"
+          echo "FACTORY_CI_BLOB_KEY=$FCI_VALUE" >> "$GITHUB_ENV"
+      - name: guard, pinned images
+        env:
+          FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY || env.FACTORY_CI_BLOB_KEY }}
           RUNNER_IMAGE: ${{ needs.plan.outputs.image }}
           FACTORY_CI_CLONE_IMAGE: ${{ vars.FACTORY_CI_CLONE_IMAGE }}
           FACTORY_CI_DIND_IMAGE: ${{ vars.FACTORY_CI_DIND_IMAGE }}
@@ -186,38 +253,11 @@ jobs:
           docker rm "$id" > /dev/null
           chmod +x "$RUNNER_TEMP/bin/rust-ci-runner"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: install bws
-        env:
-          HAVE_BWS: ${{ secrets.BWS_ACCESS_TOKEN != '' }}
-          FACTORY_CI_BWS_SERVER_URL: ${{ vars.FACTORY_CI_BWS_SERVER_URL }}
-        run: |
-          set -eu
-          [ "$HAVE_BWS" = true ] || exit 0
-          . .github/scripts/factory-ci-secrets.sh
-          printf '%s' "$BWS_SHA256" | grep -Eqx '[0-9a-f]{64}' \
-            || { echo "BWS_SHA256 is not a pinned digest" >&2; exit 1; }
-          base=https://github.com/bitwarden/sdk-sm/releases/download/bws-v2.1.0
-          asset=bws-x86_64-unknown-linux-musl-2.1.0.zip
-          dir=$RUNNER_TEMP/bws-install
-          mkdir -p "$dir" "$RUNNER_TEMP/bin"
-          cd "$dir"
-          curl -fsSL --max-time 120 -O "$base/bws-sha256-checksums-2.1.0.txt"
-          curl -fsSL --max-time 120 -O "$base/$asset"
-          grep " $asset\$" bws-sha256-checksums-2.1.0.txt | sha256sum -c -
-          [ "$(sha256sum "$asset" | cut -d ' ' -f 1)" = "$BWS_SHA256" ] \
-            || { echo "the bws archive does not match BWS_SHA256" >&2; exit 1; }
-          [ "$(unzip -Z1 "$asset")" = bws ] \
-            || { echo "the bws archive must list exactly bws" >&2; exit 1; }
-          unzip -q "$asset" bws
-          install -m 0755 bws "$RUNNER_TEMP/bin/bws"
-          if [ -n "$FACTORY_CI_BWS_SERVER_URL" ]; then
-            "$RUNNER_TEMP/bin/bws" config server-base "$FACTORY_CI_BWS_SERVER_URL"
-          fi
       - name: job
         id: job
         env:
           ITEM_BLOB: ${{ matrix.blob }}
-          FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY }}
+          FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY || env.FACTORY_CI_BLOB_KEY }}
           FACTORY_CI_TOKEN: ${{ secrets.FACTORY_CI_TOKEN }}
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           HAVE_BWS: ${{ secrets.BWS_ACCESS_TOKEN != '' }}
@@ -233,7 +273,7 @@ jobs:
         if: always() && steps.job.outcome != 'success'
         env:
           ITEM_BLOB: ${{ matrix.blob }}
-          FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY }}
+          FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY || env.FACTORY_CI_BLOB_KEY }}
           FACTORY_CI_TOKEN: ${{ secrets.FACTORY_CI_TOKEN }}
         run: bash .github/scripts/factory-ci-status.sh
 

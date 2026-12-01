@@ -26,7 +26,7 @@ Secrets:
 | `EXPORT_01` to `EXPORT_50` | Values the export workflow copies into Bitwarden, Environment `factory-ci-export` only |
 | `FACTORY_CI_TOKEN` | Fine-grained GitHub token: read code, write commit statuses (Contents read and write, scoped to the one repo, for the schedule claim ledger) |
 | `FACTORY_CI_TOKEN_DOCKER` | Same, for `allow_docker` repos |
-| `FACTORY_CI_BLOB_KEY` | Encrypts job state, 32 characters or more |
+| `FACTORY_CI_BLOB_KEY` | Encrypts job state, 32 characters or more. Read from Bitwarden (`FACTORY_CI_BWS_PROJECT`) when no GitHub secret is set; the `plan` and `run` jobs both use the `factory-ci` Environment |
 | `FACTORY_CI_BLOB_KEY_DOCKER` | Same, for `allow_docker`, a different value |
 | `FACTORY_CI_HEARTBEAT_URL` | Optional dead-man ping after a good tick |
 
