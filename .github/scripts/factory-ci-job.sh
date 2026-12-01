@@ -39,9 +39,10 @@ unset row
 case $FCI_KEY_SEP in /|:) ;; *) refuse "invalid key separator" ;; esac
 
 # Before any container starts: step containers must not reach the cloud metadata services (FR-054).
-for ip in 169.254.169.254 168.63.129.16; do
-  sudo iptables -I DOCKER-USER -d "$ip" -j DROP || refuse "network block failed"
-done
+# 168.63.129.16 is also the runner's DNS server, so only its wireserver ports are dropped (T070).
+sudo iptables -I DOCKER-USER -d 169.254.169.254 -j DROP || refuse "network block failed"
+sudo iptables -I DOCKER-USER -d 168.63.129.16 -p tcp -m multiport --dports 80,32526 -j DROP \
+  || refuse "network block failed"
 
 # Prepare: clone, run every pre-container check, list the secret names. It holds only the clone token.
 pre=(env -i "PATH=$PATH" "FACTORY_CI_TOKEN=${FACTORY_CI_TOKEN:-}"

@@ -270,7 +270,7 @@ eq "short second line: refused" 0 "$([ "$RC" -eq 0 ] && echo 1 || echo 0)"; lack
 # ---------------------------------------------------------------- metadata block and flags (M7, FR-054)
 new_world_hard; mkrow fail_closed=true retry=true; names; store_add FACTORY_CI_LOG_URL https://loki.example.com; store_add FACTORY_CI_LOG_USER u-1234; store_add FACTORY_CI_LOG_TOKEN t-12345
 run_job; sl=$(cat "$W/state/sudo.log" 2>/dev/null || true)
-has "block 169.254.169.254" "$sl" "iptables -I DOCKER-USER -d 169.254.169.254 -j DROP"; has "block 168.63.129.16" "$sl" "iptables -I DOCKER-USER -d 168.63.129.16 -j DROP"
+has "block 169.254.169.254" "$sl" "iptables -I DOCKER-USER -d 169.254.169.254 -j DROP"; has "block 168.63.129.16 wireserver" "$sl" "iptables -I DOCKER-USER -d 168.63.129.16 -p tcp -m multiport --dports 80,32526 -j DROP"; lacks "DNS to 168.63.129.16 open" "$sl" "-d 168.63.129.16 -j DROP"
 lacks "both blocks come before any runner call" "$sl" "count=1"; lacks "not after the prepare run either" "$sl" "count=2"
 a=$(runner_arg "$(real_n)")
 has "--quiet-logs when creds resolved" "$a" "--quiet-logs"; has "--private for fail_closed" "$a" "--private"; has "--retry for retry" "$a" "--retry"
