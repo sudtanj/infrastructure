@@ -71,6 +71,7 @@ jobs:
           # secret of the same name still wins. The value is masked and goes only to GITHUB_ENV.
           [ -z "$FACTORY_CI_BLOB_KEY" ] || exit 0
           [ -n "$BWS_ACCESS_TOKEN" ] || { echo "BWS_ACCESS_TOKEN is not set" >&2; exit 1; }
+          export PATH="$RUNNER_TEMP/bin:$PATH" # install bws does not touch GITHUB_PATH
           . .github/scripts/factory-ci-secrets.sh
           fci_list "$FACTORY_CI_BWS_PROJECT" "$BWS_ACCESS_TOKEN" || { echo "blob key: $FCI_ERR" >&2; exit 1; }
           rc=0; fci_key_value FACTORY_CI_BLOB_KEY || rc=$?
@@ -212,6 +213,7 @@ jobs:
           # secret of the same name still wins. The value is masked and goes only to GITHUB_ENV.
           [ -z "$FACTORY_CI_BLOB_KEY" ] || exit 0
           [ -n "$BWS_ACCESS_TOKEN" ] || { echo "BWS_ACCESS_TOKEN is not set" >&2; exit 1; }
+          export PATH="$RUNNER_TEMP/bin:$PATH" # install bws does not touch GITHUB_PATH
           . .github/scripts/factory-ci-secrets.sh
           fci_list "$FACTORY_CI_BWS_PROJECT" "$BWS_ACCESS_TOKEN" || { echo "blob key: $FCI_ERR" >&2; exit 1; }
           rc=0; fci_key_value FACTORY_CI_BLOB_KEY || rc=$?
