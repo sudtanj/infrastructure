@@ -286,6 +286,16 @@ jobs:
           FACTORY_CI_BLOB_KEY: ${{ secrets.FACTORY_CI_BLOB_KEY || env.FACTORY_CI_BLOB_KEY }}
           FACTORY_CI_TOKEN: ${{ secrets.FACTORY_CI_TOKEN || env.FACTORY_CI_TOKEN }}
         run: bash .github/scripts/factory-ci-status.sh
+      # T070: prepare discards git's stderr. No secrets here; only public facts are printed.
+      - name: clone diagnostics
+        if: always() && steps.job.outcome == 'failure'
+        env:
+          IMG: ${{ needs.plan.outputs.clone_image }}
+        run: |
+          sudo iptables -S DOCKER-USER || true
+          cat /run/systemd/resolve/resolv.conf || true
+          docker run --rm --entrypoint sh "$IMG" -c \
+            'cat /etc/resolv.conf; nslookup github.com 2>&1 | head -4; git ls-remote https://github.com/sudtanj/infrastructure.git HEAD 2>&1 | head -2' || true
 
   run-docker:
     needs: plan
