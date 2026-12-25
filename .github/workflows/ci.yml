@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    container:
+      image: docker.io/sudtanj/dilu-runner@sha256:d67278b43b8c8c8d23e79cb379c92233df4a1f98942c619732e295cdf8c6c769
+      # actions/checkout writes the workspace as the host runner user.
+      options: --user 1001
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Syntax check
+        run: |
+          shopt -s globstar nullglob
+          for f in **/*.sh; do bash -n "$f"; done
+
+      - name: Tests
+        run: |
+          shopt -s nullglob
+          for t in tests/*.sh; do echo "== $t"; bash "$t"; done
