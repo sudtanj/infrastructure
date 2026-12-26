@@ -291,7 +291,8 @@ bind() {
 bind roles/compute.viewer "compute instances" "$vm" --zone="$zone" --project="$project"
 bind roles/compute.osAdminLogin "compute instances" "$vm" --zone="$zone" --project="$project"
 # An unconditional tunnel binding for this account lets it reach every port; warn, never remove it.
-tunnel_rows=$(gcloud iap web get-iam-policy --resource-type=iap_tunnel --instance="$vm" --zone="$zone" --project="$project" \
+# Instance-level iap_tunnel policy (--instance) exists only in the alpha track of gcloud iap web.
+tunnel_rows=$(gcloud alpha iap web get-iam-policy --resource-type=iap_tunnel --instance="$vm" --zone="$zone" --project="$project" \
 	--flatten='bindings[].members' \
 	--filter="bindings.role='roles/iap.tunnelResourceAccessor' AND bindings.members='serviceAccount:$sa_email'" \
 	--format='value(bindings.role,bindings.condition.expression)') || die "cannot read the IAP tunnel policy"
@@ -301,7 +302,7 @@ while IFS=$'\t' read -r row_role row_expr; do
 done <<<"$tunnel_rows"
 cond=(--condition='expression=destination.port == 22,title=ssh-port-22-only')
 cond_filter=" AND bindings.condition.expression='destination.port == 22'"
-bind roles/iap.tunnelResourceAccessor "iap web" --resource-type=iap_tunnel --instance="$vm" --zone="$zone" --project="$project"
+bind roles/iap.tunnelResourceAccessor "alpha iap web" --resource-type=iap_tunnel --instance="$vm" --zone="$zone" --project="$project"
 cond=(--condition=None)
 cond_filter=""
 # gcloud compute ssh reads project metadata; compute.projects.get is the one project-wide permission.
