@@ -213,7 +213,7 @@ gcloud() {
 		;;
 	*" instances "*describe*)
 		[[ -z ${STUB_NO_VM:-} ]] || return 0
-		case $fmt in
+		case "$fmt $filt" in
 		*status*) echo "${STUB_VM_STATUS:-RUNNING}" ;;
 		*tags*) has tag && echo "${STUB_TAGS:-iap-ssh}" ;;
 		*enable-oslogin*) has meta && echo TRUE ;;
@@ -767,7 +767,7 @@ check_real_extras() { # name source
 	done <<<"$w"
 	((proj_cond)) || bad "$name: unconditional project bindings need --condition=None"
 	((!proj_viewer)) || bad "$name: compute.viewer must not be bound on the project"
-	[[ $w == *"iap web add-iam-policy-binding"*"destination.port == 22"* ]] || bad "$name: the IAP tunnel binding needs a destination.port == 22 condition"
+	[[ $w == *"projects add-iam-policy-binding placeholder-project"*roles/iap.tunnelResourceAccessor*"destination.port == 22"* ]] || bad "$name: the IAP tunnel binding needs a destination.port == 22 condition"
 	[[ $w == *"compute instances add-iam-policy-binding placeholder-vm"*roles/compute.viewer* ]] || bad "$name: compute.viewer should be bound on the instance"
 	(($(count_sub "$w" "iam roles create") == 1)) || bad "$name: the project read role should be created once"
 	[[ $w == *"--permissions=compute.projects.get --stage"* ]] || bad "$name: the custom role should hold only compute.projects.get"

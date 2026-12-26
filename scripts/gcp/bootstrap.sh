@@ -69,6 +69,7 @@ opens_ssh() {
 	return 1
 }
 
+say "project $project, zone $zone, VM $vm: checking sign-in, project and VM"
 account=$(gcloud auth list --filter=status:ACTIVE --format='value(account)')
 [[ -n $account ]] || die "gcloud is not signed in; run: gcloud auth login"
 [[ -n $(gcloud projects describe "$project" --format='value(projectId)') ]] ||
@@ -76,6 +77,7 @@ account=$(gcloud auth list --filter=status:ACTIVE --format='value(account)')
 [[ -n $(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(name)') ]] ||
 	die "VM $vm not found in zone $zone"
 
+say "checking the service account key policy"
 legacy=$(read_policy gcloud resource-manager org-policies describe constraints/iam.disableServiceAccountKeyCreation \
 	--project="$project" --effective --format='value(booleanPolicy.enforced)')
 managed=$(read_policy gcloud org-policies describe iam.managed.disableServiceAccountKeyCreation \
@@ -87,6 +89,7 @@ elif [[ $legacy == unread || $managed == unread ]]; then
 fi
 
 # The VM's own service account is root's identity on the VM, so it must not be a broad one.
+say "checking the VM service account"
 vm_sa=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(serviceAccounts[0].email)')
 swap_sa=0
 if [[ -z $vm_sa ]]; then
@@ -111,6 +114,7 @@ else
 fi
 
 # The firewall rule is only read here, so a mismatch dies before the VM is touched. It is created later.
+say "checking the IAP firewall rule"
 tag=iap-ssh
 net=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(networkInterfaces[0].network)')
 net=${net##*/}
@@ -140,6 +144,7 @@ warn_if_vm_not_running
 say "preflight present"
 
 step=vm-sa
+say "== vm-sa"
 if ((swap_sa)); then
 	new_sa=vm-runner@$project.iam.gserviceaccount.com
 	say "VM service account $vm_sa $broad. The CI identity is root on the VM, so it could use that account."
@@ -184,6 +189,7 @@ if ((swap_sa)); then
 fi
 
 step=apis
+say "== apis"
 for api in iap oslogin compute; do
 	if [[ -n $(gcloud services list --enabled --project="$project" --filter="config.name='$api.googleapis.com'" --format='value(config.name)') ]]; then
 		say "api-$api present"
@@ -194,6 +200,7 @@ for api in iap oslogin compute; do
 done
 
 step=network
+say "== network"
 tags=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(tags.items)')
 if [[ ";$tags;" == *";$tag;"* ]]; then
 	say "tag present"
@@ -219,6 +226,7 @@ while IFS=$'\t' read -r name allowed _; do
 done <<<"$open_rules"
 
 step=self-login
+say "== self-login"
 member=user:$account
 [[ $account == *.gserviceaccount.com ]] && member=serviceAccount:$account
 login_filter="bindings.members='$member' AND (bindings.role='roles/compute.osLogin' OR bindings.role='roles/compute.osAdminLogin')"
@@ -235,8 +243,9 @@ else
 fi
 
 step=metadata
-oslogin=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(metadata.items[key=enable-oslogin].value)')
-guest=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(metadata.items[key=enable-guest-attributes].value)')
+say "== metadata"
+oslogin=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --flatten='metadata.items[]' --filter='metadata.items.key=enable-oslogin' --format='value(metadata.items.value)')
+guest=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --flatten='metadata.items[]' --filter='metadata.items.key=enable-guest-attributes' --format='value(metadata.items.value)')
 if [[ ${oslogin^^} == TRUE ]]; then
 	say "oslogin present"
 else
@@ -252,6 +261,7 @@ else
 fi
 
 step=account
+say "== account"
 sa_email="ci-deploy@$project.iam.gserviceaccount.com"
 sa_new=0
 if out=$(gcloud iam service-accounts describe "$sa_email" --project="$project" --format='value(email)' 2>&1); then
@@ -265,6 +275,7 @@ else
 fi
 
 step=roles
+say "== roles"
 retry_binds=$sa_new
 cond=(--condition=None)
 cond_filter=""
@@ -291,18 +302,19 @@ bind() {
 bind roles/compute.viewer "compute instances" "$vm" --zone="$zone" --project="$project"
 bind roles/compute.osAdminLogin "compute instances" "$vm" --zone="$zone" --project="$project"
 # An unconditional tunnel binding for this account lets it reach every port; warn, never remove it.
-# Instance-level iap_tunnel policy (--instance) exists only in the alpha track of gcloud iap web.
-tunnel_rows=$(gcloud alpha iap web get-iam-policy --resource-type=iap_tunnel --instance="$vm" --zone="$zone" --project="$project" \
+# Bound on the project: GA gcloud has no instance-level iap_tunnel policy. ci-deploy can log in only to this VM (OS Login role above).
+say "checking the IAP tunnel binding"
+tunnel_rows=$(gcloud projects get-iam-policy "$project" \
 	--flatten='bindings[].members' \
 	--filter="bindings.role='roles/iap.tunnelResourceAccessor' AND bindings.members='serviceAccount:$sa_email'" \
 	--format='value(bindings.role,bindings.condition.expression)') || die "cannot read the IAP tunnel policy"
 while IFS=$'\t' read -r row_role row_expr; do
 	[[ -n $row_role && -z ${row_expr// /} ]] || continue
-	echo "bootstrap: WARNING $sa_email has an unconditional roles/iap.tunnelResourceAccessor binding on $vm, which is broader than port 22; remove it yourself once the conditional one works"
+	echo "bootstrap: WARNING $sa_email has an unconditional roles/iap.tunnelResourceAccessor binding on project $project, which is broader than port 22; remove it yourself once the conditional one works"
 done <<<"$tunnel_rows"
 cond=(--condition='expression=destination.port == 22,title=ssh-port-22-only')
 cond_filter=" AND bindings.condition.expression='destination.port == 22'"
-bind roles/iap.tunnelResourceAccessor "alpha iap web" --resource-type=iap_tunnel --instance="$vm" --zone="$zone" --project="$project"
+bind roles/iap.tunnelResourceAccessor projects "$project"
 cond=(--condition=None)
 cond_filter=""
 # gcloud compute ssh reads project metadata; compute.projects.get is the one project-wide permission.
@@ -318,6 +330,7 @@ bind "projects/$project/roles/$project_role" projects "$project"
 [[ -z $vm_sa ]] || bind roles/iam.serviceAccountUser "iam service-accounts" "$vm_sa" --project="$project"
 
 step=key
+say "== key"
 keys=$(gcloud iam service-accounts keys list --iam-account="$sa_email" --managed-by=user --project="$project" --format='value(name)')
 key_file=""
 if [[ -n $keys && $new_key == 0 ]]; then
