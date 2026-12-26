@@ -1,153 +1,155 @@
-# Quickstart: one-time owner setup and live checks
+# Quickstart: one-time owner setup, live checks, rotation and revocation
 
-Nobody has run anything below. Every command is unverified until the owner runs it, and several may need a flag fix. Replace the upper-case placeholders; keep real identifiers out of the repository. The agent that wrote this plan has no GCP access and ran none of it.
+Nobody has run anything below, and `scripts/gcp/bootstrap.sh` does not exist yet (plan step S4 writes it). Every command is unverified until the owner runs it, and several may need a flag fix. Replace the upper-case placeholders; keep real identifiers and key text out of the repository. The agent that wrote this plan has no GCP access and ran none of it.
 
-Run it from the owner's own shell with `gcloud` and `gh` signed in as a project owner and a repository admin.
+Run it from the owner's own shell with `gcloud` and `gh` signed in as a project owner and a repository admin. The bootstrap script is for the owner's shell only and never runs in CI.
 
 ## Placeholders
 
-`PROJECT_ID`, `PROJECT_NUMBER`, `ZONE`, `VM`, `NET` (the VM's network), `VMSA_EMAIL` (the VM's attached service account, if any), `REPO_ID` (the GitHub repository's numeric ID), `OWNER_EMAIL` (the owner's own Google account).
+`PROJECT_ID`, `ZONE`, `VM` (the instance name), `OWNER_EMAIL` (the owner's own Google account), `KEY_ID` (a service account key ID). The service account is `ci-deploy@PROJECT_ID.iam.gserviceaccount.com`, written `$SA` below.
 
-## Setup (once)
+## One-time setup
 
-0. Before turning on OS Login, read this: **OS Login disables SSH keys stored in instance or project metadata.** Anyone who logs in today with a metadata key loses access when step 3 runs. First give your own account a login role on the VM and test it, so you cannot lock yourself out:
+0. Before turning on OS Login, read this: **OS Login disables SSH keys stored in instance or project metadata.** Anyone who logs in today with a metadata key loses access when the bootstrap runs. Give your own account a login role on the VM first and test it, so you cannot lock yourself out:
 
    ```bash
    gcloud compute instances add-iam-policy-binding VM --zone=ZONE \
      --member=user:OWNER_EMAIL --role=roles/compute.osAdminLogin
    ```
 
-   Roles such as project owner may already include this; confirm with `gcloud compute ssh VM --zone=ZONE --tunnel-through-iap` after step 3 and keep the serial console or a second session open until it works (unverified).
+   Project owners may already have this; confirm with `gcloud compute ssh VM --zone=ZONE --tunnel-through-iap` after the bootstrap, and keep the serial console or a second session open until it works (unverified).
 
-1. Enable the APIs.
-
-   ```bash
-   gcloud services enable iap.googleapis.com iamcredentials.googleapis.com sts.googleapis.com oslogin.googleapis.com
-   ```
-
-2. Allow SSH from the IAP range only, scoped by a target tag, and remove any rule that opens it to the internet.
+1. Check that the organisation allows service account keys. New organisations enforce `iam.disableServiceAccountKeyCreation` by default; a project with no organisation is not affected.
 
    ```bash
-   gcloud compute instances add-tags VM --zone=ZONE --tags=iap-ssh
-   gcloud compute firewall-rules create allow-ssh-from-iap --network=NET \
-     --direction=INGRESS --action=allow --rules=tcp:22 \
-     --source-ranges=35.235.240.0/20 --target-tags=iap-ssh
-   gcloud compute firewall-rules list --filter="direction=INGRESS" \
-     --format="table(name,network,sourceRanges.list(),allowed[].map().firewall_rule().list(),targetTags.list(),disabled)"
-   gcloud compute firewall-rules delete default-allow-ssh   # only if the listing shows it
+   gcloud org-policies describe iam.disableServiceAccountKeyCreation --project=PROJECT_ID --effective   # syntax unverified
    ```
 
-   Read the whole ingress listing, not only a filter: a rule that allows all ports, `tcp:0-65535`, or a protocol `all` also opens port 22. Delete or narrow any such rule for this network. External IP: keep the VM's current external IP (owner decision 7); the firewall is what closes port 22.
+   If it is enforced, the bootstrap will stop at key creation. Either grant this project an exception (needs the Organization Policy Administrator role) or stop and revert the plan to Workload Identity Federation (owner decision 13).
 
-3. Turn on OS Login and guest attributes (host key publishing) on the VM.
+2. Run the bootstrap for the VM. It is idempotent: it checks before each create, so it is safe to run again.
 
    ```bash
-   gcloud compute instances add-metadata VM --zone=ZONE \
-     --metadata=enable-oslogin=TRUE,enable-guest-attributes=TRUE
+   scripts/gcp/bootstrap.sh VM ZONE PROJECT_ID
    ```
 
-   Guest attributes publish host keys when the guest environment restarts; reboot the VM if V4 finds no keys (unverified).
+   What it does, in order, and what it prints:
+   - stops with usage and exit 2 if the VM name or zone is missing, before calling `gcloud`;
+   - preflight: `gcloud` is signed in, the project and VM exist, the key-creation policy is not enforced;
+   - enables the APIs `iap`, `oslogin` and `compute`;
+   - tags the VM `iap-ssh` and creates the firewall rule `allow-ssh-from-iap-<network>` (tcp:22 from 35.235.240.0/20, target tag `iap-ssh`) if missing;
+   - lists any other ingress rule that opens tcp:22 to the internet, `tcp:0-65535` or protocol `all`, and prints the exact delete command for each. It does not delete them: removing a rule can lock the owner out, so the owner runs the delete after confirming V1;
+   - sets `enable-oslogin=TRUE` and `enable-guest-attributes=TRUE` on the VM if they differ;
+   - creates the service account `ci-deploy` if missing;
+   - binds `roles/compute.viewer` at project level and `roles/compute.osAdminLogin` and `roles/iap.tunnelResourceAccessor` on the VM, each only if not already bound (and `roles/iam.serviceAccountUser` on the VM's own service account, if it has one);
+   - creates a key only if the service account has none, or when `--new-key` is passed. The key goes to a file in a private temporary directory (mode 600). The script never prints the key; it prints the file path and the existing key IDs.
 
-4. Create the CI identity and grant it access (owner decision 5, default: login and tunnel on the one VM, read-only at project level).
+   For another VM, run it again with that VM's name and zone: it reuses the service account and the firewall rule, and adds the tag, the metadata and the instance-level roles for the new VM.
+
+3. Put the secrets in Bitwarden, then delete the key file. Create four secrets in one Bitwarden project, named exactly `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`. Store the key on one line, so masking is exact:
 
    ```bash
-   gcloud iam service-accounts create ci-deploy
-   SA=ci-deploy@PROJECT_ID.iam.gserviceaccount.com
-   gcloud compute instances add-iam-policy-binding VM --zone=ZONE \
-     --member=serviceAccount:$SA --role=roles/compute.osAdminLogin
-   gcloud iap web add-iam-policy-binding --resource-type=iap_tunnel \
-     --zone=ZONE --instance=VM \
-     --member=serviceAccount:$SA --role=roles/iap.tunnelResourceAccessor   # syntax unverified
-   gcloud projects add-iam-policy-binding PROJECT_ID \
-     --member=serviceAccount:$SA --role=roles/compute.viewer
-   # only if the VM has an attached service account
-   gcloud iam service-accounts add-iam-policy-binding VMSA_EMAIL \
-     --member=serviceAccount:$SA --role=roles/iam.serviceAccountUser
+   tr -d '\n' < KEYFILE | bws secret create GCP_SA_KEY - PROJECT_UUID   # syntax unverified; or paste it in the web vault
+   shred -u KEYFILE
    ```
 
-   If V1 shows that something more is needed, record exactly which role. The fallback for the login role is the project-level form: `gcloud projects add-iam-policy-binding PROJECT_ID --member=... --role=roles/compute.osAdminLogin`.
+   Create a machine account used only by this pipeline, with read access to that project and nothing else, and issue it an access token.
 
-5. Create the GitHub Environment `vm`, limited to `main`.
+4. Set up the repository on GitHub.
+   - Create the Environment `vm`, limited to `main`, and put the token in it as the secret `BWS_ACCESS_TOKEN` (not as a repository secret):
 
-   ```bash
-   gh api -X PUT repos/sudtanj/infrastructure/environments/vm \
-     -F 'deployment_branch_policy[protected_branches]=false' \
-     -F 'deployment_branch_policy[custom_branch_policies]=true'
-   gh api -X POST repos/sudtanj/infrastructure/environments/vm/deployment-branch-policies \
-     -f name=main
-   ```
+     ```bash
+     gh api -X PUT repos/sudtanj/infrastructure/environments/vm \
+       -F 'deployment_branch_policy[protected_branches]=false' \
+       -F 'deployment_branch_policy[custom_branch_policies]=true'
+     gh api -X POST repos/sudtanj/infrastructure/environments/vm/deployment-branch-policies -f name=main
+     gh secret set BWS_ACCESS_TOKEN --env vm
+     ```
 
-   Syntax unverified. The web settings page (Settings, Environments) does the same. Add required reviewers there if you want a human gate on every deploy.
+     Syntax unverified; the web settings page does the same. Add required reviewers there if you want a human gate on every deploy.
+   - Protect `main` with a ruleset. Whoever can land a commit on `main` can change the job, so this is required:
 
-6. Create the Workload Identity pool and provider, locked to this repository, `main` and the Environment.
+     ```bash
+     gh api -X POST repos/sudtanj/infrastructure/rulesets --input - <<'JSON'
+     {
+       "name": "main",
+       "target": "branch",
+       "enforcement": "active",
+       "bypass_actors": [],
+       "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+       "rules": [
+         { "type": "deletion" },
+         { "type": "non_fast_forward" },
+         { "type": "pull_request", "parameters": {
+             "required_approving_review_count": 0,
+             "dismiss_stale_reviews_on_push": false,
+             "require_code_owner_review": false,
+             "require_last_push_approval": false,
+             "required_review_thread_resolution": false } },
+         { "type": "required_status_checks", "parameters": {
+             "strict_required_status_checks_policy": false,
+             "required_status_checks": [ { "context": "test" } ] } }
+       ]
+     }
+     JSON
+     ```
 
-   ```bash
-   REPO_ID=$(gh api repos/sudtanj/infrastructure --jq .id)
-   gcloud iam workload-identity-pools create github --location=global
-   gcloud iam workload-identity-pools providers create-oidc infrastructure \
-     --location=global --workload-identity-pool=github \
-     --issuer-uri=https://token.actions.githubusercontent.com \
-     --attribute-mapping='google.subject=assertion.sub,attribute.repository_id=assertion.repository_id' \
-     --attribute-condition="assertion.repository_id=='${REPO_ID}' && assertion.ref=='refs/heads/main' && assertion.environment=='vm'"
-   gcloud iam service-accounts add-iam-policy-binding $SA \
-     --role=roles/iam.workloadIdentityUser \
-     --member="principalSet://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/github/attribute.repository_id/${REPO_ID}"
-   ```
+     Field names are from memory and unverified. With no bypass actors the owner also goes through pull requests, which the constitution already requires.
 
-7. Protect `main` with a ruleset. Push access to `main` is root on the VM, so this step is required.
-
-   ```bash
-   gh api -X POST repos/sudtanj/infrastructure/rulesets --input - <<'JSON'
-   {
-     "name": "main",
-     "target": "branch",
-     "enforcement": "active",
-     "bypass_actors": [],
-     "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
-     "rules": [
-       { "type": "deletion" },
-       { "type": "non_fast_forward" },
-       { "type": "pull_request", "parameters": {
-           "required_approving_review_count": 0,
-           "dismiss_stale_reviews_on_push": false,
-           "require_code_owner_review": false,
-           "require_last_push_approval": false,
-           "required_review_thread_resolution": false } },
-       { "type": "required_status_checks", "parameters": {
-           "strict_required_status_checks_policy": false,
-           "required_status_checks": [ { "context": "test" } ] } }
-     ]
-   }
-   JSON
-   ```
-
-   Field names are from memory and unverified. With no bypass actors the owner also goes through pull requests, which the constitution already requires.
-
-8. Set the five variables on the Environment (they are not secrets).
-
-   ```bash
-   gh variable set GCP_PROJECT_ID      --env vm --body PROJECT_ID
-   gh variable set GCP_ZONE            --env vm --body ZONE
-   gh variable set GCP_VM_NAME         --env vm --body VM
-   gh variable set GCP_WIF_PROVIDER    --env vm --body projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/github/providers/infrastructure
-   gh variable set GCP_SERVICE_ACCOUNT --env vm --body $SA
-   ```
+5. After V1 passes, delete the rules the bootstrap listed as open to the internet.
 
 ## Live checks
 
-V1 to V4 run before implementation starts (plus the S0 spike in plan.md). V5 to V8 run on the first live runs of the job.
+V1 to V4 run before implementation starts, together with the bare-runner spike in plan step S5. V5 to V9 run on the first live runs of the job. V10 runs with the bootstrap.
 
 | ID | Check | Command or action | Expected |
 |----|-------|-------------------|----------|
-| V1 | The CI identity's roles are enough and its key expires | `gcloud compute ssh VM --zone=ZONE --project=PROJECT_ID --tunnel-through-iap --quiet --ssh-key-expire-after=10m --impersonate-service-account=$SA --command='sudo id -u'` | Prints `0`; no permission error. Record every role added beyond step 4, and confirm the key disappears from `gcloud compute os-login describe-profile --impersonate-service-account=$SA` after 10 minutes |
+| V1 | The service account's roles are enough and its session key expires | `gcloud compute ssh VM --zone=ZONE --project=PROJECT_ID --tunnel-through-iap --quiet --ssh-key-expire-after=10m --impersonate-service-account=$SA --command='sudo id -u'` | Prints `0`; no permission error. Record every role added beyond the bootstrap's list, and confirm the OS Login key disappears from `gcloud compute os-login describe-profile --impersonate-service-account=$SA` after 10 minutes |
 | V2 | Exit code, streamed script, `flock` and `timeout` work | Same command with `--command='sudo timeout -k 10 840 bash -c "$(cat)"' < t.sh`, where `t.sh` is first `main() { echo vm-setup:one; }; main "$@"`, then one that ends `exit 7`. Run `echo $?` after each. Also `--command='command -v flock timeout'` | Prints the line; `$?` is `0`, then `7`. Also try a missing VM name to see 255 or a gcloud code. The `exit 7` case runs only here, never as a push to `main` |
 | V3 | A tunnel failure is distinguishable, and the message format is known | Run V2 with a wrong `--zone` or a stopped VM | Non-zero exit and a message naming the instance or tunnel. Copy the exact error code text into research U12 |
 | V4 | Host key verification works and fails closed | Add `--strict-host-key-checking=yes` to V2; run `gcloud compute instances get-guest-attributes VM --zone=ZONE --query-path=hostkeys/` | Connects. Guest attributes list the host keys. A forged known_hosts entry makes the connection fail |
-| V5 | A non-`main` ref cannot authenticate | In GitHub, run the workflow from a branch with `workflow_dispatch` once implemented | The job is skipped by its `if`. On a test branch with the `if` removed, the Environment rule or `auth` refuses it with a condition error |
-| V6 | No ingress rule opens SSH to the internet | `gcloud compute instances network-interfaces get-effective-firewalls VM --zone=ZONE` (syntax unverified), or the full ingress listing from step 2 | Only the IAP rule allows tcp:22; no rule with source `0.0.0.0/0` allows tcp:22, `tcp:0-65535` or protocol `all` for this VM |
-| V7 | The script is idempotent live and the lock works | Dispatch the workflow twice in a row; then start a second run while the first is in its script (use a script with `sleep`, only in the owner's test) | Run 2 prints `unchanged` for every step and passes. The overlapping one prints `vm-setup: busy` and fails with 75 |
-| V8 | `main` is protected and the Environment holds | `gh api repos/sudtanj/infrastructure/rulesets` and `gh api repos/sudtanj/infrastructure/environments/vm` | An active ruleset on the default branch with `pull_request`, `required_status_checks` (`test`), `non_fast_forward`, `deletion` and an empty `bypass_actors`; the Environment shows a custom branch policy for `main`. Run again after any repository settings change |
+| V5 | A non-`main` ref cannot get the token | Run the workflow from a branch with `workflow_dispatch` once implemented | The job is skipped by its `if`. On a test branch with the `if` removed, the Environment refuses the job and the token is never released |
+| V6 | No ingress rule opens SSH to the internet | `gcloud compute instances network-interfaces get-effective-firewalls VM --zone=ZONE` (syntax unverified), or the full ingress listing | Only the IAP rule allows tcp:22; no rule with source `0.0.0.0/0` allows tcp:22, `tcp:0-65535` or protocol `all` for this VM |
+| V7 | The script is idempotent live and the lock works | Dispatch the workflow twice in a row; then start a second run while the first is in its script (a script with `sleep`, only in the owner's test) | Run 2 prints `unchanged` for every step and passes. The overlapping one prints `vm-setup: busy` and fails with 75 |
+| V8 | `main` is protected and the Environment holds | `gh api repos/sudtanj/infrastructure/rulesets` and `gh api repos/sudtanj/infrastructure/environments/vm` | An active ruleset on the default branch with `pull_request`, `required_status_checks` (`test`), `non_fast_forward`, `deletion` and an empty `bypass_actors`; the Environment shows a custom branch policy for `main` and the secret `BWS_ACCESS_TOKEN`. Run again after any repository settings change |
+| V9 | The key never shows in a log, and rotation and revocation work | Read one whole run log for any line of the key JSON or the service account email. Then walk the rotation runbook below once, and disable the service account once to see the failure message | No key line in the log. After rotation a run passes with the new key and the old key ID is gone. With the account disabled the job fails in the auth step with its own message; re-enable it afterwards |
+| V10 | The bootstrap is idempotent | Run `scripts/gcp/bootstrap.sh VM ZONE PROJECT_ID` twice | The second run reports every step as present and creates nothing, and writes no new key file |
+
+## Rotation runbook (every 90 days)
+
+Create the new key first and delete the old one last, so the pipeline never has a gap.
+
+1. Create a new key: `scripts/gcp/bootstrap.sh VM ZONE PROJECT_ID --new-key`. It writes the file and prints the existing key IDs; note them as the old keys.
+2. Replace the value of `GCP_SA_KEY` in Bitwarden with the new key on one line, then `shred -u` the file.
+3. Dispatch the workflow and confirm it passes (the job loads the new key).
+4. Delete the old keys: `gcloud iam service-accounts keys delete KEY_ID --iam-account=$SA` for each old ID.
+5. Write the date down and set the next reminder for 90 days.
+
+Also rotate the Bitwarden machine account token on the same schedule (create a new token, update the Environment secret, revoke the old token).
+
+## Revocation runbook (key or token suspected leaked)
+
+Stop access first, investigate second. Whoever has the key or the token is root on the VM.
+
+1. Disable the account: `gcloud iam service-accounts disable $SA`. Every key stops working at once.
+2. Delete every user-managed key: list with `gcloud iam service-accounts keys list --iam-account=$SA --managed-by=user`, then `keys delete KEY_ID` for each.
+3. Revoke the Bitwarden machine account token and replace the Environment secret `BWS_ACCESS_TOKEN` with a new one. Treat the four Bitwarden secrets as exposed if the token leaked.
+4. Check for damage. Read the audit logs for the service account (`gcloud logging read 'protoPayload.authenticationInfo.principalEmail="ci-deploy@PROJECT_ID.iam.gserviceaccount.com"' --freshness=30d`, filter unverified) and the VM's own logs (`last`, `/var/log/auth.log`, new users, `authorized_keys`, `sudoers`, cron). If anything looks changed, rebuild the VM from a known image rather than clean it.
+5. Remove OS Login keys registered under the service account profile, if any remain (`gcloud compute os-login ssh-keys remove --key=...`).
+6. Re-enable the account (`gcloud iam service-accounts enable $SA`), create a new key with `--new-key`, update Bitwarden, dispatch the workflow to confirm.
+7. Find the cause. If a log leaked the key, delete that run's logs (`gh run delete`) and fix the step that printed it before the next run. If a branch workflow read the token, check the Environment's branch rule (V8).
+
+Google may disable a key it finds in public GitHub content; do not count on it (unverified).
+
+## Moving the pipeline to another repository
+
+A new or moved repository needs three things and no GCP change:
+1. the secret `BWS_ACCESS_TOKEN` (in an Environment `vm` limited to `main`, as above);
+2. the `vm-setup` job, copied from `ci.yml` with its pinned digests and SHAs;
+3. `scripts/vm/setup.sh`.
+
+The ruleset on `main` is a GitHub setting and also moves with the repository. If the old repository is abandoned, revoke its copy of the token. The Bitwarden machine account can be reused, or give the new repository its own account scoped to the same four secrets.
 
 ## Rollback of the setup
 
-Delete the Environment and its variables, the provider and pool, the service account, the IAM bindings, the firewall rule and the `iap-ssh` tag. Turn `enable-oslogin` off only if the owner used metadata keys before, and then re-add those keys. OS Login keys from CI expire on their own after 10 minutes. Keep the ruleset on `main` even if the rest is removed.
+Remove the Environment and its secret, revoke the machine account token, disable the service account and delete its keys, then delete the service account, the IAM bindings, the firewall rule and the `iap-ssh` tag. Turn `enable-oslogin` off only if the owner used metadata keys before, and then re-add those keys. OS Login keys from CI expire on their own after 10 minutes. Keep the ruleset on `main` even if the rest is removed.
