@@ -83,7 +83,7 @@ The repository is public, so the job log is public. The script's output in that 
 
 ### User Story 5 - Set up and rotate without guesswork (Priority: P2)
 
-The owner runs one idempotent bootstrap script from their own shell for a VM and zone. It prepares GCP, creates the key and says where to put it. The owner can run it again for a new VM, rotate the key on a schedule, and move the pipeline to another repository.
+The owner runs one idempotent bootstrap script in Google Cloud Shell for a project, zone and VM. It prepares GCP, creates the key and says where to put it. The owner can run it again for a new VM, rotate the key on a schedule, and move the pipeline to another repository.
 
 **Why this priority**: Setup by hand is the likeliest place to leave port 22 open or a key lying around.
 
@@ -167,7 +167,7 @@ Each row maps to a test in the implementation. "Static" tests are bash scripts i
 | AC-015 | The ruleset on `main` and the Environment `vm` exist as specified | Live: owner commands (quickstart V8, checked again in plan step S7); `tests/repo.sh` checks `environment: vm` in the job text |
 | AC-016 | Values from Bitwarden reach the shell only as quoted environment variables, and the key reaches `auth` only through `credentials_json` | Text check: `tests/repo.sh` |
 | AC-017 | Retry happens only on exit 255 or an IAP 4xxx error before the script's `start` line, at most 3 attempts | Text check: `tests/vm-setup.sh`; live: V3 |
-| AC-018 | The bootstrap with no arguments prints usage and exits 2 before calling `gcloud`; with a stub `gcloud` reporting everything present it makes no create or write call; it never prints the key; it checks before each create | `tests/bootstrap.sh`: behaviour tests against a stub, plus text checks. The stub does not prove what real GCP does; quickstart V10 runs it twice for real |
+| AC-018 | The bootstrap with fewer than three positional arguments or an unknown flag prints usage and exits 2 before calling `gcloud`; with a stub `gcloud` reporting everything present it makes no create or write call; it never prints the key; it checks before each create | `tests/bootstrap.sh`: behaviour tests against a stub, plus text checks. The stub does not prove what real GCP does; quickstart V10 runs it twice for real |
 | AC-019 | The key does not appear in any log line of a run | Live: read one run log (quickstart V9); depends on unverified U16 |
 | AC-020 | Rotation and revocation runbooks exist and work: after rotation the old key is deleted and a run passes; after revocation a run fails at authentication | Live: owner commands (quickstart V9) |
 
