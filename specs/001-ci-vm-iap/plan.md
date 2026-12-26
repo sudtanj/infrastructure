@@ -71,16 +71,17 @@ The constitution is not edited by this plan. The first implementation pull reque
 - **Principle V**, new bullet: "A criterion that needs live infrastructure MAY be tested by a workflow job that runs on `main`, provided a test in `tests/` checks the workflow text that guards it."
 - **Principle V**, second new bullet: "`tests/public.sh` enforces Principle VI on tracked files. It MUST stay green." Commit messages and pull request text are outside what a test in the image can read; reviewers check them (Governance).
 - **Principle VI**, new (text below).
+- **Principle VII**, new (text below), at the owner's request. For `vm-setup` it favours the bare-runner spike (no 241 MB image pull per run) and `needs: test` so a red test run skips the VM job.
 - Version line: `1.1.0`, `Last Amended` set to the merge date.
 - Same change: `.specify/templates/plan-template.md` (Execution Environment paragraph and the Constitution Check gate list), `CLAUDE.md` ("Every CI job" sentence), `README.md` (How it runs, Layout).
 
-Principle VI text, as the amendment adds it:
+Principle VI and VII text, as the amendment adds it:
 
 ```text
 ### VI. Public Repository, Security First
 
 - This repository is public. Anyone can read every tracked file, commit message, pull request and log.
-- No secret, credential, key, token, password, private IP address or personal email address MUST be
+- A secret, credential, key, token, password, private IP address or personal email address MUST NOT be
   hardcoded in any tracked file, including docs, tests, fixtures and commit messages.
 - Real identifiers (project ID, project number, VM name, Bitwarden secret IDs, account emails) MUST
   also stay out, unless the feature's plan.md justifies each one in Complexity Tracking. Docs, tests
@@ -92,6 +93,21 @@ Principle VI text, as the amendment adds it:
 
 Rationale: a public repo leaks whatever it holds, forever, in its history. Keeping values out is
 cheaper than rotating them.
+
+### VII. Lean, Fast Runs
+
+- Every CI run MUST use as little time, compute, memory, network and storage as it can, and run
+  only the steps it needs.
+- A run MUST reuse work where it can: cache dependencies, tool downloads and build layers with a
+  cache keyed on the inputs that change them, and skip work whose inputs did not change.
+- A cache MUST NOT hold a secret, a credential or anything Principle VI keeps out, and a cache miss
+  MUST still produce a correct run.
+- Jobs that do not depend on each other run in parallel; jobs that do use `needs:`. Every job sets
+  `timeout-minutes`.
+- A change that makes a run slower or heavier MUST say why in its plan or pull request.
+
+Rationale: CI minutes, runner memory and the owner's wait are all finite, and waste repeats on
+every push.
 ```
 
 - Governance gets one line: reviewers MUST check pull request text and commit messages against Principle VI.
