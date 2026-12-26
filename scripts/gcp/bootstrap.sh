@@ -30,7 +30,7 @@ vm_stopped=0
 on_err() {
 	echo "bootstrap: failed $step line $1" >&2
 	if ((vm_stopped)); then
-		echo "bootstrap: the VM $vm is stopped; start it with: gcloud compute instances start $vm --zone=$zone --project=$project" >&2
+		echo "bootstrap: the VM $vm is stopped or stopping; start it with: gcloud compute instances start $vm --zone=$zone --project=$project" >&2
 	fi
 }
 trap 'on_err $LINENO' ERR
@@ -109,6 +109,34 @@ else
 		fi
 	fi
 fi
+
+# The firewall rule is only read here, so a mismatch dies before the VM is touched. It is created later.
+tag=iap-ssh
+net=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(networkInterfaces[0].network)')
+net=${net##*/}
+rule=allow-ssh-from-iap-$net
+fw_exists=0
+if [[ -n $(gcloud compute firewall-rules list --project="$project" --filter="name='$rule'" --format='value(name)') ]]; then
+	fw_exists=1
+	fw_ranges=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(sourceRanges.list())')
+	fw_allowed=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(allowed[].map().firewall_rule().list())')
+	fw_tags=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(targetTags.list())')
+	fw_disabled=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(disabled)')
+	fw_direction=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(direction)')
+	fw_network=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(network)')
+	[[ ${fw_ranges//;/,} == 35.235.240.0/20 && ${fw_allowed//;/,} == tcp:22 && ${fw_tags//;/,} == "$tag" &&
+		${fw_disabled^^} == FALSE && $fw_direction == INGRESS && ${fw_network##*/} == "$net" ]] ||
+		die "firewall rule $rule exists but is not exactly: enabled, ingress, network $net, source 35.235.240.0/20, allow tcp:22, target tag $tag. Fix it yourself; this script never changes a rule."
+fi
+
+# warn_if_vm_not_running: a rerun after a partial failure can leave the VM stopped.
+warn_if_vm_not_running() {
+	local status
+	status=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(status)')
+	[[ $status == RUNNING ]] ||
+		echo "bootstrap: WARNING VM $vm is $status; start it with: gcloud compute instances start $vm --zone=$zone --project=$project"
+}
+warn_if_vm_not_running
 say "preflight present"
 
 step=vm-sa
@@ -117,9 +145,13 @@ if ((swap_sa)); then
 	say "VM service account $vm_sa $broad. The CI identity is root on the VM, so it could use that account."
 	say "the VM $vm will be stopped and restarted to switch it to $new_sa with scope logging-write"
 	say "workloads on the VM that relied on the access of $vm_sa will lose it"
+	say "an ephemeral external IP changes when the VM stops and starts"
+	# BOOTSTRAP_TTY is test-only: where the answer is read from.
+	tty=${BOOTSTRAP_TTY:-/dev/tty}
+	{ : <"$tty"; } 2>/dev/null || die "no terminal to confirm on; run it interactively or pass --allow-broad-vm-sa"
 	say "Continue? [y/N]"
 	answer=""
-	read -r answer || :
+	read -r answer <"$tty" || :
 	[[ $answer == [yY] ]] || die "stopped, nothing changed. Answer y to switch the VM service account, or pass --allow-broad-vm-sa to keep $vm_sa."
 	if out=$(gcloud iam service-accounts describe "$new_sa" --project="$project" --format='value(email)' 2>&1); then
 		say "vm-runner present"
@@ -129,10 +161,17 @@ if ((swap_sa)); then
 	else
 		die "cannot read service account vm-runner: $out"
 	fi
+	# vm-runner can take a minute to propagate; set-service-account would fail on a stopped VM.
+	attempt=1
+	until gcloud iam service-accounts describe "$new_sa" --project="$project" --format='value(email)' >/dev/null 2>&1; do
+		((attempt < 3)) || die "service account vm-runner is not visible yet; nothing was stopped. Run the script again in a minute."
+		attempt=$((attempt + 1))
+		pause
+	done
 	vm_status=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(status)')
 	if [[ $vm_status == RUNNING ]]; then
-		gcloud compute instances stop "$vm" --zone="$zone" --project="$project"
 		vm_stopped=1
+		gcloud compute instances stop "$vm" --zone="$zone" --project="$project"
 	fi
 	gcloud compute instances set-service-account "$vm" --zone="$zone" --project="$project" \
 		--service-account="$new_sa" --scopes=logging-write
@@ -155,9 +194,6 @@ for api in iap oslogin compute; do
 done
 
 step=network
-tag=iap-ssh
-net=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(networkInterfaces[0].network)')
-net=${net##*/}
 tags=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(tags.items)')
 if [[ ";$tags;" == *";$tag;"* ]]; then
 	say "tag present"
@@ -165,17 +201,7 @@ else
 	gcloud compute instances add-tags "$vm" --zone="$zone" --project="$project" --tags="$tag"
 	say "tag created"
 fi
-rule=allow-ssh-from-iap-$net
-if [[ -n $(gcloud compute firewall-rules list --project="$project" --filter="name='$rule'" --format='value(name)') ]]; then
-	fw_ranges=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(sourceRanges.list())')
-	fw_allowed=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(allowed[].map().firewall_rule().list())')
-	fw_tags=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(targetTags.list())')
-	fw_disabled=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(disabled)')
-	fw_direction=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(direction)')
-	fw_network=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(network)')
-	[[ ${fw_ranges//;/,} == 35.235.240.0/20 && ${fw_allowed//;/,} == tcp:22 && ${fw_tags//;/,} == "$tag" &&
-		${fw_disabled^^} == FALSE && $fw_direction == INGRESS && ${fw_network##*/} == "$net" ]] ||
-		die "firewall rule $rule exists but is not exactly: enabled, ingress, network $net, source 35.235.240.0/20, allow tcp:22, target tag $tag. Fix it yourself; this script never changes a rule."
+if ((fw_exists)); then
 	say "firewall present"
 else
 	gcloud compute firewall-rules create "$rule" --project="$project" --network="$net" \
@@ -307,6 +333,7 @@ else
 	say "shred is unreliable on SSDs and copy-on-write file systems, so do not rely on it"
 fi
 
+warn_if_vm_not_running
 say "next steps:"
 if [[ -n $key_file ]]; then
 	say "1. copy the key on one line with: tr -d '\\n' < $key_file"

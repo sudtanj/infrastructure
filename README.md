@@ -49,7 +49,7 @@ and a run in progress on `main` is never cancelled.
 - `tests/vm-setup.sh` and `tests/bootstrap.sh`: check the VM script, and run the bootstrap against
   a stub `gcloud`.
 - `scripts/vm/setup.sh`: the idempotent presetup CI will stream to the VM over IAP SSH.
-- `scripts/gcp/bootstrap.sh`: the one-time, repeatable GCP setup. Run it in Google Cloud Shell: `bash scripts/gcp/bootstrap.sh PROJECT_ID ZONE VM`.
+- `scripts/gcp/bootstrap.sh`: the one-time, repeatable GCP setup. Run it in Google Cloud Shell: `bash scripts/gcp/bootstrap.sh PROJECT_ID ZONE VM`. The VM gets the `logging-write` scope, which does nothing until you grant `vm-runner` `roles/logging.logWriter`. A fresh `osAdminLogin` grant can take a minute to apply.
 - `.specify/`: [Spec Kit](https://github.com/github/spec-kit) setup. The constitution in
   `.specify/memory/constitution.md` holds the rules, and the plan and tasks templates default to
   dilu-runner.

@@ -72,10 +72,15 @@ gcloud() {
 			echo "ERROR: (gcloud) NOT_FOUND: principal not found yet" >&2
 			return 1
 		fi
+		if [[ $a == *" instances stop "* && ${STUB_STOP_FAIL:-0} == 1 ]]; then
+			echo "ERROR: (gcloud) stop failed" >&2
+			return 1
+		fi
 		if [[ $a == *set-service-account* && ${STUB_SETSA_FAIL:-0} == 1 ]]; then
 			echo "ERROR: (gcloud) set-service-account failed" >&2
 			return 1
 		fi
+		[[ $a == *"service-accounts create vm-runner"* ]] && echo 1 >"$STUB_MKTEMP_DIR/vmr-created"
 		if [[ $a == *" keys create "* ]]; then
 			for ((i = 0; i < ${#args[@]}; i++)); do
 				if [[ ${args[i]} == create && ${args[i - 1]:-} == keys ]]; then
@@ -177,7 +182,17 @@ gcloud() {
 	*service-accounts*" describe "*)
 		local at=@
 		if [[ $a == *vm-runner@* ]]; then
-			if has vmrunner; then
+			if [[ -n ${STUB_VMR_FAILS:-} ]]; then
+				printf x >>"$STUB_MKTEMP_DIR/vmr-count"
+				local seen=$(<"$STUB_MKTEMP_DIR/vmr-count")
+				if ((${#seen} <= STUB_VMR_FAILS)); then
+					echo "ERROR: (gcloud.iam.service-accounts.describe) NOT_FOUND: not found" >&2
+					return 1
+				fi
+				echo "vm-runner${at}placeholder-project.iam.gserviceaccount.com"
+				return 0
+			fi
+			if has vmrunner || [[ -s $STUB_MKTEMP_DIR/vmr-created ]]; then
 				echo "vm-runner${at}placeholder-project.iam.gserviceaccount.com"
 			else
 				echo "ERROR: (gcloud.iam.service-accounts.describe) NOT_FOUND: not found" >&2
@@ -237,14 +252,15 @@ run_bootstrap() {
 	local src=$1 present=$2 open=$3
 	shift 3
 	local stdin=/dev/null
+	: >"$tmp/vmr-created"
 	if [[ -n ${STUB_ANSWER+set} ]]; then
 		stdin=$tmp/stub-answer
 		printf '%s\n' "$STUB_ANSWER" >"$stdin"
 	fi
 	if [[ $src == text:* ]]; then
-		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open PATH=/nonexistent "$BASH" -c "${src#text:}" bootstrap-under-test "$@" 2>&1 9>&1 <"$stdin")
+		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" -c "${src#text:}" bootstrap-under-test "$@" 2>&1 9>&1 <"$stdin")
 	else
-		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open PATH=/nonexistent "$BASH" "$src" "$@" 2>&1 9>&1 <"$stdin")
+		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" "$src" "$@" 2>&1 9>&1 <"$stdin")
 	fi
 	rc=$?
 	calls=()
@@ -796,6 +812,43 @@ check_real_extras() { # name source
 	((rc == 0)) || bad "$name: an unreadable key policy should not stop the run, got $rc"
 	[[ $sout == *"key policy not checked"* ]] || bad "$name: an unreadable key policy should print 'key policy not checked'"
 	drop_keyfile
+
+	# review fixes
+	local start_cmd="gcloud compute instances start placeholder-vm --zone=placeholder-zone --project=placeholder-project"
+	# a VM left stopped by an earlier run is reported, after the preflight and at the end
+	STUB_VM_SA=default STUB_ANSWER=y STUB_VM_STATUS=TERMINATED run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc == 0)) || bad "$name: a stopped VM with a broad account should pass, got $rc"
+	[[ $sout == *"WARNING VM placeholder-vm is TERMINATED; start it with: $start_cmd"* ]] || bad "$name: a stopped VM should be reported with the start command"
+	(($(count_sub "$sout" "WARNING VM placeholder-vm is TERMINATED") == 2)) || bad "$name: the stopped-VM warning should show after preflight and at the end"
+	# the VM is marked stopped before the stop call, so a failed stop names the start command
+	STUB_VM_SA=default STUB_ANSWER=y STUB_STOP_FAIL=1 run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: a failed stop should fail the run"
+	[[ $out == *"is stopped or stopping"* && $out == *"$start_cmd"* ]] || bad "$name: a failed stop should print the start command"
+	# vm-runner must be visible before the VM is stopped
+	: >"$tmp/vmr-count"
+	STUB_VMR_FAILS=3 STUB_VM_SA=default STUB_ANSWER=y BOOTSTRAP_RETRY_PAUSE=0 run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc == 0)) || bad "$name: vm-runner that appears on the third describe should pass, got $rc"
+	(($(count_sub "$(write_calls)" "instances stop placeholder-vm") == 1)) || bad "$name: vm-runner appeared late, the VM should be stopped once"
+	: >"$tmp/vmr-count"
+	STUB_VMR_FAILS=99 STUB_VM_SA=default STUB_ANSWER=y BOOTSTRAP_RETRY_PAUSE=0 run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	: >"$tmp/vmr-count"
+	((rc != 0)) || bad "$name: a vm-runner that never appears should fail the run"
+	[[ $(write_calls) != *"instances stop"* && $out != *"is stopped"* ]] || bad "$name: vm-runner never appeared, but the VM was stopped"
+	# the answer comes from the terminal, not stdin; no terminal means no run
+	printf 'n\n' >"$tmp/stub-tty"
+	STUB_VM_SA=default STUB_ANSWER=y STUB_TTY=$tmp/stub-tty run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: a y on stdin must not confirm when the terminal says n"
+	[[ -z $(write_calls) ]] || bad "$name: a y on stdin confirmed the swap: $(write_calls)"
+	STUB_VM_SA=default STUB_ANSWER=y STUB_TTY=$tmp/no-such-tty run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: no terminal should fail the run"
+	[[ $out == *"no terminal to confirm on; run it interactively or pass --allow-broad-vm-sa"* && -z $(write_calls) ]] || bad "$name: no terminal should say so and write nothing"
+	# the prompt warns about the ephemeral IP
+	STUB_VM_SA=default STUB_ANSWER=n run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	[[ $sout == *"ephemeral external IP changes when the VM stops and starts"* ]] || bad "$name: the prompt should warn about the ephemeral IP"
+	# a firewall rule that does not match dies before anything is stopped or changed
+	STUB_VM_SA=default STUB_ANSWER=y STUB_FW_BAD=ranges run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: a mismatching firewall rule should fail the run"
+	[[ -z $(write_calls) ]] || bad "$name: a mismatching firewall rule was found after writes: $(write_calls)"
 }
 # --- self-test: the checks against a reference bootstrap and broken variants -------------------------
 
