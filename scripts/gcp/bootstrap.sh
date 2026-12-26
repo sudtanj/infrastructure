@@ -30,6 +30,8 @@ done
 step=preflight
 vm_stopped=0
 on_err() {
+	# errtrace also fires inside $(...) subshells; report once, from the main shell.
+	((BASH_SUBSHELL == 0)) || return 0
 	echo "bootstrap: failed $step line $1" >&2
 	if ((vm_stopped)); then
 		echo "bootstrap: the VM $vm is stopped or stopping; start it with: gcloud compute instances start $vm --zone=$zone --project=$project" >&2
@@ -246,16 +248,17 @@ fi
 
 step=metadata
 say "== metadata"
-oslogin=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --flatten='metadata.items[]' --filter='metadata.items.key=enable-oslogin' --format='value(metadata.items.value)')
-guest=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --flatten='metadata.items[]' --filter='metadata.items.key=enable-guest-attributes' --format='value(metadata.items.value)')
-if [[ ${oslogin^^} == TRUE ]]; then
+# describe has no --filter; read every key,value pair and match here.
+meta=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --flatten='metadata.items[]' --format='csv[no-heading](metadata.items.key,metadata.items.value)')
+meta=$'\n'${meta^^}$'\n'
+if [[ $meta == *$'\nENABLE-OSLOGIN,TRUE\n'* ]]; then
 	say "oslogin present"
 else
 	echo "bootstrap: WARNING OS Login locks out ssh keys kept in instance or project metadata; they stop working once it is on. $account keeps access through its OS Login role"
 	gcloud compute instances add-metadata "$vm" --zone="$zone" --project="$project" --metadata=enable-oslogin=TRUE
 	say "oslogin created"
 fi
-if [[ ${guest^^} == TRUE ]]; then
+if [[ $meta == *$'\nENABLE-GUEST-ATTRIBUTES,TRUE\n'* ]]; then
 	say "guest-attributes present"
 else
 	gcloud compute instances add-metadata "$vm" --zone="$zone" --project="$project" --metadata=enable-guest-attributes=TRUE

@@ -216,9 +216,8 @@ gcloud() {
 		case "$fmt $filt" in
 		*status*) echo "${STUB_VM_STATUS:-RUNNING}" ;;
 		*tags*) has tag && echo "${STUB_TAGS:-iap-ssh}" ;;
-		*enable-oslogin*) has meta && echo TRUE ;;
-		*enable-guest-attributes*) has meta && echo TRUE ;;
-		*metadata*) has meta && echo "enable-oslogin=TRUE enable-guest-attributes=TRUE" ;;
+		*enable-oslogin* | *enable-guest-attributes*) has meta && echo TRUE ;;
+		*metadata*) has meta && printf 'startup-script,x\nenable-oslogin,TRUE\nenable-guest-attributes,true\n' ;;
 		*serviceAccounts*)
 			local at=@
 			case ${STUB_VM_SA:-} in
