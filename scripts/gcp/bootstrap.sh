@@ -377,7 +377,9 @@ key_file=""
 if [[ -n $keys && $new_key == 0 ]]; then
 	say "key present"
 else
-	root=$(cd -- "${BASH_SOURCE[0]%/*}/../.." && pwd)
+	src=${BASH_SOURCE[0]}
+	[[ $src == */* ]] || src=./$src # run as "bash bootstrap.sh" from scripts/gcp
+	root=$(cd -- "${src%/*}/../.." && pwd)
 	key_file=$root/gcp-sa-key.json
 	# A zero-byte file holds nothing to lose; any content is never overwritten.
 	[[ ! -s $key_file ]] || die "$key_file already exists; delete the old file first (rm $key_file), then run this again"
