@@ -1,8 +1,8 @@
 #!/usr/bin/bash
 # Drives scripts/gcp/bootstrap.sh against a stub gcloud (an exported shell function) and checks its
 # logic: usage before any gcloud call, check before create, nothing created when everything is
-# present, each item created once and in order when missing, the key never printed, nothing
-# deleted. Plan: specs/001-ci-vm-iap S4, AC-018, invariant I13. The stub tests the script's logic,
+# present, each item created once and in order when missing, the key written to a file at
+# the repo root and never printed, an existing key file never overwritten, nothing deleted. Plan: specs/001-ci-vm-iap S4, AC-018, invariant I13. The stub tests the script's logic,
 # not GCP; quickstart V10 runs the real thing twice.
 #
 # How the stub answers (read it before changing the script's gcloud calls):
@@ -16,6 +16,9 @@
 #    tell which item is asked about (firewall rule, service name, role, tag, metadata key).
 #  - Reads print a bare value, as --format=value(...) would. A missing firewall rule or service
 #    account makes describe fail with NOT_FOUND; list calls print nothing.
+#  - keys create writes STUB_KEY_TEXT to the file path it is given; STUB_KEYS_FAIL=1 writes a partial file and fails.
+#  - The script derives its repo root from its own path, so a run of the real script writes
+#    gcp-sa-key.json into this repo root (gitignored). Text sources take the root from STUB_TEST_ROOT.
 #  - Switches: STUB_VM_SA (default, editor, dedicated), STUB_VM_STATUS (default RUNNING), STUB_ANSWER (the line
 #    the prompt reads; unset means end of input), STUB_NO_ACCT, STUB_NO_AUTH, STUB_NO_VM, STUB_SETSA_FAIL.
 # The script must run on bash builtins and gcloud alone: it runs here with an empty PATH.
@@ -42,7 +45,11 @@ STUB_SA_EMAIL="ci-deploy${at}placeholder-project.example.test"
 tmp=${TMPDIR:-/tmp}
 [[ -d $tmp && -w $tmp ]] || tmp=$PWD
 STUB_MKTEMP_DIR=$tmp
-export STUB_KEY_TEXT STUB_KEY_LINE STUB_KEY_TOKEN STUB_ACCOUNT STUB_SA_EMAIL STUB_MKTEMP_DIR
+key_root=$PWD
+key_file=$key_root/gcp-sa-key.json
+STUB_TEST_ROOT=$key_root
+[[ ! -s $key_file ]] || { echo "FAIL $key_file already holds a key; the tests would overwrite it. Move it away first."; exit 1; }
+export STUB_KEY_TEXT STUB_KEY_LINE STUB_KEY_TOKEN STUB_ACCOUNT STUB_SA_EMAIL STUB_MKTEMP_DIR STUB_TEST_ROOT
 export TMPDIR=$tmp
 
 all_present=apis,tag,fw,meta,sa,key,osadmin,tunnel,crole,hostkeys
@@ -92,6 +99,11 @@ gcloud() {
 					break
 				fi
 			done
+			if [[ ${STUB_KEYS_FAIL:-0} == 1 ]]; then
+				[[ -n $file ]] && printf '%s' "{\"partial" >"$file"
+				echo "ERROR: (gcloud) key creation failed" >&2
+				return 1
+			fi
 			[[ -n $file && $file != --* ]] && printf '%s\n' "$STUB_KEY_TEXT" >"$file"
 			echo "Created key [STUBKEYID] of type [json] as [KEYFILE] for [account]" >&2
 		fi
@@ -272,19 +284,24 @@ gcloud() {
 	return 0
 }
 export -f gcloud
-mktemp() { printf '%s\n' "$STUB_MKTEMP_DIR"; }
-export -f mktemp
 STUB_RM=$(command -v rm)
 # tee in bash: the runner image has no tee. Copies stderr to the capture and to $1.
 err_tee() { local l; while IFS= read -r l || [[ -n $l ]]; do printf '%s\n' "$l"; printf '%s\n' "$l" >>"$1"; done; }
 export STUB_RM
 STUB_RM_LOG=$tmp/rm-log
 export STUB_RM_LOG
-# logs each call; the runner image has no rm, so the check reads the log, not the file system
-rm() { printf '%s\n' "$*" >>"$STUB_RM_LOG"; [[ -z $STUB_RM ]] || "$STUB_RM" "$@"; }
-# a no-op: the stub mktemp dir is the shared test dir, which must never be removed
-rmdir() { :; }
-export -f rm rmdir
+# logs each call; the runner image has no rm, so the check reads the log. Without a real rm the
+# files are emptied, which the script treats as absent.
+rm() {
+	local a
+	printf '%s\n' "$*" >>"$STUB_RM_LOG"
+	if [[ -n $STUB_RM ]]; then
+		"$STUB_RM" "$@"
+	else
+		for a in "$@"; do [[ $a == -* || ! -f $a ]] || : >"$a"; done
+	fi
+}
+export -f rm
 
 # run_bootstrap SOURCE PRESENT OPEN ARGS...: SOURCE is a path, or "text:<script text>".
 # Sets out (everything), sout (script output without stub log lines), rc, calls[] (stub log).
@@ -295,6 +312,8 @@ run_bootstrap() {
 	: >"$tmp/vmr-created"
 	: >"$tmp/stderr.txt"
 	: >"$tmp/rm-log"
+	# the key file starts empty, or holds $prekey when a test sets it
+	printf '%s' "${prekey-}" >"$key_file"
 	if [[ -n ${STUB_ANSWER+set} ]]; then
 		stdin=$tmp/stub-answer
 		printf '%s\n' "$STUB_ANSWER" >"$stdin"
@@ -302,7 +321,7 @@ run_bootstrap() {
 	if [[ $src == text:* ]]; then
 		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" -c "${src#text:}" bootstrap-under-test "$@" 2> >(err_tee "$tmp/stderr.txt") 9>&1 <"$stdin")
 	else
-		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" "$src" "$@" 2> >(err_tee "$tmp/stderr.txt") 9>&1 <"$stdin")
+		out=$(cd "${run_cwd:-$tmp}" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" "$src" "$@" 2> >(err_tee "$tmp/stderr.txt") 9>&1 <"$stdin")
 	fi
 	rc=$?
 	errtxt=$(<"$tmp/stderr.txt")
@@ -357,20 +376,20 @@ write_calls() { # prints write calls, one per line
 	done
 }
 no_key_leak() { # name
-	[[ $out != *"$STUB_KEY_TOKEN"* ]] || bad "$1: the key text appears on stdout or stderr"
+	[[ $out != *"$STUB_KEY_TOKEN"* && $out != *FAKE-BEGIN* ]] || bad "$1: the key text appears on stdout or stderr"
 }
-# check_key_printed NAME: a run that created a key printed it once as one line, on stdout only,
-# and left no key file.
-check_key_printed() { # name
-	local l n=0
-	while IFS= read -r l || [[ -n $l ]]; do
-		[[ $l == "$STUB_KEY_LINE" ]] && ((++n))
-	done <<<"$sout"
-	((n == 1)) || bad "$1: the one-line key should be printed once on stdout, saw it $n times"
-	[[ $errtxt != *"$STUB_KEY_TOKEN"* ]] || bad "$1: the key text reached stderr"
-	local rmlog
-	rmlog=$(<"$tmp/rm-log")
-	[[ $rmlog == *"-- $tmp/key.json"* ]] || bad "$1: the key file still exists after the run"
+# check_key_written NAME: a run that created a key wrote it as one line, escapes intact, to
+# gcp-sa-key.json in the repo root, and printed no part of it.
+check_key_written() { # name
+	local -a lines
+	mapfile -t lines <"$key_file"
+	if ((${#lines[@]} == 1)); then
+		[[ ${lines[0]} == "$STUB_KEY_LINE" ]] || bad "$1: $key_file should hold the key as one line with the escapes intact"
+	else
+		bad "$1: $key_file should hold exactly one line, has ${#lines[@]}"
+	fi
+	no_key_leak "$1"
+	[[ $sout == *"key written to $key_file (one line, mode 600)"* ]] || bad "$1: the written key file path is not reported"
 }
 drop_keyfile() { # truncate the key file the stub wrote, whatever its name
 	local c p
@@ -440,7 +459,7 @@ check_all_missing() { # name source
 	run_bootstrap "$src" "" 0 placeholder-project placeholder-zone placeholder-vm
 	((rc == 0)) || bad "$name: all missing should exit 0, got $rc"
 	w=$(write_calls)
-	check_key_printed "$name all missing"
+	check_key_written "$name all missing"
 	local joined=$w
 	local -A first=() cnt=()
 	idx=0
@@ -565,7 +584,7 @@ check_partial() { # name source: with one item present, only that item is skippe
 	[[ $w == *keys\ create* ]] || bad "$name: account without a key should get one"
 	(($(count_sub "$w" "keys create") == 1)) || bad "$name: exactly one key should be created"
 	[[ $w != *service-accounts\ create* ]] || bad "$name: the account exists and was created again"
-	check_key_printed "$name no key yet"
+	check_key_written "$name no key yet"
 	drop_keyfile
 }
 
@@ -576,7 +595,7 @@ check_new_key() { # name source
 	w=$(write_calls)
 	(($(count_sub "$w" "keys create") == 1)) || bad "$name: --new-key should create exactly one key, saw: ${w//$'\n'/ ; }"
 	[[ $(count_sub "$w" $'\n') -le 0 && $w == *keys\ create* ]] || bad "$name: --new-key should make no write call except the key: ${w//$'\n'/ ; }"
-	check_key_printed "$name --new-key"
+	check_key_written "$name --new-key"
 	[[ $sout == *KEYIDEXISTING0001* ]] || bad "$name: the existing key IDs are not listed for deletion"
 	for c in "${calls[@]}"; do
 		if [[ $c =~ keys\ create\ ([^[:space:]]+) ]]; then
@@ -584,7 +603,33 @@ check_new_key() { # name source
 			found=1
 		fi
 	done
-	((found)) && [[ $p == "$tmp"/key.json ]] || bad "$name: key file should be <mktemp -d>/key.json, got [$p]"
+	((found)) && [[ $p == "$key_file" ]] || bad "$name: key file should be $key_file, got [$p]"
+	drop_keyfile
+}
+
+check_key_file_exists() { # name source
+	local name=$1 src=$2 old="old key content, not to be lost" present
+	for present in "$all_present" ""; do
+		prekey=$old run_bootstrap "$src" "$present" 0 placeholder-project placeholder-zone placeholder-vm --new-key
+		((rc != 0)) || bad "$name: an existing $key_file should stop the run [present=$present]"
+		[[ $(write_calls) != *keys\ create* ]] || bad "$name: keys create was called although $key_file exists [present=$present]"
+		[[ $(<"$key_file") == "$old" ]] || bad "$name: the existing $key_file was changed [present=$present]"
+		[[ $out == *"delete the old file"* && $out == *"rm $key_file"* ]] || bad "$name: the message should tell the owner to delete the old file first"
+		no_key_leak "$name existing file"
+	done
+	prekey=$old run_bootstrap "$src" "$all_present" 0 placeholder-project placeholder-zone placeholder-vm
+	((rc == 0)) || bad "$name: an existing $key_file is no reason to stop when no key is created, got $rc"
+	[[ $(<"$key_file") == "$old" ]] || bad "$name: a run that creates no key changed $key_file"
+}
+
+check_key_create_fails() { # name source
+	local name=$1 src=$2
+	STUB_KEYS_FAIL=1 run_bootstrap "$src" "$all_present" 0 placeholder-project placeholder-zone placeholder-vm --new-key
+	((rc != 0)) || bad "$name: a failed keys create should fail the run"
+	[[ $(<"$tmp/rm-log") == *"$key_file"* ]] || bad "$name: the partial key file should be removed"
+	[[ ! -s $key_file ]] || bad "$name: the partial key file is still there"
+	[[ $out == *"could not create the key"* ]] || bad "$name: a failed keys create should say so"
+	no_key_leak "$name failed create"
 	drop_keyfile
 }
 
@@ -755,11 +800,11 @@ check_self_login() { # name source
 check_next_steps() { # name source
 	local name=$1 src=$2 s
 	run_bootstrap "$src" "$all_present" 0 placeholder-project placeholder-zone placeholder-vm --new-key
-	for s in "the value of GCP_SA_KEY" "key file is removed" "clear" "save the key printed above" GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME \
+	for s in "key written to $key_file" "Cloud Shell editor" "Download" "rm $key_file" GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME \
 		"run the vm-setup job from main" 0.0.0.0/0; do
 		[[ $sout == *"$s"* ]] || bad "$name: the next steps should mention [$s]"
 	done
-	check_key_printed "$name next steps"
+	check_key_written "$name next steps"
 	drop_keyfile
 }
 
@@ -789,6 +834,11 @@ check_real_extras() { # name source
 	check_self_login "$name" "$src"
 	check_vm_sa_swap "$name" "$src"
 	check_next_steps "$name" "$src"
+
+	# run as "bash scripts/gcp/bootstrap.sh" from the repo root, the key still lands in the root
+	run_cwd=$key_root run_bootstrap "scripts/gcp/bootstrap.sh" "$all_present" 0 "${pa[@]}" --new-key
+	check_key_written "$name relative path"
+	drop_keyfile
 
 	# M3: an existing firewall rule is compared and never changed
 	for v in ranges allowed tags disabled direction network; do
@@ -1035,14 +1085,12 @@ bind roles/compute.osAdminLogin "compute instances" "$vm" --zone="$zone" --proje
 bind roles/iap.tunnelResourceAccessor "iap web" --resource-type=iap_tunnel --instance="$vm" --zone="$zone" --project="$project"
 keys=$(gcloud iam service-accounts keys list --iam-account="$sa_email" --managed-by=user --format='value(name)')
 if [[ -z $keys || $newkey == 1 ]]; then
-	d=$(mktemp -d)
-	file=$d/key.json
-	gcloud iam service-accounts keys create "$file" --iam-account="$sa_email"
-	echo "bootstrap: key created"
-	key=$(<"$file")
-	echo "${key//$'\n'/}"
-	rm -f -- "$file"
-	rmdir -- "$d" 2>/dev/null || true
+	key_file=$STUB_TEST_ROOT/gcp-sa-key.json
+	[[ ! -s $key_file ]] || { echo "bootstrap: $key_file already exists; delete the old file first (rm $key_file)" >&2; exit 1; }
+	gcloud iam service-accounts keys create "$key_file" --iam-account="$sa_email" || { rm -f -- "$key_file"; echo "bootstrap: could not create the key" >&2; exit 1; }
+	key=$(<"$key_file")
+	printf '%s\n' "${key//[$'\r\n']/}" >"$key_file"
+	echo "bootstrap: key written to $key_file (one line, mode 600)"
 else
 	echo "bootstrap: key present"
 fi
@@ -1058,6 +1106,8 @@ run_all() { # name source text
 	check_all_missing "$1" "$2"
 	check_partial "$1" "$2"
 	check_new_key "$1" "$2"
+	check_key_file_exists "$1" "$2"
+	check_key_create_fails "$1" "$2"
 	check_text "$1" "$3"
 }
 expect_clean() { # name text
@@ -1077,6 +1127,8 @@ expect_flag() { # name text needle check
 	missing) check_all_missing "$1" "text:$2" ;;
 	partial) check_partial "$1" "text:$2" ;;
 	newkey) check_new_key "$1" "text:$2" ;;
+	exists) check_key_file_exists "$1" "text:$2" ;;
+	keyfail) check_key_create_fails "$1" "text:$2" ;;
 	text) check_text "$1" "$2" ;;
 	esac
 	if [[ "${msgs[*]:-}" != *"$3"* ]]; then
@@ -1110,12 +1162,15 @@ mut "exits 1 on bad arguments" "should exit 2" usage 'exit 2; }' 'exit 1; }'
 mut "creates the account without checking" "made write calls" present 'if gcloud iam service-accounts describe "$sa_email" --project="$project" >/dev/null 2>&1; then' 'if false; then'
 mut "always creates a key" "made write calls" present 'if [[ -z $keys || $newkey == 1 ]]; then' 'if true; then'
 mut "never creates a key" "exactly one key" newkey 'if [[ -z $keys || $newkey == 1 ]]; then' 'if false; then'
-mut "leaves the key file" "key file still exists" newkey '	rm -f -- "$file"
+mut "prints the key to stdout" "appears on stdout or stderr" newkey '	echo "bootstrap: key written' '	echo "$key"
+	echo "bootstrap: key written'
+mut "prints the key to stderr" "appears on stdout or stderr" newkey '	echo "bootstrap: key written' '	echo "$key" >&2
+	echo "bootstrap: key written'
+mut "writes the key on several lines" "exactly one line" newkey '	printf '"'"'%s\n'"'"' "${key//[$'"'"'\r\n'"'"']/}" >"$key_file"
 ' ''
-mut "prints the key twice" "printed once on stdout" newkey '	rm -f -- "$file"' '	echo "${key//$'"'"'\n'"'"'/}"
-	rm -f -- "$file"'
-mut "prints the key to stderr" "reached stderr" newkey 'echo "${key//$'"'"'\n'"'"'/}"' 'echo "${key//$'"'"'\n'"'"'/}" >&2'
-mut "prints the key with raw newlines" "printed once on stdout" newkey 'echo "${key//$'"'"'\n'"'"'/}"' 'echo "$key"'
+mut "overwrites an existing key file" "keys create was called" exists '	[[ ! -s $key_file ]] ||' '	true ||'
+mut "writes the key outside the root" "key file should be" newkey 'key_file=$STUB_TEST_ROOT/gcp-sa-key.json' 'key_file=$TMPDIR/gcp-sa-key.json'
+mut "leaves a partial key file" "partial key file" keyfail '{ rm -f -- "$key_file"; echo' '{ echo'
 mut "deletes the open rule" "delete call" delete 'done < <(gcloud compute firewall-rules list --project="$project" --filter="allowed[].ports:22 AND sourceRanges:0.0.0.0/0" --format='"'"'value(name)'"'"')' 'gcloud compute firewall-rules delete "$rule"
 done < <(gcloud compute firewall-rules list --project="$project" --filter="allowed[].ports:22 AND sourceRanges:0.0.0.0/0" --format='"'"'value(name)'"'"')'
 mut "does not list the open rule" "must be listed" present 'echo "bootstrap: WARNING rule $rule opens port 22 to the internet; delete it yourself: gcloud compute firewall-rules delete $rule"' 'true'
@@ -1126,7 +1181,7 @@ mut "warns about OS Login after the change" "lock-out warning" missing 'echo "bo
 trap "echo OS Login lock warning" EXIT'
 mut "key written world-readable" "umask 077" text 'umask 077' 'umask 022'
 mut "no strict mode" "set -euo pipefail" text 'set -euo pipefail' 'set -u'
-mut "key in the working directory" "key file should be" newkey 'file=$d/key.json' 'file=./key.json'
+mut "key in the working directory" "key file should be" newkey 'key_file=$STUB_TEST_ROOT/gcp-sa-key.json' 'key_file=./gcp-sa-key.json'
 mut "tags before the APIs are enabled" "after enabling APIs" missing 'for api in iap oslogin compute; do' 'gcloud compute instances add-tags "$vm" --zone="$zone" --project="$project" --tags=iap-ssh
 for api in iap oslogin compute; do'
 mut "creates the rule on every run" "made write calls" present 'if [[ -n $(gcloud compute firewall-rules list --project="$project" --filter="name=allow-ssh-from-iap-$net" --format='"'"'value(name)'"'"') ]]; then' 'if false; then'
@@ -1167,5 +1222,6 @@ if ((${#msgs[@]})); then
 	fail=1
 fi
 ((st_fail)) && fail=1
+[[ -z $STUB_RM || -s $key_file ]] || "$STUB_RM" -f -- "$key_file"
 ((fail)) || echo "ok bootstrap: usage, check-before-create, idempotency, key handling and no-delete passed against the stub"
 exit "$fail"

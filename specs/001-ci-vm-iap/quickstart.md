@@ -41,12 +41,12 @@ Run the GCP part in Google Cloud Shell, signed in as a project owner; run the `g
    - sets `enable-oslogin=TRUE` and `enable-guest-attributes=TRUE` if they differ, with the OS Login lock-out warning first;
    - creates the service account `ci-deploy` if the lookup says it is not found (any other error stops the run);
    - binds `roles/compute.osAdminLogin` on the VM and `roles/iap.tunnelResourceAccessor` on the project with the condition `destination.port == 22`, each only if not already bound. It also creates the custom role `ciDeployVmRead`, holding `compute.instances.getGuestAttributes`, and binds it on the VM (undeleting or updating it if it drifted), because `dilu-gcp-ssh` reads the VM and its host keys. It warns, and never removes, an older `roles/compute.viewer` or `ciDeployProjectGet` binding. It checks that the VM publishes an ssh-ed25519 host key in guest attributes and, if not, tells you to reboot the VM once. It binds `roles/iam.serviceAccountUser` on the VM's own service account, if it has one (`vm-runner` after a switch). The first bind after creating the account is retried up to 3 times for IAM propagation. If you bound the tunnel role without the condition earlier, remove that binding yourself;
-   - creates a key only if the service account has none, or when `--new-key` is passed. The key goes to `key.json` in a new private directory from `mktemp -d`. The script prints it once, on stdout, as one line (the real newlines between fields removed; the `\n` escapes inside the private key stay), then deletes the file and the directory. It also prints the existing key IDs;
-   - prints the next steps: save the printed key in Bitwarden, add the three other Bitwarden secrets, test the IAP login, delete any open port 22 rule it listed.
+   - creates a key only if the service account has none, or when `--new-key` is passed. The key goes to `gcp-sa-key.json` at the repo root, which is gitignored, with mode 600. The script rewrites it as one line (the real newlines between fields removed; the `\n` escapes inside the private key stay) and never prints the key. If that file already exists, the script stops before it creates a key; delete the old file first. It also prints the existing key IDs;
+   - prints the next steps: save the key file in Bitwarden, add the three other Bitwarden secrets, test the IAP login, delete any open port 22 rule it listed.
 
    For another VM, run it again with that VM's name and zone: it reuses the service account and the firewall rule, and adds the tag, the metadata and the instance-level roles for the new VM.
 
-3. Put the secrets in Bitwarden. Create four secrets in one Bitwarden project, named exactly `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`. For `GCP_SA_KEY`, copy the one line the bootstrap printed after "copy the next line exactly" and paste it as the value in the Bitwarden web vault. Do not pass it on a command line: shell history and the process list keep it. Do not edit it: the `\n` escapes inside the private key must stay as the two characters backslash and n. The key file is already deleted, so there is nothing to clean up; close the Cloud Shell tab afterwards, or at least clear the scrollback. Do not pipe the bootstrap through `tee` or a logger, or the key lands in that log.
+3. Put the secrets in Bitwarden. Create four secrets in one Bitwarden project, named exactly `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`. For `GCP_SA_KEY`, open `gcp-sa-key.json` in the Cloud Shell editor, or download it (Cloud Shell menu > Download), copy its whole content and paste it as the value in the Bitwarden web vault. Do not pass it on a command line: shell history and the process list keep it. Do not edit it: the `\n` escapes inside the private key must stay as the two characters backslash and n. Then delete the file with `rm gcp-sa-key.json`; the script never deletes it for you.
 
    Create a machine account used only by this pipeline, with read access to that project and nothing else, and issue it an access token.
 
@@ -116,8 +116,8 @@ V1 to V4 run before implementation starts, together with the bare-runner spike i
 
 Create the new key first and delete the old one last, so the pipeline never has a gap.
 
-1. Create a new key: `bash scripts/gcp/bootstrap.sh PROJECT_ID ZONE VM --new-key`. It prints the new key on one line, deletes the key file and lists the existing key IDs; note them as the old keys.
-2. Replace the value of `GCP_SA_KEY` in Bitwarden with the one-line key the bootstrap printed. The key file is already deleted.
+1. Create a new key: `bash scripts/gcp/bootstrap.sh PROJECT_ID ZONE VM --new-key`. It writes the new key as one line to `gcp-sa-key.json` at the repo root and lists the existing key IDs; note them as the old keys. If the file is still there from an earlier run, delete it first.
+2. Replace the value of `GCP_SA_KEY` in Bitwarden with the whole content of `gcp-sa-key.json`, then delete the file with `rm gcp-sa-key.json`.
 3. Dispatch the workflow and confirm it passes (the job loads the new key).
 4. Delete the old keys: `gcloud iam service-accounts keys delete KEY_ID --iam-account=$SA` for each old ID.
 5. Write the date down and set the next reminder for 90 days.
