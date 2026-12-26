@@ -5,6 +5,8 @@
 # never changed. It uses bash builtins, mktemp and gcloud.
 set -euo pipefail
 set -o errtrace
+# gcloud asks hidden questions (e.g. "enable orgpolicy API?") when stderr is captured; never wait on them.
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 umask 077
 
 usage() {
