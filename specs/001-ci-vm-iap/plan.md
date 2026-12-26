@@ -1,7 +1,5 @@
 # Implementation Plan: CI presetup on the GCP VM over IAP SSH
 
-> **2026-12-26 decision change.** The `vm-setup` job now runs in dilu-runner and calls `dilu-gcp-ssh` (a static Go binary in the image) through `dilu-env`. This retires the `google-cloud-cli` slim image (D3), `bitwarden/sm-action`, `google-github-actions/auth`, the four secret IDs in `ci.yml`, the gcloud retry loop and the `tee` and `vm-setup: ok` capture; the step result is the remote exit status. T019 is redefined accordingly, constitution 1.1.0 exception bullets are reverted in 1.2.0, and the bootstrap binds a custom role (`compute.instances.getGuestAttributes`) instead of `roles/compute.viewer` and `ciDeployProjectGet`. Sections below that still describe the gcloud job record the earlier design.
-
 **Branch**: `001-ci-vm-iap` | **Date**: 2026-12-26 | **Spec**: [spec.md](./spec.md)
 
 **Scope of this document**: assessment and plan only. Nothing here was built or run, no GCP setup was done. Implementation starts after the owner answers the open decisions in the spec and the blocking unverified items below are cleared. `tasks.md` is generated from this plan by `/speckit-tasks` and marks the tasks only the owner can do.
@@ -14,13 +12,13 @@ The honest cost of the key: GCP no longer checks which repository or branch is c
 
 ## Technical Context
 
-**Execution Environment**: every job, `vm-setup` included, runs in `docker.io/sudtanj/dilu-runner` pinned by digest; `vm-setup` calls `dilu-gcp-ssh`. The VM script runs on the VM under its own bash and `sudo`. The bootstrap script runs in the owner's Google Cloud Shell, not in CI. First spike in S5: try the job on the bare hosted runner with no `container:`, which avoids the container problems U6 and U7 (see research D3).
+**Execution Environment**: job `vm-setup` runs in `google-cloud-cli` slim, pinned by digest (Complexity Tracking). Every other job stays in `docker.io/sudtanj/dilu-runner` pinned by digest. The VM script runs on the VM under its own bash and `sudo`. The bootstrap script runs in the owner's Google Cloud Shell, not in CI. First spike in S5: try the job on the bare hosted runner with no `container:`, which avoids the container problems U6 and U7 (see research D3).
 
 **Language/Version**: bash. The VM script targets the VM's bash (version unknown; keep to bash 4 features). The bootstrap targets the owner's bash and uses only bash builtins and `gcloud`, so a stub `gcloud` lets dilu-runner test its logic. CI-side tests target dilu-runner's bash 5.3 builtins.
 
 **Secrets**: `BWS_ACCESS_TOKEN` only, held as a secret of the Environment `vm` and read by one step of the VM job. Bitwarden keys read by that step: `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE`, `GCP_VM_NAME`. No `dilu-env` in the job.
 
-**Primary Dependencies**: `dilu-gcp-ssh` and `dilu-env` from the dilu-runner image; `actions/checkout` (pinned in `ci.yml`). On the VM: `flock` and `timeout` (unverified on the owner's image). On the GCP side: IAP, OS Login and Compute APIs.
+**Primary Dependencies**: `bitwarden/sm-action` and `google-github-actions/auth`, both pinned by commit SHA; `actions/checkout` (already pinned in `ci.yml`); the gcloud image's `gcloud`, `ssh`, `grep`, `tee`. On the VM: `flock` and `timeout` (unverified on the owner's image). On the GCP side: IAP, OS Login and Compute APIs.
 
 **Storage**: N/A. The script keeps its log at `/var/log/vm-setup.log` on the VM and its lock at `/run/vm-setup.lock`.
 
@@ -300,8 +298,12 @@ The four Bitwarden secrets and the service account stay where they are. The mach
 
 | Violation | Why Needed | Simpler Alternative Rejected Because |
 |-----------|------------|-------------------------------------|
+| `vm-setup` job runs in `google-cloud-cli` slim, not dilu-runner (Principle I). Tools: `gcloud`, `ssh`. Source: the image's own contents, pinned by digest | IAP SSH needs the gcloud IAP client and an ssh client; the slim variant is the one listing `openssh-client` and works with the runner's mounted node for the node actions | Adding both to dilu-runner is far over its 64 MiB budget and widens an image every job uses; the bare runner host floats and has no pin (kept as the first spike only); a static IAP client means maintaining our own binaries against an undocumented protocol |
+| `bitwarden/sm-action` in place of `dilu-env` (Principle I) | The gcloud image has no `dilu-env` or `bws`; the action loads Bitwarden secrets with the same token, so Principle II holds | A first job in dilu-runner passing values as outputs loses them to output masking; adding `bws` to the gcloud job means installing a tool from the network |
 | A service account key (long-lived), loaded from Bitwarden | The owner's requirement: a moved or new repository must work with no GCP change | WIF needs a provider and IAM edit per repository; a key in GitHub secrets breaks Principle II |
 | GitHub Environment `vm` and a ruleset on `main` | With a key, GCP cannot check the caller, so these are the barrier between any same-repository branch and the key | A plain repository secret lets any branch workflow read the token |
+| `tests/repo.sh` allowlist for one second image | Principle V requires the rules stay enforced, with the one exception exact | Dropping the digest check for that job would let any image in |
+| Four secret IDs in `ci.yml` (Principle VI exception, U15) | `sm-action` may take IDs only; no other way avoids a new tool or a GitHub variable | `bws secret list` needs `bws` downloaded into the key-holding job; a variable breaks Principle II; the owner records the override in the S6 PR |
 | Second, third and fourth test scripts (`vm-setup.sh`, `bootstrap.sh`, `public.sh`) | The VM script, the job text and the bootstrap need their own checks | Folding them into `repo.sh` mixes workflow policy with script lint |
 | Lock, remote timeout and retry loop | A cancelled job leaves the remote script running; a dropped tunnel is a normal event | Relying on GitHub's cancel and one attempt allows overlap and flaky failures |
 | `scripts/gcp/bootstrap.sh` | The one-time setup is about a dozen commands where one skipped step leaves port 22 open or a key lying around; it must be repeatable for a new VM | A manual runbook is where setup drift comes from |

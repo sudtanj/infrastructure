@@ -1,9 +1,11 @@
 #!/usr/bin/bash
-# Checks scripts/vm/setup.sh (the script CI streams to the VM) and the vm-setup job's command text
-# in .github/workflows/ci.yml. Plan: specs/001-ci-vm-iap, ACs 006, 007, 008, 014, 017. The script
-# is never executed here (it needs root, flock and /run); the only parse is `bash -n` on truncated
-# copies, which proves a dropped stream runs nothing.
+# Checks scripts/vm/setup.sh (the script CI streams to the VM) and, once it exists, the vm-setup
+# job's command text in .github/workflows/ci.yml. Plan: specs/001-ci-vm-iap, ACs 006, 007, 008,
+# 014, 017. The script is never executed here (it needs root, flock and /run); the only parse
+# is `bash -n` on truncated copies, which proves a dropped stream runs nothing.
 # ponytail: text checks on a line-based reading of both files; the truncation check is a real parse.
+# The job checks run only when a job named vm-setup exists (the workflow job is a later change);
+# until then they run on fixtures only.
 set -uo pipefail
 shopt -s nullglob
 cd "${0%/*}/.." || exit 1
@@ -354,45 +356,35 @@ job_text() {
 	done
 }
 
-re_shell=$'(^|\n)[[:space:]]*(-[[:space:]]+)?shell:[[:space:]]+dilu-env bash --noprofile --norc -euo pipefail \\{0\\}[[:space:]]*(\n|$)'
-re_keys=$'(^|\n)[[:space:]]*DILU_KEYS:[[:space:]]+"([^"\n]*)"[[:space:]]*(\n|$)'
-re_loop='(^|[[:space:];&|(])(for|while|until|sleep)([[:space:];|&)]|$)'
-want_cmd="dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c \"\$(cat)\"' < scripts/vm/setup.sh"
+re_shell=$'(^|\n)[[:space:]]*(-[[:space:]]+)?shell:[[:space:]]+bash[[:space:]]*(\n|$)'
+re_attempts_ok='(in[[:space:]]+1[[:space:]]+2[[:space:]]+3[[:space:]]*[;[:space:]])|(\{1\.\.3\})|(-(le|lt|ge|gt|eq)[[:space:]]+[34])|(<=?[[:space:]]*[34])'
+re_attempts_bad='(in[[:space:]]+1[[:space:]]+2[[:space:]]+3[[:space:]]+[0-9])|(\{1\.\.([4-9]|[0-9][0-9]+)\})|(seq[[:space:]]+([4-9]|[0-9][0-9]+))'
 
 # check_job NAME TEXT: the vm-setup job's command text.
 check_job() {
-	local name=$1 text=$2 line code="" t k runs=0 run_line=""
-	local -a keys=()
-	local -A seen=()
+	local name=$1 text=$2 line code="" t
 	while IFS= read -r line || [[ -n $line ]]; do
 		trim "$line"
 		t=$REPLY
 		[[ $t == '#'* ]] && continue
 		code+="$line"$'\n'
-		if [[ $t =~ ^(-[[:space:]]+)?run:[[:space:]]*(.*)$ ]]; then
-			((runs++))
-			run_line=${BASH_REMATCH[2]}
-		fi
 	done <<<"$text"
-	[[ $code =~ $re_shell ]] || add "$name" shell "the step needs shell: dilu-env bash --noprofile --norc -euo pipefail {0}"
-	if [[ $code =~ $re_keys ]]; then
-		read -r -a keys <<<"${BASH_REMATCH[2]//,/ }"
-		for k in "${keys[@]}"; do seen[$k]=1; done
-		if ((${#keys[@]} != 4 || ${#seen[@]} != 4)) || [[ -z ${seen[GCP_SA_KEY]:-} || -z ${seen[GCP_PROJECT_ID]:-} || -z ${seen[GCP_ZONE]:-} || -z ${seen[GCP_VM_NAME]:-} ]]; then
-			add "$name" keys "DILU_KEYS must name exactly GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME"
-		fi
-	else
-		add "$name" keys "the step needs a quoted DILU_KEYS naming the four GCP keys"
-	fi
+	[[ $code == *--tunnel-through-iap* ]] || add "$name" iap "the ssh command needs --tunnel-through-iap"
+	[[ $code == *--strict-host-key-checking=yes* ]] || add "$name" host-key "the ssh command needs --strict-host-key-checking=yes"
+	[[ $code == *--ssh-key-expire-after* ]] || add "$name" key-expiry "the ssh command needs --ssh-key-expire-after"
 	[[ $code == *'timeout -k 10 840'* ]] || add "$name" remote-timeout "the remote command needs: timeout -k 10 840"
-	if ((runs != 1)); then
-		add "$name" command "the job needs exactly one run: step, found $runs"
-	elif [[ $run_line != "$want_cmd" ]]; then
-		add "$name" command "the run: command must be exactly: $want_cmd"
+	[[ $code =~ $re_shell ]] || add "$name" shell "the ssh step needs shell: bash (for pipefail)"
+	[[ $code =~ (^|[[:space:]])tee([[:space:]]|$) ]] || add "$name" tee "the output must be captured with tee"
+	[[ $code == *'vm-setup: ok'* ]] || add "$name" ok-line "the job must require the line 'vm-setup: ok'"
+	[[ $code == *'vm-setup: start'* ]] || add "$name" retry "retry must stop once 'vm-setup: start' has appeared"
+	[[ $code == *'vm-setup: busy'* ]] || add "$name" busy "a busy VM (exit 75, 'vm-setup: busy') must fail without retry"
+	[[ $code == *255* ]] || add "$name" retry "retry must key on exit 255"
+	[[ $code == *'4[0-9]'* || $code == *'4[[:digit:]]'* || $code == *4xxx* || $code == *'4...'* ]] || add "$name" retry "retry must key on the IAP 4xxx tunnel error"
+	if [[ ! $code =~ $re_attempts_ok || $code =~ $re_attempts_bad ]]; then
+		add "$name" attempts "at most 3 attempts"
 	fi
-	[[ $code == *gcloud* ]] && add "$name" gcloud "the job uses dilu-gcp-ssh, not gcloud"
-	[[ $code =~ $re_loop ]] && add "$name" retry "no retry loop and no sleep; dilu-gcp-ssh has no reconnect and the script is idempotent"
 	[[ $code == *nohup* ]] && add "$name" no-background "no nohup"
+	[[ $code == *start-iap-tunnel* ]] && add "$name" no-background "no start-iap-tunnel"
 	local flat=${code//2>&1/}
 	flat=${flat//1>&2/}
 	flat=${flat//>&2/}
@@ -413,14 +405,16 @@ else
 	add "$script" missing "scripts/vm/setup.sh does not exist yet"
 fi
 
+job_skipped=0
 jt=""
 if [[ -f $workflow ]]; then
 	jt=$(job_text vm-setup <"$workflow")
-fi
-if [[ -n $jt ]]; then
-	check_job "$workflow vm-setup" "$jt"
-else
-	add "$workflow" job "no job named vm-setup"
+	if [[ -n $jt ]]; then
+		check_job "$workflow vm-setup" "$jt"
+	else
+		# T019 removes this skip (the job exists from then on), so tests never skip (Principle VII).
+		job_skipped=1
+	fi
 fi
 
 if ((${#msgs[@]})); then
@@ -640,12 +634,24 @@ IFS= read -r -d '' good_job <<'EOF'
   vm-setup:
     needs: test
     steps:
-      - uses: actions/checkout@0000000000000000000000000000000000000000
       - name: Run the VM script
-        shell: dilu-env bash --noprofile --norc -euo pipefail {0}
-        env:
-          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME"
-        run: dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c "$(cat)"' < scripts/vm/setup.sh
+        shell: bash
+        run: |
+          out=$RUNNER_TEMP/vm-setup.out
+          for attempt in 1 2 3; do
+            rc=0
+            gcloud compute ssh "$GCP_VM_NAME" --project="$GCP_PROJECT_ID" --zone="$GCP_ZONE" \
+              --tunnel-through-iap --quiet --strict-host-key-checking=yes \
+              --ssh-key-expire-after=10m \
+              --command='sudo timeout -k 10 840 bash -c "$(cat)"' \
+              < scripts/vm/setup.sh 2>&1 | tee "$out" || rc=${PIPESTATUS[0]}
+            seen=$(< "$out")
+            if [[ $rc == 0 && $seen == *"vm-setup: ok"* ]]; then exit 0; fi
+            [[ $seen == *"vm-setup: busy"* ]] && { echo "vm busy"; exit 75; }
+            [[ $seen == *"vm-setup: start"* ]] && { echo "session lost after start"; exit 1; }
+            if [[ $rc == 255 || $seen =~ 4[0-9]{3} ]]; then sleep 15; continue; fi
+            exit 1
+          done
 EOF
 good_job=${good_job%$'\n'}
 job_ok() {
@@ -664,43 +670,38 @@ job_bad() { # name tag old new
 	[[ "${msgs[*]:-}" == *"[$2]"* ]] || st "$1 should fail with [$2], got: ${msgs[*]:-nothing}"
 }
 job_ok "good job" "$good_job"
-job_ok "good job, DILU_KEYS comma separated" "${good_job/'GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME'/'GCP_SA_KEY,GCP_PROJECT_ID,GCP_ZONE,GCP_VM_NAME'}"
-job_ok "good job, keys in another order" "${good_job/'GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME'/'GCP_VM_NAME GCP_ZONE GCP_PROJECT_ID GCP_SA_KEY'}"
-job_bad "shell: bash" shell "shell: dilu-env bash --noprofile" "shell: bash --noprofile"
-job_bad "no dilu-env in the shell" shell "dilu-env bash" "bash"
-job_bad "shell without -u" shell "-euo pipefail" "-eo pipefail"
-job_bad "shell loads the profile" shell " --noprofile --norc" ""
-job_bad "no shell line" shell "        shell: dilu-env bash --noprofile --norc -euo pipefail {0}
-" ""
-job_bad "no DILU_KEYS" keys '          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME"
-' ""
-job_bad "DILU_KEYS missing a key" keys " GCP_VM_NAME\"" "\""
-job_bad "DILU_KEYS with a fifth key" keys "GCP_VM_NAME\"" "GCP_VM_NAME EXTRA\""
-job_bad "DILU_KEYS with a repeated key" keys "GCP_ZONE GCP_VM_NAME" "GCP_ZONE GCP_ZONE"
-job_bad "DILU_KEYS names another key" keys "GCP_ZONE GCP_VM_NAME" "GCP_ZONE OTHER_KEY"
-job_bad "DILU_KEYS empty (loads everything)" keys 'GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME' ""
-job_bad "DILU_KEYS unquoted" keys '"GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME"' "GCP_SA_KEY"
+job_ok "good job with {1..3}" "${good_job/'in 1 2 3;'/'in {1..3};'}"
+job_ok "&& and 2>&1 are not background operators" "${good_job/'exit 1
+          done'/'exit 1 && true
+          done'}"
+job_bad "no iap tunnel" iap "--tunnel-through-iap " ""
+job_bad "host key checking off" host-key "--strict-host-key-checking=yes" "--strict-host-key-checking=no"
+job_bad "host key flag missing" host-key "--strict-host-key-checking=yes" ""
+job_bad "no key expiry" key-expiry "--ssh-key-expire-after=10m" ""
 job_bad "remote timeout missing" remote-timeout "timeout -k 10 840" "timeout 840"
 job_bad "remote timeout too long" remote-timeout "timeout -k 10 840" "timeout -k 10 3000"
-job_bad "script not streamed from setup.sh" command "< scripts/vm/setup.sh" "< scripts/vm/other.sh"
-job_bad "no stdin redirect" command " < scripts/vm/setup.sh" ""
-job_bad "other remote command" command "bash -c" "sh -c"
-job_bad "flag added" command "dilu-gcp-ssh --command" "dilu-gcp-ssh -v --command"
-job_bad "second run step" command "      - name: Run the VM script" "      - run: echo hi
-      - name: Run the VM script"
-job_bad "gcloud" gcloud "dilu-gcp-ssh --command" "gcloud compute ssh x --command"
-job_bad "retry loop" retry "      - name: Run the VM script" "      - run: for i in 1 2 3; do x; done
-      - name: Run the VM script"
-job_bad "while loop" retry "      - name: Run the VM script" "      - run: while true; do x; done
-      - name: Run the VM script"
-job_bad "sleep" retry "      - name: Run the VM script" "      - run: sleep 5
-      - name: Run the VM script"
-job_bad "background operator" no-background "< scripts/vm/setup.sh" "< scripts/vm/setup.sh &"
-job_bad "nohup" no-background "      - name: Run the VM script" "      - run: nohup true
-      - name: Run the VM script"
+job_bad "no shell: bash" shell "        shell: bash
+" ""
+job_bad "shell: sh" shell "shell: bash" "shell: sh"
+job_bad "no tee" tee '| tee "$out"' '> "$out"'
+job_bad "no ok line" ok-line 'vm-setup: ok' 'done'
+job_bad "no start check" retry 'vm-setup: start' 'vm-setup: began'
+job_bad "no busy check" busy 'vm-setup: busy' 'vm-setup: idle'
+job_bad "retry not on 255" retry '$rc == 255' '$rc == 254'
+job_bad "retry not on 4xxx" retry '$seen =~ 4[0-9]{3}' '$seen =~ boom'
+job_bad "four attempts" attempts 'in 1 2 3;' 'in 1 2 3 4;'
+job_bad "five attempts by brace" attempts 'in 1 2 3;' 'in {1..5};'
+job_bad "ten attempts by brace" attempts 'in 1 2 3;' 'in {1..10};'
+job_bad "unbounded retry" attempts 'for attempt in 1 2 3; do' 'while true; do'
+job_bad "background operator" no-background 'exit 1
+          done' 'exit 1 &
+          done'
+job_bad "background with wait" no-background 'sleep 15; continue' 'sleep 15 & wait; continue'
+job_bad "nohup" no-background 'out=$RUNNER_TEMP' 'nohup true; out=$RUNNER_TEMP'
+job_bad "start-iap-tunnel" no-background 'out=$RUNNER_TEMP' 'start-iap-tunnel x 22 & out=$RUNNER_TEMP'
 msgs=()
-check_job fixture "${good_job}"$'\n          # gcloud compute ssh; for i in 1 2 3; do sleep 1; done'
-((${#msgs[@]})) && st "a comment must not trip the gcloud or retry checks: ${msgs[*]}"
+check_job fixture "${good_job/'--tunnel-through-iap --quiet'/'--quiet'}"$'\n          # --tunnel-through-iap'
+[[ "${msgs[*]:-}" == *"[iap]"* ]] || st "a comment must not satisfy the tunnel check"
 
 # job_text picks one job and stops at the next
 wf=$'name: x\njobs:\n  test:\n    runs-on: a\n  vm-setup:\n    needs: test\n    steps: []\n  other:\n    runs-on: b\n'
@@ -718,6 +719,13 @@ fi
 fail=$real_fail
 ((st_fail)) && fail=1
 if ((!fail)); then
-	echo "ok vm-setup: script and vm-setup job text checks passed"
+	((runtime_flock)) || echo "note: flock is missing here, so the lock assertions did not run"
+	if ((job_skipped)); then
+		echo "ok vm-setup: script checks passed; job text checks skipped (no vm-setup job in $workflow yet)"
+	else
+		echo "ok vm-setup: script and vm-setup job text checks passed"
+	fi
+elif ((job_skipped)); then
+	echo "note: job text checks skipped (no vm-setup job in $workflow yet)"
 fi
 exit "$fail"
