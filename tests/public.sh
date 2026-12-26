@@ -13,11 +13,12 @@ cd "${0%/*}/.." || exit 1
 
 hex='[0-9a-fA-F]'
 uuid="$hex{8}-$hex{4}-$hex{4}-$hex{4}-$hex{12}"
-re_key_header='-----BEG''IN [A-Z ]*PRIV''ATE KEY-----'
+re_key_header='-----BEG''IN [A-Z ]*PRIV''ATE KEY( BLOCK)?-----'
 re_key_json_a='"private''_key"'
 re_key_json_b='"type"[[:space:]]*:[[:space:]]*"service''_account"'
 re_token_gh='(^|[^A-Za-z0-9_])(gh[pousr]''_[A-Za-z0-9]{20,}|github''_pat_[A-Za-z0-9_]{20,})'
-re_token_aws='(^|[^A-Za-z0-9])AK''IA[0-9A-Z]{16}'
+re_token_aws='(^|[^A-Za-z0-9])(AK''IA|AS''IA)[0-9A-Z]{16}'
+re_token_other='(^|[^A-Za-z0-9_-])(AI''za[0-9A-Za-z_-]{35}|ya''29\.[0-9A-Za-z_-]{20,}|xo''x[abprs]-[0-9A-Za-z-]{10,}|sk_li''ve_[0-9A-Za-z]{16,}|dckr_''pat_[0-9A-Za-z_-]{20,}|ey''J[0-9A-Za-z_-]{5,}\.ey''J[0-9A-Za-z_-]{5,})'
 re_token_bws="(^|[^0-9A-Za-z.])0\\.$uuid\\."
 re_ip='(^|[^0-9.])(10\.[0-9]+|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]+\.[0-9]+([^0-9]|$)'
 re_uuid="$uuid"
@@ -37,8 +38,9 @@ check_line() {
 	if [[ $line == *'"'* ]] && [[ $line =~ $re_key_json_a || $line =~ $re_key_json_b ]]; then
 		hit+=(key-json-marker)
 	fi
-	if [[ $line == *gh[pousr]_* || $line == *github_pat_* || $line == *AKIA* || $line == *0.*-$h4-* ]] &&
-		[[ $line =~ $re_token_gh || $line =~ $re_token_aws || $line =~ $re_token_bws ]]; then
+	if [[ $line == *gh[pousr]_* || $line == *github_pat_* || $line == *AKIA* || $line == *ASIA* || $line == *0.*-$h4-* ||
+		$line == *AIza* || $line == *ya29.* || $line == *xox[abprs]-* || $line == *sk_live_* || $line == *dckr_pat_* || $line == *eyJ* ]] &&
+		[[ $line =~ $re_token_gh || $line =~ $re_token_aws || $line =~ $re_token_bws || $line =~ $re_token_other ]]; then
 		hit+=(token-shape)
 	fi
 	[[ $line == *[0-9].[0-9]*.[0-9]*.[0-9]* && $line =~ $re_ip ]] && hit+=(private-ip)
@@ -67,7 +69,7 @@ scan_stream() {
 		((n++))
 		check_line "$line" "$file"
 		for r in "${hit[@]}"; do
-			echo "FAIL $file:$n $r"
+			echo "FAIL ${file//[^[:print:]]/?}:$n $r"
 			((hits++))
 		done
 	done
@@ -135,6 +137,15 @@ expect token-gho "gh""o_${pad}" README.md token-shape
 expect token-pat "github""_pat_${pad}" README.md token-shape
 expect token-aws "k=AK""IA0123456789ABCDEF" README.md token-shape
 expect token-bws "0.$u1.${pad}" README.md token-shape
+expect token-aws-temp "k=AS""IA0123456789ABCDEF" README.md token-shape
+expect token-google-key "AI""za${pad}" README.md token-shape
+expect token-google-oauth "ya""29.${pad}" README.md token-shape
+expect token-slack "xo""xb-1234567890-abcdef" README.md token-shape
+expect token-stripe "sk_li""ve_${pad}" README.md token-shape
+expect token-docker "dckr_""pat_${pad}" README.md token-shape
+expect token-jwt "ey""JhbGciOiJIUzI1NiJ9.ey""JzdWIiOiIxMjM0NTY3ODkwIn0.sig" README.md token-shape
+expect token-lookalike "AIza is a prefix, ya29 too, and eyJ alone is not a token" README.md ""
+expect key-header-block "$dash5""BEG""IN PGP PRIV""ATE KEY BLOCK$dash5" README.md private-key-header
 expect uuid-plain "id $u1 here" README.md uuid
 expect uuid-upper "id ${u2^^}" README.md uuid
 expect ip-10 "host ${p10} up" README.md private-ip
@@ -179,6 +190,9 @@ case $report in
 esac
 [[ $report != *AKIA0123* && $report != *"$u1"* ]] || st "report echoed the matched text"
 scan_stream some/file.txt <<<"clean" >/dev/null || st "clean stream reported a failure"
+odd_name=$'dir/a\x1b[31m\nb.txt'
+report=$(scan_stream "$odd_name" <<<"$secret_text")
+[[ $report == "FAIL dir/a?[31m?b.txt:1 token-shape" ]] || st "file name should be printed sanitised, got: $report"
 scan_stream some/file.txt <<<"$secret_text" >/dev/null && st "dirty stream passed"
 scan_stream some/file.txt <<<"no trailing newline: ${secret_text}"$'\r' >/dev/null && st "CRLF line passed"
 printf '%s' "$secret_text" | scan_stream some/file.txt >/dev/null && st "last line without newline passed"

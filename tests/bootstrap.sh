@@ -35,10 +35,11 @@ STUB_ACCOUNT="owner${at}example.test"
 STUB_SA_EMAIL="ci-deploy${at}placeholder-project.example.test"
 tmp=${TMPDIR:-/tmp}
 [[ -d $tmp && -w $tmp ]] || tmp=$PWD
-export STUB_KEY_TEXT STUB_ACCOUNT STUB_SA_EMAIL
+STUB_MKTEMP_DIR=$tmp
+export STUB_KEY_TEXT STUB_ACCOUNT STUB_SA_EMAIL STUB_MKTEMP_DIR
 export TMPDIR=$tmp
 
-all_present=apis,tag,fw,meta,sa,key,viewer,osadmin,tunnel
+all_present=apis,tag,fw,meta,sa,key,viewer,osadmin,tunnel,crole
 
 gcloud() {
 	local -a args=("$@")
@@ -64,6 +65,11 @@ gcloud() {
 	local q="$fmt $filt $a"
 
 	if ((is_write)); then
+		if [[ $a == *add-iam-policy-binding* && ${STUB_BIND_FAILS:-0} -gt 0 ]]; then
+			STUB_BIND_FAILS=$((STUB_BIND_FAILS - 1))
+			echo "ERROR: (gcloud) NOT_FOUND: principal not found yet" >&2
+			return 1
+		fi
 		if [[ $a == *" keys create "* ]]; then
 			for ((i = 0; i < ${#args[@]}; i++)); do
 				if [[ ${args[i]} == create && ${args[i - 1]:-} == keys ]]; then
@@ -83,6 +89,18 @@ gcloud() {
 	*" projects describe "*) echo placeholder-project ;;
 	*get-iam-policy*)
 		local r short member="serviceAccount:$STUB_SA_EMAIL" asked=0
+		if [[ $q == *"user:"* ]]; then
+			[[ -z ${STUB_NO_ACCT:-} ]] && echo roles/compute.osLogin
+			return 0
+		fi
+		if [[ $q == *roles/owner* ]]; then
+			[[ ${STUB_VM_SA:-} == editor ]] && echo roles/editor
+			return 0
+		fi
+		if [[ $q == *ciDeployProjectGet* ]]; then
+			has crole && echo projects/placeholder-project/roles/ciDeployProjectGet
+			return 0
+		fi
 		for r in compute.viewer:viewer compute.osAdminLogin:osadmin iap.tunnelResourceAccessor:tunnel iam.serviceAccountUser:sauser; do
 			short=${r#*:}
 			r=roles/${r%:*}
@@ -97,6 +115,9 @@ gcloud() {
 			done
 		fi
 		;;
+	*" roles list "*)
+		has crole && echo projects/placeholder-project/roles/ciDeployProjectGet
+		;;
 	*" services "*)
 		local s
 		for s in iap oslogin compute; do
@@ -108,7 +129,12 @@ gcloud() {
 		;;
 	*firewall-rules*" describe "*)
 		if has fw; then
-			echo allow-ssh-from-iap-default
+			case $fmt in
+			*sourceRanges*) [[ ${STUB_FW_BAD:-} == ranges ]] && echo 0.0.0.0/0 || echo 35.235.240.0/20 ;;
+			*allowed*) [[ ${STUB_FW_BAD:-} == allowed ]] && echo tcp:22,tcp:80 || echo tcp:22 ;;
+			*targetTags*) [[ ${STUB_FW_BAD:-} == tags ]] && echo other-tag || echo iap-ssh ;;
+			*) echo allow-ssh-from-iap-default ;;
+			esac
 		else
 			echo "ERROR: (gcloud.compute.firewall-rules.describe) NOT_FOUND: resource not found" >&2
 			return 1
@@ -116,7 +142,11 @@ gcloud() {
 		;;
 	*firewall-rules*" list "*)
 		if [[ $q == *0.0.0.0/0* || $q == *tcp:0-65535* ]]; then
-			[[ ${STUB_OPEN_RULE:-0} == 1 ]] && printf 'open-ssh-placeholder\ttcp:22\t0.0.0.0/0\n'
+			if [[ ${STUB_OPEN_FAIL:-0} == 1 ]]; then
+				echo "ERROR: (gcloud.compute.firewall-rules.list) boom" >&2
+				return 1
+			fi
+			[[ ${STUB_OPEN_RULE:-0} == 1 ]] && printf 'open-ssh-placeholder\t%s\t0.0.0.0/0\n' "${STUB_OPEN_ALLOWED:-tcp:22}"
 		elif [[ $q == *allow-ssh-from-iap* ]]; then
 			has fw && printf 'allow-ssh-from-iap-default\ttcp:22\t35.235.240.0/20\n'
 		else
@@ -128,7 +158,10 @@ gcloud() {
 		has key && printf 'KEYIDEXISTING0001\n'
 		;;
 	*service-accounts*" describe "*)
-		if has sa; then
+		if [[ ${STUB_SA_ERR:-0} == 1 ]]; then
+			echo "ERROR: (gcloud.iam.service-accounts.describe) PERMISSION_DENIED: no access" >&2
+			return 1
+		elif has sa; then
 			printf '%s\n' "$STUB_SA_EMAIL"
 		else
 			echo "ERROR: (gcloud.iam.service-accounts.describe) NOT_FOUND: not found" >&2
@@ -140,22 +173,36 @@ gcloud() {
 		;;
 	*" instances "*describe*)
 		case $fmt in
-		*tags*) has tag && echo iap-ssh ;;
+		*tags*) has tag && echo "${STUB_TAGS:-iap-ssh}" ;;
 		*enable-oslogin*) has meta && echo TRUE ;;
 		*enable-guest-attributes*) has meta && echo TRUE ;;
 		*metadata*) has meta && echo "enable-oslogin=TRUE enable-guest-attributes=TRUE" ;;
-		*serviceAccounts*) : ;;
+		*serviceAccounts*)
+			local at=@
+			case ${STUB_VM_SA:-} in
+			default) echo "1234-compute${at}developer.gserviceaccount.com" ;;
+			dedicated | editor) echo "vm-runner${at}placeholder-project.example.test" ;;
+			esac
+			;;
 		*network*) echo default ;;
 		*) echo "$vmname" ;;
 		esac
 		;;
 	*" instances "*list*) echo "$vmname" ;;
-	*org-policies* | *constraints/*) echo "constraint: constraints/iam.disableServiceAccountKeyCreation" ;;
+	*org-policies* | *constraints/*)
+		if [[ ${STUB_ORG:-} == fail ]]; then
+			echo "ERROR: PERMISSION_DENIED on the policy" >&2
+			return 1
+		fi
+		[[ ${STUB_ORG:-} == enforced ]] && echo True
+		;;
 	*) : ;;
 	esac
 	return 0
 }
 export -f gcloud
+mktemp() { printf '%s\n' "$STUB_MKTEMP_DIR"; }
+export -f mktemp
 
 # run_bootstrap SOURCE PRESENT OPEN ARGS...: SOURCE is a path, or "text:<script text>".
 # Sets out (everything), sout (script output without stub log lines), rc, calls[] (stub log).
@@ -197,6 +244,7 @@ category() { # call text -> echo category
 	*" services enable "*) echo apis ;;
 	*" add-tags "*) echo tag ;;
 	*" add-metadata "*) echo meta ;;
+	*" roles create "*) echo crole ;;
 	*" add-iam-policy-binding "*) echo bind ;;
 	*) echo other ;;
 	esac
@@ -277,7 +325,7 @@ check_never_deletes() { # name source
 
 check_all_missing() { # name source
 	local name=$1 src=$2 w c cat seen="" last=0 idx p sup
-	run_bootstrap "$src" "" 0 placeholder-vm placeholder-zone placeholder-project
+	run_bootstrap "$src" "" 0 placeholder-vm placeholder-zone placeholder-project --enable-oslogin
 	((rc == 0)) || bad "$name: all missing should exit 0, got $rc"
 	w=$(write_calls)
 	no_key_leak "$name all missing"
@@ -291,9 +339,10 @@ check_all_missing() { # name source
 		cnt[$cat]=$((${cnt[$cat]:-0} + 1))
 		[[ -n ${first[$cat]:-} ]] || first[$cat]=$idx
 	done
-	for cat in fw sa key tag meta; do
+	for cat in fw sa key tag; do
 		((${cnt[$cat]:-0} == 1)) || bad "$name: all missing, expected exactly 1 $cat create, saw ${cnt[$cat]:-0}"
 	done
+	((${cnt[meta]:-0} >= 1 && ${cnt[meta]:-0} <= 2)) || bad "$name: all missing, expected 1 or 2 metadata calls, saw ${cnt[meta]:-0}"
 	for p in iap oslogin compute; do
 		((  $(count_sub "$joined" "$p.googleapis.com") == 1)) || bad "$name: API $p should be enabled once"
 	done
@@ -335,6 +384,7 @@ check_all_missing() { # name source
 		sa) k=service-accounts ;;
 		apis) k=services ;;
 		tag | meta) k=instances ;;
+		crole) k=roles ;;
 		bind) k=get-iam-policy ;;
 		esac
 		found=0
@@ -363,7 +413,7 @@ check_all_missing() { # name source
 check_partial() { # name source: with one item present, only that item is skipped
 	local name=$1 src=$2 item cat w want
 	for item in "apis:apis" "tag:tag" "fw:fw" "meta:meta"; do
-		run_bootstrap "$src" "${item%%:*}" 0 placeholder-vm placeholder-zone placeholder-project
+		run_bootstrap "$src" "${item%%:*}" 0 placeholder-vm placeholder-zone placeholder-project --enable-oslogin
 		((rc == 0)) || bad "$name: only ${item%%:*} present should exit 0, got $rc"
 		w=$(write_calls)
 		for want in fw tag meta sa key bind; do
@@ -385,7 +435,7 @@ check_partial() { # name source: with one item present, only that item is skippe
 	done
 	local r
 	for r in viewer osadmin tunnel; do
-		run_bootstrap "$src" "apis,tag,fw,meta,sa,key,$r" 0 placeholder-vm placeholder-zone placeholder-project
+		run_bootstrap "$src" "apis,tag,fw,meta,sa,key,$r" 0 placeholder-vm placeholder-zone placeholder-project --enable-oslogin
 		((rc == 0)) || bad "$name: only role $r present should exit 0, got $rc"
 		w=$(write_calls)
 		case $r in
@@ -398,7 +448,7 @@ check_partial() { # name source: with one item present, only that item is skippe
 		drop_keyfile
 	done
 	# account present, no key yet: only the key is created
-	run_bootstrap "$src" "apis,tag,fw,meta,sa,viewer,osadmin,tunnel" 0 placeholder-vm placeholder-zone placeholder-project
+	run_bootstrap "$src" "apis,tag,fw,meta,sa,viewer,osadmin,tunnel" 0 placeholder-vm placeholder-zone placeholder-project --enable-oslogin
 	w=$(write_calls)
 	[[ $w == *keys\ create* ]] || bad "$name: account without a key should get one"
 	(($(count_sub "$w" "keys create") == 1)) || bad "$name: exactly one key should be created"
@@ -415,7 +465,7 @@ check_new_key() { # name source
 	(($(count_sub "$w" "keys create") == 1)) || bad "$name: --new-key should create exactly one key, saw: ${w//$'\n'/ ; }"
 	[[ $(count_sub "$w" $'\n') -le 0 && $w == *keys\ create* ]] || bad "$name: --new-key should make no write call except the key: ${w//$'\n'/ ; }"
 	no_key_leak "$name --new-key"
-	[[ $sout == *ci-deploy-key-* ]] || bad "$name: the key file path is not printed"
+	[[ $sout == *"$tmp/key.json"* ]] || bad "$name: the key file path is not printed"
 	[[ $sout == *KEYIDEXISTING0001* ]] || bad "$name: the existing key IDs are not listed for deletion"
 	for c in "${calls[@]}"; do
 		if [[ $c =~ keys\ create\ ([^[:space:]]+) ]]; then
@@ -423,7 +473,7 @@ check_new_key() { # name source
 			found=1
 		fi
 	done
-	((found)) && [[ $p == "$tmp"/ci-deploy-key-*.json ]] || bad "$name: key file should be \${TMPDIR:-/tmp}/ci-deploy-key-<pid>.json, got [$p]"
+	((found)) && [[ $p == "$tmp"/key.json ]] || bad "$name: key file should be <mktemp -d>/key.json, got [$p]"
 	if ((found)) && [[ -f $p ]]; then
 		[[ $(<"$p") == "$STUB_KEY_TEXT" ]] || bad "$name: the key file was not left holding the key"
 	fi
@@ -453,13 +503,110 @@ check_text() { # name text
 	((saw_umask)) || bad "$name: missing umask 077 (the key file must not be group or world readable)"
 }
 
+# --- checks for behaviour only the real script has (hardening: H1, M1 to M5, reviewer findings) -------
+
+check_real_extras() { # name source
+	local name=$1 src=$2 w v n open_ok
+	local -a pa=(placeholder-vm placeholder-zone placeholder-project)
+
+	# H1: the VM's own service account must not be broad
+	for v in default editor; do
+		STUB_VM_SA=$v run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+		((rc != 0)) || bad "$name: VM service account [$v] should stop the run"
+		[[ -z $(write_calls) ]] || bad "$name: VM service account [$v]: it wrote something before stopping"
+		[[ $sout == *--allow-broad-vm-sa* ]] || bad "$name: VM service account [$v]: the message should name --allow-broad-vm-sa"
+		STUB_VM_SA=$v run_bootstrap "$src" "$all_present" 0 "${pa[@]}" --allow-broad-vm-sa
+		((rc == 0)) || bad "$name: VM service account [$v] with --allow-broad-vm-sa should pass, got $rc"
+		[[ $sout == *WARNING* ]] || bad "$name: VM service account [$v] with --allow-broad-vm-sa should warn"
+	done
+	STUB_VM_SA=dedicated run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc == 0)) || bad "$name: a dedicated VM service account should pass, got $rc"
+	w=$(write_calls)
+	(($(count_sub "$w" roles/iam.serviceAccountUser) == 1)) || bad "$name: serviceAccountUser on the VM service account should be bound once"
+	run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	[[ $sout == *"vm service account absent"* ]] || bad "$name: no VM service account should print 'vm service account absent'"
+
+	# M2: OS Login only with the flag, and only for an account that can log in
+	run_bootstrap "$src" "" 0 "${pa[@]}"
+	w=$(write_calls)
+	[[ $w != *enable-oslogin=TRUE* ]] || bad "$name: OS Login was changed without --enable-oslogin"
+	[[ $w == *enable-guest-attributes=TRUE* ]] || bad "$name: guest attributes should still be set without the flag"
+	[[ $sout == *would* && $sout == *--enable-oslogin* ]] || bad "$name: without the flag, print what would change"
+	STUB_NO_ACCT=1 run_bootstrap "$src" "" 0 "${pa[@]}" --enable-oslogin
+	((rc != 0)) || bad "$name: --enable-oslogin with an account that lacks a login role should abort"
+	[[ -z $(write_calls) ]] || bad "$name: --enable-oslogin aborted, but only after writing something"
+
+	# M3: an existing firewall rule is compared and never changed
+	for v in ranges allowed tags; do
+		STUB_FW_BAD=$v run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+		((rc != 0)) || bad "$name: a firewall rule with the wrong $v should stop the run"
+		[[ -z $(write_calls) ]] || bad "$name: a firewall rule with the wrong $v: it wrote something"
+	done
+
+	# M4, M5: tunnel binding with a port condition, viewer on the instance, one custom project role
+	run_bootstrap "$src" "" 0 "${pa[@]}" --enable-oslogin
+	w=$(write_calls)
+	local line proj_cond=0 proj_viewer=0
+	while IFS= read -r line; do
+		[[ $line == "projects add-iam-policy-binding"* ]] || continue
+		[[ $line == *--condition=None* ]] && proj_cond=1
+		[[ $line == *roles/compute.viewer* ]] && proj_viewer=1
+	done <<<"$w"
+	((proj_cond)) || bad "$name: unconditional project bindings need --condition=None"
+	((!proj_viewer)) || bad "$name: compute.viewer must not be bound on the project"
+	[[ $w == *"iap web add-iam-policy-binding"*"destination.port == 22"* ]] || bad "$name: the IAP tunnel binding needs a destination.port == 22 condition"
+	[[ $w == *"compute instances add-iam-policy-binding placeholder-vm"*roles/compute.viewer* ]] || bad "$name: compute.viewer should be bound on the instance"
+	(($(count_sub "$w" "iam roles create") == 1)) || bad "$name: the project read role should be created once"
+	[[ $w == *"--permissions=compute.projects.get --stage"* ]] || bad "$name: the custom role should hold only compute.projects.get"
+
+	# reviewer 2, 3 and L6: the open-rule list and its numeric parsing
+	STUB_OPEN_FAIL=1 run_bootstrap "$src" "$all_present" 1 "${pa[@]}"
+	((rc != 0)) || bad "$name: a failing port 22 rule list should fail the run"
+	for v in all tcp tcp:22 tcp:0-65535 tcp:20-30 tcp:22-22 "tcp:80,tcp:22-25" "udp:5,tcp:22"; do
+		STUB_OPEN_ALLOWED=$v run_bootstrap "$src" "$all_present" 1 "${pa[@]}"
+		[[ $sout == *open-ssh-placeholder* ]] || bad "$name: allowed [$v] covers port 22 and should be listed"
+	done
+	for v in tcp:2222 tcp:8022 udp:22 tcp:80-443 tcp:23-30 icmp "tcp:80,tcp:2200-2300"; do
+		STUB_OPEN_ALLOWED=$v run_bootstrap "$src" "$all_present" 1 "${pa[@]}"
+		[[ $sout != *open-ssh-placeholder* ]] || bad "$name: allowed [$v] does not cover port 22 and should not be listed"
+	done
+
+	# reviewer 4 and L7: tags match exactly
+	STUB_TAGS="iap-ssh-old;other" run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	[[ $(write_calls) == *add-tags* ]] || bad "$name: the tag iap-ssh-old is not iap-ssh; the tag should be added"
+	STUB_TAGS="other;iap-ssh" run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	[[ -z $(write_calls) ]] || bad "$name: the tag is in the list; nothing should be added"
+
+	# reviewer 5: only NOT_FOUND creates the account; a new account's first bind is retried
+	STUB_SA_ERR=1 run_bootstrap "$src" "apis,tag,fw,meta" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: an unreadable service account should fail the run"
+	[[ $(write_calls) != *service-accounts\ create* ]] || bad "$name: the account was created after a non-NOT_FOUND error"
+	STUB_BIND_FAILS=2 BOOTSTRAP_RETRY_PAUSE=0 run_bootstrap "$src" "apis,tag,fw,meta" 0 "${pa[@]}"
+	((rc == 0)) || bad "$name: two failed first binds on a new account should be retried, got rc=$rc"
+	n=0
+	for v in "${calls[@]}"; do [[ $v == *add-iam-policy-binding*roles/compute.viewer* ]] && ((n++)); done
+	((n == 3)) || bad "$name: expected 3 attempts at the first bind, saw $n"
+	STUB_BIND_FAILS=5 BOOTSTRAP_RETRY_PAUSE=0 run_bootstrap "$src" "apis,tag,fw,meta" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: a first bind that keeps failing should fail the run"
+	STUB_BIND_FAILS=1 BOOTSTRAP_RETRY_PAUSE=0 run_bootstrap "$src" "apis,tag,fw,meta,sa" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: a bind on an existing account is not retried"
+
+	# nits: org policy
+	STUB_ORG=enforced run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: an enforced key-creation policy should stop the run"
+	[[ -z $(write_calls) ]] || bad "$name: an enforced key-creation policy: it wrote something"
+	STUB_ORG=fail run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc == 0)) || bad "$name: an unreadable key policy should not stop the run, got $rc"
+	[[ $sout == *"key policy not checked"* ]] || bad "$name: an unreadable key policy should print 'key policy not checked'"
+	drop_keyfile
+}
 # --- self-test: the checks against a reference bootstrap and broken variants -------------------------
 
 read -r -d '' good_src <<'EOF'
 set -euo pipefail
 umask 077
 usage() { echo "usage: bootstrap.sh VM ZONE [PROJECT_ID] [--new-key]" >&2; exit 2; }
-(($# >= 2 && $# <= 4)) || usage
+(($# >= 2 && $# <= 6)) || usage
 vm=$1 zone=$2
 shift 2
 [[ -n $vm && -n $zone ]] || usage
@@ -467,6 +614,7 @@ project="" newkey=0
 for a in "$@"; do
 	case $a in
 	--new-key) newkey=1 ;;
+	--enable-oslogin | --allow-broad-vm-sa) ;;
 	-*) usage ;;
 	*) [[ -z $project ]] || usage; project=$a ;;
 	esac
@@ -531,7 +679,8 @@ bind roles/compute.osAdminLogin "compute instances" "$vm" --zone="$zone" --proje
 bind roles/iap.tunnelResourceAccessor "iap web" --resource-type=iap_tunnel --instance="$vm" --zone="$zone" --project="$project"
 keys=$(gcloud iam service-accounts keys list --iam-account="$sa_email" --managed-by=user --format='value(name)')
 if [[ -z $keys || $newkey == 1 ]]; then
-	file=${TMPDIR:-/tmp}/ci-deploy-key-$$.json
+	d=$(mktemp -d)
+	file=$d/key.json
 	gcloud iam service-accounts keys create "$file" --iam-account="$sa_email"
 	echo "bootstrap: key created, written to $file"
 else
@@ -591,11 +740,12 @@ if [[ -f $script ]]; then
 else
 	bad "$script does not exist yet"
 fi
+[[ -f $script ]] && check_real_extras "$script" "$PWD/$script"
 real_msgs=("${msgs[@]}")
 
 expect_clean "reference bootstrap" "$good_src"
-mut "calls gcloud before checking arguments" "called gcloud before" usage '(($# >= 2 && $# <= 4)) || usage' 'gcloud config get-value project >/dev/null
-(($# >= 2 && $# <= 4)) || usage'
+mut "calls gcloud before checking arguments" "called gcloud before" usage '(($# >= 2 && $# <= 6)) || usage' 'gcloud config get-value project >/dev/null
+(($# >= 2 && $# <= 6)) || usage'
 mut "exits 1 on bad arguments" "should exit 2" usage 'exit 2; }' 'exit 1; }'
 mut "creates the account without checking" "made write calls" present 'if gcloud iam service-accounts describe "$sa_email" --project="$project" >/dev/null 2>&1; then' 'if false; then'
 mut "always creates a key" "made write calls" present 'if [[ -z $keys || $newkey == 1 ]]; then' 'if true; then'
@@ -611,7 +761,7 @@ mut "warns about OS Login after the change" "lock-out warning" missing 'echo "bo
 trap "echo OS Login lock warning" EXIT'
 mut "key written world-readable" "umask 077" text 'umask 077' 'umask 022'
 mut "no strict mode" "set -euo pipefail" text 'set -euo pipefail' 'set -u'
-mut "key in the working directory" "key file should be" newkey 'file=${TMPDIR:-/tmp}/ci-deploy-key-$$.json' 'file=./ci-deploy-key-$$.json'
+mut "key in the working directory" "key file should be" newkey 'file=$d/key.json' 'file=./key.json'
 mut "tags before the APIs are enabled" "after enabling APIs" missing 'for api in iap oslogin compute; do' 'gcloud compute instances add-tags "$vm" --zone="$zone" --project="$project" --tags=iap-ssh
 for api in iap oslogin compute; do'
 mut "creates the rule on every run" "made write calls" present 'if [[ -n $(gcloud compute firewall-rules list --project="$project" --filter="name=allow-ssh-from-iap-$net" --format='"'"'value(name)'"'"') ]]; then' 'if false; then'

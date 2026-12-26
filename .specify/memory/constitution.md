@@ -22,8 +22,9 @@ promise of support or stable interfaces.
   MUST be pinned by digest, the feature's `plan.md` Complexity Tracking MUST name the tool and the
   image, and `tests/repo.sh` MUST allowlist the image by job name. Such a job has no `dilu-env`.
   It MAY read only `BWS_ACCESS_TOKEN`, set on the single step that loads Bitwarden secrets with
-  an action pinned by commit SHA, and it MUST read every other secret and setting from
-  Bitwarden.
+  `bitwarden/sm-action` pinned by commit SHA, and it MUST read every other secret and setting
+  from Bitwarden. After that step, only `google-github-actions/auth` and the job's own `run`
+  steps may follow; no other third-party action.
 
 Rationale: one small, known image makes every job reproducible and keeps secret handling in one
 audited place, whichever CI vendor runs it.
@@ -33,7 +34,8 @@ audited place, whichever CI vendor runs it.
 - The CI vendor holds exactly one secret: `BWS_ACCESS_TOKEN`, the access token of a Bitwarden
   Secrets Manager machine account. Every other secret and setting comes from Bitwarden at run
   time, by key.
-- Each pipeline SHOULD use its own machine account, scoped to the Bitwarden projects it needs.
+- Each pipeline MUST use its own machine account, read-only and scoped to the secrets the job
+  needs.
 - A secret MUST NOT be committed in any file, including examples, fixtures and specs. Docs name
   a secret by its Bitwarden key, never by value.
 
@@ -48,7 +50,8 @@ token means one value to rotate and audit.
   that derives a new secret value (for example a signed URL) MUST mask it before use.
 - A job without `dilu-env` MUST load secrets with an action that masks them, and a real log MUST
   be read once to confirm it. It MUST mask any value it derives, MUST NOT upload artifacts, and
-  its scripts MUST limit what they print and MUST NOT print secrets or the environment.
+  its scripts MUST limit what they print and MUST NOT print secrets or the environment. It MUST
+  NOT use `--log-http`, `--verbosity=debug` or `ssh -v`.
 
 Rationale: anyone on the internet can read every log of this repository.
 
@@ -72,7 +75,6 @@ Rationale: every extra layer is paid for by every pipeline that passes through i
 
 Rationale: a change nobody can test in the image it runs in is a change nobody can trust.
 
-
 ### VI. Public Repository, Security First
 
 - This repository is public. Anyone can read every tracked file, commit message, pull request and log.
@@ -83,8 +85,9 @@ Rationale: a change nobody can test in the image it runs in is a change nobody c
   and fixtures use placeholders.
 - Every change MUST consider its security impact, and when options differ the choice defaults to the
   safer one.
-- Only an explicit owner instruction overrides this principle, and the plan or the pull request MUST
-  record the override: the instruction quoted, and the identifiers it covers.
+- Only an explicit owner instruction overrides this principle, and only for identifiers, never for
+  a secret, key or token. The owner records it in a commit or review from their own account, or in
+  the plan: the instruction quoted, and the identifiers it covers.
 
 Rationale: a public repo leaks whatever it holds, forever, in its history. Keeping values out is
 cheaper than rotating them.
@@ -99,6 +102,8 @@ cheaper than rotating them.
   MUST still produce a correct run.
 - Jobs that do not depend on each other run in parallel; jobs that do use `needs:`. Every job sets
   `timeout-minutes`.
+- The `tests/` scripts never skip: no path filter or condition hides a check. A job that holds
+  secrets for live infrastructure restores no cache.
 - A change that makes a run slower or heavier MUST say why in its plan or pull request.
 
 Rationale: CI minutes, runner memory and the owner's wait are all finite, and waste repeats on

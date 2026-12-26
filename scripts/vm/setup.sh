@@ -6,7 +6,9 @@
 # Tool output goes to the VM log. fd 3, the session's stdout, carries only "vm-setup:" lines.
 # Each step checks the state first, so a second run prints "unchanged" for every step.
 main() {
-	exec 9>/run/vm-setup.lock
+	umask 077
+	# Children inherit fd 9 and keep the lock; a step that starts a long-lived process runs it with 9>&-.
+	exec 9>/run/vm-setup.lock || { echo "vm-setup: cannot open lock (run as root)"; exit 1; }
 	flock -n 9 || { echo "vm-setup: busy"; exit 75; }
 	exec 3>&1 >>/var/log/vm-setup.log 2>&1
 	say() { printf 'vm-setup: %s\n' "$*" >&3; }

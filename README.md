@@ -12,7 +12,8 @@ Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.co
 the Bitwarden Secrets Manager CLI `bws` and `dilu-env`, and nothing else: no coreutils, no package
 manager, no `curl` or `git`. Scripts here use bash builtins. One job may use another
 digest-pinned image when it needs a tool dilu-runner cannot hold. It then has no `dilu-env`: it
-loads Bitwarden secrets with an action pinned by commit SHA and reads only `BWS_ACCESS_TOKEN`.
+loads Bitwarden secrets with `bitwarden/sm-action` pinned by commit SHA and reads only
+`BWS_ACCESS_TOKEN`. Only `google-github-actions/auth` and its own `run` steps may follow that step.
 The planned `vm-setup` job (feature `001-ci-vm-iap`) will be that job; it is not in CI yet.
 
 CI holds one secret, `BWS_ACCESS_TOKEN`, a Bitwarden machine-account token. A step that needs
@@ -35,7 +36,8 @@ jobs:
 
 Logs are public. Never commit a secret value; name secrets by their Bitwarden key. The repository
 is public, so keep real project IDs, VM names, account emails and private IPs out too; docs use
-placeholders. A new run on a pull request cancels the stale one; runs on `main` are never cancelled.
+placeholders. A new push to a pull request cancels its stale run. Every commit on `main` gets its own run,
+and a run in progress on `main` is never cancelled.
 
 ## Layout
 

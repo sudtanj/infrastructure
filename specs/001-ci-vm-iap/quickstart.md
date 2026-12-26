@@ -1,6 +1,6 @@
 # Quickstart: one-time owner setup, live checks, rotation and revocation
 
-Nobody has run anything below, and `scripts/gcp/bootstrap.sh` does not exist yet (plan step S4 writes it). Every command is unverified until the owner runs it, and several may need a flag fix. Replace the upper-case placeholders; keep real identifiers and key text out of the repository. The agent that wrote this plan has no GCP access and ran none of it.
+Nobody has run anything below, and `scripts/gcp/bootstrap.sh` has run only against a stub `gcloud` (`tests/bootstrap.sh`). Every command is unverified until the owner runs it, and several may need a flag fix. Replace the upper-case placeholders; keep real identifiers and key text out of the repository. The agent that wrote this plan has no GCP access and ran none of it.
 
 Run it from the owner's own shell with `gcloud` and `gh` signed in as a project owner and a repository admin. The bootstrap script is for the owner's shell only and never runs in CI.
 
@@ -17,7 +17,19 @@ Run it from the owner's own shell with `gcloud` and `gh` signed in as a project 
      --member=user:OWNER_EMAIL --role=roles/compute.osAdminLogin
    ```
 
-   Project owners may already have this; confirm with `gcloud compute ssh VM --zone=ZONE --tunnel-through-iap` after the bootstrap, and keep the serial console or a second session open until it works (unverified).
+   Project owners may already have this; confirm with `gcloud compute ssh VM --zone=ZONE --tunnel-through-iap` after the bootstrap, and keep the serial console or a second session open until it works (unverified). The bootstrap only changes `enable-oslogin` when you pass `--enable-oslogin`, and then only if your active account holds `roles/compute.osLogin` or `roles/compute.osAdminLogin` on the project or the VM.
+
+   Also give the VM a dedicated service account with no roles. The CI identity is root on the VM, and root can use the VM's own service account, so a broad one (the default compute account, or any account with `roles/owner` or `roles/editor`) hands that power to the pipeline. The bootstrap stops on those unless you pass `--allow-broad-vm-sa`. Changing the account needs the VM stopped, so plan the downtime:
+
+   ```bash
+   gcloud iam service-accounts create vm-runner --project=PROJECT_ID
+   gcloud compute instances stop VM --zone=ZONE
+   gcloud compute instances set-service-account VM --zone=ZONE \
+     --service-account=VM_SA_EMAIL --scopes=logging-write
+   gcloud compute instances start VM --zone=ZONE
+   ```
+
+   `VM_SA_EMAIL` is `vm-runner@PROJECT_ID.iam.gserviceaccount.com`. Grant it nothing beyond what the VM's own workloads need, and pick the narrowest `--scopes` they need; `logging-write` is only a starting point (unverified). A VM with no service account is fine too: the bootstrap prints `vm service account absent`.
 
 1. Check that the organisation allows service account keys. New organisations enforce `iam.disableServiceAccountKeyCreation` by default; a project with no organisation is not affected.
 
@@ -35,23 +47,25 @@ Run it from the owner's own shell with `gcloud` and `gh` signed in as a project 
 
    What it does, in order, and what it prints:
    - stops with usage and exit 2 if the VM name or zone is missing, before calling `gcloud`;
-   - preflight: `gcloud` is signed in, the project and VM exist, the key-creation policy is not enforced;
+   - preflight: `gcloud` is signed in, the project and VM exist, the key-creation policy is not enforced (it prints `key policy not checked` when it cannot read the policy; the managed constraint syntax is unverified), and the VM's attached service account is neither the default compute account nor one holding `roles/owner` or `roles/editor` on the project (`--allow-broad-vm-sa` overrides, with a warning);
    - enables the APIs `iap`, `oslogin` and `compute`;
-   - tags the VM `iap-ssh` and creates the firewall rule `allow-ssh-from-iap-<network>` (tcp:22 from 35.235.240.0/20, target tag `iap-ssh`) if missing;
-   - lists any other ingress rule that opens tcp:22 to the internet, `tcp:0-65535` or protocol `all`, and prints the exact delete command for each. It does not delete them: removing a rule can lock the owner out, so the owner runs the delete after confirming V1;
-   - sets `enable-oslogin=TRUE` and `enable-guest-attributes=TRUE` on the VM if they differ;
-   - creates the service account `ci-deploy` if missing;
-   - binds `roles/compute.viewer` at project level and `roles/compute.osAdminLogin` and `roles/iap.tunnelResourceAccessor` on the VM, each only if not already bound (and `roles/iam.serviceAccountUser` on the VM's own service account, if it has one);
-   - creates a key only if the service account has none, or when `--new-key` is passed. The key goes to a file in a private temporary directory (mode 600). The script never prints the key; it prints the file path and the existing key IDs.
+   - tags the VM `iap-ssh` (an exact match on the tag, so `iap-ssh-old` does not count) and creates the firewall rule `allow-ssh-from-iap-<network>` (tcp:22 from 35.235.240.0/20, target tag `iap-ssh`) if missing. If the rule exists, it compares source ranges, allowed protocols and target tags, stops on any difference, and never edits the rule;
+   - lists any other ingress rule from `0.0.0.0/0` or `::/0` whose allowed items cover tcp:22 (`all`, a bare `tcp`, `tcp:22`, or a range such as `tcp:20-30`; not `tcp:2222`), and prints the exact delete command for each. It does not delete them: removing a rule can lock the owner out, so the owner runs the delete after confirming V1;
+   - sets `enable-guest-attributes=TRUE` if it differs, and `enable-oslogin=TRUE` only with `--enable-oslogin` (without the flag it prints what would change, with the lock-out warning, and skips it);
+   - creates the service account `ci-deploy` if the lookup says it is not found (any other error stops the run);
+   - binds `roles/compute.viewer`, `roles/compute.osAdminLogin` and `roles/iap.tunnelResourceAccessor` on the VM, each only if not already bound, with the tunnel binding limited by the condition `destination.port == 22`. It also creates the custom role `ciDeployProjectGet`, holding only `compute.projects.get`, and binds it at project level, because `gcloud compute ssh` reads project metadata. The exact permission set is unverified (research U4); V1 shows what is missing. It binds `roles/iam.serviceAccountUser` on the VM's own service account, if it has one. The first bind after creating the account is retried up to 3 times for IAM propagation. If you bound the tunnel role without the condition earlier, remove that binding yourself;
+   - creates a key only if the service account has none, or when `--new-key` is passed. The key goes to `key.json` in a new private directory from `mktemp -d` (mode 700, file 600). The script never prints the key; it prints the file path and the existing key IDs.
 
    For another VM, run it again with that VM's name and zone: it reuses the service account and the firewall rule, and adds the tag, the metadata and the instance-level roles for the new VM.
 
-3. Put the secrets in Bitwarden, then delete the key file. Create four secrets in one Bitwarden project, named exactly `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`. Store the key on one line, so masking is exact:
+3. Put the secrets in Bitwarden, then delete the key directory the bootstrap printed. Create four secrets in one Bitwarden project, named exactly `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`. Store the key on one line, so masking is exact:
 
    ```bash
    tr -d '\n' < KEYFILE | bws secret create GCP_SA_KEY - PROJECT_UUID   # syntax unverified; or paste it in the web vault
-   shred -u KEYFILE
+   rm -r KEYDIR
    ```
+
+   `KEYDIR` is the directory holding `KEYFILE`. Do not rely on `shred`: it does not overwrite data on SSDs or copy-on-write file systems. Keep the directory on an encrypted disk and delete it as soon as Bitwarden holds the key.
 
    Create a machine account used only by this pipeline, with read access to that project and nothing else, and issue it an access token.
 
@@ -98,6 +112,8 @@ Run it from the owner's own shell with `gcloud` and `gh` signed in as a project 
 
 5. After V1 passes, delete the rules the bootstrap listed as open to the internet.
 
+6. Turn on GitHub secret scanning and push protection for the repository (Settings, then Code security). Both are free on public repositories. `tests/public.sh` reads files only, so these cover what it cannot: commit history and secrets in pushes. Reviewers still read commit messages and pull request text for real identifiers.
+
 ## Live checks
 
 V1 to V4 run before implementation starts, together with the bare-runner spike in plan step S5. V5 to V9 run on the first live runs of the job. V10 runs with the bootstrap.
@@ -120,7 +136,7 @@ V1 to V4 run before implementation starts, together with the bare-runner spike i
 Create the new key first and delete the old one last, so the pipeline never has a gap.
 
 1. Create a new key: `scripts/gcp/bootstrap.sh VM ZONE PROJECT_ID --new-key`. It writes the file and prints the existing key IDs; note them as the old keys.
-2. Replace the value of `GCP_SA_KEY` in Bitwarden with the new key on one line, then `shred -u` the file.
+2. Replace the value of `GCP_SA_KEY` in Bitwarden with the new key on one line, then delete the key directory (`rm -r`).
 3. Dispatch the workflow and confirm it passes (the job loads the new key).
 4. Delete the old keys: `gcloud iam service-accounts keys delete KEY_ID --iam-account=$SA` for each old ID.
 5. Write the date down and set the next reminder for 90 days.

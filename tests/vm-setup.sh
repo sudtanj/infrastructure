@@ -133,8 +133,14 @@ check_script() {
 			add "$name:${num[l_exec3]}" fd3 'fd 3 line must be: exec 3>&1 >>/var/log/vm-setup.log 2>&1'
 		fi
 		for ((i = 0; i < l_exec3; i++)); do prefix+="${code[i]} "; done
-		if [[ ${code[0]} != 'exec 9>'* && ${code[0]} != 'flock -n 9'* ]]; then
-			add "$name:${num[0]}" lock "the first statement of main must take the lock (exec 9>/run/vm-setup.lock; flock -n 9)"
+		first=0
+		if [[ ${code[0]} == "umask 077" ]]; then
+			first=1
+		else
+			add "$name:${num[0]}" umask "the first line of main must be umask 077 (log and marker are not world-readable)"
+		fi
+		if [[ ${code[first]} != 'exec 9>'* && ${code[first]} != 'flock -n 9'* ]]; then
+			add "$name:${num[first]}" lock "the first statement of main (after umask 077) must take the lock (exec 9>/run/vm-setup.lock; flock -n 9)"
 		fi
 		if [[ $prefix != *'exec 9>'* || $prefix != *'flock -n 9'* || $prefix != *'exit 75'* ]]; then
 			add "$name" lock "before the fd 3 line: exec 9>FILE, flock -n 9 and exit 75 are all required"
@@ -179,7 +185,7 @@ check_script() {
 		if [[ $t == *'>&3'* || $t == *'/dev/fd/3'* || $t == *'>& 3'* ]]; then
 			add "$name:${num[i]}" fd3-say "fd 3 is written only inside say()"
 		fi
-		if [[ $t == *'vm-setup:'* && $t != *'vm-setup: busy'* ]]; then
+		if [[ $t == *'vm-setup:'* && $t != *'vm-setup: busy'* && $t != *'vm-setup: cannot open lock'* ]]; then
 			add "$name:${num[i]}" say-only "lines for the CI channel go through say, not echo or printf"
 		fi
 	done
@@ -366,7 +372,8 @@ IFS= read -r -d '' good_script <<'EOF'
 #!/usr/bin/bash
 # Presetup for the VM. Streamed over ssh and run as root.
 main() {
-	exec 9>/run/vm-setup.lock
+	umask 077
+	exec 9>/run/vm-setup.lock || { echo "vm-setup: cannot open lock (run as root)"; exit 1; }
 	flock -n 9 || { echo "vm-setup: busy"; exit 75; }
 	exec 3>&1 >>/var/log/vm-setup.log 2>&1
 	set -euo pipefail
@@ -388,9 +395,7 @@ main "$@"
 EOF
 good_script=${good_script%$'\n'}
 
-multiline_lock_script=${good_script/'	exec 9>/run/vm-setup.lock
-	flock -n 9 || { echo "vm-setup: busy"; exit 75; }'/'	exec 9>/run/vm-setup.lock
-	flock -n 9 || {
+multiline_lock_script=${good_script/'	flock -n 9 || { echo "vm-setup: busy"; exit 75; }'/'	flock -n 9 || {
 		echo "vm-setup: busy"
 		exit 75
 	}'}
@@ -449,12 +454,13 @@ script_bad "empty main" wrapper $'main() {\n}\nmain "$@"'
 smut "extra call line after final call" wrapper 'main "$@"' 'main "$@"
 main'
 
-sdrop "no exec 9 lock" lock '	exec 9>/run/vm-setup.lock'
+sdrop "no exec 9 lock" lock '	exec 9>/run/vm-setup.lock || { echo "vm-setup: cannot open lock (run as root)"; exit 1; }'
 smut "no flock" lock 'flock -n 9 ||' 'true ||'
 smut "flock without exit 75" lock 'exit 75' 'exit 1'
-smut "flock before the lock file" lock '	exec 9>/run/vm-setup.lock
+smut "flock before the lock file" lock '	exec 9>/run/vm-setup.lock || { echo "vm-setup: cannot open lock (run as root)"; exit 1; }
 	flock -n 9 || { echo "vm-setup: busy"; exit 75; }' '	flock -n 9 || { echo "vm-setup: busy"; exit 75; }
-	exec 9>/run/vm-setup.lock'
+	exec 9>/run/vm-setup.lock || { echo "vm-setup: cannot open lock (run as root)"; exit 1; }'
+sdrop "no umask" umask '	umask 077'
 smut "lock is not the first statement" lock '	exec 9>/run/vm-setup.lock' '	step=pre
 	exec 9>/run/vm-setup.lock'
 smut "busy line missing" lock 'echo "vm-setup: busy"; ' ''
