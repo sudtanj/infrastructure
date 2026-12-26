@@ -1,27 +1,27 @@
 #!/usr/bin/bash
 # Enforces constitution Principles I and II on .github/workflows, plus the rules the vm-setup job
-# lives under (specs/001-ci-vm-iap): every job runs in one pinned dilu-runner digest, except a job
-# named vm-setup, which runs in one digest-pinned Google Cloud CLI image; the only CI secret a
-# workflow reads is BWS_ACCESS_TOKEN; no id-token, no vars., no weakened host key checking.
+# lives under (specs/001-ci-vm-iap): every job runs in one pinned dilu-runner digest; the only CI
+# secret a workflow reads is BWS_ACCESS_TOKEN; no id-token, no vars., no weakened host key checking.
+# These rules guard against mistakes in the merged file, not against a malicious PR that edits
+# this test.
 # ponytail: line-based YAML matching by job name; switch to a real parser if workflows outgrow one
 # job style. These are text checks. They prove a file says the right thing, not how the job
 # behaves on GitHub, and they fail closed on YAML forms the line parser cannot read (anchors,
 # aliases, merge keys, flow-style maps, quoted job names).
-# The vm-setup rules apply only when a job of that name exists. Fixtures below cover them before
-# that job lands.
 set -uo pipefail
 shopt -s nullglob
 cd "${0%/*}/.." || exit 1
 
-declare -a msgs=() dilu_digests=() gcloud_images=()
+declare -a msgs=() dilu_digests=()
+vm_jobs=0
 
 hex64='[0-9a-f]{64}'
 re_dilu="^docker\\.io/sudtanj/dilu-runner@sha256:$hex64\$"
-re_gcloud="^[A-Za-z0-9._/-]*(google-cloud-cli|cloud-sdk)[A-Za-z0-9._:-]*@sha256:$hex64\$"
 re_block='^[[:space:]]*(-[[:space:]]+)?([A-Za-z0-9_.-]+):[[:space:]]*[|>][-+0-9]*[[:space:]]*(#.*)?$'
 re_secret='secrets\.([A-Za-z0-9_]+)'
-re_token_line='^[[:space:]]+access_token:[[:space:]]+\$\{\{[[:space:]]*secrets\.BWS_ACCESS_TOKEN[[:space:]]*\}\}[[:space:]]*(#.*)?$'
-re_creds='^[[:space:]]*credentials_json:[[:space:]]+\$\{\{[[:space:]]*env\.GCP_SA_KEY[[:space:]]*\}\}[[:space:]]*(#.*)?$'
+re_token_line='^[[:space:]]+BWS_ACCESS_TOKEN:[[:space:]]+\$\{\{[[:space:]]*secrets\.BWS_ACCESS_TOKEN[[:space:]]*\}\}[[:space:]]*(#.*)?$'
+re_checkout_step='^[[:space:]]*-[[:space:]]+uses:[[:space:]]+actions/checkout@[0-9a-f]{40}([[:space:]]|$)'
+re_dilu_shell='^[[:space:]]*(-[[:space:]]+)?shell:[[:space:]]+dilu-env[[:space:]]'
 re_strict='strict-?host-?key-?checking[=[:space:]]+(no|off|false)([^a-z0-9]|$)'
 re_run_inline='^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]*[^|>[:space:]]'
 re_merge='^[[:space:]]*(-[[:space:]]+)?[<][<]:'
@@ -31,16 +31,17 @@ re_unquoted_gcp='(^|[[:space:]=])\$\{?GCP_'
 
 add() { msgs+=("FAIL $1: [$2] $3"); }
 
-# scan_workflow NAME: reads a workflow on stdin and appends findings to msgs, dilu digests to
-# dilu_digests and gcloud images to gcloud_images.
+# scan_workflow NAME: reads a workflow on stdin and appends findings to msgs and dilu digests to
+# dilu_digests.
 scan_workflow() {
 	local name=$1 line n=0 lead indent rest key v
 	local in_jobs=0 job_ind=-1 job="" jkey=-1
 	local blk=-1 in_blk=0 blk_run=0
-	local cur_uses=""
+	local cur_shell=0 in_perm=0 in_steps=0 step_ind=-1 steps_n=0
 	local -A runs=() image=() seen=()
 	local -A f_env=() f_if=() f_needs=() f_timeout=() f_conc=() f_cancel_false=() f_cancel_true=()
-	local -A f_tokens=() f_group=() f_line=()
+	local -A f_tokens=() f_group=() f_line=() f_perm_read=() f_perm_other=()
+	local -A f_steps=() f_step1_checkout=() f_dilu_step=()
 
 	while IFS= read -r line || [[ -n $line ]]; do
 		((n++))
@@ -68,19 +69,18 @@ scan_workflow() {
 			fi
 			rest=${rest#*"${BASH_REMATCH[0]}"}
 		done
-		if [[ $line == *credentials_json* && ! $line =~ $re_creds ]]; then
-			add "$name:$n" credentials-json "credentials_json must be exactly \${{ env.GCP_SA_KEY }}"
-		fi
 		if [[ $line == *secrets.BWS_ACCESS_TOKEN* && -n $job ]]; then
 			f_tokens[$job]=$((${f_tokens[$job]:-0} + 1))
 			if [[ $job == vm-setup ]]; then
-				if [[ ! $line =~ $re_token_line || $cur_uses != bitwarden/sm-action@* ]]; then
-					add "$name:$n" vm-token "in vm-setup BWS_ACCESS_TOKEN may only be the access_token: line of the sm-action step"
+				if [[ ! $line =~ $re_token_line || $cur_shell != 1 ]]; then
+					add "$name:$n" vm-token "in vm-setup BWS_ACCESS_TOKEN may only be an env: entry of the step whose shell: starts with dilu-env"
 				fi
 			fi
 		fi
 		if [[ $job == vm-setup ]]; then
 			[[ $line == *upload-artifact* ]] && add "$name:$n" vm-artifact "vm-setup must not upload artifacts"
+			[[ $line == *GITHUB_ENV* || $line == *GITHUB_PATH* || $line == *GITHUB_OUTPUT* ]] &&
+				add "$name:$n" vm-github-file "vm-setup must not touch GITHUB_ENV, GITHUB_PATH or GITHUB_OUTPUT"
 			if ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; then
 				[[ $line == *'${{'* ]] && add "$name:$n" vm-run-expr "no \${{ }} inside a run: block of vm-setup"
 				[[ $line =~ $re_unquoted_gcp ]] && add "$name:$n" vm-quote "Bitwarden values must reach the shell quoted"
@@ -134,7 +134,11 @@ scan_workflow() {
 			if [[ $line =~ ^[[:space:]]*([A-Za-z0-9_-]+):[[:space:]]*(#.*)?$ ]]; then
 				job=${BASH_REMATCH[1]}
 				jkey=-1
-				cur_uses=""
+				cur_shell=0
+				in_perm=0
+				in_steps=0
+				step_ind=-1
+				steps_n=0
 				if [[ -n ${seen[$job]:-} ]]; then add "$name:$n" yaml "job $job is defined twice"; fi
 				seen[$job]=1
 				f_line[$job]=$n
@@ -147,11 +151,38 @@ scan_workflow() {
 		[[ -n $job ]] || continue
 		((jkey < 0)) && jkey=$indent
 
-		[[ $line =~ ^[[:space:]]*-[[:space:]] ]] && cur_uses=""
-		if [[ $line =~ ^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+([^[:space:]#\"\']+) ]]; then
-			cur_uses=${BASH_REMATCH[2]}
+		[[ $line =~ ^[[:space:]]*-[[:space:]] ]] && cur_shell=0
+		[[ $line =~ $re_dilu_shell ]] && cur_shell=1
+		if ((indent == jkey)); then
+			in_steps=0
+			[[ $line =~ ^[[:space:]]*steps:[[:space:]]*(#.*)?$ ]] && in_steps=1
+		fi
+		if ((in_steps && indent > jkey)) && [[ $line =~ ^[[:space:]]*-[[:space:]] ]]; then
+			((step_ind < 0)) && step_ind=$indent
+			if ((indent == step_ind)); then
+				((steps_n++))
+				f_steps[$job]=$steps_n
+				[[ $steps_n == 1 && $line =~ $re_checkout_step ]] && f_step1_checkout[$job]=1
+			fi
+		fi
+		((cur_shell)) && f_dilu_step[$job]=$steps_n
+		if ((in_perm)); then
+			if ((indent > jkey)); then
+				if [[ $line =~ ^[[:space:]]*contents:[[:space:]]+read[[:space:]]*(#.*)?$ ]]; then
+					f_perm_read[$job]=1
+				else
+					f_perm_other[$job]=1
+				fi
+			else
+				in_perm=0
+			fi
 		fi
 		if ((indent == jkey)); then
+			if [[ $line =~ ^[[:space:]]*permissions:[[:space:]]*(#.*)?$ ]]; then
+				in_perm=1
+			elif [[ $line =~ ^[[:space:]]*permissions: ]]; then
+				f_perm_other[$job]=1
+			fi
 			case $line in
 			*runs-on:*) runs[$job]=1 ;;
 			esac
@@ -185,52 +216,44 @@ scan_workflow() {
 		fi
 	done
 
-
 	local j
-	# The vm-setup rules below apply only when that job exists; T019 adds the job and makes them
-	# unconditional, so tests never skip (Principle VII).
 	for j in "${!seen[@]}"; do
 		v=${image[$j]:-}
-		if [[ $j == vm-setup ]]; then
-			if [[ -z $v ]]; then
-				add "$name" gcloud-pin "vm-setup has no container image; it must use the digest-pinned gcloud image"
-			elif [[ $v =~ $re_gcloud ]]; then
-				gcloud_images+=("$v")
-			elif [[ $v == *google-cloud-cli* || $v == *cloud-sdk* ]]; then
-				add "$name" gcloud-pin "vm-setup image must end in @sha256:<64 hex>"
-			else
-				add "$name" vm-image "vm-setup must run in the pinned gcloud image, not $v"
-			fi
-			v=${f_env[$j]:-}
-			[[ $v == vm ]] || add "$name" vm-env "vm-setup needs environment: vm"
-			v=${f_if[$j]:-}
-			v=${v//\"/\'}
-			if [[ $v != *"github.event_name != 'pull_request'"* || $v != *"github.ref == 'refs/heads/main'"* ]]; then
-				add "$name" vm-if "vm-setup needs the main-only if: guard (not a pull request, ref is refs/heads/main)"
-			fi
-			v=${f_needs[$j]:-}
-			[[ $v == test || $v == "[test]" ]] || add "$name" vm-needs "vm-setup needs: test"
-			if [[ -z ${f_conc[$j]:-} || -z ${f_group[$j]:-} || -z ${f_cancel_false[$j]:-} || -n ${f_cancel_true[$j]:-} ]]; then
-				add "$name" vm-concurrency "vm-setup needs a concurrency group with cancel-in-progress: false"
-			fi
-			v=${f_timeout[$j]:-}
-			if [[ ! $v =~ ^[0-9]+$ ]] || ((10#$v < 1 || 10#$v > 15)); then
-				add "$name" vm-timeout "vm-setup needs timeout-minutes between 1 and 15"
-			fi
-			if [[ ${f_tokens[$j]:-0} != 1 ]]; then
-				add "$name" vm-token "BWS_ACCESS_TOKEN must appear exactly once in vm-setup, on the access_token: line"
-			fi
-		else
-			if [[ -n ${runs[$j]:-} && -z $v ]]; then
-				add "$name" pin "job $j has no pinned dilu-runner image"
-			elif [[ -n $v && $v =~ $re_dilu ]]; then
-				dilu_digests+=("${v##*@}")
-			elif [[ -n $v && $v =~ $re_gcloud ]]; then
-				add "$name" gcloud-job "the gcloud image is allowed only in the job named vm-setup, not $j"
-				gcloud_images+=("$v")
-			elif [[ -n $v ]]; then
-				add "$name" pin "job $j image is not a digest-pinned dilu-runner or the vm-setup gcloud image"
-			fi
+		if [[ -n ${runs[$j]:-} && -z $v ]]; then
+			add "$name" pin "job $j has no pinned dilu-runner image"
+		elif [[ -n $v && $v =~ $re_dilu ]]; then
+			dilu_digests+=("${v##*@}")
+		elif [[ -n $v ]]; then
+			add "$name" pin "job $j image is not a digest-pinned dilu-runner"
+		fi
+		[[ $j == vm-setup ]] || continue
+		((vm_jobs++))
+		v=${f_env[$j]:-}
+		[[ $v == vm ]] || add "$name" vm-env "vm-setup needs environment: vm"
+		v=${f_if[$j]:-}
+		v=${v//\"/\'}
+		v=${v%%[[:space:]]#*}
+		v=${v%"${v##*[![:space:]]}"}
+		if [[ $v != "github.event_name == 'push' && github.ref == 'refs/heads/main'" ]]; then
+			add "$name" vm-if "vm-setup needs exactly: if: github.event_name == 'push' && github.ref == 'refs/heads/main'"
+		fi
+		if [[ ${f_steps[$j]:-0} != 2 || -z ${f_step1_checkout[$j]:-} || ${f_dilu_step[$j]:-0} != 2 ]]; then
+			add "$name" vm-steps "vm-setup needs exactly two steps: the SHA-pinned checkout, then the dilu-env step"
+		fi
+		v=${f_needs[$j]:-}
+		[[ $v == test || $v == "[test]" ]] || add "$name" vm-needs "vm-setup needs: test"
+		if [[ -z ${f_conc[$j]:-} || -z ${f_group[$j]:-} || -z ${f_cancel_false[$j]:-} || -n ${f_cancel_true[$j]:-} ]]; then
+			add "$name" vm-concurrency "vm-setup needs a concurrency group with cancel-in-progress: false"
+		fi
+		v=${f_timeout[$j]:-}
+		if [[ ! $v =~ ^[0-9]+$ ]] || ((10#$v < 1 || 10#$v > 20)); then
+			add "$name" vm-timeout "vm-setup needs timeout-minutes between 1 and 20"
+		fi
+		if [[ -z ${f_perm_read[$j]:-} || -n ${f_perm_other[$j]:-} ]]; then
+			add "$name" vm-permissions "vm-setup needs a permissions: block with contents: read and nothing else"
+		fi
+		if [[ ${f_tokens[$j]:-0} != 1 ]]; then
+			add "$name" vm-token "BWS_ACCESS_TOKEN must appear exactly once in vm-setup, in the env: of the dilu-env step"
 		fi
 	done
 }
@@ -244,15 +267,11 @@ cross_check() {
 			break
 		fi
 	done
-	if ((${#gcloud_images[@]} > 1)); then
-		msgs+=("FAIL workflows: [gcloud-once] the gcloud image appears ${#gcloud_images[@]} times; it must appear once")
-	fi
 }
 
 clear_state() {
 	msgs=()
 	dilu_digests=()
-	gcloud_images=()
 }
 
 fail=0
@@ -261,6 +280,7 @@ for f in .github/workflows/*.yml .github/workflows/*.yaml; do
 	scan_workflow "$f" <"$f"
 done
 cross_check
+((vm_jobs == 1)) || msgs+=("FAIL workflows: [vm-job] expected exactly one job named vm-setup, found $vm_jobs")
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
 	fail=1
@@ -270,12 +290,7 @@ jobs=${#dilu_digests[@]}
 # --- fixtures: the checks must pass a good workflow and name each violation ---
 d1=$(printf 'a%.0s' {1..64})
 d2=$(printf 'b%.0s' {1..64})
-g1=$(printf 'c%.0s' {1..64})
-g2=$(printf 'd%.0s' {1..64})
 sha=$(printf '1%.0s' {1..40})
-sha2=$(printf '2%.0s' {1..40})
-sha3=$(printf '3%.0s' {1..40})
-gimg="gcr.io/google.com/cloudsdktool/google-cloud-cli:slim@sha256:$g1"
 
 read -r -d '' base <<EOF
 name: ci
@@ -306,9 +321,9 @@ jobs:
 
   vm-setup:
     needs: test
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     environment: vm
     concurrency:
       group: vm-setup
@@ -316,29 +331,18 @@ jobs:
     permissions:
       contents: read
     container:
-      image: $gimg
-      options: --user root
-    env:
-      HOME: /root
+      image: docker.io/sudtanj/dilu-runner@sha256:$d1
+      options: --user 1001
     steps:
       - uses: actions/checkout@$sha # v7.0.1
         with:
           persist-credentials: false
-      - name: Load Bitwarden secrets
-        uses: bitwarden/sm-action@$sha2 # v2
-        with:
-          access_token: \${{ secrets.BWS_ACCESS_TOKEN }}
-          secrets: |
-            <id> > GCP_SA_KEY
-            <id> > GCP_PROJECT_ID
-      - uses: google-github-actions/auth@$sha3 # v3
-        with:
-          credentials_json: \${{ env.GCP_SA_KEY }}
       - name: Run the VM script
-        shell: bash
-        run: |
-          gcloud compute ssh "\$GCP_VM_NAME" --project="\$GCP_PROJECT_ID" --zone="\$GCP_ZONE" \\
-            --tunnel-through-iap --strict-host-key-checking=yes < scripts/vm/setup.sh
+        shell: dilu-env bash --noprofile --norc -euo pipefail {0}
+        env:
+          BWS_ACCESS_TOKEN: \${{ secrets.BWS_ACCESS_TOKEN }}
+          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME"
+        run: dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c "\$(cat)"' < scripts/vm/setup.sh
 EOF
 base+=$'\n'
 
@@ -387,21 +391,26 @@ drop_line() { # name tag text-of-line
 
 must_pass "good workflow with vm-setup" "$base"
 no_vm=${base%%$'\n'"  vm-setup:"*}
-must_pass "workflow without vm-setup (vm-setup rules skipped)" "$no_vm"
+must_pass "workflow without vm-setup (job count is checked on the real files)" "$no_vm"
 must_pass "second dilu job on the same digest" "$no_vm$(job_dilu lint "$d1")"
 must_pass "good workflow, CRLF line endings" "${base//$'\n'/$'\r\n'}"
 
+vm_img="      image: docker.io/sudtanj/dilu-runner@sha256:$d1
+      options: --user 1001
+    steps:
+      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the VM script"
 must_fail "dilu digests differ" digest "$no_vm$(job_dilu lint "$d2")"
+must_fail "vm-setup digest differs from test" digest "${base/"$vm_img"/${vm_img//"$d1"/"$d2"}}"
+must_fail "vm-setup image by tag" pin "${base/"$vm_img"/${vm_img//"@sha256:$d1"/:latest}}"
+must_fail "vm-setup in another image" pin "${base/"$vm_img"/${vm_img//"docker.io/sudtanj/dilu-runner"/docker.io/library/ubuntu}}"
 must_fail "job without image" pin "$no_vm"$'\n  bare:\n    runs-on: ubuntu-24.04\n    steps: []\n'
 mutate "dilu image by tag" pin "dilu-runner@sha256:$d1" "dilu-runner:latest"
 mutate "dilu digest too short" pin "sha256:$d1" "sha256:${d1:0:63}"
+mutate "dilu digest is a placeholder" pin "sha256:$d1" "sha256:PENDING_DILU_DIGEST"
 mutate "unknown image in test job" pin "docker.io/sudtanj/dilu-runner@sha256:$d1" "docker.io/library/ubuntu@sha256:$d1"
-mutate "gcloud image by tag" gcloud-pin "@sha256:$g1" ""
-mutate "vm-setup in dilu image" vm-image "$gimg" "docker.io/sudtanj/dilu-runner@sha256:$d1"
-mutate "vm-setup in another image" vm-image "$gimg" "docker.io/library/ubuntu@sha256:$g1"
-drop_line "vm-setup without container image" gcloud-pin "      image: $gimg"
-must_fail "gcloud image in another job" gcloud-job "$base"$'\n  other:\n    runs-on: ubuntu-24.04\n    container:\n      image: '"$gimg"$'\n    steps: []\n'
-must_fail "gcloud image twice" gcloud-once "$base"$'\n  other:\n    runs-on: ubuntu-24.04\n    container:\n      image: '"gcr.io/google.com/cloudsdktool/google-cloud-cli:slim@sha256:$g2"$'\n    steps: []\n'
 
 mutate "yaml anchor" yaml "timeout-minutes: 10" "timeout-minutes: &t 10"
 mutate "yaml alias" yaml "timeout-minutes: 10" "timeout-minutes: *t"
@@ -420,52 +429,88 @@ mutate "id-token write" id-token "contents: read" "id-token: write"
 mutate "id-token none" id-token "  contents: read
 " "  id-token: none
 "
-mutate "vars context" vars "HOME: /root" 'HOME: ${{ vars.HOME_DIR }}'
+mutate "vars context" vars "persist-credentials: false" 'token: ${{ vars.TOKEN }}'
 mutate "pull_request_target" pull-request-target "  pull_request:" "  pull_request_target:"
-mutate "strict host key no (flag)" host-key "--strict-host-key-checking=yes" "--strict-host-key-checking=no"
-mutate "strict host key no (ssh option)" host-key "--strict-host-key-checking=yes" "--ssh-flag='-o StrictHostKeyChecking=no'"
-mutate "strict host key no (spaced)" host-key "--strict-host-key-checking=yes" "--ssh-flag='-o StrictHostKeyChecking no'"
+mutate "strict host key no" host-key "< scripts/vm/setup.sh" "-o StrictHostKeyChecking=no < scripts/vm/setup.sh"
+mutate "strict host key no (spaced)" host-key "< scripts/vm/setup.sh" "-o 'StrictHostKeyChecking no' < scripts/vm/setup.sh"
 mutate "secrets.GITHUB_TOKEN" secrets "persist-credentials: false" 'token: ${{ secrets.GITHUB_TOKEN }}'
-mutate "secrets.GCP_SA_KEY" secrets "secrets.BWS_ACCESS_TOKEN }}
-          secrets" "secrets.GCP_SA_KEY }}
-          secrets"
-mutate "credentials_json literal" credentials-json 'credentials_json: ${{ env.GCP_SA_KEY }}' "credentials_json: literal"
-mutate "credentials_json from secrets" credentials-json 'credentials_json: ${{ env.GCP_SA_KEY }}' 'credentials_json: ${{ secrets.BWS_ACCESS_TOKEN }}'
-mutate "credentials_json from another env" credentials-json 'credentials_json: ${{ env.GCP_SA_KEY }}' 'credentials_json: ${{ env.OTHER }}'
+mutate "secrets.GCP_SA_KEY" secrets "secrets.BWS_ACCESS_TOKEN }}" "secrets.GCP_SA_KEY }}"
 mutate "action pinned to a tag" sha-pin "actions/checkout@$sha # v7.0.1" "actions/checkout@v4"
-mutate "action pinned to a branch" sha-pin "bitwarden/sm-action@$sha2" "bitwarden/sm-action@main"
-mutate "action pinned to 39 chars" sha-pin "google-github-actions/auth@$sha3" "google-github-actions/auth@${sha3:0:39}"
-mutate "action pinned to uppercase sha" sha-pin "google-github-actions/auth@$sha3" "google-github-actions/auth@${sha3//3/A}"
+mutate "action pinned to a branch" sha-pin "actions/checkout@$sha" "actions/checkout@main"
+mutate "action pinned to 39 chars" sha-pin "actions/checkout@$sha" "actions/checkout@${sha:0:39}"
+mutate "action pinned to uppercase sha" sha-pin "actions/checkout@$sha" "actions/checkout@${sha//1/A}"
 
 drop_line "vm-setup without environment" vm-env "    environment: vm"
 mutate "vm-setup in another environment" vm-env "environment: vm" "environment: prod"
-drop_line "vm-setup without main guard" vm-if "    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"
+drop_line "vm-setup without main guard" vm-if "    if: github.event_name == 'push' && github.ref == 'refs/heads/main'"
 mutate "vm-setup guard on another branch" vm-if "refs/heads/main'" "refs/heads/dev'"
-mutate "vm-setup guard lets pull requests in" vm-if "github.event_name != 'pull_request' && " ""
+mutate "vm-setup guard lets pull requests in" vm-if "github.event_name == 'push' && " ""
+mutate "vm-setup guard weakened with || true" vm-if "refs/heads/main'" "refs/heads/main' || true"
+mutate "vm-setup guard widened to pull requests" vm-if "github.event_name == 'push'" "github.event_name != 'pull_request'"
+mutate "vm-setup guard with an extra clause" vm-if "&& github.ref ==" "&& github.actor == 'x' && github.ref =="
+must_pass "vm-setup guard in double quotes with a comment" "${base/"if: github.event_name == 'push' && github.ref == 'refs/heads/main'"/'if: github.event_name == "push" && github.ref == "refs/heads/main" # main only'}"
+mutate "vm-setup with a third step" vm-steps "      - name: Run the VM script" "      - run: echo hi
+      - name: Run the VM script"
+mutate "vm-setup without the checkout step" vm-steps "      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the VM script" "      - name: Run the VM script"
+mutate "vm-setup checkout not pinned to a sha" vm-steps "      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the VM script" "      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the VM script"
+mutate "vm-setup writes GITHUB_ENV" vm-github-file "      - name: Run the VM script" "      - run: echo x >> \"\$GITHUB_ENV\"
+      - name: Run the VM script"
+mutate "vm-setup writes GITHUB_PATH in the run line" vm-github-file "< scripts/vm/setup.sh" "< scripts/vm/setup.sh >> \$GITHUB_PATH"
+mutate "vm-setup writes GITHUB_OUTPUT" vm-github-file "persist-credentials: false
+      - name: Run the VM script" "persist-credentials: false
+      - run: echo a=b >> \$GITHUB_OUTPUT
+      - name: Run the VM script"
+must_pass "GITHUB_OUTPUT in the test job is fine" "${base/'bash "$t"; done'/'bash "$t"; done; echo a=b >> $GITHUB_OUTPUT'}"
 drop_line "vm-setup without needs" vm-needs "    needs: test"
 mutate "vm-setup needs another job" vm-needs "needs: test" "needs: lint"
 drop_line "vm-setup without concurrency group" vm-concurrency "      group: vm-setup"
 mutate "vm-setup cancels in progress" vm-concurrency "cancel-in-progress: false" "cancel-in-progress: true"
-drop_line "vm-setup without timeout" vm-timeout "    timeout-minutes: 15"
-mutate "vm-setup timeout 16" vm-timeout "timeout-minutes: 15" "timeout-minutes: 16"
-mutate "vm-setup timeout 60" vm-timeout "timeout-minutes: 15" "timeout-minutes: 60"
-mutate "vm-setup timeout 0" vm-timeout "timeout-minutes: 15" "timeout-minutes: 0"
-mutate "vm-setup timeout from an expression" vm-timeout "timeout-minutes: 15" 'timeout-minutes: ${{ inputs.t }}'
-must_pass "vm-setup timeout 1" "${base/'timeout-minutes: 15'/'timeout-minutes: 1'}"
-must_pass "vm-setup timeout 15 with comment" "${base/'timeout-minutes: 15'/'timeout-minutes: 15 # limit'}"
+drop_line "vm-setup without timeout" vm-timeout "    timeout-minutes: 20"
+mutate "vm-setup timeout 21" vm-timeout "timeout-minutes: 20" "timeout-minutes: 21"
+mutate "vm-setup timeout 60" vm-timeout "timeout-minutes: 20" "timeout-minutes: 60"
+mutate "vm-setup timeout 0" vm-timeout "timeout-minutes: 20" "timeout-minutes: 0"
+mutate "vm-setup timeout from an expression" vm-timeout "timeout-minutes: 20" 'timeout-minutes: ${{ inputs.t }}'
+must_pass "vm-setup timeout 1" "${base/'timeout-minutes: 20'/'timeout-minutes: 1'}"
+must_pass "vm-setup timeout 15" "${base/'timeout-minutes: 20'/'timeout-minutes: 15'}"
+must_pass "vm-setup timeout 20 with comment" "${base/'timeout-minutes: 20'/'timeout-minutes: 20 # limit'}"
+mutate "vm-setup without permissions" vm-permissions "    permissions:
+      contents: read
+" ""
+mutate "vm-setup permissions contents write" vm-permissions "      contents: read" "      contents: write"
+mutate "vm-setup permissions with an extra scope" vm-permissions "      contents: read" "      contents: read
+      packages: read"
+mutate "vm-setup permissions inline" vm-permissions "    permissions:
+      contents: read" "    permissions: read-all"
 mutate "vm-setup uploads an artifact" vm-artifact "      - name: Run the VM script" "      - uses: actions/upload-artifact@$sha
       - name: Run the VM script"
-mutate "expression in run block" vm-run-expr '--zone="$GCP_ZONE"' '--zone="${{ env.GCP_ZONE }}"'
+mutate "expression in run" vm-run-expr "840 bash" '${{ env.T }} bash'
 mutate "expression in one-line run" vm-run-expr "      - name: Run the VM script" '      - run: echo ${{ github.sha }}
       - name: Run the VM script'
-mutate "unquoted Bitwarden value" vm-quote '--zone="$GCP_ZONE"' '--zone=$GCP_ZONE'
-mutate "unquoted braced Bitwarden value" vm-quote '"$GCP_VM_NAME"' '${GCP_VM_NAME}'
-mutate "second token use in vm-setup" vm-token "      HOME: /root" '      HOME: /root
-      T: ${{ secrets.BWS_ACCESS_TOKEN }}'
-mutate "token on another line of the sm-action step" vm-token 'access_token: ${{ secrets.BWS_ACCESS_TOKEN }}' 'access_token: x
-          other: ${{ secrets.BWS_ACCESS_TOKEN }}'
-mutate "token read by a step that is not sm-action" vm-token "bitwarden/sm-action@$sha2 # v2" "actions/checkout@$sha"
-drop_line "vm-setup without the token line" vm-token '          access_token: ${{ secrets.BWS_ACCESS_TOKEN }}'
+mutate "unquoted Bitwarden value" vm-quote "< scripts/vm/setup.sh" '--zone=$GCP_ZONE < scripts/vm/setup.sh'
+mutate "unquoted braced Bitwarden value" vm-quote "< scripts/vm/setup.sh" '${GCP_VM_NAME} < scripts/vm/setup.sh'
+mutate "second token use in vm-setup" vm-token '          DILU_KEYS:' '          T: ${{ secrets.BWS_ACCESS_TOKEN }}
+          DILU_KEYS:'
+mutate "token on a step whose shell is plain bash" vm-token "shell: dilu-env bash" "shell: bash"
+mutate "token on a step with no shell" vm-token "        shell: dilu-env bash --noprofile --norc -euo pipefail {0}
+" ""
+mutate "token passed through with:" vm-token '          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}' '          token: ${{ secrets.BWS_ACCESS_TOKEN }}'
+mutate "token in the checkout step" vm-token "      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the VM script" "      - uses: actions/checkout@$sha # v7.0.1
+        env:
+          BWS_ACCESS_TOKEN: \${{ secrets.BWS_ACCESS_TOKEN }}
+      - name: Run the VM script"
+drop_line "vm-setup without the token line" vm-token '          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}'
 must_pass "token in the test job is fine" "${base/'run: |
           for t'/'env:
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
