@@ -275,6 +275,7 @@ export -f gcloud
 mktemp() { printf '%s\n' "$STUB_MKTEMP_DIR"; }
 export -f mktemp
 STUB_RM=$(command -v rm)
+STUB_TEE=$(command -v tee) # the stderr capture runs under PATH=/nonexistent on some bash versions
 export STUB_RM
 rm() { "$STUB_RM" "$@"; }
 # a no-op: the stub mktemp dir is the shared test dir, which must never be removed
@@ -293,9 +294,9 @@ run_bootstrap() {
 		printf '%s\n' "$STUB_ANSWER" >"$stdin"
 	fi
 	if [[ $src == text:* ]]; then
-		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" -c "${src#text:}" bootstrap-under-test "$@" 2> >(tee "$tmp/stderr.txt") 9>&1 <"$stdin")
+		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" -c "${src#text:}" bootstrap-under-test "$@" 2> >("$STUB_TEE" "$tmp/stderr.txt") 9>&1 <"$stdin")
 	else
-		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" "$src" "$@" 2> >(tee "$tmp/stderr.txt") 9>&1 <"$stdin")
+		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" "$src" "$@" 2> >("$STUB_TEE" "$tmp/stderr.txt") 9>&1 <"$stdin")
 	fi
 	rc=$?
 	errtxt=$(<"$tmp/stderr.txt")
