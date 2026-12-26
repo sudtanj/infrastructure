@@ -1,5 +1,7 @@
 # Implementation Plan: CI presetup on the GCP VM over IAP SSH
 
+> **2026-12-26 decision change.** The `vm-setup` job now runs in dilu-runner and calls `dilu-gcp-ssh` (a static Go binary in the image) through `dilu-env`. This retires the `google-cloud-cli` slim image (D3), `bitwarden/sm-action`, `google-github-actions/auth`, the four secret IDs in `ci.yml`, the gcloud retry loop and the `tee` and `vm-setup: ok` capture; the step result is the remote exit status. T019 is redefined accordingly, constitution 1.1.0 exception bullets are reverted in 1.2.0, and the bootstrap binds a custom role (`compute.instances.getGuestAttributes`) instead of `roles/compute.viewer` and `ciDeployProjectGet`. Sections below that still describe the gcloud job record the earlier design.
+
 **Branch**: `001-ci-vm-iap` | **Date**: 2026-12-26 | **Spec**: [spec.md](./spec.md)
 
 **Scope of this document**: assessment and plan only. Nothing here was built or run, no GCP setup was done. Implementation starts after the owner answers the open decisions in the spec and the blocking unverified items below are cleared. `tasks.md` is generated from this plan by `/speckit-tasks` and marks the tasks only the owner can do.
@@ -12,13 +14,13 @@ The honest cost of the key: GCP no longer checks which repository or branch is c
 
 ## Technical Context
 
-**Execution Environment**: job `vm-setup` runs in `google-cloud-cli` slim, pinned by digest (Complexity Tracking). Every other job stays in `docker.io/sudtanj/dilu-runner` pinned by digest. The VM script runs on the VM under its own bash and `sudo`. The bootstrap script runs in the owner's Google Cloud Shell, not in CI. First spike in S5: try the job on the bare hosted runner with no `container:`, which avoids the container problems U6 and U7 (see research D3).
+**Execution Environment**: every job, `vm-setup` included, runs in `docker.io/sudtanj/dilu-runner` pinned by digest; `vm-setup` calls `dilu-gcp-ssh`. The VM script runs on the VM under its own bash and `sudo`. The bootstrap script runs in the owner's Google Cloud Shell, not in CI. First spike in S5: try the job on the bare hosted runner with no `container:`, which avoids the container problems U6 and U7 (see research D3).
 
 **Language/Version**: bash. The VM script targets the VM's bash (version unknown; keep to bash 4 features). The bootstrap targets the owner's bash and uses only bash builtins and `gcloud`, so a stub `gcloud` lets dilu-runner test its logic. CI-side tests target dilu-runner's bash 5.3 builtins.
 
 **Secrets**: `BWS_ACCESS_TOKEN` only, held as a secret of the Environment `vm` and read by one step of the VM job. Bitwarden keys read by that step: `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE`, `GCP_VM_NAME`. No `dilu-env` in the job.
 
-**Primary Dependencies**: `bitwarden/sm-action` and `google-github-actions/auth`, both pinned by commit SHA; `actions/checkout` (already pinned in `ci.yml`); the gcloud image's `gcloud`, `ssh`, `grep`, `tee`. On the VM: `flock` and `timeout` (unverified on the owner's image). On the GCP side: IAP, OS Login and Compute APIs.
+**Primary Dependencies**: `dilu-gcp-ssh` and `dilu-env` from the dilu-runner image; `actions/checkout` (pinned in `ci.yml`). On the VM: `flock` and `timeout` (unverified on the owner's image). On the GCP side: IAP, OS Login and Compute APIs.
 
 **Storage**: N/A. The script keeps its log at `/var/log/vm-setup.log` on the VM and its lock at `/run/vm-setup.lock`.
 
@@ -282,7 +284,7 @@ vm-setup:
 6. set `enable-oslogin=TRUE` and `enable-guest-attributes=TRUE` if they differ (the script prints the OS Login lock-out warning before the OS Login change);
 7. create the service account `ci-deploy` if the describe says NOT_FOUND (any other error stops the run);
 8. bind `roles/compute.viewer` and `roles/compute.osAdminLogin` on the VM, and `roles/iap.tunnelResourceAccessor` on the VM with the condition `destination.port == 22`, each only if the policy lacks it; create the custom project role `ciDeployProjectGet` holding only `compute.projects.get` (U4: the exact permission set `gcloud compute ssh` needs is unverified) and bind it at project level; bind `roles/iam.serviceAccountUser` on the VM's service account when it has one. Unconditional binds pass `--condition=None`. The first bind after creating the account is retried up to 3 times for IAM propagation;
-9. create a key only if the account has no user-managed key or `--new-key` is given, with `umask 077`, into `$d/key.json` where `d=$(mktemp -d)`. It never prints the key. It prints the file path, the existing key IDs (to delete after Bitwarden is updated), and the next steps: copy the key with `tr -d '\n' < PATH` into Bitwarden as `GCP_SA_KEY`, add `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`, delete the key directory (`shred` is unreliable on SSDs and copy-on-write file systems), test with `gcloud compute ssh VM --zone=ZONE --project=PROJECT --tunnel-through-iap`, then delete any open port 22 rule it listed.
+9. create a key only if the account has no user-managed key or `--new-key` is given, with `umask 077`, into `$d/key.json` where `d=$(mktemp -d)`. It prints the key once on stdout as one line (real newlines removed, the `\n` escapes in the private key kept) and deletes the file and directory, also on error or Ctrl-C (an EXIT trap). It prints the existing key IDs (to delete after Bitwarden is updated), and the next steps: save the printed line in Bitwarden as `GCP_SA_KEY`, add `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`, test with `gcloud compute ssh VM --zone=ZONE --project=PROJECT --tunnel-through-iap`, then delete any open port 22 rule it listed.
 No write happens before preflight passes. Exit 0 when every step ended present or created; non-zero on the first failure, with the step named.
 
 ## Moving the pipeline to another repository
@@ -298,12 +300,8 @@ The four Bitwarden secrets and the service account stay where they are. The mach
 
 | Violation | Why Needed | Simpler Alternative Rejected Because |
 |-----------|------------|-------------------------------------|
-| `vm-setup` job runs in `google-cloud-cli` slim, not dilu-runner (Principle I). Tools: `gcloud`, `ssh`. Source: the image's own contents, pinned by digest | IAP SSH needs the gcloud IAP client and an ssh client; the slim variant is the one listing `openssh-client` and works with the runner's mounted node for the node actions | Adding both to dilu-runner is far over its 64 MiB budget and widens an image every job uses; the bare runner host floats and has no pin (kept as the first spike only); a static IAP client means maintaining our own binaries against an undocumented protocol |
-| `bitwarden/sm-action` in place of `dilu-env` (Principle I) | The gcloud image has no `dilu-env` or `bws`; the action loads Bitwarden secrets with the same token, so Principle II holds | A first job in dilu-runner passing values as outputs loses them to output masking; adding `bws` to the gcloud job means installing a tool from the network |
 | A service account key (long-lived), loaded from Bitwarden | The owner's requirement: a moved or new repository must work with no GCP change | WIF needs a provider and IAM edit per repository; a key in GitHub secrets breaks Principle II |
 | GitHub Environment `vm` and a ruleset on `main` | With a key, GCP cannot check the caller, so these are the barrier between any same-repository branch and the key | A plain repository secret lets any branch workflow read the token |
-| `tests/repo.sh` allowlist for one second image | Principle V requires the rules stay enforced, with the one exception exact | Dropping the digest check for that job would let any image in |
-| Four secret IDs in `ci.yml` (Principle VI exception, U15) | `sm-action` may take IDs only; no other way avoids a new tool or a GitHub variable | `bws secret list` needs `bws` downloaded into the key-holding job; a variable breaks Principle II; the owner records the override in the S6 PR |
 | Second, third and fourth test scripts (`vm-setup.sh`, `bootstrap.sh`, `public.sh`) | The VM script, the job text and the bootstrap need their own checks | Folding them into `repo.sh` mixes workflow policy with script lint |
 | Lock, remote timeout and retry loop | A cancelled job leaves the remote script running; a dropped tunnel is a normal event | Relying on GitHub's cancel and one attempt allows overlap and flaky failures |
 | `scripts/gcp/bootstrap.sh` | The one-time setup is about a dozen commands where one skipped step leaves port 22 open or a key lying around; it must be repeatable for a new VM | A manual runbook is where setup drift comes from |
@@ -346,7 +344,7 @@ Order and parallelism: S1 first, because `tests/repo.sh` enforces the constituti
 - Spike first: on a throwaway branch, run `gcloud --version` and `ssh -V` on the bare `ubuntu-24.04` runner with no `container:`. If both exist and the node actions work there, record it. The job would then avoid U6 and U7, at the price of an unpinned image; the owner decides (owner decision 11).
 - Files: none. Follow [quickstart.md](./quickstart.md) steps 0 to 5 (the bootstrap does the GCP part) and checks V1 to V4, V10.
 - Acceptance: V1 to V4 and V10 pass; the roles needed beyond the bootstrap's list, the working `iap_tunnel` binding syntax, the working `--command` quoting, the `sm-action` mapping syntax and the org-policy result are written back into quickstart.md and research.md; the ruleset, the Environment and the Bitwarden secrets exist.
-- Constraints: no firewall rule from `0.0.0.0/0` on port 22 after step 5 of the quickstart; the key file's directory deleted with `rm -r` after it reaches Bitwarden (`shred` is unreliable on SSDs and copy-on-write file systems); run from the owner's shell, not CI.
+- Constraints: no firewall rule from `0.0.0.0/0` on port 22 after step 5 of the quickstart; the key file deleted by the script right after it prints the one-line key; run from the owner's shell, not CI.
 
 ### S6. Workflow job (PR 3, after S2, S3 and S5)
 
@@ -387,7 +385,7 @@ Static checks in dilu-runner on every PR. Except T-trunc and T-stub, they read t
 | First statements of `main` are `umask 077`, then the lock lines with `exit 75`; last statement is `say ok` | `tests/vm-setup.sh` | otherwise |
 | Script has `set -euo pipefail`, no `set -x`, no `env` or `printenv` line, writes to the CI channel only through `say`; size under 65536 bytes | `tests/vm-setup.sh` | otherwise |
 | T-trunc: for each line boundary inside `main`, a copy of the script cut there fails `bash -n` | `tests/vm-setup.sh` | a truncated copy parses (a real parse, not a text match) |
-| T-stub: the bootstrap, run against a stub `gcloud`, prints usage and exits 2 with no arguments, creates nothing when all is present, creates each item once when all is missing, never prints the key | `tests/bootstrap.sh` | otherwise (tests the script's logic, not GCP) |
+| T-stub: the bootstrap, run against a stub `gcloud`, prints usage and exits 2 with no arguments, creates nothing when all is present, creates each item once when all is missing, prints a new key once on stdout as one line and deletes the key file | `tests/bootstrap.sh` | otherwise (tests the script's logic, not GCP) |
 | Bootstrap text: `set -euo pipefail`, `umask 077`, no delete call, a check before each create | `tests/bootstrap.sh` | otherwise |
 | No private-key header, JSON key marker, token shape, private IPv4 or non-allowlisted email in any file | `tests/public.sh` | a line matches (prints file, line, rule; not the text) |
 | UUID-shaped strings only on the four mapping lines of `ci.yml` (U15 override) | `tests/public.sh` | any other UUID, or a mapping line outside `ci.yml` |
