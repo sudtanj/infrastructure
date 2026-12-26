@@ -187,6 +187,8 @@ scan_workflow() {
 
 
 	local j
+	# The vm-setup rules below apply only when that job exists; T019 adds the job and makes them
+	# unconditional, so tests never skip (Principle VII).
 	for j in "${!seen[@]}"; do
 		v=${image[$j]:-}
 		if [[ $j == vm-setup ]]; then

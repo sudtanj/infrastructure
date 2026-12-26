@@ -94,7 +94,15 @@ gcloud() {
 			return 0
 		fi
 		if [[ $q == *roles/owner* ]]; then
+			if [[ ${STUB_ROLES_FAIL:-0} == 1 ]]; then
+				echo "ERROR: (gcloud.projects.get-iam-policy) PERMISSION_DENIED" >&2
+				return 1
+			fi
 			[[ ${STUB_VM_SA:-} == editor ]] && echo roles/editor
+			return 0
+		fi
+		if [[ $fmt == *bindings.role,bindings.condition* ]]; then
+			has tunnel && printf 'roles/iap.tunnelResourceAccessor\t%s\n' "${STUB_TUNNEL_EXPR-destination.port == 22}"
 			return 0
 		fi
 		if [[ $q == *ciDeployProjectGet* ]]; then
@@ -133,6 +141,9 @@ gcloud() {
 			*sourceRanges*) [[ ${STUB_FW_BAD:-} == ranges ]] && echo 0.0.0.0/0 || echo 35.235.240.0/20 ;;
 			*allowed*) [[ ${STUB_FW_BAD:-} == allowed ]] && echo tcp:22,tcp:80 || echo tcp:22 ;;
 			*targetTags*) [[ ${STUB_FW_BAD:-} == tags ]] && echo other-tag || echo iap-ssh ;;
+			*disabled*) [[ ${STUB_FW_BAD:-} == disabled ]] && echo True || echo False ;;
+			*direction*) [[ ${STUB_FW_BAD:-} == direction ]] && echo EGRESS || echo INGRESS ;;
+			*network*) [[ ${STUB_FW_BAD:-} == network ]] && echo https://example.test/global/networks/other || echo https://example.test/global/networks/default ;;
 			*) echo allow-ssh-from-iap-default ;;
 			esac
 		else
@@ -537,11 +548,23 @@ check_real_extras() { # name source
 	[[ -z $(write_calls) ]] || bad "$name: --enable-oslogin aborted, but only after writing something"
 
 	# M3: an existing firewall rule is compared and never changed
-	for v in ranges allowed tags; do
+	for v in ranges allowed tags disabled direction network; do
 		STUB_FW_BAD=$v run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
 		((rc != 0)) || bad "$name: a firewall rule with the wrong $v should stop the run"
 		[[ -z $(write_calls) ]] || bad "$name: a firewall rule with the wrong $v: it wrote something"
 	done
+
+	# a failed owner/editor lookup must not read as "not broad"
+	STUB_VM_SA=dedicated STUB_ROLES_FAIL=1 run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: a failed project IAM policy read should stop the run"
+	[[ -z $(write_calls) ]] || bad "$name: a failed project IAM policy read: it wrote something"
+
+	# an unconditional tunnel binding is warned about, never removed
+	STUB_TUNNEL_EXPR="" run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	[[ $sout == *"unconditional roles/iap.tunnelResourceAccessor"* ]] || bad "$name: an unconditional tunnel binding should be warned about"
+	[[ $(write_calls) != *remove* ]] || bad "$name: an unconditional tunnel binding was removed"
+	run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	[[ $sout != *"unconditional roles/iap"* ]] || bad "$name: a conditional tunnel binding should not be warned about"
 
 	# M4, M5: tunnel binding with a port condition, viewer on the instance, one custom project role
 	run_bootstrap "$src" "" 0 "${pa[@]}" --enable-oslogin

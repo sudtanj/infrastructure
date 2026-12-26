@@ -349,6 +349,7 @@ if [[ -f $workflow ]]; then
 	if [[ -n $jt ]]; then
 		check_job "$workflow vm-setup" "$jt"
 	else
+		# T019 removes this skip (the job exists from then on), so tests never skip (Principle VII).
 		job_skipped=1
 	fi
 fi

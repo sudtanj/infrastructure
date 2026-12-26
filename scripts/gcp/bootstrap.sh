@@ -97,10 +97,11 @@ else
 	broad=""
 	if [[ $vm_sa == *-compute"@"developer.gserviceaccount.com ]]; then
 		broad="is the default compute service account"
-	elif [[ -n $(gcloud projects get-iam-policy "$project" --flatten='bindings[].members' \
-		--filter="bindings.members='serviceAccount:$vm_sa' AND (bindings.role='roles/owner' OR bindings.role='roles/editor')" \
-		--format='value(bindings.role)') ]]; then
-		broad="holds roles/owner or roles/editor on the project"
+	else
+		roles_held=$(gcloud projects get-iam-policy "$project" --flatten='bindings[].members' \
+			--filter="bindings.members='serviceAccount:$vm_sa' AND (bindings.role='roles/owner' OR bindings.role='roles/editor')" \
+			--format='value(bindings.role)') || die "cannot read the project IAM policy"
+		[[ -z $roles_held ]] || broad="holds roles/owner or roles/editor on the project"
 	fi
 	if [[ -n $broad ]]; then
 		((allow_broad)) ||
@@ -150,8 +151,12 @@ if [[ -n $(gcloud compute firewall-rules list --project="$project" --filter="nam
 	fw_ranges=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(sourceRanges.list())')
 	fw_allowed=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(allowed[].map().firewall_rule().list())')
 	fw_tags=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(targetTags.list())')
-	[[ ${fw_ranges//;/,} == 35.235.240.0/20 && ${fw_allowed//;/,} == tcp:22 && ${fw_tags//;/,} == "$tag" ]] ||
-		die "firewall rule $rule exists but is not exactly: source 35.235.240.0/20, allow tcp:22, target tag $tag. Fix it yourself; this script never changes a rule."
+	fw_disabled=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(disabled)')
+	fw_direction=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(direction)')
+	fw_network=$(gcloud compute firewall-rules describe "$rule" --project="$project" --format='value(network)')
+	[[ ${fw_ranges//;/,} == 35.235.240.0/20 && ${fw_allowed//;/,} == tcp:22 && ${fw_tags//;/,} == "$tag" &&
+		${fw_disabled^^} == FALSE && $fw_direction == INGRESS && ${fw_network##*/} == "$net" ]] ||
+		die "firewall rule $rule exists but is not exactly: enabled, ingress, network $net, source 35.235.240.0/20, allow tcp:22, target tag $tag. Fix it yourself; this script never changes a rule."
 	say "firewall present"
 else
 	gcloud compute firewall-rules create "$rule" --project="$project" --network="$net" \
@@ -228,6 +233,15 @@ bind() {
 }
 bind roles/compute.viewer "compute instances" "$vm" --zone="$zone" --project="$project"
 bind roles/compute.osAdminLogin "compute instances" "$vm" --zone="$zone" --project="$project"
+# An unconditional tunnel binding for this account lets it reach every port; warn, never remove it.
+tunnel_rows=$(gcloud iap web get-iam-policy --resource-type=iap_tunnel --instance="$vm" --zone="$zone" --project="$project" \
+	--flatten='bindings[].members' \
+	--filter="bindings.role='roles/iap.tunnelResourceAccessor' AND bindings.members='serviceAccount:$sa_email'" \
+	--format='value(bindings.role,bindings.condition.expression)') || die "cannot read the IAP tunnel policy"
+while IFS=$'\t' read -r row_role row_expr; do
+	[[ -n $row_role && -z ${row_expr// /} ]] || continue
+	echo "bootstrap: WARNING $sa_email has an unconditional roles/iap.tunnelResourceAccessor binding on $vm, which is broader than port 22; remove it yourself once the conditional one works"
+done <<<"$tunnel_rows"
 cond=(--condition='expression=destination.port == 22,title=ssh-port-22-only')
 cond_filter=" AND bindings.condition.expression='destination.port == 22'"
 bind roles/iap.tunnelResourceAccessor "iap web" --resource-type=iap_tunnel --instance="$vm" --zone="$zone" --project="$project"
@@ -252,7 +266,8 @@ if [[ -n $keys && $new_key == 0 ]]; then
 else
 	d=$(mktemp -d)
 	key_file=$d/key.json
-	gcloud iam service-accounts keys create "$key_file" --iam-account="$sa_email" --project="$project"
+	gcloud iam service-accounts keys create "$key_file" --iam-account="$sa_email" --project="$project" ||
+		{ rmdir "$d" 2>/dev/null; die "could not create the key"; }
 	say "key created, written to $key_file"
 	for key in $keys; do
 		say "old key ${key##*/}: delete it after Bitwarden holds the new key"

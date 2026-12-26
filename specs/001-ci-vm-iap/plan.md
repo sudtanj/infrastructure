@@ -376,6 +376,10 @@ Static checks in dilu-runner on every PR. Except T-trunc and T-stub, they read t
 | No `pull_request_target`, `strict-host-key-checking=no` or `StrictHostKeyChecking=no` in workflows | `tests/repo.sh` | present |
 | Workflows hold no `<<:`, anchors or aliases, or flow-style job maps | `tests/repo.sh` | present (fails closed, because the parser cannot read them) |
 | Third-party actions (`sm-action`, `auth`, `checkout`) pinned to a 40-character SHA | `tests/repo.sh` | tag or branch ref |
+| After the `sm-action` step in `vm-setup`, only `google-github-actions/auth` and `run` steps follow (constitution Principle I, T019) | `tests/repo.sh` | any other `uses:` after the load step |
+| `vm-setup` text has no `--log-http`, `--verbosity=debug` or `ssh -v` (Principle III, T019) | `tests/repo.sh` | present |
+| `vm-setup` has no `actions/cache` step and no `cache:` key (Principle VII, T019) | `tests/repo.sh` | present |
+| The vm-setup rules in `tests/repo.sh` and `tests/vm-setup.sh` run unconditionally once the job exists (Principle VII, T019) | `tests/repo.sh`, `tests/vm-setup.sh` | a skip path remains |
 | Command has `--tunnel-through-iap`, `--strict-host-key-checking=yes`, `--ssh-key-expire-after`, `timeout -k 10 840`, `shell: bash`, `tee`, the `vm-setup: ok` grep, and no background operator | `tests/vm-setup.sh` | missing or present |
 | Script top level is only comments, `main() {` and `main "$@"` as the last line | `tests/vm-setup.sh` | other top-level statements |
 | First statements of `main` are `umask 077`, then the lock lines with `exit 75`; last statement is `say ok` | `tests/vm-setup.sh` | otherwise |

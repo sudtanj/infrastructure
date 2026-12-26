@@ -29,6 +29,8 @@ Run it from the owner's own shell with `gcloud` and `gh` signed in as a project 
    gcloud compute instances start VM --zone=ZONE
    ```
 
+   The bootstrap check is shallow on purpose: it covers only a direct project-level `roles/owner` or `roles/editor` and the default compute account. It misses folder and organisation grants, group memberships, and roles such as `roles/compute.admin` or `roles/iam.serviceAccountTokenCreator`. That is why the VM must run as a dedicated account with no roles, rather than relying on the check.
+
    `VM_SA_EMAIL` is `vm-runner@PROJECT_ID.iam.gserviceaccount.com`. Grant it nothing beyond what the VM's own workloads need, and pick the narrowest `--scopes` they need; `logging-write` is only a starting point (unverified). A VM with no service account is fine too: the bootstrap prints `vm service account absent`.
 
 1. Check that the organisation allows service account keys. New organisations enforce `iam.disableServiceAccountKeyCreation` by default; a project with no organisation is not affected.
