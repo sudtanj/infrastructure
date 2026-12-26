@@ -17,7 +17,12 @@
 -->
 
 **Execution Environment**: `docker.io/sudtanj/dilu-runner` pinned by digest (default). Static
-bash 5.3, `bws`, `dilu-env`; no coreutils, no package manager, no network tools, uid 65532.
+bash 5.3, `bws`, `dilu-env`; no coreutils, no package manager, no network tools, uid 65532. A job
+may use another image only for a tool dilu-runner cannot hold: pin it by digest, name the tool and
+the image in a Complexity Tracking row, and allowlist it by job name in `tests/repo.sh`. That job
+has no `dilu-env`; it reads only `BWS_ACCESS_TOKEN`, on the one step that loads Bitwarden secrets
+with `bitwarden/sm-action` pinned by commit SHA, and only `google-github-actions/auth` and its own
+`run` steps follow that step.
 
 **Language/Version**: [default: bash 5.3 builtins only; otherwise justify, e.g. a Go static binary]
 
@@ -47,7 +52,7 @@ bash 5.3, `bws`, `dilu-env`; no coreutils, no package manager, no network tools,
 
 | Gate | Result |
 |------|--------|
-| I. Runs in dilu-runner by digest | |
+| I. Runs in dilu-runner by digest; any other image has a Complexity Tracking row and a `tests/repo.sh` allowlist entry | |
 | II. Only `BWS_ACCESS_TOKEN` on CI | |
 | III. Nothing private in public logs; a job without `dilu-env` masks what it loads | |
 | IV. Simplicity: every extra piece has a Complexity Tracking row | |
