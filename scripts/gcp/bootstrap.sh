@@ -264,6 +264,13 @@ else
 	gcloud compute instances add-metadata "$vm" --zone="$zone" --project="$project" --metadata=enable-guest-attributes=TRUE
 	say "guest-attributes created"
 fi
+# The guest agent publishes host keys at boot; dilu-gcp-ssh pins them and refuses to connect without an ed25519 key.
+if keys=$(gcloud compute instances get-guest-attributes "$vm" --zone="$zone" --project="$project" --query-path=hostkeys/ \
+	--flatten='queryValue.items[]' --format='value(queryValue.items.key)' 2>&1) && [[ $keys == *ssh-ed25519* ]]; then
+	say "hostkeys present"
+else
+	echo "bootstrap: WARNING no ssh-ed25519 host key is published in guest attributes; reboot the VM once so it publishes one, then run this script again to check"
+fi
 
 step=account
 say "== account"
@@ -304,7 +311,6 @@ bind() {
 	retry_binds=0
 	say "$role created"
 }
-bind roles/compute.viewer "compute instances" "$vm" --zone="$zone" --project="$project"
 bind roles/compute.osAdminLogin "compute instances" "$vm" --zone="$zone" --project="$project"
 # An unconditional tunnel binding for this account lets it reach every port; warn, never remove it.
 # Bound on the project: GA gcloud has no instance-level iap_tunnel policy. ci-deploy can log in only to this VM (OS Login role above).
@@ -322,16 +328,23 @@ cond_filter=" AND bindings.condition.expression='destination.port == 22'"
 bind roles/iap.tunnelResourceAccessor projects "$project"
 cond=(--condition=None)
 cond_filter=""
-# gcloud compute ssh reads project metadata; compute.projects.get is the one project-wide permission.
-project_role=ciDeployProjectGet
-if [[ -n $(gcloud iam roles list --project="$project" --filter="name='projects/$project/roles/$project_role'" --format='value(name)') ]]; then
-	say "role-$project_role present"
+# dilu-gcp-ssh reads the VM and its guest attributes (host keys) and nothing else.
+# No destination.ip condition on the tunnel binding: the VM's internal IP can change when the script restarts it.
+vm_role=ciDeployVmRead
+if [[ -n $(gcloud iam roles list --project="$project" --filter="name='projects/$project/roles/$vm_role'" --format='value(name)') ]]; then
+	say "role-$vm_role present"
 else
-	gcloud iam roles create "$project_role" --project="$project" --title="CI deploy project read" \
-		--description="compute.projects.get only, for gcloud compute ssh" --permissions=compute.projects.get --stage=GA
-	say "role-$project_role created"
+	gcloud iam roles create "$vm_role" --project="$project" --title="CI deploy VM read" \
+		--description="compute.instances.get and getGuestAttributes, for dilu-gcp-ssh" \
+		--permissions=compute.instances.get,compute.instances.getGuestAttributes --stage=GA
+	say "role-$vm_role created"
 fi
-bind "projects/$project/roles/$project_role" projects "$project"
+bind "projects/$project/roles/$vm_role" "compute instances" "$vm" --zone="$zone" --project="$project"
+# Older runs bound roles/compute.viewer; this script never removes a binding.
+if [[ -n $(gcloud compute instances get-iam-policy "$vm" --zone="$zone" --project="$project" --flatten='bindings[].members' \
+	--filter="bindings.role='roles/compute.viewer' AND bindings.members='serviceAccount:$sa_email'" --format='value(bindings.role)') ]]; then
+	echo "bootstrap: WARNING $sa_email still holds roles/compute.viewer on $vm from an older run; remove it yourself, it is no longer needed"
+fi
 [[ -z $vm_sa ]] || bind roles/iam.serviceAccountUser "iam service-accounts" "$vm_sa" --project="$project"
 
 step=key
@@ -362,5 +375,5 @@ say "2. add these to Bitwarden: GCP_PROJECT_ID=$project GCP_ZONE=$zone GCP_VM_NA
 if [[ -n $key_file ]]; then
 	say "3. remove the key directory: rm -r ${key_file%/*}"
 fi
-echo "bootstrap: 4. test IAP login: gcloud compute ssh $vm --zone=$zone --project=$project --tunnel-through-iap"
-say "5. remove any 0.0.0.0/0 port 22 rule listed above, once that login works"
+say "4. test IAP login: run the vm-setup job from main in GitHub Actions"
+say "5. remove any 0.0.0.0/0 port 22 rule listed above, once that job passes"
