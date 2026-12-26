@@ -21,7 +21,7 @@ jobs:
   deploy:
     runs-on: ubuntu-24.04
     container:
-      image: docker.io/sudtanj/dilu-runner@sha256:21ea49a6ee9d8917e1e43795fc3ce1dcd1939c098f8a0968b8099eefa2b0b61f
+      image: docker.io/sudtanj/dilu-runner@sha256:4bc37e89e50ca00421a237505a4ed80f41f77680df615f162e6981149af56d45
     steps:
       - run: scripts/deploy/run.sh
         shell: dilu-env bash --noprofile --norc -euo pipefail {0}
