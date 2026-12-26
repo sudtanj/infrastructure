@@ -278,6 +278,68 @@ check_trunc() {
 	fi
 }
 
+# --- runtime: a copy of the script with its paths moved into the temp dir, run for real ---------------
+
+# dilu-runner has no mkdir, mv or flock. Where one is missing, a builtin stand-in keeps the script's
+# own logic running (the temp dir already exists, so mkdir has nothing to do). Only a real flock can
+# test the lock, so without it the lock assertions are dropped and a note says so.
+runtime_flock=1
+command -v flock >/dev/null || runtime_flock=0
+if ! command -v mkdir >/dev/null; then
+	mkdir() { :; }
+	export -f mkdir
+fi
+if ! command -v mv >/dev/null; then
+	mv() {
+		local body
+		body=$(<"$1")
+		printf '%s\n' "$body" >"$2"
+	}
+	export -f mv
+fi
+if ((!runtime_flock)); then
+	flock() { return 0; }
+	export -f flock
+fi
+
+# check_runtime NAME TEXT: first run writes the marker, second run changes nothing, and a held
+# lock makes a run exit 75 with "vm-setup: busy".
+check_runtime() {
+	local name=$1 s=$2 dir=${TMPDIR:-/tmp} id=vmtest.$$ out rc tries=0 holder
+	[[ -d $dir && -w $dir ]] || dir=$PWD
+	local lock=$dir/$id.lock copy=$dir/$id.sh
+	s=${s//"/run/vm-setup.lock"/$lock}
+	s=${s//"/var/log/vm-setup.log"/$dir/$id.log}
+	s=${s//"/var/lib/vm-setup"/$dir}
+	s=${s//'$dir/version'/'$dir/'$id}
+	printf '%s\n' "$s" >"$copy"
+	printf '0\n' >"$dir/$id"
+
+	out=$("$BASH" "$copy" 2>&1)
+	rc=$?
+	((rc == 0)) || add "$name" runtime "first run exited $rc: $out"
+	[[ $out == *"vm-setup: marker changed"* ]] || add "$name" runtime "first run should print 'vm-setup: marker changed'"
+	[[ $out == *"vm-setup: ok" ]] || add "$name" runtime "first run should end with 'vm-setup: ok'"
+	out=$("$BASH" "$copy" 2>&1)
+	rc=$?
+	((rc == 0)) || add "$name" runtime "second run exited $rc: $out"
+	[[ $out == *"vm-setup: marker unchanged"* ]] || add "$name" runtime "second run should print 'vm-setup: marker unchanged'"
+	[[ $out == *"vm-setup: ok" ]] || add "$name" runtime "second run should end with 'vm-setup: ok'"
+
+	if ((runtime_flock)); then
+		flock "$lock" "$BASH" -c 'read -r -t 5 <> <(:)' &
+		holder=$!
+		while flock -n "$lock" "$BASH" -c : && ((tries++ < 50)); do
+			read -r -t 0.1 <> <(:) || :
+		done
+		out=$("$BASH" "$copy" 2>&1)
+		rc=$?
+		((rc == 75)) || add "$name" runtime "a held lock should make the run exit 75, got $rc"
+		[[ $out == *"vm-setup: busy"* ]] || add "$name" runtime "a held lock should print 'vm-setup: busy'"
+		kill "$holder" 2>/dev/null
+		wait "$holder" 2>/dev/null
+	fi
+}
 # --- job text -------------------------------------------------------------------------------
 
 # job_text NAME: prints the lines of the workflow job NAME from stdin.
@@ -338,6 +400,7 @@ if [[ -f $script ]]; then
 	text=$(<"$script")
 	check_script "$script" "$text"
 	check_trunc "$script" "$text"
+	check_runtime "$script" "$text"
 else
 	add "$script" missing "scripts/vm/setup.sh does not exist yet"
 fi
@@ -645,9 +708,18 @@ wf=$'name: x\njobs:\n  test:\n    runs-on: a\n  vm-setup:\n    needs: test\n    
 [[ $(job_text vm-setup <<<"$wf") == $'  vm-setup:\n    needs: test\n    steps: []' ]] || st "job_text did not isolate vm-setup"
 [[ -z $(job_text missing <<<"$wf") ]] || st "job_text found a job that is not there"
 
+# the runtime check must catch a marker check that never matches
+if [[ -f $script ]]; then
+	msgs=()
+	old='if [[ -f $dir/version && $(<"$dir/version") == "$version" ]]; then'
+	check_runtime fixture "${text/"$old"/if false; then}"
+	[[ "${msgs[*]:-}" == *"marker unchanged"* ]] || st "the runtime check missed a marker check replaced by if false"
+fi
+
 fail=$real_fail
 ((st_fail)) && fail=1
 if ((!fail)); then
+	((runtime_flock)) || echo "note: flock is missing here, so the lock assertions did not run"
 	if ((job_skipped)); then
 		echo "ok vm-setup: script checks passed; job text checks skipped (no vm-setup job in $workflow yet)"
 	else
