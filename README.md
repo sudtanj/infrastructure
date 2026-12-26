@@ -10,7 +10,10 @@ defaults, names and limits chosen for one owner, and no promise of support or st
 Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.com/r/sudtanj/dilu-runner)
 ([source](https://github.com/sudtanj/dilu)), pinned by digest. The image has static bash 5.3,
 the Bitwarden Secrets Manager CLI `bws` and `dilu-env`, and nothing else: no coreutils, no package
-manager, no `curl` or `git`. Scripts here use bash builtins.
+manager, no `curl` or `git`. Scripts here use bash builtins. One job may use another
+digest-pinned image when it needs a tool dilu-runner cannot hold. It then has no `dilu-env`: it
+loads Bitwarden secrets with an action pinned by commit SHA and reads only `BWS_ACCESS_TOKEN`.
+The planned `vm-setup` job (feature `001-ci-vm-iap`) will be that job; it is not in CI yet.
 
 CI holds one secret, `BWS_ACCESS_TOKEN`, a Bitwarden machine-account token. A step that needs
 secrets runs through `dilu-env`, which loads the keys listed in `DILU_KEYS` from Bitwarden,
@@ -30,13 +33,21 @@ jobs:
           DILU_KEYS: DEPLOY_KEY
 ```
 
-Logs are public. Never commit a secret value; name secrets by their Bitwarden key.
+Logs are public. Never commit a secret value; name secrets by their Bitwarden key. The repository
+is public, so keep real project IDs, VM names, account emails and private IPs out too; docs use
+placeholders. A new run on a pull request cancels the stale one; runs on `main` are never cancelled.
 
 ## Layout
 
 - `.github/workflows/ci.yml`: syntax-checks every `*.sh` and runs `tests/*.sh` inside dilu-runner.
 - `tests/repo.sh`: fails if a workflow job is not pinned to the same dilu-runner digest, or if a
   workflow reads any secret other than `BWS_ACCESS_TOKEN`.
+- `tests/public.sh`: fails if a tracked file holds a key, token, private IP, personal email or
+  stray UUID. It prints file, line and rule, never the matched text.
+- `tests/vm-setup.sh` and `tests/bootstrap.sh`: check the VM script, and run the bootstrap against
+  a stub `gcloud`.
+- `scripts/vm/setup.sh`: the idempotent presetup CI will stream to the VM over IAP SSH.
+- `scripts/gcp/bootstrap.sh`: one-time, repeatable GCP preparation, run from the owner's shell.
 - `.specify/`: [Spec Kit](https://github.com/github/spec-kit) setup. The constitution in
   `.specify/memory/constitution.md` holds the rules, and the plan and tasks templates default to
   dilu-runner.

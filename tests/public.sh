@@ -14,8 +14,8 @@ cd "${0%/*}/.." || exit 1
 hex='[0-9a-fA-F]'
 uuid="$hex{8}-$hex{4}-$hex{4}-$hex{4}-$hex{12}"
 re_key_header='-----BEG''IN [A-Z ]*PRIV''ATE KEY-----'
-re_key_json_a='(^|[^`])"private''_key"'
-re_key_json_b='(^|[^`])"type"[[:space:]]*:[[:space:]]*"service''_account"'
+re_key_json_a='"private''_key"'
+re_key_json_b='"type"[[:space:]]*:[[:space:]]*"service''_account"'
 re_token_gh='(^|[^A-Za-z0-9_])(gh[pousr]''_[A-Za-z0-9]{20,}|github''_pat_[A-Za-z0-9_]{20,})'
 re_token_aws='(^|[^A-Za-z0-9])AK''IA[0-9A-Z]{16}'
 re_token_bws="(^|[^0-9A-Za-z.])0\\.$uuid\\."
@@ -152,7 +152,7 @@ expect email-allow-github "12345+name${at}users.noreply.github.com" README.md ""
 expect email-lookalike "xnoreply${at}anthropic.com.evil.org" README.md email
 expect email-mixed "noreply${at}anthropic.com and bob${at}example.org" README.md email
 bt='`'
-expect key-marker-in-backticks "see ${bt}\"private""_key\"${bt} in docs" README.md ""
+expect key-marker-in-backticks "see ${bt}\"private""_key\"${bt} in docs" README.md key-json-marker
 expect key-marker-json-line "  \"private""_key\": \"x\"," README.md key-json-marker
 expect email-version-ref "uses: foo/bar${at}v1.2.3" README.md ""
 expect email-sha-ref "image${at}sha256:0123" README.md ""

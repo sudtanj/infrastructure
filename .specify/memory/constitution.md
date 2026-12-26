@@ -18,6 +18,12 @@ promise of support or stable interfaces.
 - A step that needs secrets MUST load them through `dilu-env`, list the keys it needs in
   `DILU_KEYS`, and set `BWS_ACCESS_TOKEN` on that step only, never on the job.
 - Moving to a new dilu-runner digest is one change that updates every pin together.
+- A job MAY run in another image only when it needs a tool dilu-runner cannot hold. The image
+  MUST be pinned by digest, the feature's `plan.md` Complexity Tracking MUST name the tool and the
+  image, and `tests/repo.sh` MUST allowlist the image by job name. Such a job has no `dilu-env`.
+  It MAY read only `BWS_ACCESS_TOKEN`, set on the single step that loads Bitwarden secrets with
+  an action pinned by commit SHA, and it MUST read every other secret and setting from
+  Bitwarden.
 
 Rationale: one small, known image makes every job reproducible and keeps secret handling in one
 audited place, whichever CI vendor runs it.
@@ -40,6 +46,9 @@ token means one value to rotate and audit.
   MUST NOT contain a secret value or anything derived from it.
 - Jobs MUST NOT print secrets, with or without `set -x`. `dilu-env` masks loaded values; a script
   that derives a new secret value (for example a signed URL) MUST mask it before use.
+- A job without `dilu-env` MUST load secrets with an action that masks them, and a real log MUST
+  be read once to confirm it. It MUST mask any value it derives, MUST NOT upload artifacts, and
+  its scripts MUST limit what they print and MUST NOT print secrets or the environment.
 
 Rationale: anyone on the internet can read every log of this repository.
 
@@ -57,8 +66,43 @@ Rationale: every extra layer is paid for by every pipeline that passes through i
 - Tests are bash scripts in `tests/`, run by `.github/workflows/ci.yml` inside dilu-runner. A
   test exits non-zero on failure and prints which check failed.
 - `tests/repo.sh` enforces Principles I and II on the workflows. It MUST stay green.
+- A criterion that needs live infrastructure MAY be tested by a workflow job that runs on `main`,
+  provided a test in `tests/` checks the workflow text that guards it.
+- `tests/public.sh` enforces Principle VI on tracked files. It MUST stay green.
 
 Rationale: a change nobody can test in the image it runs in is a change nobody can trust.
+
+
+### VI. Public Repository, Security First
+
+- This repository is public. Anyone can read every tracked file, commit message, pull request and log.
+- A secret, credential, key, token, password, private IP address or personal email address MUST NOT be
+  hardcoded in any tracked file, including docs, tests, fixtures and commit messages.
+- Real identifiers (project ID, project number, VM name, Bitwarden secret IDs, account emails) MUST
+  also stay out, unless the feature's plan.md justifies each one in Complexity Tracking. Docs, tests
+  and fixtures use placeholders.
+- Every change MUST consider its security impact, and when options differ the choice defaults to the
+  safer one.
+- Only an explicit owner instruction overrides this principle, and the plan or the pull request MUST
+  record the override: the instruction quoted, and the identifiers it covers.
+
+Rationale: a public repo leaks whatever it holds, forever, in its history. Keeping values out is
+cheaper than rotating them.
+
+### VII. Lean, Fast Runs
+
+- Every CI run MUST use as little time, compute, memory, network and storage as it can, and run
+  only the steps it needs.
+- A run MUST reuse work where it can: cache dependencies, tool downloads and build layers with a
+  cache keyed on the inputs that change them, and skip work whose inputs did not change.
+- A cache MUST NOT hold a secret, a credential or anything Principle VI keeps out, and a cache miss
+  MUST still produce a correct run.
+- Jobs that do not depend on each other run in parallel; jobs that do use `needs:`. Every job sets
+  `timeout-minutes`.
+- A change that makes a run slower or heavier MUST say why in its plan or pull request.
+
+Rationale: CI minutes, runner memory and the owner's wait are all finite, and waste repeats on
+every push.
 
 ## Development Workflow
 
@@ -77,5 +121,6 @@ Rationale: a change nobody can test in the image it runs in is a change nobody c
   for adding a principle or materially expanding guidance, PATCH for wording fixes.
 - Reviewers MUST check each pull request against these principles. A violation without a
   Complexity Tracking entry blocks merge.
+- Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-25
+**Version**: 1.1.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-26

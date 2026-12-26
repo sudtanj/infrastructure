@@ -201,7 +201,7 @@ How the exception stays small: the IDs appear only in `.github/workflows/ci.yml`
 
 **Enforcement test** (`tests/public.sh`, bash builtins only, because dilu-runner has no `grep` and no `git`). It walks every regular file under the repo root with `globstar` and `dotglob`, skips `.git/`, reads each line with `read -r` and matches with `[[ =~ ]]`. In CI the checkout holds only tracked files. On a match it prints `FAIL <file>:<line> <rule>` and never the matched text, so a leak is not echoed into the public log. Rules:
 - a private-key header (`-----BEGIN` followed by `PRIVATE KEY-----`);
-- the JSON key markers `"private_key"` and `"type": "service_account"`;
+- the JSON key file markers: its private key field and its account type field set to the service account value;
 - a UUID-shaped string, except on an allowlisted mapping line in `.github/workflows/ci.yml` (the U15 override). The allowlist is one path plus one line pattern, with a comment citing the override;
 - a token shape: `ghp_`, `github_pat_`, `gho_`, `AKIA` plus 16 characters, and a Bitwarden access token (`0.`, a UUID, then `.`);
 - a private IPv4 address (`10.x`, `172.16` to `172.31`, `192.168`);
@@ -442,7 +442,7 @@ Assume it shipped and broke. The five likeliest causes (Principle VI adds a sixt
 - I11. After any run, no ssh, gcloud or tunnel process from it survives the step, and its OS Login key expires within the configured time.
 - I12. For any proper prefix of the VM script that cuts inside `main`, bash reports a syntax error and runs no statement.
 - I13. For any state of GCP as the stub models it, running the bootstrap twice leaves the second run with no create, enable or write call; and no run prints the key or deletes anything.
-- I14. For any tracked file, no line matches a private-key header, the `"private_key"` or `"type": "service_account"` markers, a token shape, a private IPv4 address or a non-allowlisted email.
+- I14. For any tracked file, no line matches a private-key header, the key file's private key field or its account type field, a token shape, a private IPv4 address or a non-allowlisted email.
 - I15. For any tracked file other than `.github/workflows/ci.yml`, no UUID-shaped string appears; in `ci.yml` one appears only on a line of the form `<id> > <KEY>` for the four Bitwarden keys.
 - I16. For any failing check in `tests/public.sh`, the output names file, line and rule and never contains the matched text.
 

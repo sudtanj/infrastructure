@@ -514,17 +514,21 @@ else
 	gcloud iam service-accounts create ci-deploy --project="$project"
 	echo "bootstrap: account created"
 fi
-bind() { # role, then the gcloud words that name the resource
-	if [[ -n $(gcloud "${@:2}" get-iam-policy --filter="bindings.role=$1 AND bindings.members:serviceAccount:$sa_email" --format='value(bindings.role)') ]]; then
-		echo "bootstrap: $1 present"
+bind() { # role, command group, then the resource arguments (valid gcloud shape: group verb RESOURCE flags)
+	local role=$1 group=$2
+	shift 2
+	local -a words
+	read -r -a words <<<"$group"
+	if [[ -n $(gcloud "${words[@]}" get-iam-policy "$@" --flatten='bindings[].members' --filter="bindings.role=$role AND bindings.members=serviceAccount:$sa_email" --format='value(bindings.role)') ]]; then
+		echo "bootstrap: $role present"
 	else
-		gcloud "${@:2}" add-iam-policy-binding --member="serviceAccount:$sa_email" --role="$1"
-		echo "bootstrap: $1 created"
+		gcloud "${words[@]}" add-iam-policy-binding "$@" --member="serviceAccount:$sa_email" --role="$role"
+		echo "bootstrap: $role created"
 	fi
 }
 bind roles/compute.viewer projects "$project"
-bind roles/compute.osAdminLogin compute instances "$vm"
-bind roles/iap.tunnelResourceAccessor iap web
+bind roles/compute.osAdminLogin "compute instances" "$vm" --zone="$zone" --project="$project"
+bind roles/iap.tunnelResourceAccessor "iap web" --resource-type=iap_tunnel --instance="$vm" --zone="$zone" --project="$project"
 keys=$(gcloud iam service-accounts keys list --iam-account="$sa_email" --managed-by=user --format='value(name)')
 if [[ -z $keys || $newkey == 1 ]]; then
 	file=${TMPDIR:-/tmp}/ci-deploy-key-$$.json

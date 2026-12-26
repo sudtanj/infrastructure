@@ -16,9 +16,12 @@
   the iteration process.
 -->
 
-**Execution Environment**: `docker.io/sudtanj/dilu-runner` pinned by digest (default; any other
-image needs a Complexity Tracking row). Static bash 5.3, `bws`, `dilu-env`; no coreutils, no
-package manager, no network tools, uid 65532.
+**Execution Environment**: `docker.io/sudtanj/dilu-runner` pinned by digest (default). Static
+bash 5.3, `bws`, `dilu-env`; no coreutils, no package manager, no network tools, uid 65532. A job
+may use another image only for a tool dilu-runner cannot hold: pin it by digest, name the tool and
+the image in a Complexity Tracking row, and allowlist it by job name in `tests/repo.sh`. That job
+has no `dilu-env`; it reads only `BWS_ACCESS_TOKEN`, on the one step that loads Bitwarden secrets
+with an action pinned by commit SHA.
 
 **Language/Version**: [default: bash 5.3 builtins only; otherwise justify, e.g. a Go static binary]
 
@@ -44,7 +47,17 @@ package manager, no network tools, uid 65532.
 
 *GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
 
-[Gates determined based on constitution file. Always include: runs in dilu-runner? only BWS_ACCESS_TOKEN on CI? nothing private in logs? every acceptance criterion has a test?]
+[Gates determined based on constitution file. Always include one row each:]
+
+| Gate | Result |
+|------|--------|
+| I. Runs in dilu-runner by digest; any other image has a Complexity Tracking row and a `tests/repo.sh` allowlist entry | |
+| II. Only `BWS_ACCESS_TOKEN` on CI | |
+| III. Nothing private in public logs; a job without `dilu-env` masks what it loads | |
+| IV. Simplicity: every extra piece has a Complexity Tracking row | |
+| V. Every acceptance criterion has a test; `tests/repo.sh` and `tests/public.sh` stay green | |
+| VI. Public repository: no secret, key, private IP, personal email or real identifier in any tracked file, commit message or PR text | |
+| VII. Lean, fast runs: caches keyed on inputs, parallel jobs, `timeout-minutes`, any slowdown explained | |
 
 ## Project Structure
 
