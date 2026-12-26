@@ -22,7 +22,7 @@ After a commit lands on `main` and the tests pass, CI opens an IAP-tunnelled SSH
 
 **Why this priority**: This is the whole feature. Without it nothing else has value.
 
-**Independent Test**: Push a commit to `main` with a script that writes a marker and exits 0, then another that exits 7. The first run is green and the marker exists on the VM. The second run is red.
+**Independent Test**: Push a commit to `main` with a script that writes a marker and exits 0. The run is green and the marker exists on the VM. The failing case (a script that exits 7) is tried only from the owner's own shell, never as a push to `main` (quickstart V2).
 
 **Acceptance Scenarios**:
 
@@ -68,17 +68,19 @@ The owner keeps port 22 closed to the internet, holds no GCP key in GitHub, and 
 
 The repository is public, so the job log is public. The script's output in that log shows no secret.
 
-**Why this priority**: The VM job has no masking (see plan), so the guard is the script's design.
+**Why this priority**: The VM job has no `dilu-env` masking (see plan), so the guard is the script's output rule plus explicit masks of the identifiers.
 
-**Independent Test**: Read the log of a run. It holds only progress lines and the exit status.
+**Independent Test**: Read the log of a run. Every line the script wrote is a progress line, and no secret appears anywhere in the log.
 
 **Acceptance Scenarios**:
 
-1. **Given** a run, **When** the log is read, **Then** it holds step lines from the script and no command output or environment dump.
+1. **Given** a run, **When** the log is read, **Then** the script's own output holds only step lines, with no command output or environment dump. Lines printed by the connection tools themselves are outside the script's control; identifiers in them are masked where possible and the rest is accepted (owner decision 3).
 2. **Given** the script needs a secret, **When** it runs, **Then** the VM fetches that secret itself and CI never carries it.
 
 ### Edge Cases
 
+- The stream drops partway through the script: nothing runs from a cut copy, and a missing `ok` line fails the job.
+- GitHub cancels or times out the job while the script runs: the script keeps running on the VM, a later run exits as busy, and the remote time limit ends it.
 - The VM is stopped or deleted: the job fails with a tunnel or instance error and does not retry forever.
 - The tunnel connects but SSH hangs: the job times out at a set limit.
 - The VM's host key changes (rebuilt VM): the job fails closed and does not trust the new key silently.
@@ -94,18 +96,20 @@ The repository is public, so the job log is public. The script's output in that 
 ### Functional Requirements
 
 - **FR-001**: CI MUST run a presetup script on the VM over an IAP-tunnelled SSH session started with the GCP CLI.
-- **FR-002**: The job result MUST equal the script's exit status; a non-zero status fails the job.
+- **FR-002**: The job MUST pass only if the session exits 0 and the script's last line `vm-setup: ok` appears in its output; a non-zero status, or a missing line, fails the job. A script cut short by a dropped stream MUST NOT run any statement or pass.
 - **FR-003**: The session MUST close when the script ends, on success and on failure, and MUST leave no background tunnel.
 - **FR-004**: The script MUST be idempotent: a second run on a converged VM changes nothing and exits 0.
 - **FR-005**: The VM MUST NOT accept SSH from the internet; port 22 is reachable only through IAP.
-- **FR-006**: CI MUST authenticate to GCP without a long-lived key, using GitHub's OIDC identity, and only for this repository's `main` branch.
+- **FR-006**: CI MUST authenticate to GCP without a long-lived key, using GitHub's OIDC identity, and only for this repository's `main` branch, in the GitHub Environment `vm`.
 - **FR-007**: CI MUST hold no secret other than `BWS_ACCESS_TOKEN`.
 - **FR-008**: The VM job MUST run only on `main` (push or manual), only after the tests pass, and MUST be skipped for pull requests.
-- **FR-009**: Two runs MUST NOT hold sessions on the VM at the same time, and a running script MUST NOT be cancelled by a newer run.
+- **FR-009**: Two script executions MUST NOT overlap on the VM, even when GitHub cancelled or timed out the earlier run (which does not stop a remote script); a busy VM fails the later run loudly. A running script MUST NOT be cancelled by a newer run, and every execution MUST end within a fixed time on the VM itself.
 - **FR-010**: The client MUST verify the VM's host key and fail if it cannot.
-- **FR-011**: The script's output in the public log MUST be limited to progress lines and MUST NOT include secret values.
+- **FR-011**: The script's own output in the public log MUST be limited to progress lines and MUST NOT include secret values. The job MUST mask the identifiers it reads before first use.
 - **FR-012**: The job MUST stop after a fixed time limit.
-- **FR-013**: The CI identity MUST hold only the access needed to open the tunnel and log in to this one VM.
+- **FR-013**: The CI identity MUST hold only these: the tunnel role and the admin-login role on this one VM, and a read-only Compute role at project level that `gcloud compute ssh` needs. It MUST NOT hold any write access at project level.
+- **FR-015**: Push access to `main` is root on the VM, so `main` MUST be protected by a ruleset (pull request and passing `test` required, no force push, no deletion, no bypass), and the VM job MUST run in an Environment limited to `main`. The identity provider MUST check the Environment as well as the repository and ref.
+- **FR-016**: A dropped tunnel before the script starts MUST be retried a bounded number of times; a failure after the script started MUST NOT be retried. Authentication, tunnel and script failures MUST produce distinct messages.
 - **FR-014**: The change MUST update the constitution, templates and README it contradicts, and `tests/repo.sh` MUST keep enforcing the rules that remain.
 
 ### Key Entities
@@ -121,23 +125,29 @@ Each row maps to a test in the implementation. "Static" tests are bash scripts i
 
 | ID | Criterion | Test |
 |----|-----------|------|
-| AC-001 | A green push to `main` runs the script on the VM and the job passes only when the script exits 0 | Live: VM job; exit-code smoke (quickstart V2) |
-| AC-002 | No firewall rule opens tcp:22 to `0.0.0.0/0` | Live: owner command (quickstart V6). Not in CI, see Gaps |
+| AC-001 | A green push to `main` runs the script on the VM and the job passes only when the session exits 0 and the `vm-setup: ok` line appears | Live: VM job; exit-code smoke (quickstart V2, owner's shell); text check of the job's sentinel test in `tests/vm-setup.sh` |
+| AC-002 | No ingress rule, effective on the VM, allows tcp:22 from the internet | Live: owner command (quickstart V6). Not in CI, see Gaps |
 | AC-003 | Two consecutive runs: the second reports every step unchanged | Live: two dispatches (quickstart V7); static: each step prints `changed` or `unchanged` |
 | AC-004 | Only `BWS_ACCESS_TOKEN` is read as a secret; no key file or `credentials_json` input | Static: `tests/repo.sh` |
 | AC-005 | The VM job is skipped for pull requests and ref-guarded to `main`; authentication from another ref is refused | Static: `tests/repo.sh` checks the guard; live: dispatch from a branch (quickstart V5) |
-| AC-006 | The VM job has a concurrency group with `cancel-in-progress: false` | Static: `tests/repo.sh` |
+| AC-006 | The VM job has a concurrency group with `cancel-in-progress: false`; the script's first statement takes `flock -n` and exits 75 when busy; the remote command runs under `timeout -k 10 840` | Text checks: `tests/repo.sh`, `tests/vm-setup.sh`; live: overlapping dispatches (quickstart V7) |
 | AC-007 | No `&`, `start-iap-tunnel` or `nohup` in the job; the session key expires on its own | Static: `tests/vm-setup.sh` |
-| AC-008 | The script has `set -euo pipefail`, no `set -x`, no `env` or `printenv`, and prints only `vm-setup:` lines to stdout | Static: `tests/vm-setup.sh` |
+| AC-008 | The script has `set -euo pipefail`, no `set -x`, no `env` or `printenv`, and writes to the CI channel (file descriptor 3) only lines starting `vm-setup:`. This covers the script's own output, not gcloud's or ssh's | Text check: `tests/vm-setup.sh` |
 | AC-009 | No `StrictHostKeyChecking=no` and no `--strict-host-key-checking=no` anywhere | Static: `tests/repo.sh` |
 | AC-010 | `id-token: write` appears only in the VM job; the second image is digest-pinned and allowed only for that job; no `secrets.` in that job | Static: `tests/repo.sh` |
 | AC-011 | Auth failure, tunnel failure and script failure each fail the job with a distinct message | Live: induced failures (quickstart V3, V4) |
 | AC-012 | The VM job sets `timeout-minutes` below the one-hour IAP idle limit | Static: `tests/repo.sh` |
 | AC-013 | `bash -n` passes on every script, including the VM script | Static: `ci.yml` syntax step |
+| AC-014 | The script is only `main() { ... }` plus a last line `main "$@"`, under 64 KB; any copy cut inside `main` is a syntax error | `tests/vm-setup.sh`: structure check and a parse of truncated copies |
+| AC-015 | The ruleset on `main` and the Environment `vm` exist as specified, and the identity provider condition names the Environment | Live: owner commands (quickstart V8, checked again in plan step S5); `tests/repo.sh` checks `environment: vm` in the job text |
+| AC-016 | Variables reach the shell only as quoted environment variables, and the job masks them first | Text check: `tests/repo.sh` |
+| AC-017 | Retry happens only on exit 255 or an IAP 4xxx error before the script's `start` line, at most 3 attempts | Text check: `tests/vm-setup.sh`; live: V3 |
+
+The grep-style checks above prove that a file says something, not that the job behaves that way. The behaviour is proven by the live checks.
 
 ### Gaps against Principle V
 
-AC-001, AC-002, AC-003, AC-005 (live half), AC-011 need a real VM and cannot run inside dilu-runner on a pull request. The plan covers each with a static check on the workflow text plus a live check that the VM job itself performs on `main`. AC-002 has no CI check, because that would grant the CI identity a firewall read role; the owner decides in item 8 below.
+AC-001, AC-002, AC-003, AC-005 (live half), AC-011, AC-015 need a real VM and cannot run inside dilu-runner on a pull request. The plan covers each with a static check on the workflow text plus a live check that the VM job itself performs on `main`. AC-002 has no CI check, because that would grant the CI identity a firewall read role; the owner decides in item 8 below.
 
 ## Success Criteria *(mandatory)*
 
@@ -164,16 +174,18 @@ AC-001, AC-002, AC-003, AC-005 (live half), AC-011 need a real VM and cannot run
 
 Only the owner can settle these. Each has a recommended default; the plan assumes the default.
 
-1. **Constitution amendment (MINOR, 1.1.0).** Allow one non-dilu-runner job image with a Complexity Tracking row, and allow non-secret identifiers as repository variables. Default: approve. Without it the feature cannot ship, because Principle I forces every job into dilu-runner and dilu-runner has no `ssh` or `gcloud`.
-2. **Where run settings live.** Default: GitHub repository variables named `GCP_*`. Alternatives: Bitwarden loaded by an extra first job (rejected in the plan: masked values are dropped between jobs), or hardcoded in the workflow.
-3. **Public identifiers in logs.** The project ID, zone and VM name will show in the public job log. Default: accept. The WIF condition and IAM are the protection, not secrecy of these names.
+1. **Constitution amendment (MINOR, 1.1.0).** Allow one non-dilu-runner job image with a Complexity Tracking row, allow non-secret identifiers as GitHub variables, and require masking in jobs without `dilu-env`. Default: approve. Without it the feature cannot ship, because Principle I forces every job into dilu-runner and dilu-runner has no `ssh` or `gcloud`.
+2. **Where run settings live.** Default: variables named `GCP_*` on the `vm` Environment. Alternatives: Bitwarden loaded by an extra first job (rejected in the plan: masked values are dropped between jobs), or hardcoded in the workflow.
+3. **Public identifiers in logs.** The job masks the project ID, zone, VM name, provider path, service account email and project number. It cannot mask the VM's numeric instance ID (it appears in known_hosts lines), the OS Login user name `sa_<number>`, or resource paths that gcloud prints in some errors in forms the masks miss. Default: accept those. The WIF condition and IAM are the protection, not secrecy of these names.
 4. **Trigger.** Default: every push to `main` after tests pass, plus manual dispatch. Alternative: only when `scripts/vm/**` changes.
-5. **IAM scope.** Default: roles bound on the one instance. Fallback to project level only if the live smoke shows the instance-level binding is not enough.
+5. **IAM scope.** Default: the tunnel and admin-login roles bound on the one instance, plus `roles/compute.viewer` at project level (read-only). Fallback to project-level login roles only if the live smoke shows the instance-level binding is not enough.
 6. **Host key verification.** Default: enable guest attributes on the VM so gcloud can verify its host key, and fail closed if it cannot. Alternative (not recommended): turn host key checking off.
-7. **VM egress.** Say whether the VM has an external IP or Cloud NAT. Default: keep what exists; the first script makes no network calls. If the script later needs the internet and the VM has no egress, Cloud NAT costs about $1/month plus an IP (unverified).
+7. **VM egress and external IP.** Say whether the VM has an external IP or Cloud NAT. Default: keep the external IP the VM has now and rely on the firewall to close port 22 (the IAP rule is scoped by a target tag, and `default-allow-ssh` is deleted). Remove the external IP only together with Cloud NAT if the VM needs egress. The first script makes no network calls. If the script later needs the internet and the VM has no egress, Cloud NAT costs about $1/month plus an IP (unverified).
 8. **A firewall check in CI.** Default: no. It needs an extra read role on the CI identity. The owner runs the check from the quickstart instead.
 9. **VM operating system.** Say which image the VM runs. Default assumption: a Debian or Ubuntu LTS image with bash, sudo and OS Login support. Another distro changes the script, not the pipeline.
 10. **Smoke runs.** The plan needs four one-off live checks before implementation (see plan, "Unverified items that block implementation"). Default: the owner runs them from their own shell after the one-time setup, since the owner has `gcloud` and the agent has no GCP access.
+11. **Job image.** Default: the digest-pinned `google-cloud-cli` slim container. The first spike in the plan tries the bare hosted runner (no container), which avoids two container problems but has an unpinned image. If the spike works, the owner picks between the two.
+12. **Ruleset and Environment on `main`.** Default: create both before the first live run. They are required, not optional, because push access to `main` is root on the VM. Turning on OS Login also disables existing metadata SSH keys on the VM, so the owner confirms their own login role first (quickstart step 0).
 
 ## Assumptions
 
