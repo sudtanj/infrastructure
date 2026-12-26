@@ -1,5 +1,5 @@
 #!/usr/bin/bash
-# One-time, repeatable GCP preparation for the CI VM presetup. Run it in the owner's shell, never
+# One-time, repeatable GCP setup for the CI VM presetup. Run it in Cloud Shell as the owner, never
 # in CI. Plan: specs/001-ci-vm-iap, interface "Bootstrap contract". Each step reads the current
 # state and creates only what is missing; nothing is ever deleted and an existing firewall rule is
 # never changed. It uses bash builtins, mktemp and gcloud.
@@ -8,30 +8,32 @@ set -o errtrace
 umask 077
 
 usage() {
-	echo "usage: bootstrap.sh VM ZONE [PROJECT_ID] [--new-key] [--enable-oslogin] [--allow-broad-vm-sa]" >&2
+	echo "usage: bootstrap.sh PROJECT_ID ZONE VM [--new-key] [--allow-broad-vm-sa]" >&2
 	exit 2
 }
 
-(($# >= 2 && $# <= 6)) || usage
-vm=$1 zone=$2
-shift 2
-[[ -n $vm && -n $zone && $vm != -* && $zone != -* ]] || usage
-project="" new_key=0 enable_oslogin=0 allow_broad=0
+(($# >= 3)) || usage
+project=$1 zone=$2 vm=$3
+shift 3
+[[ -n $project && -n $zone && -n $vm && $project != -* && $zone != -* && $vm != -* ]] || usage
+new_key=0 allow_broad=0
 for arg in "$@"; do
 	case $arg in
 	--new-key) new_key=1 ;;
-	--enable-oslogin) enable_oslogin=1 ;;
 	--allow-broad-vm-sa) allow_broad=1 ;;
-	-*) usage ;;
-	*)
-		[[ -z $project ]] || usage
-		project=$arg
-		;;
+	*) usage ;;
 	esac
 done
 
 step=preflight
-trap 'echo "bootstrap: failed $step line $LINENO" >&2' ERR
+vm_stopped=0
+on_err() {
+	echo "bootstrap: failed $step line $1" >&2
+	if ((vm_stopped)); then
+		echo "bootstrap: the VM $vm is stopped; start it with: gcloud compute instances start $vm --zone=$zone --project=$project" >&2
+	fi
+}
+trap 'on_err $LINENO' ERR
 say() { echo "bootstrap: $*"; }
 die() {
 	echo "bootstrap: $*" >&2
@@ -67,13 +69,8 @@ opens_ssh() {
 	return 1
 }
 
-[[ -n $(gcloud auth list --filter=status:ACTIVE --format='value(account)') ]] ||
-	die "gcloud is not signed in; run: gcloud auth login"
-if [[ -z $project ]]; then
-	project=$(gcloud config get-value project 2>/dev/null || true)
-	[[ -n $project && $project != "(unset)" ]] ||
-		die "no PROJECT_ID given and no active gcloud project"
-fi
+account=$(gcloud auth list --filter=status:ACTIVE --format='value(account)')
+[[ -n $account ]] || die "gcloud is not signed in; run: gcloud auth login"
 [[ -n $(gcloud projects describe "$project" --format='value(projectId)') ]] ||
 	die "project $project not found"
 [[ -n $(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(name)') ]] ||
@@ -91,6 +88,7 @@ fi
 
 # The VM's own service account is root's identity on the VM, so it must not be a broad one.
 vm_sa=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(serviceAccounts[0].email)')
+swap_sa=0
 if [[ -z $vm_sa ]]; then
 	say "vm service account absent"
 else
@@ -104,26 +102,47 @@ else
 		[[ -z $roles_held ]] || broad="holds roles/owner or roles/editor on the project"
 	fi
 	if [[ -n $broad ]]; then
-		((allow_broad)) ||
-			die "VM service account $vm_sa $broad. The CI identity is root on the VM, so it could use that account. Run the VM as a dedicated service account with no roles (quickstart step 0), or pass --allow-broad-vm-sa."
-		echo "bootstrap: WARNING VM service account $vm_sa $broad; continuing because of --allow-broad-vm-sa"
+		if ((allow_broad)); then
+			echo "bootstrap: WARNING VM service account $vm_sa $broad; continuing because of --allow-broad-vm-sa"
+		else
+			swap_sa=1
+		fi
 	fi
 fi
-
-if ((enable_oslogin)); then
-	account=$(gcloud config get-value account 2>/dev/null || true)
-	[[ -n $account ]] || die "no active gcloud account"
-	member=user:$account
-	[[ $account == *.gserviceaccount.com ]] && member=serviceAccount:$account
-	login_filter="bindings.members='$member' AND (bindings.role='roles/compute.osLogin' OR bindings.role='roles/compute.osAdminLogin')"
-	holds=$(gcloud projects get-iam-policy "$project" --flatten='bindings[].members' \
-		--filter="$login_filter" --format='value(bindings.role)')
-	[[ -n $holds ]] || holds=$(gcloud compute instances get-iam-policy "$vm" --zone="$zone" --project="$project" \
-		--flatten='bindings[].members' --filter="$login_filter" --format='value(bindings.role)')
-	[[ -n $holds ]] ||
-		die "the active account $account holds neither roles/compute.osLogin nor roles/compute.osAdminLogin on the project or the VM; OS Login would lock you out. Grant it first (quickstart step 0)."
-fi
 say "preflight present"
+
+step=vm-sa
+if ((swap_sa)); then
+	new_sa=vm-runner@$project.iam.gserviceaccount.com
+	say "VM service account $vm_sa $broad. The CI identity is root on the VM, so it could use that account."
+	say "the VM $vm will be stopped and restarted to switch it to $new_sa with scope logging-write"
+	say "workloads on the VM that relied on the access of $vm_sa will lose it"
+	say "Continue? [y/N]"
+	answer=""
+	read -r answer || :
+	[[ $answer == [yY] ]] || die "stopped, nothing changed. Answer y to switch the VM service account, or pass --allow-broad-vm-sa to keep $vm_sa."
+	if out=$(gcloud iam service-accounts describe "$new_sa" --project="$project" --format='value(email)' 2>&1); then
+		say "vm-runner present"
+	elif [[ $out == *NOT_FOUND* ]]; then
+		gcloud iam service-accounts create vm-runner --project="$project" --display-name="VM runner"
+		say "vm-runner created"
+	else
+		die "cannot read service account vm-runner: $out"
+	fi
+	vm_status=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(status)')
+	if [[ $vm_status == RUNNING ]]; then
+		gcloud compute instances stop "$vm" --zone="$zone" --project="$project"
+		vm_stopped=1
+	fi
+	gcloud compute instances set-service-account "$vm" --zone="$zone" --project="$project" \
+		--service-account="$new_sa" --scopes=logging-write
+	if [[ $vm_status == RUNNING ]]; then
+		gcloud compute instances start "$vm" --zone="$zone" --project="$project"
+		vm_stopped=0
+	fi
+	say "vm service account created: $new_sa"
+	vm_sa=$new_sa
+fi
 
 step=apis
 for api in iap oslogin compute; do
@@ -173,19 +192,31 @@ while IFS=$'\t' read -r name allowed _; do
 	fi
 done <<<"$open_rules"
 
+step=self-login
+member=user:$account
+[[ $account == *.gserviceaccount.com ]] && member=serviceAccount:$account
+login_filter="bindings.members='$member' AND (bindings.role='roles/compute.osLogin' OR bindings.role='roles/compute.osAdminLogin')"
+holds=$(gcloud projects get-iam-policy "$project" --flatten='bindings[].members' \
+	--filter="$login_filter" --format='value(bindings.role)')
+[[ -n $holds ]] || holds=$(gcloud compute instances get-iam-policy "$vm" --zone="$zone" --project="$project" \
+	--flatten='bindings[].members' --filter="$login_filter" --format='value(bindings.role)')
+if [[ -n $holds ]]; then
+	say "self-login present"
+else
+	gcloud compute instances add-iam-policy-binding "$vm" --zone="$zone" --project="$project" \
+		--member="$member" --role=roles/compute.osAdminLogin --condition=None
+	say "self-login created"
+fi
+
 step=metadata
 oslogin=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(metadata.items[key=enable-oslogin].value)')
 guest=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(metadata.items[key=enable-guest-attributes].value)')
 if [[ ${oslogin^^} == TRUE ]]; then
 	say "oslogin present"
 else
-	echo "bootstrap: WARNING OS Login locks out ssh keys kept in instance or project metadata; make sure your own account can log in through OS Login first"
-	if ((enable_oslogin)); then
-		gcloud compute instances add-metadata "$vm" --zone="$zone" --project="$project" --metadata=enable-oslogin=TRUE
-		say "oslogin created"
-	else
-		say "oslogin skipped: would set enable-oslogin=TRUE on $vm; run again with --enable-oslogin to apply it"
-	fi
+	echo "bootstrap: WARNING OS Login locks out ssh keys kept in instance or project metadata; they stop working once it is on. $account keeps access through its OS Login role"
+	gcloud compute instances add-metadata "$vm" --zone="$zone" --project="$project" --metadata=enable-oslogin=TRUE
+	say "oslogin created"
 fi
 if [[ ${guest^^} == TRUE ]]; then
 	say "guest-attributes present"
@@ -261,6 +292,7 @@ bind "projects/$project/roles/$project_role" projects "$project"
 
 step=key
 keys=$(gcloud iam service-accounts keys list --iam-account="$sa_email" --managed-by=user --project="$project" --format='value(name)')
+key_file=""
 if [[ -n $keys && $new_key == 0 ]]; then
 	say "key present"
 else
@@ -272,6 +304,17 @@ else
 	for key in $keys; do
 		say "old key ${key##*/}: delete it after Bitwarden holds the new key"
 	done
-	say "next: paste the key on one line (tr -d '\\n' < $key_file) into Bitwarden as GCP_SA_KEY, then delete the directory: rm -r $d"
 	say "shred is unreliable on SSDs and copy-on-write file systems, so do not rely on it"
 fi
+
+say "next steps:"
+if [[ -n $key_file ]]; then
+	say "1. copy the key on one line with: tr -d '\\n' < $key_file"
+	say "   and save it in Bitwarden as GCP_SA_KEY"
+fi
+say "2. add these to Bitwarden: GCP_PROJECT_ID=$project GCP_ZONE=$zone GCP_VM_NAME=$vm"
+if [[ -n $key_file ]]; then
+	say "3. remove the key directory: rm -r ${key_file%/*}"
+fi
+echo "bootstrap: 4. test IAP login: gcloud compute ssh $vm --zone=$zone --project=$project --tunnel-through-iap"
+say "5. remove any 0.0.0.0/0 port 22 rule listed above, once that login works"

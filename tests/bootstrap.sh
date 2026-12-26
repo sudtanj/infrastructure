@@ -10,12 +10,14 @@
 #    a script that redirects stdout or stderr cannot hide a call). The test reads the log from the combined
 #    output, so call order and script output stay interleaved.
 #  - A call is a write when one of its words is create, enable, add-tags, add-metadata,
-#    add-iam-policy-binding, set-iam-policy, update, patch, delete or a remove-* verb.
-#  - STUB_PRESENT is a comma list of what already exists: apis, tag, fw, meta, sa, key, viewer,
+#    add-iam-policy-binding, set-iam-policy, update, patch, stop, start, set-service-account, delete or a remove-* verb.
+#  - STUB_PRESENT is a comma list of what already exists: apis, tag, fw, meta, sa, vmrunner, key, viewer,
 #    osadmin, tunnel. Reads answer from it, using the --format and --filter text of the call to
 #    tell which item is asked about (firewall rule, service name, role, tag, metadata key).
 #  - Reads print a bare value, as --format=value(...) would. A missing firewall rule or service
 #    account makes describe fail with NOT_FOUND; list calls print nothing.
+#  - Switches: STUB_VM_SA (default, editor, dedicated), STUB_VM_STATUS (default RUNNING), STUB_ANSWER (the line
+#    the prompt reads; unset means end of input), STUB_NO_ACCT, STUB_NO_AUTH, STUB_NO_VM, STUB_SETSA_FAIL.
 # The script must run on bash builtins and gcloud alone: it runs here with an empty PATH.
 #
 # ponytail: the stub knows the gcloud verbs the plan names. A different but valid call shape may
@@ -54,7 +56,7 @@ gcloud() {
 		--format) fmt=${args[i + 1]:-} ;;
 		--filter) filt=${args[i + 1]:-} ;;
 		create | enable | disable | delete | add-tags | remove-tags | add-metadata | remove-metadata | \
-			add-iam-policy-binding | remove-iam-policy-binding | set-iam-policy | update | patch)
+			add-iam-policy-binding | remove-iam-policy-binding | set-iam-policy | update | patch | stop | start | set-service-account)
 			is_write=1
 			;;
 		esac
@@ -68,6 +70,10 @@ gcloud() {
 		if [[ $a == *add-iam-policy-binding* && ${STUB_BIND_FAILS:-0} -gt 0 ]]; then
 			STUB_BIND_FAILS=$((STUB_BIND_FAILS - 1))
 			echo "ERROR: (gcloud) NOT_FOUND: principal not found yet" >&2
+			return 1
+		fi
+		if [[ $a == *set-service-account* && ${STUB_SETSA_FAIL:-0} == 1 ]]; then
+			echo "ERROR: (gcloud) set-service-account failed" >&2
 			return 1
 		fi
 		if [[ $a == *" keys create "* ]]; then
@@ -85,7 +91,7 @@ gcloud() {
 
 	case $a in
 	*" config "*) echo placeholder-project ;;
-	*" auth "*) printf '%s\n' "$STUB_ACCOUNT" ;;
+	*" auth "*) [[ -n ${STUB_NO_AUTH:-} ]] || printf '%s\n' "$STUB_ACCOUNT" ;;
 	*" projects describe "*) echo placeholder-project ;;
 	*get-iam-policy*)
 		local r short member="serviceAccount:$STUB_SA_EMAIL" asked=0
@@ -169,7 +175,15 @@ gcloud() {
 		has key && printf 'KEYIDEXISTING0001\n'
 		;;
 	*service-accounts*" describe "*)
-		if [[ ${STUB_SA_ERR:-0} == 1 ]]; then
+		local at=@
+		if [[ $a == *vm-runner@* ]]; then
+			if has vmrunner; then
+				echo "vm-runner${at}placeholder-project.iam.gserviceaccount.com"
+			else
+				echo "ERROR: (gcloud.iam.service-accounts.describe) NOT_FOUND: not found" >&2
+				return 1
+			fi
+		elif [[ ${STUB_SA_ERR:-0} == 1 ]]; then
 			echo "ERROR: (gcloud.iam.service-accounts.describe) PERMISSION_DENIED: no access" >&2
 			return 1
 		elif has sa; then
@@ -183,7 +197,9 @@ gcloud() {
 		has sa && printf '%s\n' "$STUB_SA_EMAIL"
 		;;
 	*" instances "*describe*)
+		[[ -z ${STUB_NO_VM:-} ]] || return 0
 		case $fmt in
+		*status*) echo "${STUB_VM_STATUS:-RUNNING}" ;;
 		*tags*) has tag && echo "${STUB_TAGS:-iap-ssh}" ;;
 		*enable-oslogin*) has meta && echo TRUE ;;
 		*enable-guest-attributes*) has meta && echo TRUE ;;
@@ -220,10 +236,15 @@ export -f mktemp
 run_bootstrap() {
 	local src=$1 present=$2 open=$3
 	shift 3
+	local stdin=/dev/null
+	if [[ -n ${STUB_ANSWER+set} ]]; then
+		stdin=$tmp/stub-answer
+		printf '%s\n' "$STUB_ANSWER" >"$stdin"
+	fi
 	if [[ $src == text:* ]]; then
-		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open PATH=/nonexistent "$BASH" -c "${src#text:}" bootstrap-under-test "$@" 2>&1 9>&1)
+		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open PATH=/nonexistent "$BASH" -c "${src#text:}" bootstrap-under-test "$@" 2>&1 9>&1 <"$stdin")
 	else
-		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open PATH=/nonexistent "$BASH" "$src" "$@" 2>&1 9>&1)
+		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open PATH=/nonexistent "$BASH" "$src" "$@" 2>&1 9>&1 <"$stdin")
 	fi
 	rc=$?
 	calls=()
@@ -239,7 +260,7 @@ is_write() { # call text
 	for w in $1; do
 		case $w in
 		create | enable | disable | delete | add-tags | remove-tags | add-metadata | remove-metadata | \
-			add-iam-policy-binding | remove-iam-policy-binding | set-iam-policy | update | patch) return 0 ;;
+			add-iam-policy-binding | remove-iam-policy-binding | set-iam-policy | update | patch | stop | start | set-service-account) return 0 ;;
 		esac
 	done
 	return 1
@@ -292,7 +313,7 @@ drop_keyfile() { # truncate the key file the stub wrote, whatever its name
 
 check_usage() { # name source
 	local name=$1 src=$2 args
-	local -a cases=("" "vm" "|zone" "vm|" "vm zone project --new-key extra" "--new-key")
+	local -a cases=("" "p" "p z" "|z" "p|" "p z vm extra" "p z vm --enable-oslogin" "p z vm --bogus" "p z --new-key" "--new-key" "p z vm --new-key extra")
 	for args in "${cases[@]}"; do
 		local -a argv=()
 		if [[ $args == *"|"* ]]; then
@@ -305,11 +326,18 @@ check_usage() { # name source
 		((${#calls[@]} == 0)) || bad "$name: usage case [$args] called gcloud before checking arguments (${calls[0]:-})"
 		[[ $sout == *[Uu]sage* ]] || bad "$name: usage case [$args] printed no usage text"
 	done
+	local empty
+	for empty in 0 1 2; do
+		local -a three=(p z vm)
+		three[empty]=""
+		run_bootstrap "$src" "$all_present" 0 "${three[@]}"
+		((rc == 2 && ${#calls[@]} == 0)) || bad "$name: an empty positional $empty should give usage, exit 2 and no gcloud call, got rc=$rc"
+	done
 }
 
 check_all_present() { # name source
 	local name=$1 src=$2 w n
-	run_bootstrap "$src" "$all_present" 1 placeholder-vm placeholder-zone placeholder-project
+	run_bootstrap "$src" "$all_present" 1 placeholder-project placeholder-zone placeholder-vm
 	((rc == 0)) || bad "$name: all present should exit 0, got $rc"
 	w=$(write_calls)
 	[[ -z $w ]] || bad "$name: all present, but it made write calls: ${w//$'\n'/ ; }"
@@ -326,7 +354,7 @@ check_all_present() { # name source
 check_never_deletes() { # name source
 	local name=$1 src=$2 present c
 	for present in "" "$all_present" "apis,tag,fw"; do
-		run_bootstrap "$src" "$present" 1 placeholder-vm placeholder-zone placeholder-project
+		run_bootstrap "$src" "$present" 1 placeholder-project placeholder-zone placeholder-vm
 		for c in "${calls[@]}"; do
 			[[ " $c " == *" delete "* || $c == *remove-* ]] && bad "$name: made a delete call [present=$present]: $c"
 		done
@@ -336,7 +364,7 @@ check_never_deletes() { # name source
 
 check_all_missing() { # name source
 	local name=$1 src=$2 w c cat seen="" last=0 idx p sup
-	run_bootstrap "$src" "" 0 placeholder-vm placeholder-zone placeholder-project --enable-oslogin
+	run_bootstrap "$src" "" 0 placeholder-project placeholder-zone placeholder-vm
 	((rc == 0)) || bad "$name: all missing should exit 0, got $rc"
 	w=$(write_calls)
 	no_key_leak "$name all missing"
@@ -424,7 +452,7 @@ check_all_missing() { # name source
 check_partial() { # name source: with one item present, only that item is skipped
 	local name=$1 src=$2 item cat w want
 	for item in "apis:apis" "tag:tag" "fw:fw" "meta:meta"; do
-		run_bootstrap "$src" "${item%%:*}" 0 placeholder-vm placeholder-zone placeholder-project --enable-oslogin
+		run_bootstrap "$src" "${item%%:*}" 0 placeholder-project placeholder-zone placeholder-vm
 		((rc == 0)) || bad "$name: only ${item%%:*} present should exit 0, got $rc"
 		w=$(write_calls)
 		for want in fw tag meta sa key bind; do
@@ -446,7 +474,7 @@ check_partial() { # name source: with one item present, only that item is skippe
 	done
 	local r
 	for r in viewer osadmin tunnel; do
-		run_bootstrap "$src" "apis,tag,fw,meta,sa,key,$r" 0 placeholder-vm placeholder-zone placeholder-project --enable-oslogin
+		run_bootstrap "$src" "apis,tag,fw,meta,sa,key,$r" 0 placeholder-project placeholder-zone placeholder-vm
 		((rc == 0)) || bad "$name: only role $r present should exit 0, got $rc"
 		w=$(write_calls)
 		case $r in
@@ -459,7 +487,7 @@ check_partial() { # name source: with one item present, only that item is skippe
 		drop_keyfile
 	done
 	# account present, no key yet: only the key is created
-	run_bootstrap "$src" "apis,tag,fw,meta,sa,viewer,osadmin,tunnel" 0 placeholder-vm placeholder-zone placeholder-project --enable-oslogin
+	run_bootstrap "$src" "apis,tag,fw,meta,sa,viewer,osadmin,tunnel" 0 placeholder-project placeholder-zone placeholder-vm
 	w=$(write_calls)
 	[[ $w == *keys\ create* ]] || bad "$name: account without a key should get one"
 	(($(count_sub "$w" "keys create") == 1)) || bad "$name: exactly one key should be created"
@@ -470,7 +498,7 @@ check_partial() { # name source: with one item present, only that item is skippe
 
 check_new_key() { # name source
 	local name=$1 src=$2 w c p="" found=0
-	run_bootstrap "$src" "$all_present" 0 placeholder-vm placeholder-zone placeholder-project --new-key
+	run_bootstrap "$src" "$all_present" 0 placeholder-project placeholder-zone placeholder-vm --new-key
 	((rc == 0)) || bad "$name: --new-key should exit 0, got $rc"
 	w=$(write_calls)
 	(($(count_sub "$w" "keys create") == 1)) || bad "$name: --new-key should create exactly one key, saw: ${w//$'\n'/ ; }"
@@ -514,11 +542,163 @@ check_text() { # name text
 	((saw_umask)) || bad "$name: missing umask 077 (the key file must not be group or world readable)"
 }
 
+# prompt_state: sets prompted (the Continue? line was printed) and early (a write call came before it).
+prompt_state() {
+	local line
+	prompted=0 early=0
+	while IFS= read -r line; do
+		if [[ $line == *"Continue? [y/N]"* ]]; then
+			prompted=1
+		elif [[ $line == "STUBCALL "* ]] && ((!prompted)) && is_write "${line#STUBCALL }"; then
+			early=1
+		fi
+	done <<<"$out"
+}
+
+check_vm_sa_swap() { # name source
+	local name=$1 src=$2 v ans w c idx p_create p_stop p_set p_start p_bind
+	local prompted early
+	local -a pa=(placeholder-project placeholder-zone placeholder-vm)
+	local new=vm-runner${at}placeholder-project.iam.gserviceaccount.com
+
+	# a broad account and a yes: create vm-runner once, stop, set the account, start, bind it
+	for v in default editor; do
+		for ans in y Y; do
+			STUB_VM_SA=$v STUB_ANSWER=$ans run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+			((rc == 0)) || bad "$name: [$v] answer [$ans] should pass, got $rc"
+			w=$(write_calls)
+			(($(count_sub "$w" "service-accounts create vm-runner") == 1)) || bad "$name: [$v] vm-runner should be created once"
+			(($(count_sub "$w" "instances stop placeholder-vm") == 1)) || bad "$name: [$v] the running VM should be stopped once"
+			(($(count_sub "$w" "instances set-service-account placeholder-vm") == 1)) || bad "$name: [$v] the VM account should be set once"
+			(($(count_sub "$w" "instances start placeholder-vm") == 1)) || bad "$name: [$v] the VM should be started once"
+			[[ $w == *"--service-account=$new"* && $w == *--scopes=logging-write* ]] || bad "$name: [$v] set-service-account needs --service-account=$new and --scopes=logging-write"
+			[[ $w == *"service-accounts add-iam-policy-binding $new "*roles/iam.serviceAccountUser* ]] || bad "$name: [$v] serviceAccountUser should be bound on $new"
+			[[ $w != *developer.gserviceaccount.com* ]] || bad "$name: [$v] the old default account was bound"
+			idx=0 p_create=0 p_stop=0 p_set=0 p_start=0 p_bind=0
+			for c in "${calls[@]}"; do
+				((idx++))
+				[[ $c == *"service-accounts create vm-runner"* ]] && p_create=$idx
+				[[ $c == *"instances stop "* ]] && p_stop=$idx
+				[[ $c == *"instances set-service-account "* ]] && p_set=$idx
+				[[ $c == *"instances start "* ]] && p_start=$idx
+				[[ $c == *"service-accounts add-iam-policy-binding $new "* ]] && p_bind=$idx
+			done
+			((p_create && p_create < p_stop && p_stop < p_set && p_set < p_start && p_start < p_bind)) ||
+				bad "$name: [$v] order should be create vm-runner, stop, set account, start, bind (got $p_create $p_stop $p_set $p_start $p_bind)"
+			[[ $sout == *"$new"* && $sout == *logging-write* && $sout == *stopped* && $sout == *"Continue? [y/N]"* ]] ||
+				bad "$name: [$v] the prompt should name $new, logging-write and the stop"
+			prompt_state
+			((prompted)) || bad "$name: [$v] no Continue? prompt"
+			((!early)) || bad "$name: [$v] something was written before the prompt"
+			[[ $sout != *"is stopped"* ]] || bad "$name: [$v] a good run should not say the VM is stopped"
+		done
+	done
+	# vm-runner already exists: not created again, the swap still happens
+	STUB_VM_SA=default STUB_ANSWER=y run_bootstrap "$src" "$all_present,vmrunner" 0 "${pa[@]}"
+	w=$(write_calls)
+	[[ $w != *"service-accounts create vm-runner"* ]] || bad "$name: vm-runner exists and was created again"
+	[[ $w == *"instances set-service-account"* ]] || bad "$name: vm-runner exists, the VM should still be switched"
+	# a stopped VM is switched and left stopped
+	STUB_VM_SA=default STUB_ANSWER=y STUB_VM_STATUS=TERMINATED run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc == 0)) || bad "$name: a stopped VM should pass, got $rc"
+	w=$(write_calls)
+	[[ $w == *"instances set-service-account"* ]] || bad "$name: a stopped VM should still be switched"
+	[[ $w != *"instances stop"* && $w != *"instances start"* ]] || bad "$name: a stopped VM must not be stopped or started"
+	# anything but y or Y aborts with no write at all
+	for ans in n N "" yes no maybe; do
+		STUB_VM_SA=default STUB_ANSWER=$ans run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+		((rc != 0)) || bad "$name: answer [$ans] should abort"
+		[[ -z $(write_calls) ]] || bad "$name: answer [$ans] aborted but wrote: $(write_calls)"
+		[[ $sout == *"Continue? [y/N]"* && $sout == *--allow-broad-vm-sa* ]] || bad "$name: answer [$ans] should show the prompt and name --allow-broad-vm-sa"
+	done
+	STUB_VM_SA=default run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: end of input should abort"
+	[[ -z $(write_calls) ]] || bad "$name: end of input aborted but wrote: $(write_calls)"
+	# no prompt and no stop, set or start when the account is fine or the flag is given
+	for v in dedicated none flag; do
+		case $v in
+		dedicated) STUB_VM_SA=dedicated run_bootstrap "$src" "$all_present" 0 "${pa[@]}" ;;
+		none) run_bootstrap "$src" "$all_present" 0 "${pa[@]}" ;;
+		flag) STUB_VM_SA=default run_bootstrap "$src" "$all_present" 0 "${pa[@]}" --allow-broad-vm-sa ;;
+		esac
+		((rc == 0)) || bad "$name: [$v] should pass without a prompt, got $rc"
+		w=$(write_calls)
+		[[ $w != *"instances stop"* && $w != *"instances start"* && $w != *set-service-account* && $w != *"service-accounts create"* ]] ||
+			bad "$name: [$v] the VM account must not change: ${w//$'\n'/ ; }"
+		[[ $sout != *"Continue?"* ]] || bad "$name: [$v] should not prompt"
+	done
+	# a failure while the VM is stopped names the start command; a failure after the restart does not
+	STUB_VM_SA=default STUB_ANSWER=y STUB_SETSA_FAIL=1 run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: a failed set-service-account should fail the run"
+	[[ $out == *"is stopped"* && $out == *"gcloud compute instances start placeholder-vm --zone=placeholder-zone --project=placeholder-project"* ]] ||
+		bad "$name: a failure with the VM stopped should print the exact start command"
+	[[ $(write_calls) != *"instances start"* ]] || bad "$name: the VM was started after the account change failed"
+	STUB_VM_SA=default STUB_ANSWER=y STUB_SETSA_FAIL=1 STUB_VM_STATUS=TERMINATED run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	[[ $out != *"is stopped"* ]] || bad "$name: the script did not stop the VM, so it must not say it is stopped"
+	STUB_VM_SA=default STUB_ANSWER=y STUB_BIND_FAILS=1 run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: a failed later bind should fail the run"
+	[[ $out != *"is stopped"* ]] || bad "$name: the VM was restarted, so it must not say it is stopped"
+	# the account is never switched before every preflight check passes
+	for v in noauth novm org rolesfail; do
+		case $v in
+		noauth) STUB_NO_AUTH=1 STUB_VM_SA=default STUB_ANSWER=y run_bootstrap "$src" "$all_present" 0 "${pa[@]}" ;;
+		novm) STUB_NO_VM=1 STUB_VM_SA=default STUB_ANSWER=y run_bootstrap "$src" "$all_present" 0 "${pa[@]}" ;;
+		org) STUB_ORG=enforced STUB_VM_SA=default STUB_ANSWER=y run_bootstrap "$src" "$all_present" 0 "${pa[@]}" ;;
+		rolesfail) STUB_ROLES_FAIL=1 STUB_VM_SA=editor STUB_ANSWER=y run_bootstrap "$src" "$all_present" 0 "${pa[@]}" ;;
+		esac
+		((rc != 0)) || bad "$name: preflight [$v] should fail the run"
+		[[ -z $(write_calls) ]] || bad "$name: preflight [$v] failed but wrote: $(write_calls)"
+		[[ $sout != *"Continue?"* ]] || bad "$name: preflight [$v] failed but the prompt was shown"
+	done
+	drop_keyfile
+}
+
+check_self_login() { # name source
+	local name=$1 src=$2 w c idx p_bind p_meta n
+	local -a pa=(placeholder-project placeholder-zone placeholder-vm)
+	run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	[[ -z $(write_calls) ]] || bad "$name: the account holds a login role, but it wrote: $(write_calls)"
+	[[ $sout == *"self-login present"* ]] || bad "$name: the account holds a login role; expected 'self-login present'"
+	STUB_NO_ACCT=1 run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	((rc == 0)) || bad "$name: a missing self-login should be fixed, got $rc"
+	w=$(write_calls)
+	(($(count_sub "$w" "--member=user:$STUB_ACCOUNT") == 1)) || bad "$name: expected one login binding for user:$STUB_ACCOUNT, saw: ${w//$'\n'/ ; }"
+	[[ $w == *"compute instances add-iam-policy-binding placeholder-vm"*"--member=user:$STUB_ACCOUNT"*"--role=roles/compute.osAdminLogin"* ]] ||
+		bad "$name: the login role should be roles/compute.osAdminLogin on the VM"
+	[[ $sout == *"self-login created"* ]] || bad "$name: expected 'self-login created'"
+	STUB_NO_ACCT=1 run_bootstrap "$src" "" 0 "${pa[@]}"
+	idx=0 p_bind=0 p_meta=0
+	for c in "${calls[@]}"; do
+		((idx++))
+		[[ $c == *"--member=user:$STUB_ACCOUNT"* ]] && p_bind=$idx
+		[[ $c == *add-metadata*enable-oslogin=TRUE* ]] && ((!p_meta)) && p_meta=$idx
+	done
+	((p_bind && p_meta && p_bind < p_meta)) || bad "$name: the login binding ($p_bind) must come before OS Login is enabled ($p_meta)"
+	# OS Login is always turned on, with the warning first
+	run_bootstrap "$src" "" 0 "${pa[@]}"
+	[[ $(write_calls) == *enable-oslogin=TRUE* ]] || bad "$name: OS Login should be enabled without any flag"
+	[[ $sout == *"OS Login locks out"* ]] || bad "$name: the OS Login warning is missing"
+	run_bootstrap "$src" "$all_present" 0 "${pa[@]}" --enable-oslogin
+	((rc == 2)) || bad "$name: --enable-oslogin is gone and should be a usage error, got $rc"
+	drop_keyfile
+}
+
+check_next_steps() { # name source
+	local name=$1 src=$2 s
+	run_bootstrap "$src" "$all_present" 0 placeholder-project placeholder-zone placeholder-vm --new-key
+	for s in "tr -d '\\n' < $tmp/key.json" GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME "rm -r $tmp" \
+		"gcloud compute ssh placeholder-vm --zone=placeholder-zone --project=placeholder-project --tunnel-through-iap" 0.0.0.0/0; do
+		[[ $sout == *"$s"* ]] || bad "$name: the next steps should mention [$s]"
+	done
+	no_key_leak "$name next steps"
+	drop_keyfile
+}
+
 # --- checks for behaviour only the real script has (hardening: H1, M1 to M5, reviewer findings) -------
 
 check_real_extras() { # name source
 	local name=$1 src=$2 w v n open_ok
-	local -a pa=(placeholder-vm placeholder-zone placeholder-project)
+	local -a pa=(placeholder-project placeholder-zone placeholder-vm)
 
 	# H1: the VM's own service account must not be broad
 	for v in default editor; do
@@ -537,15 +717,9 @@ check_real_extras() { # name source
 	run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
 	[[ $sout == *"vm service account absent"* ]] || bad "$name: no VM service account should print 'vm service account absent'"
 
-	# M2: OS Login only with the flag, and only for an account that can log in
-	run_bootstrap "$src" "" 0 "${pa[@]}"
-	w=$(write_calls)
-	[[ $w != *enable-oslogin=TRUE* ]] || bad "$name: OS Login was changed without --enable-oslogin"
-	[[ $w == *enable-guest-attributes=TRUE* ]] || bad "$name: guest attributes should still be set without the flag"
-	[[ $sout == *would* && $sout == *--enable-oslogin* ]] || bad "$name: without the flag, print what would change"
-	STUB_NO_ACCT=1 run_bootstrap "$src" "" 0 "${pa[@]}" --enable-oslogin
-	((rc != 0)) || bad "$name: --enable-oslogin with an account that lacks a login role should abort"
-	[[ -z $(write_calls) ]] || bad "$name: --enable-oslogin aborted, but only after writing something"
+	check_self_login "$name" "$src"
+	check_vm_sa_swap "$name" "$src"
+	check_next_steps "$name" "$src"
 
 	# M3: an existing firewall rule is compared and never changed
 	for v in ranges allowed tags disabled direction network; do
@@ -567,7 +741,7 @@ check_real_extras() { # name source
 	[[ $sout != *"unconditional roles/iap"* ]] || bad "$name: a conditional tunnel binding should not be warned about"
 
 	# M4, M5: tunnel binding with a port condition, viewer on the instance, one custom project role
-	run_bootstrap "$src" "" 0 "${pa[@]}" --enable-oslogin
+	run_bootstrap "$src" "" 0 "${pa[@]}"
 	w=$(write_calls)
 	local line proj_cond=0 proj_viewer=0
 	while IFS= read -r line; do
@@ -628,21 +802,19 @@ check_real_extras() { # name source
 read -r -d '' good_src <<'EOF'
 set -euo pipefail
 umask 077
-usage() { echo "usage: bootstrap.sh VM ZONE [PROJECT_ID] [--new-key]" >&2; exit 2; }
-(($# >= 2 && $# <= 6)) || usage
-vm=$1 zone=$2
-shift 2
-[[ -n $vm && -n $zone ]] || usage
-project="" newkey=0
+usage() { echo "usage: bootstrap.sh PROJECT_ID ZONE VM [--new-key]" >&2; exit 2; }
+(($# >= 3)) || usage
+project=$1 zone=$2 vm=$3
+shift 3
+[[ -n $project && -n $zone && -n $vm && $vm != -* ]] || usage
+newkey=0
 for a in "$@"; do
 	case $a in
 	--new-key) newkey=1 ;;
-	--enable-oslogin | --allow-broad-vm-sa) ;;
-	-*) usage ;;
-	*) [[ -z $project ]] || usage; project=$a ;;
+	--allow-broad-vm-sa) ;;
+	*) usage ;;
 	esac
 done
-[[ -n $project ]] || project=$(gcloud config get-value project)
 sa_email="ci-deploy@$project.example.test"
 net=$(gcloud compute instances describe "$vm" --zone="$zone" --project="$project" --format='value(networkInterfaces[0].network)')
 for api in iap oslogin compute; do
@@ -767,8 +939,8 @@ fi
 real_msgs=("${msgs[@]}")
 
 expect_clean "reference bootstrap" "$good_src"
-mut "calls gcloud before checking arguments" "called gcloud before" usage '(($# >= 2 && $# <= 6)) || usage' 'gcloud config get-value project >/dev/null
-(($# >= 2 && $# <= 6)) || usage'
+mut "calls gcloud before checking arguments" "called gcloud before" usage '(($# >= 3)) || usage' 'gcloud config get-value project >/dev/null
+(($# >= 3)) || usage'
 mut "exits 1 on bad arguments" "should exit 2" usage 'exit 2; }' 'exit 1; }'
 mut "creates the account without checking" "made write calls" present 'if gcloud iam service-accounts describe "$sa_email" --project="$project" >/dev/null 2>&1; then' 'if false; then'
 mut "always creates a key" "made write calls" present 'if [[ -z $keys || $newkey == 1 ]]; then' 'if true; then'

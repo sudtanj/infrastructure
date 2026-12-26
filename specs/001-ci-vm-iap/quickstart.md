@@ -2,7 +2,7 @@
 
 Nobody has run anything below, and `scripts/gcp/bootstrap.sh` has run only against a stub `gcloud` (`tests/bootstrap.sh`). Every command is unverified until the owner runs it, and several may need a flag fix. Replace the upper-case placeholders; keep real identifiers and key text out of the repository. The agent that wrote this plan has no GCP access and ran none of it.
 
-Run it from the owner's own shell with `gcloud` and `gh` signed in as a project owner and a repository admin. The bootstrap script is for the owner's shell only and never runs in CI.
+Run the GCP part in Google Cloud Shell, signed in as a project owner; run the `gh` steps signed in as a repository admin. The bootstrap script is for the owner only and never runs in CI.
 
 ## Placeholders
 
@@ -10,28 +10,11 @@ Run it from the owner's own shell with `gcloud` and `gh` signed in as a project 
 
 ## One-time setup
 
-0. Before turning on OS Login, read this: **OS Login disables SSH keys stored in instance or project metadata.** Anyone who logs in today with a metadata key loses access when the bootstrap runs. Give your own account a login role on the VM first and test it, so you cannot lock yourself out:
+0. Know what the script changes before you run it. It runs in Google Cloud Shell, signed in as a project owner, and does the OS Login and VM service account work itself:
 
-   ```bash
-   gcloud compute instances add-iam-policy-binding VM --zone=ZONE \
-     --member=user:OWNER_EMAIL --role=roles/compute.osAdminLogin
-   ```
-
-   Project owners may already have this; confirm with `gcloud compute ssh VM --zone=ZONE --tunnel-through-iap` after the bootstrap, and keep the serial console or a second session open until it works (unverified). The bootstrap only changes `enable-oslogin` when you pass `--enable-oslogin`, and then only if your active account holds `roles/compute.osLogin` or `roles/compute.osAdminLogin` on the project or the VM.
-
-   Also give the VM a dedicated service account with no roles. The CI identity is root on the VM, and root can use the VM's own service account, so a broad one (the default compute account, or any account with `roles/owner` or `roles/editor`) hands that power to the pipeline. The bootstrap stops on those unless you pass `--allow-broad-vm-sa`. Changing the account needs the VM stopped, so plan the downtime:
-
-   ```bash
-   gcloud iam service-accounts create vm-runner --project=PROJECT_ID
-   gcloud compute instances stop VM --zone=ZONE
-   gcloud compute instances set-service-account VM --zone=ZONE \
-     --service-account=VM_SA_EMAIL --scopes=logging-write
-   gcloud compute instances start VM --zone=ZONE
-   ```
-
-   The bootstrap check is shallow on purpose: it covers only a direct project-level `roles/owner` or `roles/editor` and the default compute account. It misses folder and organisation grants, group memberships, and roles such as `roles/compute.admin` or `roles/iam.serviceAccountTokenCreator`. That is why the VM must run as a dedicated account with no roles, rather than relying on the check.
-
-   `VM_SA_EMAIL` is `vm-runner@PROJECT_ID.iam.gserviceaccount.com`. Grant it nothing beyond what the VM's own workloads need, and pick the narrowest `--scopes` they need; `logging-write` is only a starting point (unverified). A VM with no service account is fine too: the bootstrap prints `vm service account absent`.
+   - **OS Login disables SSH keys stored in instance or project metadata.** Anyone who logs in today with a metadata key loses access when the script runs. The script first gives your own account `roles/compute.osAdminLogin` on the VM if it holds no login role, then turns OS Login on. Keep the serial console or a second session open until `gcloud compute ssh` works (unverified).
+   - The CI identity is root on the VM, and root can use the VM's own service account, so a broad one (the default compute account, or any account with `roles/owner` or `roles/editor`) hands that power to the pipeline. When the VM runs as a broad account, the script asks `Continue? [y/N]`, then creates `vm-runner` (no roles), stops the VM, runs it as `vm-runner@PROJECT_ID.iam.gserviceaccount.com` with scope `logging-write`, and starts it again if it was running. Plan the downtime. Workloads on the VM that relied on the old account's access lose it. Pass `--allow-broad-vm-sa` to keep the old account and get a warning instead.
+   - The check is shallow on purpose: it covers only a direct project-level `roles/owner` or `roles/editor` and the default compute account. It misses folder and organisation grants, group memberships, and roles such as `roles/compute.admin` or `roles/iam.serviceAccountTokenCreator`. A VM with no service account is fine too: the script prints `vm service account absent`. `logging-write` is only a starting point for the scopes `vm-runner` needs (unverified).
 
 1. Check that the organisation allows service account keys. New organisations enforce `iam.disableServiceAccountKeyCreation` by default; a project with no organisation is not affected.
 
@@ -41,22 +24,25 @@ Run it from the owner's own shell with `gcloud` and `gh` signed in as a project 
 
    If it is enforced, the bootstrap will stop at key creation. Either grant this project an exception (needs the Organization Policy Administrator role) or stop and revert the plan to Workload Identity Federation (owner decision 13).
 
-2. Run the bootstrap for the VM. It is idempotent: it checks before each create, so it is safe to run again.
+2. In Cloud Shell, run the script for the project, zone and VM. It is idempotent: it checks before each create, so it is safe to run again.
 
    ```bash
-   scripts/gcp/bootstrap.sh VM ZONE PROJECT_ID
+   git clone https://github.com/sudtanj/infrastructure && cd infrastructure && bash scripts/gcp/bootstrap.sh PROJECT_ID ZONE VM
    ```
 
    What it does, in order, and what it prints:
-   - stops with usage and exit 2 if the VM name or zone is missing, before calling `gcloud`;
-   - preflight: `gcloud` is signed in, the project and VM exist, the key-creation policy is not enforced (it prints `key policy not checked` when it cannot read the policy; the managed constraint syntax is unverified), and the VM's attached service account is neither the default compute account nor one holding `roles/owner` or `roles/editor` on the project (`--allow-broad-vm-sa` overrides, with a warning);
+   - stops with usage and exit 2 if `PROJECT_ID`, `ZONE` or `VM` is missing or a flag is unknown, before calling `gcloud`;
+   - preflight, with no writes: `gcloud` is signed in, the project and VM exist, the key-creation policy is not enforced (it prints `key policy not checked` when it cannot read the policy; the managed constraint syntax is unverified), and it reads the VM's attached service account;
+   - VM service account: if it is the default compute account or holds `roles/owner` or `roles/editor` on the project, it asks `Continue? [y/N]` and switches the VM to `vm-runner` as step 0 describes. Any answer but `y` stops the run with no change. If the script fails while the VM is stopped, it prints that the VM is stopped and the exact `gcloud compute instances start` command;
    - enables the APIs `iap`, `oslogin` and `compute`;
    - tags the VM `iap-ssh` (an exact match on the tag, so `iap-ssh-old` does not count) and creates the firewall rule `allow-ssh-from-iap-<network>` (tcp:22 from 35.235.240.0/20, target tag `iap-ssh`) if missing. If the rule exists, it compares source ranges, allowed protocols and target tags, stops on any difference, and never edits the rule;
    - lists any other ingress rule from `0.0.0.0/0` or `::/0` whose allowed items cover tcp:22 (`all`, a bare `tcp`, `tcp:22`, or a range such as `tcp:20-30`; not `tcp:2222`), and prints the exact delete command for each. It does not delete them: removing a rule can lock the owner out, so the owner runs the delete after confirming V1;
-   - sets `enable-guest-attributes=TRUE` if it differs, and `enable-oslogin=TRUE` only with `--enable-oslogin` (without the flag it prints what would change, with the lock-out warning, and skips it);
+   - self-login: if your active account holds neither `roles/compute.osLogin` nor `roles/compute.osAdminLogin` on the project or the VM, it binds `roles/compute.osAdminLogin` for it on the VM (`self-login created`, else `self-login present`);
+   - sets `enable-oslogin=TRUE` and `enable-guest-attributes=TRUE` if they differ, with the OS Login lock-out warning first;
    - creates the service account `ci-deploy` if the lookup says it is not found (any other error stops the run);
-   - binds `roles/compute.viewer`, `roles/compute.osAdminLogin` and `roles/iap.tunnelResourceAccessor` on the VM, each only if not already bound, with the tunnel binding limited by the condition `destination.port == 22`. It also creates the custom role `ciDeployProjectGet`, holding only `compute.projects.get`, and binds it at project level, because `gcloud compute ssh` reads project metadata. The exact permission set is unverified (research U4); V1 shows what is missing. It binds `roles/iam.serviceAccountUser` on the VM's own service account, if it has one. The first bind after creating the account is retried up to 3 times for IAM propagation. If you bound the tunnel role without the condition earlier, remove that binding yourself;
-   - creates a key only if the service account has none, or when `--new-key` is passed. The key goes to `key.json` in a new private directory from `mktemp -d` (mode 700, file 600). The script never prints the key; it prints the file path and the existing key IDs.
+   - binds `roles/compute.viewer`, `roles/compute.osAdminLogin` and `roles/iap.tunnelResourceAccessor` on the VM, each only if not already bound, with the tunnel binding limited by the condition `destination.port == 22`. It also creates the custom role `ciDeployProjectGet`, holding only `compute.projects.get`, and binds it at project level, because `gcloud compute ssh` reads project metadata. The exact permission set is unverified (research U4); V1 shows what is missing. It binds `roles/iam.serviceAccountUser` on the VM's own service account, if it has one (`vm-runner` after a switch). The first bind after creating the account is retried up to 3 times for IAM propagation. If you bound the tunnel role without the condition earlier, remove that binding yourself;
+   - creates a key only if the service account has none, or when `--new-key` is passed. The key goes to `key.json` in a new private directory from `mktemp -d` (mode 700, file 600). The script never prints the key; it prints the file path and the existing key IDs;
+   - prints the next steps: copy the key, add the four Bitwarden secrets, delete the key directory, test the IAP login, delete any open port 22 rule it listed.
 
    For another VM, run it again with that VM's name and zone: it reuses the service account and the firewall rule, and adds the tag, the metadata and the instance-level roles for the new VM.
 
@@ -131,13 +117,13 @@ V1 to V4 run before implementation starts, together with the bare-runner spike i
 | V7 | The script is idempotent live and the lock works | Dispatch the workflow twice in a row; then start a second run while the first is in its script (a script with `sleep`, only in the owner's test) | Run 2 prints `unchanged` for every step and passes. The overlapping one prints `vm-setup: busy` and fails with 75 |
 | V8 | `main` is protected and the Environment holds | `gh api repos/sudtanj/infrastructure/rulesets` and `gh api repos/sudtanj/infrastructure/environments/vm` | An active ruleset on the default branch with `pull_request`, `required_status_checks` (`test`), `non_fast_forward`, `deletion` and an empty `bypass_actors`; the Environment shows a custom branch policy for `main` and the secret `BWS_ACCESS_TOKEN`. Run again after any repository settings change |
 | V9 | The key never shows in a log, and rotation and revocation work | Read one whole run log for any line of the key JSON or the service account email. Then walk the rotation runbook below once, and disable the service account once to see the failure message | No key line in the log. After rotation a run passes with the new key and the old key ID is gone. With the account disabled the job fails in the auth step with its own message; re-enable it afterwards |
-| V10 | The bootstrap is idempotent | Run `scripts/gcp/bootstrap.sh VM ZONE PROJECT_ID` twice | The second run reports every step as present and creates nothing, and writes no new key file |
+| V10 | The bootstrap is idempotent | Run `bash scripts/gcp/bootstrap.sh PROJECT_ID ZONE VM` twice | The second run reports every step as present and creates nothing, and writes no new key file |
 
 ## Rotation runbook (every 90 days)
 
 Create the new key first and delete the old one last, so the pipeline never has a gap.
 
-1. Create a new key: `scripts/gcp/bootstrap.sh VM ZONE PROJECT_ID --new-key`. It writes the file and prints the existing key IDs; note them as the old keys.
+1. Create a new key: `bash scripts/gcp/bootstrap.sh PROJECT_ID ZONE VM --new-key`. It writes the file and prints the existing key IDs; note them as the old keys.
 2. Replace the value of `GCP_SA_KEY` in Bitwarden with the new key on one line, then delete the key directory (`rm -r`).
 3. Dispatch the workflow and confirm it passes (the job loads the new key).
 4. Delete the old keys: `gcloud iam service-accounts keys delete KEY_ID --iam-account=$SA` for each old ID.
