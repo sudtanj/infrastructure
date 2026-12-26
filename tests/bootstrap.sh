@@ -80,7 +80,7 @@ gcloud() {
 			echo "ERROR: (gcloud) set-service-account failed" >&2
 			return 1
 		fi
-		[[ $a == *"service-accounts create vm-runner"* ]] && : >"$STUB_MKTEMP_DIR/vmr-created"
+		[[ $a == *"service-accounts create vm-runner"* ]] && echo 1 >"$STUB_MKTEMP_DIR/vmr-created"
 		if [[ $a == *" keys create "* ]]; then
 			for ((i = 0; i < ${#args[@]}; i++)); do
 				if [[ ${args[i]} == create && ${args[i - 1]:-} == keys ]]; then
@@ -192,7 +192,7 @@ gcloud() {
 				echo "vm-runner${at}placeholder-project.iam.gserviceaccount.com"
 				return 0
 			fi
-			if has vmrunner || [[ -e $STUB_MKTEMP_DIR/vmr-created ]]; then
+			if has vmrunner || [[ -s $STUB_MKTEMP_DIR/vmr-created ]]; then
 				echo "vm-runner${at}placeholder-project.iam.gserviceaccount.com"
 			else
 				echo "ERROR: (gcloud.iam.service-accounts.describe) NOT_FOUND: not found" >&2
@@ -252,7 +252,7 @@ run_bootstrap() {
 	local src=$1 present=$2 open=$3
 	shift 3
 	local stdin=/dev/null
-	rm -f "$tmp/vmr-created"
+	: >"$tmp/vmr-created"
 	if [[ -n ${STUB_ANSWER+set} ]]; then
 		stdin=$tmp/stub-answer
 		printf '%s\n' "$STUB_ANSWER" >"$stdin"
@@ -825,13 +825,13 @@ check_real_extras() { # name source
 	((rc != 0)) || bad "$name: a failed stop should fail the run"
 	[[ $out == *"is stopped or stopping"* && $out == *"$start_cmd"* ]] || bad "$name: a failed stop should print the start command"
 	# vm-runner must be visible before the VM is stopped
-	rm -f "$tmp/vmr-count"
+	: >"$tmp/vmr-count"
 	STUB_VMR_FAILS=3 STUB_VM_SA=default STUB_ANSWER=y BOOTSTRAP_RETRY_PAUSE=0 run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
 	((rc == 0)) || bad "$name: vm-runner that appears on the third describe should pass, got $rc"
 	(($(count_sub "$(write_calls)" "instances stop placeholder-vm") == 1)) || bad "$name: vm-runner appeared late, the VM should be stopped once"
-	rm -f "$tmp/vmr-count"
+	: >"$tmp/vmr-count"
 	STUB_VMR_FAILS=99 STUB_VM_SA=default STUB_ANSWER=y BOOTSTRAP_RETRY_PAUSE=0 run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
-	rm -f "$tmp/vmr-count"
+	: >"$tmp/vmr-count"
 	((rc != 0)) || bad "$name: a vm-runner that never appears should fail the run"
 	[[ $(write_calls) != *"instances stop"* && $out != *"is stopped"* ]] || bad "$name: vm-runner never appeared, but the VM was stopped"
 	# the answer comes from the terminal, not stdin; no terminal means no run
