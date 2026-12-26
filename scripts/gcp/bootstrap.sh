@@ -2,7 +2,7 @@
 # One-time, repeatable GCP setup for the CI VM presetup. Run it in Cloud Shell as the owner, never
 # in CI. Plan: specs/001-ci-vm-iap, interface "Bootstrap contract". Each step reads the current
 # state and creates only what is missing; nothing is ever deleted and an existing firewall rule is
-# never changed. It uses bash builtins, mktemp, rm, rmdir and gcloud.
+# never changed. It uses bash builtins, rm and gcloud.
 set -euo pipefail
 set -o errtrace
 # gcloud asks hidden questions (e.g. "enable orgpolicy API?") when stderr is captured; never wait on them.
@@ -377,19 +377,16 @@ key_file=""
 if [[ -n $keys && $new_key == 0 ]]; then
 	say "key present"
 else
-	d=$(mktemp -d)
-	key_file=$d/key.json
-	# Whatever happens between create and print, the key file does not outlive the script.
-	trap 'rm -f -- "$key_file"; rmdir -- "$d" 2>/dev/null || true' EXIT
+	root=$(cd -- "${BASH_SOURCE[0]%/*}/../.." && pwd)
+	key_file=$root/gcp-sa-key.json
+	# A zero-byte file holds nothing to lose; any content is never overwritten.
+	[[ ! -s $key_file ]] || die "$key_file already exists; delete the old file first (rm $key_file), then run this again"
 	gcloud iam service-accounts keys create "$key_file" --iam-account="$sa_email" --project="$project" ||
-		{ rmdir "$d" 2>/dev/null; die "could not create the key"; }
-	say "key created"
+		{ rm -f -- "$key_file"; die "could not create the key"; }
+	# One line for Bitwarden; the \n escapes inside private_key stay as they are.
 	key=$(<"$key_file")
-	say "copy the next line exactly, as the value of GCP_SA_KEY in Bitwarden:"
-	printf '%s\n' "${key//[$'\r\n']/}"
-	rm -f -- "$key_file"
-	rmdir -- "$d" 2>/dev/null || true
-	say "the key file is removed; after copying, close this Cloud Shell tab, or at least clear the terminal scrollback"
+	printf '%s\n' "${key//[$'\r\n']/}" >"$key_file"
+	say "key written to $key_file (one line, mode 600)"
 	for key in $keys; do
 		say "old key ${key##*/}: delete it after Bitwarden holds the new key"
 	done
@@ -398,7 +395,7 @@ fi
 warn_if_vm_not_running
 say "next steps:"
 if [[ -n $key_file ]]; then
-	say "1. save the key printed above in Bitwarden as GCP_SA_KEY"
+	say "1. open $key_file in the Cloud Shell editor, or download it (Cloud Shell menu > Download); copy its whole content into Bitwarden as GCP_SA_KEY, then delete the file with: rm $key_file"
 fi
 say "2. add these to Bitwarden: GCP_PROJECT_ID=$project GCP_ZONE=$zone GCP_VM_NAME=$vm"
 say "3. test IAP login: run the vm-setup job from main in GitHub Actions"
