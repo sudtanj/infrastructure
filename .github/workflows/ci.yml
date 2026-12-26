@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: docker.io/sudtanj/dilu-runner@sha256:4bc37e89e50ca00421a237505a4ed80f41f77680df615f162e6981149af56d45
+      image: docker.io/sudtanj/dilu-runner@sha256:cf6f67a01c4bd3aa8b9550e588f720f0d3f67f57a83f8e4f0c16ce1228c5f2e9
       # actions/checkout writes the workspace as the host runner user.
       options: --user 1001
     steps:
@@ -34,3 +34,35 @@ jobs:
         run: |
           shopt -s nullglob
           for t in tests/*.sh; do echo "== $t"; bash "$t"; done
+
+      - name: Check dilu-gcp-ssh is in the image
+        run: |
+          rc=0
+          dilu-gcp-ssh >/dev/null 2>&1 || rc=$?
+          [[ $rc == 200 ]] || { echo "dilu-gcp-ssh exited $rc, expected 200 (usage error); is the image digest right?"; exit 1; }
+
+  vm-setup:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: vm
+    concurrency:
+      group: vm-setup
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    container:
+      image: docker.io/sudtanj/dilu-runner@sha256:cf6f67a01c4bd3aa8b9550e588f720f0d3f67f57a83f8e4f0c16ce1228c5f2e9
+      options: --user 1001
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the VM script
+        shell: dilu-env bash --noprofile --norc -euo pipefail {0}
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME"
+        run: dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c "$(cat)"' < scripts/vm/setup.sh

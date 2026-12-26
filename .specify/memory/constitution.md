@@ -18,13 +18,6 @@ promise of support or stable interfaces.
 - A step that needs secrets MUST load them through `dilu-env`, list the keys it needs in
   `DILU_KEYS`, and set `BWS_ACCESS_TOKEN` on that step only, never on the job.
 - Moving to a new dilu-runner digest is one change that updates every pin together.
-- A job MAY run in another image only when it needs a tool dilu-runner cannot hold. The image
-  MUST be pinned by digest, the feature's `plan.md` Complexity Tracking MUST name the tool and the
-  image, and `tests/repo.sh` MUST allowlist the image by job name. Such a job has no `dilu-env`.
-  It MAY read only `BWS_ACCESS_TOKEN`, set on the single step that loads Bitwarden secrets with
-  `bitwarden/sm-action` pinned by commit SHA, and it MUST read every other secret and setting
-  from Bitwarden. After that step, only `google-github-actions/auth` and the job's own `run`
-  steps may follow; no other third-party action.
 
 Rationale: one small, known image makes every job reproducible and keeps secret handling in one
 audited place, whichever CI vendor runs it.
@@ -48,10 +41,6 @@ token means one value to rotate and audit.
   MUST NOT contain a secret value or anything derived from it.
 - Jobs MUST NOT print secrets, with or without `set -x`. `dilu-env` masks loaded values; a script
   that derives a new secret value (for example a signed URL) MUST mask it before use.
-- A job without `dilu-env` MUST load secrets with an action that masks them, and a real log MUST
-  be read once to confirm it. It MUST mask any value it derives, MUST NOT upload artifacts, and
-  its scripts MUST limit what they print and MUST NOT print secrets or the environment. It MUST
-  NOT use `--log-http`, `--verbosity=debug` or `ssh -v`.
 
 Rationale: anyone on the internet can read every log of this repository.
 
@@ -128,4 +117,4 @@ every push.
   Complexity Tracking entry blocks merge.
 - Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 1.1.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-26
+**Version**: 1.2.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-26
