@@ -385,7 +385,7 @@ Static checks in dilu-runner on every PR. Except T-trunc and T-stub, they read t
 | First statements of `main` are `umask 077`, then the lock lines with `exit 75`; last statement is `say ok` | `tests/vm-setup.sh` | otherwise |
 | Script has `set -euo pipefail`, no `set -x`, no `env` or `printenv` line, writes to the CI channel only through `say`; size under 65536 bytes | `tests/vm-setup.sh` | otherwise |
 | T-trunc: for each line boundary inside `main`, a copy of the script cut there fails `bash -n` | `tests/vm-setup.sh` | a truncated copy parses (a real parse, not a text match) |
-| T-stub: the bootstrap, run against a stub `gcloud`, prints usage and exits 2 with no arguments, creates nothing when all is present, creates each item once when all is missing, never prints the key | `tests/bootstrap.sh` | otherwise (tests the script's logic, not GCP) |
+| T-stub: the bootstrap, run against a stub `gcloud`, prints usage and exits 2 with no arguments, creates nothing when all is present, creates each item once when all is missing, prints a new key once on stdout as one line and deletes the key file | `tests/bootstrap.sh` | otherwise (tests the script's logic, not GCP) |
 | Bootstrap text: `set -euo pipefail`, `umask 077`, no delete call, a check before each create | `tests/bootstrap.sh` | otherwise |
 | No private-key header, JSON key marker, token shape, private IPv4 or non-allowlisted email in any file | `tests/public.sh` | a line matches (prints file, line, rule; not the text) |
 | UUID-shaped strings only on the four mapping lines of `ci.yml` (U15 override) | `tests/public.sh` | any other UUID, or a mapping line outside `ci.yml` |

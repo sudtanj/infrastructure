@@ -46,7 +46,7 @@ Run the GCP part in Google Cloud Shell, signed in as a project owner; run the `g
 
    For another VM, run it again with that VM's name and zone: it reuses the service account and the firewall rule, and adds the tag, the metadata and the instance-level roles for the new VM.
 
-3. Put the secrets in Bitwarden. Create four secrets in one Bitwarden project, named exactly `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`. For `GCP_SA_KEY`, copy the one line the bootstrap printed after "copy the next line exactly" and paste it as the value, in the web vault or with `bws secret create GCP_SA_KEY 'PASTED_LINE' PROJECT_UUID`. Do not edit it: the `\n` escapes inside the private key must stay as the two characters backslash and n. The key file is already deleted, so there is nothing to clean up; clear the terminal scrollback (`clear`) or close the Cloud Shell tab afterwards.
+3. Put the secrets in Bitwarden. Create four secrets in one Bitwarden project, named exactly `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`. For `GCP_SA_KEY`, copy the one line the bootstrap printed after "copy the next line exactly" and paste it as the value in the Bitwarden web vault. Do not pass it on a command line: shell history and the process list keep it. Do not edit it: the `\n` escapes inside the private key must stay as the two characters backslash and n. The key file is already deleted, so there is nothing to clean up; close the Cloud Shell tab afterwards, or at least clear the scrollback. Do not pipe the bootstrap through `tee` or a logger, or the key lands in that log.
 
    Create a machine account used only by this pipeline, with read access to that project and nothing else, and issue it an access token.
 
@@ -116,7 +116,7 @@ V1 to V4 run before implementation starts, together with the bare-runner spike i
 
 Create the new key first and delete the old one last, so the pipeline never has a gap.
 
-1. Create a new key: `bash scripts/gcp/bootstrap.sh PROJECT_ID ZONE VM --new-key`. It writes the file and prints the existing key IDs; note them as the old keys.
+1. Create a new key: `bash scripts/gcp/bootstrap.sh PROJECT_ID ZONE VM --new-key`. It prints the new key on one line, deletes the key file and lists the existing key IDs; note them as the old keys.
 2. Replace the value of `GCP_SA_KEY` in Bitwarden with the one-line key the bootstrap printed. The key file is already deleted.
 3. Dispatch the workflow and confirm it passes (the job loads the new key).
 4. Delete the old keys: `gcloud iam service-accounts keys delete KEY_ID --iam-account=$SA` for each old ID.

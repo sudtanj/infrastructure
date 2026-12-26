@@ -386,10 +386,10 @@ else
 	say "key created"
 	key=$(<"$key_file")
 	say "copy the next line exactly, as the value of GCP_SA_KEY in Bitwarden:"
-	echo "${key//$'\n'/}"
+	printf '%s\n' "${key//[$'\r\n']/}"
 	rm -f -- "$key_file"
 	rmdir -- "$d" 2>/dev/null || true
-	say "the key file is removed; after copying, clear the terminal scrollback (run: clear) or close this Cloud Shell tab"
+	say "the key file is removed; after copying, close this Cloud Shell tab, or at least clear the terminal scrollback"
 	for key in $keys; do
 		say "old key ${key##*/}: delete it after Bitwarden holds the new key"
 	done

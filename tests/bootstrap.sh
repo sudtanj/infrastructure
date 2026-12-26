@@ -275,9 +275,13 @@ export -f gcloud
 mktemp() { printf '%s\n' "$STUB_MKTEMP_DIR"; }
 export -f mktemp
 STUB_RM=$(command -v rm)
-STUB_TEE=$(command -v tee) # the stderr capture runs under PATH=/nonexistent on some bash versions
+# tee in bash: the runner image has no tee. Copies stderr to the capture and to $1.
+err_tee() { local l; while IFS= read -r l || [[ -n $l ]]; do printf '%s\n' "$l"; printf '%s\n' "$l" >>"$1"; done; }
 export STUB_RM
-rm() { "$STUB_RM" "$@"; }
+STUB_RM_LOG=$tmp/rm-log
+export STUB_RM_LOG
+# logs each call; the runner image has no rm, so the check reads the log, not the file system
+rm() { printf '%s\n' "$*" >>"$STUB_RM_LOG"; [[ -z $STUB_RM ]] || "$STUB_RM" "$@"; }
 # a no-op: the stub mktemp dir is the shared test dir, which must never be removed
 rmdir() { :; }
 export -f rm rmdir
@@ -289,14 +293,16 @@ run_bootstrap() {
 	shift 3
 	local stdin=/dev/null
 	: >"$tmp/vmr-created"
+	: >"$tmp/stderr.txt"
+	: >"$tmp/rm-log"
 	if [[ -n ${STUB_ANSWER+set} ]]; then
 		stdin=$tmp/stub-answer
 		printf '%s\n' "$STUB_ANSWER" >"$stdin"
 	fi
 	if [[ $src == text:* ]]; then
-		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" -c "${src#text:}" bootstrap-under-test "$@" 2> >("$STUB_TEE" "$tmp/stderr.txt") 9>&1 <"$stdin")
+		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" -c "${src#text:}" bootstrap-under-test "$@" 2> >(err_tee "$tmp/stderr.txt") 9>&1 <"$stdin")
 	else
-		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" "$src" "$@" 2> >("$STUB_TEE" "$tmp/stderr.txt") 9>&1 <"$stdin")
+		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" "$src" "$@" 2> >(err_tee "$tmp/stderr.txt") 9>&1 <"$stdin")
 	fi
 	rc=$?
 	errtxt=$(<"$tmp/stderr.txt")
@@ -362,7 +368,9 @@ check_key_printed() { # name
 	done <<<"$sout"
 	((n == 1)) || bad "$1: the one-line key should be printed once on stdout, saw it $n times"
 	[[ $errtxt != *"$STUB_KEY_TOKEN"* ]] || bad "$1: the key text reached stderr"
-	[[ ! -e $tmp/key.json ]] || bad "$1: the key file still exists after the run"
+	local rmlog
+	rmlog=$(<"$tmp/rm-log")
+	[[ $rmlog == *"-- $tmp/key.json"* ]] || bad "$1: the key file still exists after the run"
 }
 drop_keyfile() { # truncate the key file the stub wrote, whatever its name
 	local c p
