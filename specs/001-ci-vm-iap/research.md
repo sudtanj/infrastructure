@@ -41,6 +41,8 @@ Alternatives rejected: WIF (above; kept as the fallback); a key in GitHub secret
 
 ### D3. Job image: `google-cloud-cli` slim, pinned by digest
 
+**Superseded 2026-12-26.** The job runs in dilu-runner, which now ships `dilu-gcp-ssh` (IAP SSH with OS Login, no `gcloud` or `ssh`). The text below records the earlier decision.
+
 Decision: a separate job whose `container.image` is the slim variant of the Google Cloud CLI image, pinned `@sha256:...`, tag noted in a comment. The container runs with `options: --user root` and `HOME` set (U7).
 
 Rationale: slim is the only variant listed with `openssh-client`, and it is Debian, so the runner's mounted node (needed by the `auth` action) works. Alpine is smaller (about 114 MB) but musl and the mounted glibc node are a known mismatch (unverified here). Both are far over dilu-runner's 64 MiB budget, so adding gcloud and ssh to dilu-runner is not an option. `ssh` needs a passwd entry for its uid, which the existing `--user 1001` of the dilu-runner job does not have in this image, so the job likely runs as root; root also leaves a root-owned workspace for the runner's cleanup (unverified).
