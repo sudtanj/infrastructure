@@ -32,13 +32,17 @@ msgs=()
 bad() { msgs+=("FAIL $1"); }
 
 at=@
-STUB_KEY_TEXT="FAKEKEYTEXT-$RANDOM-$RANDOM-$RANDOM-ZZ"
+tok="FAKEBODY-$RANDOM-$RANDOM-$RANDOM-ZZ"
+STUB_KEY_TOKEN=$tok
+kt=service kp=private
+STUB_KEY_TEXT='{'$'\n''  "type": "'$kt'_account",'$'\n''  "'${kp}'_key_id": "FAKEID'$RANDOM'",'$'\n''  "'${kp}'_key": "FAKE-BEGIN\n'$tok'\nFAKE-END\n",'$'\n''  "client_email": "fake"'$'\n''}'
+STUB_KEY_LINE=${STUB_KEY_TEXT//$'\n'/}
 STUB_ACCOUNT="owner${at}example.test"
 STUB_SA_EMAIL="ci-deploy${at}placeholder-project.example.test"
 tmp=${TMPDIR:-/tmp}
 [[ -d $tmp && -w $tmp ]] || tmp=$PWD
 STUB_MKTEMP_DIR=$tmp
-export STUB_KEY_TEXT STUB_ACCOUNT STUB_SA_EMAIL STUB_MKTEMP_DIR
+export STUB_KEY_TEXT STUB_KEY_LINE STUB_KEY_TOKEN STUB_ACCOUNT STUB_SA_EMAIL STUB_MKTEMP_DIR
 export TMPDIR=$tmp
 
 all_present=apis,tag,fw,meta,sa,key,osadmin,tunnel,crole,hostkeys
@@ -270,6 +274,12 @@ gcloud() {
 export -f gcloud
 mktemp() { printf '%s\n' "$STUB_MKTEMP_DIR"; }
 export -f mktemp
+STUB_RM=$(command -v rm)
+export STUB_RM
+rm() { "$STUB_RM" "$@"; }
+# a no-op: the stub mktemp dir is the shared test dir, which must never be removed
+rmdir() { :; }
+export -f rm rmdir
 
 # run_bootstrap SOURCE PRESENT OPEN ARGS...: SOURCE is a path, or "text:<script text>".
 # Sets out (everything), sout (script output without stub log lines), rc, calls[] (stub log).
@@ -283,11 +293,12 @@ run_bootstrap() {
 		printf '%s\n' "$STUB_ANSWER" >"$stdin"
 	fi
 	if [[ $src == text:* ]]; then
-		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" -c "${src#text:}" bootstrap-under-test "$@" 2>&1 9>&1 <"$stdin")
+		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" -c "${src#text:}" bootstrap-under-test "$@" 2> >(tee "$tmp/stderr.txt") 9>&1 <"$stdin")
 	else
-		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" "$src" "$@" 2>&1 9>&1 <"$stdin")
+		out=$(cd "$tmp" && STUB_PRESENT=$present STUB_OPEN_RULE=$open BOOTSTRAP_TTY=${STUB_TTY:-$stdin} PATH=/nonexistent "$BASH" "$src" "$@" 2> >(tee "$tmp/stderr.txt") 9>&1 <"$stdin")
 	fi
 	rc=$?
+	errtxt=$(<"$tmp/stderr.txt")
 	calls=()
 	sout=""
 	local l
@@ -339,7 +350,18 @@ write_calls() { # prints write calls, one per line
 	done
 }
 no_key_leak() { # name
-	[[ $out != *"$STUB_KEY_TEXT"* ]] || bad "$1: the key text appears on stdout or stderr"
+	[[ $out != *"$STUB_KEY_TOKEN"* ]] || bad "$1: the key text appears on stdout or stderr"
+}
+# check_key_printed NAME: a run that created a key printed it once as one line, on stdout only,
+# and left no key file.
+check_key_printed() { # name
+	local l n=0
+	while IFS= read -r l || [[ -n $l ]]; do
+		[[ $l == "$STUB_KEY_LINE" ]] && ((++n))
+	done <<<"$sout"
+	((n == 1)) || bad "$1: the one-line key should be printed once on stdout, saw it $n times"
+	[[ $errtxt != *"$STUB_KEY_TOKEN"* ]] || bad "$1: the key text reached stderr"
+	[[ ! -e $tmp/key.json ]] || bad "$1: the key file still exists after the run"
 }
 drop_keyfile() { # truncate the key file the stub wrote, whatever its name
 	local c p
@@ -409,7 +431,7 @@ check_all_missing() { # name source
 	run_bootstrap "$src" "" 0 placeholder-project placeholder-zone placeholder-vm
 	((rc == 0)) || bad "$name: all missing should exit 0, got $rc"
 	w=$(write_calls)
-	no_key_leak "$name all missing"
+	check_key_printed "$name all missing"
 	local joined=$w
 	local -A first=() cnt=()
 	idx=0
@@ -534,7 +556,7 @@ check_partial() { # name source: with one item present, only that item is skippe
 	[[ $w == *keys\ create* ]] || bad "$name: account without a key should get one"
 	(($(count_sub "$w" "keys create") == 1)) || bad "$name: exactly one key should be created"
 	[[ $w != *service-accounts\ create* ]] || bad "$name: the account exists and was created again"
-	no_key_leak "$name no key yet"
+	check_key_printed "$name no key yet"
 	drop_keyfile
 }
 
@@ -545,8 +567,7 @@ check_new_key() { # name source
 	w=$(write_calls)
 	(($(count_sub "$w" "keys create") == 1)) || bad "$name: --new-key should create exactly one key, saw: ${w//$'\n'/ ; }"
 	[[ $(count_sub "$w" $'\n') -le 0 && $w == *keys\ create* ]] || bad "$name: --new-key should make no write call except the key: ${w//$'\n'/ ; }"
-	no_key_leak "$name --new-key"
-	[[ $sout == *"$tmp/key.json"* ]] || bad "$name: the key file path is not printed"
+	check_key_printed "$name --new-key"
 	[[ $sout == *KEYIDEXISTING0001* ]] || bad "$name: the existing key IDs are not listed for deletion"
 	for c in "${calls[@]}"; do
 		if [[ $c =~ keys\ create\ ([^[:space:]]+) ]]; then
@@ -555,9 +576,6 @@ check_new_key() { # name source
 		fi
 	done
 	((found)) && [[ $p == "$tmp"/key.json ]] || bad "$name: key file should be <mktemp -d>/key.json, got [$p]"
-	if ((found)) && [[ -f $p ]]; then
-		[[ $(<"$p") == "$STUB_KEY_TEXT" ]] || bad "$name: the key file was not left holding the key"
-	fi
 	drop_keyfile
 }
 
@@ -728,11 +746,11 @@ check_self_login() { # name source
 check_next_steps() { # name source
 	local name=$1 src=$2 s
 	run_bootstrap "$src" "$all_present" 0 placeholder-project placeholder-zone placeholder-vm --new-key
-	for s in "tr -d '\\n' < $tmp/key.json" GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME "rm -r $tmp" \
+	for s in "the value of GCP_SA_KEY" "key file is removed" "clear" "save the key printed above" GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME \
 		"run the vm-setup job from main" 0.0.0.0/0; do
 		[[ $sout == *"$s"* ]] || bad "$name: the next steps should mention [$s]"
 	done
-	no_key_leak "$name next steps"
+	check_key_printed "$name next steps"
 	drop_keyfile
 }
 
@@ -1011,7 +1029,11 @@ if [[ -z $keys || $newkey == 1 ]]; then
 	d=$(mktemp -d)
 	file=$d/key.json
 	gcloud iam service-accounts keys create "$file" --iam-account="$sa_email"
-	echo "bootstrap: key created, written to $file"
+	echo "bootstrap: key created"
+	key=$(<"$file")
+	echo "${key//$'\n'/}"
+	rm -f -- "$file"
+	rmdir -- "$d" 2>/dev/null || true
 else
 	echo "bootstrap: key present"
 fi
@@ -1079,7 +1101,12 @@ mut "exits 1 on bad arguments" "should exit 2" usage 'exit 2; }' 'exit 1; }'
 mut "creates the account without checking" "made write calls" present 'if gcloud iam service-accounts describe "$sa_email" --project="$project" >/dev/null 2>&1; then' 'if false; then'
 mut "always creates a key" "made write calls" present 'if [[ -z $keys || $newkey == 1 ]]; then' 'if true; then'
 mut "never creates a key" "exactly one key" newkey 'if [[ -z $keys || $newkey == 1 ]]; then' 'if false; then'
-mut "prints the key" "key text appears" missing 'echo "bootstrap: key created, written to $file"' 'echo "bootstrap: key created, written to $file"; printf "%s\n" "$(<"$file")"'
+mut "leaves the key file" "key file still exists" newkey '	rm -f -- "$file"
+' ''
+mut "prints the key twice" "printed once on stdout" newkey '	rm -f -- "$file"' '	echo "${key//$'"'"'\n'"'"'/}"
+	rm -f -- "$file"'
+mut "prints the key to stderr" "reached stderr" newkey 'echo "${key//$'"'"'\n'"'"'/}"' 'echo "${key//$'"'"'\n'"'"'/}" >&2'
+mut "prints the key with raw newlines" "printed once on stdout" newkey 'echo "${key//$'"'"'\n'"'"'/}"' 'echo "$key"'
 mut "deletes the open rule" "delete call" delete 'done < <(gcloud compute firewall-rules list --project="$project" --filter="allowed[].ports:22 AND sourceRanges:0.0.0.0/0" --format='"'"'value(name)'"'"')' 'gcloud compute firewall-rules delete "$rule"
 done < <(gcloud compute firewall-rules list --project="$project" --filter="allowed[].ports:22 AND sourceRanges:0.0.0.0/0" --format='"'"'value(name)'"'"')'
 mut "does not list the open rule" "must be listed" present 'echo "bootstrap: WARNING rule $rule opens port 22 to the internet; delete it yourself: gcloud compute firewall-rules delete $rule"' 'true'

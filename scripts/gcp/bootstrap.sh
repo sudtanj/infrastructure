@@ -2,7 +2,7 @@
 # One-time, repeatable GCP setup for the CI VM presetup. Run it in Cloud Shell as the owner, never
 # in CI. Plan: specs/001-ci-vm-iap, interface "Bootstrap contract". Each step reads the current
 # state and creates only what is missing; nothing is ever deleted and an existing firewall rule is
-# never changed. It uses bash builtins, mktemp and gcloud.
+# never changed. It uses bash builtins, mktemp, rm, rmdir and gcloud.
 set -euo pipefail
 set -o errtrace
 # gcloud asks hidden questions (e.g. "enable orgpolicy API?") when stderr is captured; never wait on them.
@@ -379,24 +379,27 @@ if [[ -n $keys && $new_key == 0 ]]; then
 else
 	d=$(mktemp -d)
 	key_file=$d/key.json
+	# Whatever happens between create and print, the key file does not outlive the script.
+	trap 'rm -f -- "$key_file"; rmdir -- "$d" 2>/dev/null || true' EXIT
 	gcloud iam service-accounts keys create "$key_file" --iam-account="$sa_email" --project="$project" ||
 		{ rmdir "$d" 2>/dev/null; die "could not create the key"; }
-	say "key created, written to $key_file"
+	say "key created"
+	key=$(<"$key_file")
+	say "copy the next line exactly, as the value of GCP_SA_KEY in Bitwarden:"
+	echo "${key//$'\n'/}"
+	rm -f -- "$key_file"
+	rmdir -- "$d" 2>/dev/null || true
+	say "the key file is removed; after copying, clear the terminal scrollback (run: clear) or close this Cloud Shell tab"
 	for key in $keys; do
 		say "old key ${key##*/}: delete it after Bitwarden holds the new key"
 	done
-	say "shred is unreliable on SSDs and copy-on-write file systems, so do not rely on it"
 fi
 
 warn_if_vm_not_running
 say "next steps:"
 if [[ -n $key_file ]]; then
-	say "1. copy the key on one line with: tr -d '\\n' < $key_file"
-	say "   and save it in Bitwarden as GCP_SA_KEY"
+	say "1. save the key printed above in Bitwarden as GCP_SA_KEY"
 fi
 say "2. add these to Bitwarden: GCP_PROJECT_ID=$project GCP_ZONE=$zone GCP_VM_NAME=$vm"
-if [[ -n $key_file ]]; then
-	say "3. remove the key directory: rm -r ${key_file%/*}"
-fi
-say "4. test IAP login: run the vm-setup job from main in GitHub Actions"
-say "5. remove any 0.0.0.0/0 port 22 rule listed above, once that job passes"
+say "3. test IAP login: run the vm-setup job from main in GitHub Actions"
+say "4. remove any 0.0.0.0/0 port 22 rule listed above, once that job passes"
