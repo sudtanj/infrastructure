@@ -328,23 +328,46 @@ cond_filter=" AND bindings.condition.expression='destination.port == 22'"
 bind roles/iap.tunnelResourceAccessor projects "$project"
 cond=(--condition=None)
 cond_filter=""
-# dilu-gcp-ssh reads the VM and its guest attributes (host keys) and nothing else.
+# dilu-gcp-ssh calls only getGuestAttributes (host keys); osAdminLogin carries instances.get for the login.
 # No destination.ip condition on the tunnel binding: the VM's internal IP can change when the script restarts it.
 vm_role=ciDeployVmRead
-if [[ -n $(gcloud iam roles list --project="$project" --filter="name='projects/$project/roles/$vm_role'" --format='value(name)') ]]; then
-	say "role-$vm_role present"
-else
+vm_perms=compute.instances.getGuestAttributes
+if role_perms=$(gcloud iam roles describe "$vm_role" --project="$project" --format='value(includedPermissions.list())' 2>&1); then
+	role_perms=${role_perms//;/,}
+	role_deleted=$(gcloud iam roles describe "$vm_role" --project="$project" --format='value(deleted)')
+	if [[ ${role_deleted^^} == TRUE ]]; then
+		gcloud iam roles undelete "$vm_role" --project="$project"
+		retry_binds=1
+		say "role-$vm_role undeleted"
+	fi
+	if [[ $role_perms != "$vm_perms" ]]; then
+		gcloud iam roles update "$vm_role" --project="$project" --permissions="$vm_perms"
+		say "role-$vm_role updated"
+	elif [[ ${role_deleted^^} != TRUE ]]; then
+		say "role-$vm_role present"
+	fi
+elif [[ $role_perms == *NOT_FOUND* ]]; then
 	gcloud iam roles create "$vm_role" --project="$project" --title="CI deploy VM read" \
-		--description="compute.instances.get and getGuestAttributes, for dilu-gcp-ssh" \
-		--permissions=compute.instances.get,compute.instances.getGuestAttributes --stage=GA
+		--description="compute.instances.getGuestAttributes, for dilu-gcp-ssh" \
+		--permissions="$vm_perms" --stage=GA
+	retry_binds=1
 	say "role-$vm_role created"
+else
+	die "cannot read role $vm_role: $role_perms"
 fi
 bind "projects/$project/roles/$vm_role" "compute instances" "$vm" --zone="$zone" --project="$project"
-# Older runs bound roles/compute.viewer; this script never removes a binding.
+# Older runs bound broader roles; this script never removes a binding.
 if [[ -n $(gcloud compute instances get-iam-policy "$vm" --zone="$zone" --project="$project" --flatten='bindings[].members' \
 	--filter="bindings.role='roles/compute.viewer' AND bindings.members='serviceAccount:$sa_email'" --format='value(bindings.role)') ]]; then
 	echo "bootstrap: WARNING $sa_email still holds roles/compute.viewer on $vm from an older run; remove it yourself, it is no longer needed"
 fi
+old_rows=$(gcloud projects get-iam-policy "$project" --flatten='bindings[].members' \
+	--filter="bindings.members='serviceAccount:$sa_email' AND (bindings.role='roles/compute.viewer' OR bindings.role='projects/$project/roles/ciDeployProjectGet')" \
+	--format='value(bindings.role)') || die "cannot read the project IAM policy"
+while IFS=$'\t' read -r old_role _; do
+	[[ -n $old_role ]] || continue
+	echo "bootstrap: WARNING $sa_email still holds $old_role on project $project from an older run; remove it yourself, it is no longer needed"
+done <<<"$old_rows"
 [[ -z $vm_sa ]] || bind roles/iam.serviceAccountUser "iam service-accounts" "$vm_sa" --project="$project"
 
 step=key

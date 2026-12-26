@@ -20,6 +20,7 @@ re_dilu="^docker\\.io/sudtanj/dilu-runner@sha256:$hex64\$"
 re_block='^[[:space:]]*(-[[:space:]]+)?([A-Za-z0-9_.-]+):[[:space:]]*[|>][-+0-9]*[[:space:]]*(#.*)?$'
 re_secret='secrets\.([A-Za-z0-9_]+)'
 re_token_line='^[[:space:]]+BWS_ACCESS_TOKEN:[[:space:]]+\$\{\{[[:space:]]*secrets\.BWS_ACCESS_TOKEN[[:space:]]*\}\}[[:space:]]*(#.*)?$'
+re_checkout_step='^[[:space:]]*-[[:space:]]+uses:[[:space:]]+actions/checkout@[0-9a-f]{40}([[:space:]]|$)'
 re_dilu_shell='^[[:space:]]*(-[[:space:]]+)?shell:[[:space:]]+dilu-env[[:space:]]'
 re_strict='strict-?host-?key-?checking[=[:space:]]+(no|off|false)([^a-z0-9]|$)'
 re_run_inline='^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]*[^|>[:space:]]'
@@ -36,10 +37,11 @@ scan_workflow() {
 	local name=$1 line n=0 lead indent rest key v
 	local in_jobs=0 job_ind=-1 job="" jkey=-1
 	local blk=-1 in_blk=0 blk_run=0
-	local cur_shell=0 in_perm=0
+	local cur_shell=0 in_perm=0 in_steps=0 step_ind=-1 steps_n=0
 	local -A runs=() image=() seen=()
 	local -A f_env=() f_if=() f_needs=() f_timeout=() f_conc=() f_cancel_false=() f_cancel_true=()
 	local -A f_tokens=() f_group=() f_line=() f_perm_read=() f_perm_other=()
+	local -A f_steps=() f_step1_checkout=() f_dilu_step=()
 
 	while IFS= read -r line || [[ -n $line ]]; do
 		((n++))
@@ -77,6 +79,8 @@ scan_workflow() {
 		fi
 		if [[ $job == vm-setup ]]; then
 			[[ $line == *upload-artifact* ]] && add "$name:$n" vm-artifact "vm-setup must not upload artifacts"
+			[[ $line == *GITHUB_ENV* || $line == *GITHUB_PATH* || $line == *GITHUB_OUTPUT* ]] &&
+				add "$name:$n" vm-github-file "vm-setup must not touch GITHUB_ENV, GITHUB_PATH or GITHUB_OUTPUT"
 			if ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; then
 				[[ $line == *'${{'* ]] && add "$name:$n" vm-run-expr "no \${{ }} inside a run: block of vm-setup"
 				[[ $line =~ $re_unquoted_gcp ]] && add "$name:$n" vm-quote "Bitwarden values must reach the shell quoted"
@@ -132,6 +136,9 @@ scan_workflow() {
 				jkey=-1
 				cur_shell=0
 				in_perm=0
+				in_steps=0
+				step_ind=-1
+				steps_n=0
 				if [[ -n ${seen[$job]:-} ]]; then add "$name:$n" yaml "job $job is defined twice"; fi
 				seen[$job]=1
 				f_line[$job]=$n
@@ -146,6 +153,19 @@ scan_workflow() {
 
 		[[ $line =~ ^[[:space:]]*-[[:space:]] ]] && cur_shell=0
 		[[ $line =~ $re_dilu_shell ]] && cur_shell=1
+		if ((indent == jkey)); then
+			in_steps=0
+			[[ $line =~ ^[[:space:]]*steps:[[:space:]]*(#.*)?$ ]] && in_steps=1
+		fi
+		if ((in_steps && indent > jkey)) && [[ $line =~ ^[[:space:]]*-[[:space:]] ]]; then
+			((step_ind < 0)) && step_ind=$indent
+			if ((indent == step_ind)); then
+				((steps_n++))
+				f_steps[$job]=$steps_n
+				[[ $steps_n == 1 && $line =~ $re_checkout_step ]] && f_step1_checkout[$job]=1
+			fi
+		fi
+		((cur_shell)) && f_dilu_step[$job]=$steps_n
 		if ((in_perm)); then
 			if ((indent > jkey)); then
 				if [[ $line =~ ^[[:space:]]*contents:[[:space:]]+read[[:space:]]*(#.*)?$ ]]; then
@@ -212,8 +232,13 @@ scan_workflow() {
 		[[ $v == vm ]] || add "$name" vm-env "vm-setup needs environment: vm"
 		v=${f_if[$j]:-}
 		v=${v//\"/\'}
-		if [[ $v != *"github.event_name != 'pull_request'"* || $v != *"github.ref == 'refs/heads/main'"* ]]; then
-			add "$name" vm-if "vm-setup needs the main-only if: guard (not a pull request, ref is refs/heads/main)"
+		v=${v%%[[:space:]]#*}
+		v=${v%"${v##*[![:space:]]}"}
+		if [[ $v != "github.event_name == 'push' && github.ref == 'refs/heads/main'" ]]; then
+			add "$name" vm-if "vm-setup needs exactly: if: github.event_name == 'push' && github.ref == 'refs/heads/main'"
+		fi
+		if [[ ${f_steps[$j]:-0} != 2 || -z ${f_step1_checkout[$j]:-} || ${f_dilu_step[$j]:-0} != 2 ]]; then
+			add "$name" vm-steps "vm-setup needs exactly two steps: the SHA-pinned checkout, then the dilu-env step"
 		fi
 		v=${f_needs[$j]:-}
 		[[ $v == test || $v == "[test]" ]] || add "$name" vm-needs "vm-setup needs: test"
@@ -296,7 +321,7 @@ jobs:
 
   vm-setup:
     needs: test
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: vm
@@ -417,9 +442,34 @@ mutate "action pinned to uppercase sha" sha-pin "actions/checkout@$sha" "actions
 
 drop_line "vm-setup without environment" vm-env "    environment: vm"
 mutate "vm-setup in another environment" vm-env "environment: vm" "environment: prod"
-drop_line "vm-setup without main guard" vm-if "    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"
+drop_line "vm-setup without main guard" vm-if "    if: github.event_name == 'push' && github.ref == 'refs/heads/main'"
 mutate "vm-setup guard on another branch" vm-if "refs/heads/main'" "refs/heads/dev'"
-mutate "vm-setup guard lets pull requests in" vm-if "github.event_name != 'pull_request' && " ""
+mutate "vm-setup guard lets pull requests in" vm-if "github.event_name == 'push' && " ""
+mutate "vm-setup guard weakened with || true" vm-if "refs/heads/main'" "refs/heads/main' || true"
+mutate "vm-setup guard widened to pull requests" vm-if "github.event_name == 'push'" "github.event_name != 'pull_request'"
+mutate "vm-setup guard with an extra clause" vm-if "&& github.ref ==" "&& github.actor == 'x' && github.ref =="
+must_pass "vm-setup guard in double quotes with a comment" "${base/"if: github.event_name == 'push' && github.ref == 'refs/heads/main'"/'if: github.event_name == "push" && github.ref == "refs/heads/main" # main only'}"
+mutate "vm-setup with a third step" vm-steps "      - name: Run the VM script" "      - run: echo hi
+      - name: Run the VM script"
+mutate "vm-setup without the checkout step" vm-steps "      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the VM script" "      - name: Run the VM script"
+mutate "vm-setup checkout not pinned to a sha" vm-steps "      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the VM script" "      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the VM script"
+mutate "vm-setup writes GITHUB_ENV" vm-github-file "      - name: Run the VM script" "      - run: echo x >> \"\$GITHUB_ENV\"
+      - name: Run the VM script"
+mutate "vm-setup writes GITHUB_PATH in the run line" vm-github-file "< scripts/vm/setup.sh" "< scripts/vm/setup.sh >> \$GITHUB_PATH"
+mutate "vm-setup writes GITHUB_OUTPUT" vm-github-file "persist-credentials: false
+      - name: Run the VM script" "persist-credentials: false
+      - run: echo a=b >> \$GITHUB_OUTPUT
+      - name: Run the VM script"
+must_pass "GITHUB_OUTPUT in the test job is fine" "${base/'bash "$t"; done'/'bash "$t"; done; echo a=b >> $GITHUB_OUTPUT'}"
 drop_line "vm-setup without needs" vm-needs "    needs: test"
 mutate "vm-setup needs another job" vm-needs "needs: test" "needs: lint"
 drop_line "vm-setup without concurrency group" vm-concurrency "      group: vm-setup"

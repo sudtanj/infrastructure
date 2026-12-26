@@ -10,8 +10,8 @@
 #    a script that redirects stdout or stderr cannot hide a call). The test reads the log from the combined
 #    output, so call order and script output stay interleaved.
 #  - A call is a write when one of its words is create, enable, add-tags, add-metadata,
-#    add-iam-policy-binding, set-iam-policy, update, patch, stop, start, set-service-account, delete or a remove-* verb.
-#  - STUB_PRESENT is a comma list of what already exists: apis, tag, fw, meta, sa, vmrunner, key, oldviewer, hostkeys, crole,
+#    add-iam-policy-binding, set-iam-policy, update, undelete, patch, stop, start, set-service-account, delete or a remove-* verb.
+#  - STUB_PRESENT is a comma list of what already exists: apis, tag, fw, meta, sa, vmrunner, key, oldviewer, oldprojviewer, oldprojrole, hostkeys, crole,
 #    osadmin, tunnel. Reads answer from it, using the --format and --filter text of the call to
 #    tell which item is asked about (firewall rule, service name, role, tag, metadata key).
 #  - Reads print a bare value, as --format=value(...) would. A missing firewall rule or service
@@ -56,7 +56,7 @@ gcloud() {
 		--format) fmt=${args[i + 1]:-} ;;
 		--filter) filt=${args[i + 1]:-} ;;
 		create | enable | disable | delete | add-tags | remove-tags | add-metadata | remove-metadata | \
-			add-iam-policy-binding | remove-iam-policy-binding | set-iam-policy | update | patch | stop | start | set-service-account)
+			add-iam-policy-binding | remove-iam-policy-binding | set-iam-policy | update | undelete | patch | stop | start | set-service-account)
 			is_write=1
 			;;
 		esac
@@ -116,6 +116,11 @@ gcloud() {
 			has tunnel && printf 'roles/iap.tunnelResourceAccessor\t%s\n' "${STUB_TUNNEL_EXPR-destination.port == 22}"
 			return 0
 		fi
+		if [[ $q == *ciDeployProjectGet* && $q == *roles/compute.viewer* ]]; then
+			has oldprojviewer && echo roles/compute.viewer
+			has oldprojrole && echo projects/placeholder-project/roles/ciDeployProjectGet
+			return 0
+		fi
 		if [[ $q == *ciDeployVmRead* ]]; then
 			has crole && echo projects/placeholder-project/roles/ciDeployVmRead
 			return 0
@@ -133,6 +138,20 @@ gcloud() {
 				has "${r#*:}" && printf '%s\t%s\n' "${r%:*}" "$member"
 			done
 		fi
+		;;
+	*" roles describe "*)
+		if [[ ${STUB_ROLE_ERR:-0} == 1 ]]; then
+			echo "ERROR: (gcloud.iam.roles.describe) PERMISSION_DENIED: no access" >&2
+			return 1
+		fi
+		if ! has crole; then
+			echo "ERROR: (gcloud.iam.roles.describe) NOT_FOUND: role not found" >&2
+			return 1
+		fi
+		case $fmt in
+		*deleted*) [[ ${STUB_ROLE_STATE:-} == deleted ]] && echo True ;;
+		*) [[ ${STUB_ROLE_STATE:-} == drift ]] && echo "compute.instances.get;compute.instances.getGuestAttributes" || echo compute.instances.getGuestAttributes ;;
+		esac
 		;;
 	*" roles list "*)
 		has crole && echo projects/placeholder-project/roles/ciDeployVmRead
@@ -282,7 +301,7 @@ is_write() { # call text
 	for w in $1; do
 		case $w in
 		create | enable | disable | delete | add-tags | remove-tags | add-metadata | remove-metadata | \
-			add-iam-policy-binding | remove-iam-policy-binding | set-iam-policy | update | patch | stop | start | set-service-account) return 0 ;;
+			add-iam-policy-binding | remove-iam-policy-binding | set-iam-policy | update | undelete | patch | stop | start | set-service-account) return 0 ;;
 		esac
 	done
 	return 1
@@ -299,6 +318,7 @@ category() { # call text -> echo category
 	*" add-tags "*) echo tag ;;
 	*" add-metadata "*) echo meta ;;
 	*" roles create "*) echo crole ;;
+	*" roles undelete "* | *" roles update "*) echo crole ;;
 	*" add-iam-policy-binding "*) echo bind ;;
 	*) echo other ;;
 	esac
@@ -762,7 +782,7 @@ check_real_extras() { # name source
 	run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
 	[[ $sout != *"unconditional roles/iap"* ]] || bad "$name: a conditional tunnel binding should not be warned about"
 
-	# M4, M5, S1: tunnel binding with a port condition; the VM read role (two permissions) on the instance only
+	# M4, M5, S1: tunnel binding with a port condition; the VM read role (getGuestAttributes only) on the instance only
 	run_bootstrap "$src" "" 0 "${pa[@]}"
 	w=$(write_calls)
 	local line proj_role=0
@@ -775,7 +795,7 @@ check_real_extras() { # name source
 	[[ $w == *"compute instances add-iam-policy-binding placeholder-vm"*projects/placeholder-project/roles/ciDeployVmRead* ]] || bad "$name: the VM read role should be bound on the instance"
 	[[ $w != *roles/compute.viewer* && $w != *ciDeployProjectGet* && $w != *compute.projects.get* ]] || bad "$name: compute.viewer and the project-get role are gone"
 	(($(count_sub "$w" "iam roles create") == 1)) || bad "$name: the VM read role should be created once"
-	[[ $w == *"--permissions=compute.instances.get,compute.instances.getGuestAttributes --stage"* ]] || bad "$name: the custom role should hold only compute.instances.get and getGuestAttributes"
+	[[ $w == *"--permissions=compute.instances.getGuestAttributes --stage"* ]] || bad "$name: the custom role should hold only compute.instances.getGuestAttributes"
 
 	# S1: an old compute.viewer binding is warned about, never removed; host keys are checked
 	run_bootstrap "$src" "$all_present,oldviewer" 0 "${pa[@]}"
@@ -790,6 +810,41 @@ check_real_extras() { # name source
 	STUB_HK_FAIL=1 run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
 	((rc == 0)) || bad "$name: a failed host key read should warn, not fail, got $rc"
 	[[ $sout == *"reboot the VM once"* ]] || bad "$name: a failed host key read should tell the owner to reboot the VM"
+
+	# role convergence: a deleted role is undeleted, a drifted role is updated, both bind with retry
+	local base_present="apis,tag,fw,meta,sa,key,osadmin,tunnel,hostkeys"
+	STUB_ROLE_STATE=deleted run_bootstrap "$src" "$base_present,crole" 0 "${pa[@]}"
+	((rc == 0)) || bad "$name: a deleted role should be undeleted, got rc=$rc"
+	w=$(write_calls)
+	(($(count_sub "$w" "iam roles undelete ciDeployVmRead") == 1)) || bad "$name: a deleted role should be undeleted once"
+	[[ $w != *"iam roles create"* && $w != *"iam roles update"* ]] || bad "$name: a deleted role was created or updated instead of undeleted"
+	[[ $sout == *"undeleted"* ]] || bad "$name: a deleted role should print 'undeleted'"
+	STUB_ROLE_STATE=drift run_bootstrap "$src" "$base_present,crole" 0 "${pa[@]}"
+	((rc == 0)) || bad "$name: a drifted role should be updated, got rc=$rc"
+	w=$(write_calls)
+	(($(count_sub "$w" "iam roles update ciDeployVmRead") == 1)) || bad "$name: a drifted role should be updated once"
+	[[ $w == *"--permissions=compute.instances.getGuestAttributes"* && $w != *"iam roles create"* && $w != *"roles undelete"* ]] || bad "$name: role drift should converge with update only"
+	[[ $sout == *"role-ciDeployVmRead updated"* ]] || bad "$name: role drift should print 'updated'"
+	run_bootstrap "$src" "$base_present,crole" 0 "${pa[@]}"
+	[[ -z $(write_calls) && $sout == *"role-ciDeployVmRead present"* ]] || bad "$name: a role in the expected state should change nothing"
+	STUB_ROLE_ERR=1 run_bootstrap "$src" "$base_present,crole" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: an unreadable role should fail the run"
+	[[ $(write_calls) != *"iam roles"* ]] || bad "$name: an unreadable role was created or changed"
+	STUB_BIND_FAILS=2 BOOTSTRAP_RETRY_PAUSE=0 run_bootstrap "$src" "$base_present" 0 "${pa[@]}"
+	((rc == 0)) || bad "$name: the bind after a new role should be retried, got rc=$rc"
+	n=0
+	for v in "${calls[@]}"; do [[ $v == *add-iam-policy-binding*ciDeployVmRead* ]] && ((n++)); done
+	((n == 3)) || bad "$name: expected 3 attempts to bind the new role, saw $n"
+	STUB_BIND_FAILS=5 BOOTSTRAP_RETRY_PAUSE=0 run_bootstrap "$src" "$base_present" 0 "${pa[@]}"
+	((rc != 0)) || bad "$name: a role bind that keeps failing should fail the run"
+
+	# leftover project-level bindings from older runs are warned about, never removed
+	run_bootstrap "$src" "$all_present,oldprojviewer,oldprojrole" 0 "${pa[@]}"
+	[[ $sout == *"still holds roles/compute.viewer on project"* ]] || bad "$name: a project-level compute.viewer binding should be warned about"
+	[[ $sout == *"still holds projects/placeholder-project/roles/ciDeployProjectGet on project"* ]] || bad "$name: a project-level ciDeployProjectGet binding should be warned about"
+	[[ $(write_calls) != *remove* && $(write_calls) != *delete* ]] || bad "$name: a leftover project binding was removed"
+	run_bootstrap "$src" "$all_present" 0 "${pa[@]}"
+	[[ $sout != *"on project placeholder-project from an older run"* ]] || bad "$name: no leftover project binding, but a warning was printed"
 
 	# reviewer 2, 3 and L6: the open-rule list and its numeric parsing
 	STUB_OPEN_FAIL=1 run_bootstrap "$src" "$all_present" 1 "${pa[@]}"

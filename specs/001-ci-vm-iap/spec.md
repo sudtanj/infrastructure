@@ -128,7 +128,7 @@ The owner runs one idempotent bootstrap script in Google Cloud Shell for a proje
 - **FR-010**: The client MUST verify the VM's host key and fail if it cannot.
 - **FR-011**: The script's own output in the public log MUST be limited to progress lines and MUST NOT include secret values. Every value loaded from Bitwarden MUST be masked before first use, and the job MUST NOT upload artifacts.
 - **FR-012**: The job MUST stop after a fixed time limit.
-- **FR-013**: The service account MUST hold only these: the tunnel role and the admin-login role on this one VM, and a custom role on the VM with `compute.instances.get` and `compute.instances.getGuestAttributes` that `dilu-gcp-ssh` needs. It MUST NOT hold any role at project level except the conditional tunnel role.
+- **FR-013**: The service account MUST hold only these: the tunnel role and the admin-login role on this one VM, and a custom role on the VM with `compute.instances.getGuestAttributes` that `dilu-gcp-ssh` needs. It MUST NOT hold any role at project level except the conditional tunnel role.
 - **FR-014**: The change MUST update the constitution, templates and README it contradicts, and `tests/repo.sh` MUST keep enforcing the rules that remain.
 - **FR-015**: Push access to `main` and possession of the key or the token are each root on the VM, so `main` MUST be protected by a ruleset (pull request and passing `test` required, no force push, no deletion, no bypass), and the token MUST be released only to a job on `main`.
 - **FR-016**: A dropped tunnel before the script starts MUST be retried a bounded number of times; a failure after the script started MUST NOT be retried. Authentication, tunnel and script failures MUST produce distinct messages.
