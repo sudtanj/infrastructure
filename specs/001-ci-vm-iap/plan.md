@@ -2,11 +2,11 @@
 
 **Branch**: `001-ci-vm-iap` | **Date**: 2026-12-26 | **Spec**: [spec.md](./spec.md)
 
-**Scope of this document**: assessment and plan only. Nothing here was built or run, no GCP setup was done. Implementation starts after the owner answers the open decisions in the spec and the blocking unverified items below are cleared. `tasks.md` does not exist yet: the engineer briefs in this file were asked for by the planning brief, and `/speckit-tasks` produces `tasks.md` later from this plan.
+**Scope of this document**: assessment and plan only. Nothing here was built or run, no GCP setup was done. Implementation starts after the owner answers the open decisions in the spec and the blocking unverified items below are cleared. `tasks.md` is generated from this plan by `/speckit-tasks` and marks the tasks only the owner can do.
 
 ## Summary
 
-CI opens an SSH session to the VM through Google's IAP tunnel with `gcloud compute ssh --tunnel-through-iap`, streams a presetup bash script to `sudo`, and ends the session. The job passes only if the remote exit status is 0 and the script's last line `vm-setup: ok` appeared. The job gets its GCP credential from Bitwarden: `bitwarden/sm-action`, using only `BWS_ACCESS_TOKEN`, loads a service account JSON key (`GCP_SA_KEY`) plus `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`, and `google-github-actions/auth` takes the key through `credentials_json`. This is the owner's decision, made so a moved or new repository reuses the setup with no GCP change; Workload Identity Federation was the original recommendation and stays documented as the fallback. The step runs in a new job `vm-setup` in `ci.yml`, in the digest-pinned slim Google Cloud CLI image, because dilu-runner has neither `gcloud` nor `ssh`. That breaks constitution Principle I and loosens how Principle III is met; a proposed MINOR amendment and Complexity Tracking handle both. Principle II holds as written. A one-time, idempotent `scripts/gcp/bootstrap.sh`, run from the owner's shell, prepares GCP for a VM and creates the key.
+CI opens an SSH session to the VM through Google's IAP tunnel with `gcloud compute ssh --tunnel-through-iap`, streams a presetup bash script to `sudo`, and ends the session. The job passes only if the remote exit status is 0 and the script's last line `vm-setup: ok` appeared. The job gets its GCP credential from Bitwarden: `bitwarden/sm-action`, using only `BWS_ACCESS_TOKEN`, loads a service account JSON key (`GCP_SA_KEY`) plus `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`, and `google-github-actions/auth` takes the key through `credentials_json`. This is the owner's decision, made so a moved or new repository reuses the setup with no GCP change; Workload Identity Federation was the original recommendation and stays documented as the fallback. The step runs in a new job `vm-setup` in `ci.yml`, in the digest-pinned slim Google Cloud CLI image, because dilu-runner has neither `gcloud` nor `ssh`. That breaks constitution Principle I and loosens how Principle III is met; a proposed MINOR amendment and Complexity Tracking handle both. Principle II holds as written. The amendment also adds Principle VI, "Public Repository, Security First", which keeps real identifiers and secrets out of every tracked file and drives how the plan handles Bitwarden secret IDs (U15). A one-time, idempotent `scripts/gcp/bootstrap.sh`, run from the owner's shell, prepares GCP for a VM and creates the key.
 
 The honest cost of the key: GCP no longer checks which repository or branch is calling. Whoever holds the key, or the Bitwarden token that releases it, is root on the VM until the key is revoked. The controls are on the GitHub and Bitwarden side (R1).
 
@@ -22,7 +22,7 @@ The honest cost of the key: GCP no longer checks which repository or branch is c
 
 **Storage**: N/A. The script keeps its log at `/var/log/vm-setup.log` on the VM and its lock at `/run/vm-setup.lock`.
 
-**Testing**: bash tests in `tests/repo.sh`, `tests/vm-setup.sh` and `tests/bootstrap.sh`, run by the `test` job in dilu-runner. Most checks read workflow or script text; they catch regressions in what the files say and do not prove how the job behaves. Two checks run code: a parse of truncated copies of the VM script, and the bootstrap against a stub `gcloud`. Live checks are the VM job itself and the owner checks V1 to V10 in [quickstart.md](./quickstart.md).
+**Testing**: bash tests in `tests/repo.sh`, `tests/public.sh`, `tests/vm-setup.sh` and `tests/bootstrap.sh`, run by the `test` job in dilu-runner. Most checks read workflow or script text; they catch regressions in what the files say and do not prove how the job behaves. Two checks run code: a parse of truncated copies of the VM script, and the bootstrap against a stub `gcloud`. Live checks are the VM job itself and the owner checks V1 to V10 in [quickstart.md](./quickstart.md).
 
 **Target Platform**: GitHub Actions on `ubuntu-24.04` with a job container; the target VM is Linux with OS Login.
 
@@ -59,6 +59,7 @@ The honest cost of the key: GCP no longer checks which repository or branch is c
 | II | PASS as written, with no amendment: no GitHub variables, one secret, and the four values and the key live in Bitwarden |
 | III | PASS by design with a named residue. `sm-action` masks what it loads; the key is stored on one line to keep masking exact; the job uploads no artifacts; the script prints only `vm-setup:` lines of its own. The residue is listed in research D8 and accepted in owner decision 3. Whether multiline masking works is unverified (U16), so V9 reads a real log before the pipeline is trusted |
 | IV | PASS with rows: second image, secrets action, key, Environment, bootstrap, second test script. Each is the smallest thing that meets the spec |
+| VI (new) | PASS with one owner-recorded exception: the four Bitwarden secret IDs in `ci.yml` (U15, see Public repository section). Everything else uses placeholders; `tests/public.sh` enforces it |
 | V | PASS with a stated gap: eight criteria have a live half. Each has a text check on the workflow plus a live check run by the job on `main` or by the owner. The amendment's Principle V line makes this explicit |
 
 ### Proposed amendment (constitution 1.1.0, MINOR; not applied here)
@@ -68,8 +69,32 @@ The constitution is not edited by this plan. The first implementation pull reque
 - **Principle I**, new bullet: "A job MAY run in another image only when it needs a tool dilu-runner cannot hold. The image MUST be pinned by digest, the feature's `plan.md` Complexity Tracking MUST name the tool and the image, and `tests/repo.sh` MUST allowlist the image by job name. Such a job has no `dilu-env`. It MAY read only `BWS_ACCESS_TOKEN`, set on the single step that loads Bitwarden secrets with an action pinned by commit SHA, and it MUST read every other secret and setting from Bitwarden."
 - **Principle III**, new bullet: "A job without `dilu-env` MUST load secrets with an action that masks them, and a real log MUST be read once to confirm it. It MUST mask any value it derives, MUST NOT upload artifacts, and its scripts MUST limit what they print and MUST NOT print secrets or the environment."
 - **Principle V**, new bullet: "A criterion that needs live infrastructure MAY be tested by a workflow job that runs on `main`, provided a test in `tests/` checks the workflow text that guards it."
+- **Principle V**, second new bullet: "`tests/public.sh` enforces Principle VI on tracked files. It MUST stay green." Commit messages and pull request text are outside what a test in the image can read; reviewers check them (Governance).
+- **Principle VI**, new (text below).
 - Version line: `1.1.0`, `Last Amended` set to the merge date.
 - Same change: `.specify/templates/plan-template.md` (Execution Environment paragraph and the Constitution Check gate list), `CLAUDE.md` ("Every CI job" sentence), `README.md` (How it runs, Layout).
+
+Principle VI text, as the amendment adds it:
+
+```text
+### VI. Public Repository, Security First
+
+- This repository is public. Anyone can read every tracked file, commit message, pull request and log.
+- No secret, credential, key, token, password, private IP address or personal email address MUST be
+  hardcoded in any tracked file, including docs, tests, fixtures and commit messages.
+- Real identifiers (project ID, project number, VM name, Bitwarden secret IDs, account emails) MUST
+  also stay out, unless the feature's plan.md justifies each one in Complexity Tracking. Docs, tests
+  and fixtures use placeholders.
+- Every change MUST consider its security impact, and when options differ the choice defaults to the
+  safer one.
+- Only an explicit owner instruction overrides this principle, and the plan or the pull request MUST
+  record the override: the instruction quoted, and the identifiers it covers.
+
+Rationale: a public repo leaks whatever it holds, forever, in its history. Keeping values out is
+cheaper than rotating them.
+```
+
+- Governance gets one line: reviewers MUST check pull request text and commit messages against Principle VI.
 - The Principle I bullet on `dilu-env` stays as is for every job in dilu-runner. The owner's shell is not a CI job, so Principle I does not apply to `scripts/gcp/bootstrap.sh`; it follows Principles II to V.
 
 ## Project Structure
@@ -94,6 +119,7 @@ specs/001-ci-vm-iap/
 scripts/vm/setup.sh             # new: idempotent presetup script, runs on the VM
 scripts/gcp/bootstrap.sh        # new: idempotent GCP preparation, runs in the owner's shell
 tests/repo.sh                   # change: allow the one second image, add guards
+tests/public.sh                 # new: Principle VI scan of tracked files, bash builtins only
 tests/vm-setup.sh               # new: checks on the VM script and the job text
 tests/bootstrap.sh              # new: stub-gcloud behaviour tests and text checks
 .specify/memory/constitution.md # amend to 1.1.0
@@ -112,7 +138,7 @@ Alternatives rejected, in short (details in research.md): WIF (option 1a; the ow
 
 ## Settled design questions
 
-(a) **Settings location.** Bitwarden, all four values: `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE`, `GCP_VM_NAME`. `bitwarden/sm-action` loads them in the VM job with `access_token` from the Environment secret. The values reach the shell only as quoted environment variables (`"$GCP_PROJECT_ID"`); no `${{ ... }}` appears inside a `run:` block. No GitHub variables and no first job: the masked-output problem that ruled out a Bitwarden first job does not arise, because loading and use share one job. The `sm-action` mapping uses Bitwarden secret IDs (U15); the workflow comment names each key beside its ID. An ID is an identifier, not a credential.
+(a) **Settings location.** Bitwarden, all four values: `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE`, `GCP_VM_NAME`. `bitwarden/sm-action` loads them in the VM job with `access_token` from the Environment secret. The values reach the shell only as quoted environment variables (`"$GCP_PROJECT_ID"`); no `${{ ... }}` appears inside a `run:` block. No GitHub variables and no first job: the masked-output problem that ruled out a Bitwarden first job does not arise, because loading and use share one job. The `sm-action` mapping may need Bitwarden secret IDs (U15); that conflicts with Principle VI and is settled in the next section.
 
 (b) **Trigger.** `vm-setup` is a job in `ci.yml` with `needs: test`, `environment: vm`, `if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'`, and `workflow_dispatch` added. Concurrency group `vm-setup` with `cancel-in-progress: false`; `timeout-minutes: 15`. On `workflow_dispatch` from a branch other than `main`, `test` runs on that branch and `vm-setup` is skipped by the `if`; the Environment's deployment-branch rule would refuse it as well and never release the token. GitHub cancels a pending run when a newer one queues behind it, so an older commit's `vm-setup` can show as cancelled; that is safe because the newest run deploys the newest script, and the script converges to the latest `main`. Recommendation: keep the job in `ci.yml` and accept the cancelled status. A separate workflow would avoid it but needs `workflow_run` to wait for tests and a second file for `tests/repo.sh` to track. Cancelling a run on GitHub does not stop a remote script; the VM-side lock and timeout in (h) cover that.
 
@@ -140,6 +166,32 @@ Alternatives rejected, in short (details in research.md): WIF (option 1a; the ow
 (j) **Tests inside dilu-runner.** See the test plan. `tests/repo.sh` allowlists the second image for the job named `vm-setup` only, forbids any `id-token` permission and any `vars.`, limits `secrets.` to `BWS_ACCESS_TOKEN` and, in the VM job, to the `access_token:` line of the `sm-action` step, allows `credentials_json` only as `${{ env.GCP_SA_KEY }}`, forbids `upload-artifact` in the job, requires `environment: vm`, checks the guards from (b), (c) and (d), and fails closed on YAML forms its line parser cannot read (anchors and aliases, `<<:` merge keys, flow-style job maps). `tests/vm-setup.sh` checks the script and the job's command text and parses truncated copies of the script. `tests/bootstrap.sh` runs the bootstrap against a stub. These are mostly text checks: they catch a file that stops saying the right thing and prove nothing about how the job behaves on GitHub. `bash -n` on every script already runs in the `ci.yml` syntax step through `**/*.sh`.
 
 (k) **Rotation and revocation.** Rotate every 90 days, create-new-then-delete-old; revoke on any suspected leak by disabling the account first. Runbooks are in [quickstart.md](./quickstart.md). No repository change is needed for either. The 90-day limit has no automatic enforcement, so the owner keeps a reminder (R8).
+
+## Public repository (Principle VI) and the secret IDs (U15)
+
+This repository is public, so the plan treats every tracked file, commit message and PR text as published. No key, token, password, private IP or personal email goes anywhere. Docs and tests use placeholders (`PROJECT_ID`, `VM`, `ZONE`, `KEYFILE`, `<id>`). The service account name `ci-deploy` and the rule name pattern are generic defaults, not real identifiers. The real project ID, project number, VM name, zone and account emails live only in Bitwarden and the owner's shell.
+
+**Decision for U15: option (a), an owner-recorded override limited to four secret IDs. Option (b) is rejected.** Reasons:
+- Reading a secret needs the machine account token, not its ID. An ID names a record and grants nothing. The machine account is scoped to these four secrets, so a leaked ID alone gives an attacker at most proof that the secret exists.
+- Option (b), looking the IDs up by key name with `bws secret list`, keeps the IDs out but needs `bws` in the gcloud job. That image has no `bws`; installing it is a network download, a new tool and a supply-chain step in the one job that holds the key. A first job in dilu-runner (which has `bws`) would pass the IDs as outputs, and the plan already rejected that path because GitHub masks the values. A project-scoped machine account does not help, because `sm-action` still needs each ID.
+- Putting the IDs in a GitHub variable or secret fails `tests/repo.sh` (no `vars.`) and breaks Principle II (one CI secret).
+
+Order of preference, so IDs stay out when they can:
+1. In the S5 spike the owner reads the `sm-action` README for the pinned version. If it accepts secret names, the job uses names, no ID enters the repo and no override is needed.
+2. Otherwise option (a). Principle VI lets only an explicit owner instruction override it, and the owner approved this plan before the principle existed, so the plan does not assume the override. The owner writes it in the S6 pull request description: the instruction quoted, and "covers the four Bitwarden secret IDs for `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE`, `GCP_VM_NAME` in `.github/workflows/ci.yml`". S6 does not merge without it.
+3. If the owner declines, the fallback is option (b) with `bws` fetched into the gcloud job by a pinned, checksum-verified download, as a new Complexity Tracking row. That is the owner's call. The default is (a).
+
+How the exception stays small: the IDs appear only in `.github/workflows/ci.yml`, only on the four mapping lines (`<id> > <KEY>`), never in docs, tests, quickstart or commit messages. The comment beside each line names the key and never a value. `tests/public.sh` allows a UUID-shaped string only on such a line in that one file.
+
+**Enforcement test** (`tests/public.sh`, bash builtins only, because dilu-runner has no `grep` and no `git`). It walks every regular file under the repo root with `globstar` and `dotglob`, skips `.git/`, reads each line with `read -r` and matches with `[[ =~ ]]`. In CI the checkout holds only tracked files. On a match it prints `FAIL <file>:<line> <rule>` and never the matched text, so a leak is not echoed into the public log. Rules:
+- a private-key header (`-----BEGIN` followed by `PRIVATE KEY-----`);
+- the JSON key markers `"private_key"` and `"type": "service_account"`;
+- a UUID-shaped string, except on an allowlisted mapping line in `.github/workflows/ci.yml` (the U15 override). The allowlist is one path plus one line pattern, with a comment citing the override;
+- a token shape: `ghp_`, `github_pat_`, `gho_`, `AKIA` plus 16 characters, and a Bitwarden access token (`0.`, a UUID, then `.`);
+- a private IPv4 address (`10.x`, `172.16` to `172.31`, `192.168`);
+- an email address, except `noreply@anthropic.com` and `*@users.noreply.github.com`.
+
+The script builds its patterns from fragments so it does not match itself, and exposes the line check as a function. Its self-test calls that function with strings assembled at run time (one per rule, plus a clean line) and expects the matching rule, so no violation text is stored in the repo and no temp directory is needed. Limits, listed in R11: it cannot read commit messages or PR text (reviewers do, per the Governance line), it finds shapes and not meanings (a project ID or VM name has no shape), and a split or encoded secret passes.
 
 ## Interfaces
 
@@ -175,7 +227,7 @@ vm-setup:
       with:
         access_token: ${{ secrets.BWS_ACCESS_TOKEN }}
         secrets: |
-          <id> > GCP_SA_KEY        # key name beside each id
+          <id> > GCP_SA_KEY        # key name beside each id; ids need the U15 override
           <id> > GCP_PROJECT_ID
           <id> > GCP_ZONE
           <id> > GCP_VM_NAME
@@ -229,7 +281,8 @@ The four Bitwarden secrets and the service account stay where they are. The mach
 | A service account key (long-lived), loaded from Bitwarden | The owner's requirement: a moved or new repository must work with no GCP change | WIF needs a provider and IAM edit per repository; a key in GitHub secrets breaks Principle II |
 | GitHub Environment `vm` and a ruleset on `main` | With a key, GCP cannot check the caller, so these are the barrier between any same-repository branch and the key | A plain repository secret lets any branch workflow read the token |
 | `tests/repo.sh` allowlist for one second image | Principle V requires the rules stay enforced, with the one exception exact | Dropping the digest check for that job would let any image in |
-| Second and third test scripts | The VM script, the job text and the bootstrap need their own checks | Folding them into `repo.sh` mixes workflow policy with script lint |
+| Four secret IDs in `ci.yml` (Principle VI exception, U15) | `sm-action` may take IDs only; no other way avoids a new tool or a GitHub variable | `bws secret list` needs `bws` downloaded into the key-holding job; a variable breaks Principle II; the owner records the override in the S6 PR |
+| Second, third and fourth test scripts (`vm-setup.sh`, `bootstrap.sh`, `public.sh`) | The VM script, the job text and the bootstrap need their own checks | Folding them into `repo.sh` mixes workflow policy with script lint |
 | Lock, remote timeout and retry loop | A cancelled job leaves the remote script running; a dropped tunnel is a normal event | Relying on GitHub's cancel and one attempt allows overlap and flaky failures |
 | `scripts/gcp/bootstrap.sh` | The one-time setup is about a dozen commands where one skipped step leaves port 22 open or a key lying around; it must be repeatable for a new VM | A manual runbook is where setup drift comes from |
 
@@ -241,14 +294,14 @@ Order and parallelism: S1 first, because `tests/repo.sh` enforces the constituti
 
 - Goal: make the exception legal before any workflow change.
 - Files: `.specify/memory/constitution.md`, `.specify/templates/plan-template.md`, `CLAUDE.md`, `README.md`.
-- Acceptance: the three bullets above are in; version 1.1.0 with the merge date; plan template's gate list mentions the exception row; README "How it runs" says one job may use another pinned image and load Bitwarden secrets with a pinned action, and that `vm-setup` does; CLAUDE.md "Every CI job" sentence matches. `tests/repo.sh` still passes unchanged.
+- Acceptance: the amendment bullets above and Principle VI (text as given above) are in, with the Governance line; the plan template's gate list has a Principle VI row; version 1.1.0 with the merge date; plan template's gate list mentions the exception row; README "How it runs" says one job may use another pinned image and load Bitwarden secrets with a pinned action, and that `vm-setup` does; CLAUDE.md "Every CI job" sentence matches. `tests/repo.sh` still passes unchanged. S1 merges with `tests/public.sh` (S2) or after it, so Principle VI never exists without its test.
 - Constraints: no em dashes or filler; no real identifiers; no key text; Principle II untouched.
 
 ### S2. Tests first (PR 2, parallel with S3 and S4)
 
 - Goal: encode the rules so S6 cannot pass by accident.
-- Files: `tests/repo.sh`, `tests/vm-setup.sh`, `tests/fixtures/` (small text files, never executed).
-- Acceptance: with the current `ci.yml` both scripts pass. Against fixture text for each violation in the test plan, the matching check fails and names itself. A line-based job-name tracker replaces the global `runs-on` versus `image:` count; dilu-runner digests must still all match; the gcloud image must be `@sha256:` pinned, appear once, and sit in the job named `vm-setup`. `repo.sh` exits non-zero on `<<:`, YAML anchors or aliases, and flow-style job maps, because its parser cannot read them.
+- Files: `tests/repo.sh`, `tests/vm-setup.sh`, `tests/public.sh`, `tests/fixtures/` (small text files for the workflow checks, never executed; none holds a secret-shaped string).
+- Acceptance: `tests/public.sh` passes on the repo; its self-test flags one run-time-built string per rule and passes a clean line; it never prints matched text. With the current `ci.yml` all three scripts pass. Against fixture text for each violation in the test plan, the matching check fails and names itself. A line-based job-name tracker replaces the global `runs-on` versus `image:` count; dilu-runner digests must still all match; the gcloud image must be `@sha256:` pinned, appear once, and sit in the job named `vm-setup`. `repo.sh` exits non-zero on `<<:`, YAML anchors or aliases, and flow-style job maps, because its parser cannot read them.
 - Constraints: bash builtins only (dilu-runner has no coreutils, `grep` or `sed`); keep the `ponytail` line-based note and add that these are text checks.
 
 ### S3. VM script (PR 2 or its own, parallel with S2 and S4)
@@ -267,7 +320,7 @@ Order and parallelism: S1 first, because `tests/repo.sh` enforces the constituti
 
 ### S5. Owner setup, spike and blocking checks (owner, no repo change)
 
-- Goal: GCP, Bitwarden and GitHub ready, the spike done, and U1 to U4, U11, U15 to U18 answered.
+- Goal: GCP, Bitwarden and GitHub ready, the spike done, and U1 to U4, U11, U15 to U18 answered. For U15 the owner reads the pinned `sm-action` README and records whether it accepts names (no override needed) or only IDs (override needed). Real IDs go into Bitwarden and the owner's notes only.
 - Spike first: on a throwaway branch, run `gcloud --version` and `ssh -V` on the bare `ubuntu-24.04` runner with no `container:`. If both exist and the node actions work there, record it. The job would then avoid U6 and U7, at the price of an unpinned image; the owner decides (owner decision 11).
 - Files: none. Follow [quickstart.md](./quickstart.md) steps 0 to 5 (the bootstrap does the GCP part) and checks V1 to V4, V10.
 - Acceptance: V1 to V4 and V10 pass; the roles needed beyond the bootstrap's list, the working `iap_tunnel` binding syntax, the working `--command` quoting, the `sm-action` mapping syntax and the org-policy result are written back into quickstart.md and research.md; the ruleset, the Environment and the Bitwarden secrets exist.
@@ -277,7 +330,7 @@ Order and parallelism: S1 first, because `tests/repo.sh` enforces the constituti
 
 - Goal: add `vm-setup` to `ci.yml` as sketched, with U6, U7, U8 and U15 resolved at write time.
 - Files: `.github/workflows/ci.yml`.
-- Acceptance: all three test scripts pass; the job is skipped on a pull request; actions are pinned by SHA with the tag in a comment; the image digest is pinned with its tag in a comment; the retry and classification logic from the sketch is complete; `BWS_ACCESS_TOKEN` appears once, on the `access_token:` line.
+- Acceptance: all four test scripts pass; the PR description holds the owner's recorded override for the four IDs, or the job uses names and no ID is present; the job is skipped on a pull request; actions are pinned by SHA with the tag in a comment; the image digest is pinned with its tag in a comment; the retry and classification logic from the sketch is complete; `BWS_ACCESS_TOKEN` appears once, on the `access_token:` line.
 - Constraints: smallest change to the workflow (keep the existing `test` job byte-identical); top-level `permissions` stays `contents: read`; no `id-token`; no `vars.`; no `${{ ... }}` inside any `run:` block of this job; no `upload-artifact`; no `&`, `nohup` or `start-iap-tunnel`; the guard `if` is not optional.
 
 ### S7. Live proof and docs (PR 4 or in PR 3)
@@ -310,6 +363,9 @@ Static checks in dilu-runner on every PR. Except T-trunc and T-stub, they read t
 | T-trunc: for each line boundary inside `main`, a copy of the script cut there fails `bash -n` | `tests/vm-setup.sh` | a truncated copy parses (a real parse, not a text match) |
 | T-stub: the bootstrap, run against a stub `gcloud`, prints usage and exits 2 with no arguments, creates nothing when all is present, creates each item once when all is missing, never prints the key | `tests/bootstrap.sh` | otherwise (tests the script's logic, not GCP) |
 | Bootstrap text: `set -euo pipefail`, `umask 077`, no delete call, a check before each create | `tests/bootstrap.sh` | otherwise |
+| No private-key header, JSON key marker, token shape, private IPv4 or non-allowlisted email in any file | `tests/public.sh` | a line matches (prints file, line, rule; not the text) |
+| UUID-shaped strings only on the four mapping lines of `ci.yml` (U15 override) | `tests/public.sh` | any other UUID, or a mapping line outside `ci.yml` |
+| Self-test: each rule fires on a string built at run time; a clean line passes | `tests/public.sh` | a rule is dead or too broad |
 | `bash -n` on all `*.sh` | `ci.yml` syntax step | syntax error |
 
 Live, run by the VM job on `main` and by the owner: V1 to V10 in the quickstart. The failing-script case (`exit 7`) runs only in the owner's shell (V2), never as a push to `main`. QA also reads one real run log for identifiers, key lines and a closed session (V9).
@@ -340,13 +396,16 @@ Live, run by the VM job on `main` and by the owner: V1 to V10 in the quickstart.
 | Logs | Script prints a secret | review, lint | Blocked at PR by `tests/vm-setup.sh` rules; residual risk is human | `tests/vm-setup.sh` |
 | Logs | gcloud or ssh print a numeric ID or OS Login user | read a real log | Accepted, owner decision 3 | first live run |
 | Bootstrap | Re-run, partial earlier run, second VM | checks before create | Creates only what is missing; never deletes | T-stub, V10 |
+| Public repo | A secret, key, private IP, email or UUID lands in a tracked file | `tests/public.sh` on every PR | `test` job fails and blocks merge; the finding names file and line, not the value | `tests/public.sh` self-test |
+| Public repo | A real project ID, VM name or secret lands in a commit message or PR text, or an identifier has no detectable shape | reviewer, Governance line | Blocked by review only; if it landed, treat it as leaked (git history keeps it): rotate or rename | none (human) |
 | Image | gcloud image tag moves or the registry is down | pull failure | Job fails; repin | none (external) |
 
 ## Pre-mortem
 
-Assume it shipped and broke. The five likeliest causes:
+Assume it shipped and broke. The five likeliest causes (Principle VI adds a sixth, 1b, listed with the first):
 
 1. **The key or the token leaked, or a branch workflow read it, and someone got root on the VM.** Prevented by the Environment branch rule that releases the token only to `main`, the ruleset on `main`, a machine account scoped to four secrets, no artifacts, rotation every 90 days, and the revocation runbook. GCP no longer helps here; this is why R1 is the top risk.
+1b. **A value reached the public repo, in a doc, fixture or commit message, and stays in history.** Prevented by Principle VI, placeholders in every doc, `tests/public.sh` on every PR, a reviewer check of commit and PR text, and the rule that a leaked value counts as burned, since history cannot be unpublished. The one planned exception is four secret IDs, which grant nothing without the token.
 2. **The key showed in a public log because multiline masking failed.** Prevented by storing the key on one line, V9 reading a real log before the pipeline is trusted, and the rule that a leak means revoke first.
 3. **A partial or failed script showed green** (a dropped stream, or gcloud not passing the exit code). Prevented by the `main()` wrapper, the mandatory `vm-setup: ok` line together with exit 0, `pipefail`, and V2 before implementation.
 4. **The job could not run in the container: wrong uid for ssh, node actions failing, secret ID syntax.** Caught by the S5 spike and the first live run (U6, U7, U15); the job sketch is provisional until then. The `test` job is unchanged, so a broken `vm-setup` never blocks pull requests (it is skipped there).
@@ -367,11 +426,13 @@ Assume it shipped and broke. The five likeliest causes:
 - I11. After any run, no ssh, gcloud or tunnel process from it survives the step, and its OS Login key expires within the configured time.
 - I12. For any proper prefix of the VM script that cuts inside `main`, bash reports a syntax error and runs no statement.
 - I13. For any state of GCP as the stub models it, running the bootstrap twice leaves the second run with no create, enable or write call; and no run prints the key or deletes anything.
-- I14. For any file in the repository, no text matches a service account key (the `"private_key"` field marker).
+- I14. For any tracked file, no line matches a private-key header, the `"private_key"` or `"type": "service_account"` markers, a token shape, a private IPv4 address or a non-allowlisted email.
+- I15. For any tracked file other than `.github/workflows/ci.yml`, no UUID-shaped string appears; in `ci.yml` one appears only on a line of the form `<id> > <KEY>` for the four Bitwarden keys.
+- I16. For any failing check in `tests/public.sh`, the output names file, line and rule and never contains the matched text.
 
 ## feiyi-edge-cases checklist
 
-- **Inputs**: Applies. The VM script takes no input. The bootstrap takes a VM name and zone: empty, missing and extra arguments print usage and exit 2; names with spaces or newlines are passed quoted and rejected by gcloud with a named error (the script does not interpolate them unquoted). Bitwarden values could be empty or carry a trailing newline or space: `auth` or `gcloud` fails with a named error, and the key is stored on one line. Unicode and NUL: N/A, the script is committed text, and a NUL cannot travel in an argument. Size: the script travels as one argument and Linux caps a single argument at 128 KB (MAX_ARG_STRLEN), not the 2 MB total limit; `tests/vm-setup.sh` caps the file at 64 KB.
+- **Inputs**: Applies. `tests/public.sh` reads every file: no trailing newline, CRLF, very long lines and names with spaces are handled by `read -r` and quoted paths; a binary file is skipped by name (none exist today) and a new one needs a decision; an empty directory passes. The VM script takes no input. The bootstrap takes a VM name and zone: empty, missing and extra arguments print usage and exit 2; names with spaces or newlines are passed quoted and rejected by gcloud with a named error (the script does not interpolate them unquoted). Bitwarden values could be empty or carry a trailing newline or space: `auth` or `gcloud` fails with a named error, and the key is stored on one line. Unicode and NUL: N/A, the script is committed text, and a NUL cannot travel in an argument. Size: the script travels as one argument and Linux caps a single argument at 128 KB (MAX_ARG_STRLEN), not the 2 MB total limit; `tests/vm-setup.sh` caps the file at 64 KB.
 - **State**: Handled. First run on a fresh VM and re-run on a converged VM are both defined (S3 acceptance, V7). Bootstrap first run, re-run, partial earlier run and second VM are defined (S4 acceptance, V10). Crash midway: each step checks state first, so a re-run finishes the rest. Older-version data: the version marker file lets a later script migrate. A truncated stream is handled by the wrapper and the sentinel (T-trunc). A key rotated in one place and not the other fails in the auth step.
 - **Time and concurrency**: Handled. Concurrency group with no cancel; `flock` on the VM covers what GitHub cannot (a cancelled run's script keeps running); `ConnectTimeout`, `ServerAliveInterval`, `timeout 840` and the 15-minute job limit bound every wait; the OS Login key expires in 10 minutes; the service account key lives until rotated, so the 90-day rule and the runbooks cover it; the push event can arrive twice or out of order, and the idempotent script converges to the latest `main` because only the newest pending run is kept. Clock skew: N/A for key auth beyond Google's normal tolerance. Daylight saving: N/A, no schedule.
 - **Resources**: Handled. The image of about 241 MB is pulled per run and costs time, not VM disk. The VM log grows without bound, so rotation is open risk R3. The 1 GB limit applies to the dev machine, where nothing runs; on the VM, v1 uses no memory beyond bash. A slow or down IAP, Bitwarden or Compute API fails the job after bounded retries (tunnel only) and a re-run recovers. Old service account keys accumulate if never deleted: the bootstrap lists them and the runbook deletes them (GCP allows at most 10 user-managed keys per account, unverified).
@@ -384,7 +445,7 @@ The lead did not hand over a devops infrastructure assessment or a security asse
 
 **Infrastructure (EM notes).** One firewall rule with a target tag, one service account with one key, a few IAM bindings and two metadata keys on the VM, one Environment, one ruleset, four Bitwarden secrets, one machine account. No new running cost is expected (IAP forwarding and OS Login are free per the research, medium confidence); Cloud NAT is a cost only if the VM needs egress and has no external IP. The VM job pulls a large image each run; GitHub-hosted minutes are free for public repositories.
 
-**Security (EM notes).** Strong points: port 22 closed to the internet, per-run OS Login key that expires, host key verified, lock and timeout on the VM, token released only to `main`, no artifacts. Weak points, and the price of the owner's key decision: the key is long-lived and GCP cannot tie it to a repository, branch or Environment; the identity is root on the VM; the log is public and only partly masked; two third-party actions handle the key and the token (pinned by SHA); multiline masking is unverified. Required controls folded into the steps: Environment-held token with a `main` branch rule, ruleset on `main`, scoped machine account, 90-day rotation, revocation runbook, no `pull_request_target`, job `if` guard, output allowlist in the script, SHA pins, key stored on one line, no artifacts. The EM would still have preferred WIF; the owner decided, and the plan keeps it as the fallback.
+**Security (EM notes).** Principle VI adds: the public repo holds no secret or private value, the four secret IDs are the one owner-recorded exception, and `tests/public.sh` checks every PR. Strong points: port 22 closed to the internet, per-run OS Login key that expires, host key verified, lock and timeout on the VM, token released only to `main`, no artifacts. Weak points, and the price of the owner's key decision: the key is long-lived and GCP cannot tie it to a repository, branch or Environment; the identity is root on the VM; the log is public and only partly masked; two third-party actions handle the key and the token (pinned by SHA); multiline masking is unverified. Required controls folded into the steps: Environment-held token with a `main` branch rule, ruleset on `main`, scoped machine account, 90-day rotation, revocation runbook, no `pull_request_target`, job `if` guard, output allowlist in the script, SHA pins, key stored on one line, no artifacts. The EM would still have preferred WIF; the owner decided, and the plan keeps it as the fallback.
 
 ## Rollout and rollback
 
@@ -408,3 +469,5 @@ U1 (exit code through gcloud and IAP; the sentinel makes the job safe either way
 - R8. The 90-day key age has no automatic enforcement. A missed rotation leaves a long-lived key in place. The owner sets a reminder; a later spec could add a scheduled check of the key age.
 - R9. The organisation policy may block key creation, or be turned on later and block rotation. The fallback is WIF; the bootstrap preflight reports it.
 - R10. `sm-action` is a third-party action that sees the token and the key. It is pinned by SHA, and renewing the pin is a deliberate review.
+- R11. `tests/public.sh` finds shapes, not meanings. A project ID, VM name or personal name has no shape, so only review keeps them out; reviewers check commit messages and PR text, no test does. Git history keeps anything that slips in, so a leaked value counts as burned. A binary or encoded file bypasses the scan until someone extends it.
+- R12. The U15 override is a standing exception. If the owner revokes it later, the IDs move to option (b) with a Complexity Tracking row for `bws`; the four IDs already in history stay public and harmless without the token.
