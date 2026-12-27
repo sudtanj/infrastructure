@@ -1,169 +1,166 @@
-# Feature Specification: One runner container for several private repositories
+# Feature Specification: One runner process that rotates between private repositories
 
 **Feature Branch**: `003-multi-repo-runner`
 
-**Created**: 2026-12-27
+**Created**: 2026-12-27, redesigned the same day after three reviews of the first plan (commit 4050c70)
 
 **Status**: Draft (planning only: no Dockerfile, script or workflow is written by this work)
 
-**Input**: Feature 002 ([specs/002-vm-gh-runner](../002-vm-gh-runner/spec.md)) runs one self-hosted runner for one private repository. The owner has a second private repository and wants the same VM to serve both.
+**Input**: Feature 002 ([specs/002-vm-gh-runner](../002-vm-gh-runner/spec.md)) runs one self-hosted runner for one private repository. The owner has a second private repository and wants the same VM, container and runner process to serve both.
 
 ## Who and why
 
-The owner has two private repositories (placeholders: `owner/repo-a`, `owner/repo-b`) and one free-tier e2-micro with 1 GB of RAM. The runner from 002 serves one repository. A second container would double the idle memory, and an organisation-level runner is not available. So one container runs one `Runner.Listener` process per repository. Only one job runs at a time across all repositories, because the machine cannot run two.
+The owner has two private repositories (placeholders: `owner/repo-a`, `owner/repo-b`) and one e2-micro with 1 GB of RAM and a 0.25 vCPU sustained allowance. The VM also runs the feiyi daemon, which has top priority, and tailscale. The runner is the lowest priority tenant and must stay small.
 
-Design for 1 to 3 repositories. The owner expects 2.
+A repository-level registration serves one repository, and the owner declined an organisation-level runner. So the container holds one registration per repository and runs **one `Runner.Listener` at a time**. The listener serves repository A for an idle window, stops, then serves B, and so on. A job queued for the repository whose runner is offline waits in GitHub's queue (GitHub keeps a queued job up to 24 hours) until the rotation comes back to it. Only one job runs at a time, because only one listener runs at a time.
 
 ## Decisions fixed by the owner (not open)
 
-- One container, one `Runner.Listener` per repository inside it. Not one container per repository. Not an organisation-level runner.
-- Only one job runs at a time across all repositories. A job in one repository waits while a job in another repository runs.
-- Memory stays at `--memory 512m --memory-swap 512m`.
-- Every listed repository is private and has the same owner. Untrusted repositories are never listed.
+- One container, one runner process at a time, queueing across repositories. Not one container per repository, not an organisation-level runner.
+- Design for 1 or 2 repositories (N at most 2).
+- Every listed repository is private and has the same owner.
+- Pickup latency of up to about N times the idle window plus the start time is accepted.
 
-## Defaults chosen by the lead and kept
+## What the redesign removed
 
-- `GH_RUNNER_REPO` becomes a space-separated list of `owner/repo` values. A single value keeps working.
-- One fine-grained PAT covers all repositories.
-- State lives in `/state/<slug>/`. A 002 layout is migrated without re-registration.
-- A lock on a tmpfs, shared by all listeners, serialises jobs.
-
-## Changes to those defaults found during planning
-
-See plan.md, "Decisions that differ from the lead's defaults". In short: the runner root cannot be a directory of symlinks (the .NET host resolves symlinks to find its root), so each slot gets a real, hard-linked `bin` baked into the image; roots are keyed by slot number, not slug; the container receives its slugs as arguments; and the "no other Worker is live at reap time" assumption is false, so `reap.sh` also protects other Workers.
+The first plan ran one listener per repository at once. That needed a runner root per listener (hard-linked `bin` slots), a lock shared by Workers, a `reap.sh` that protects other Workers, per-slot work directories and 100 MiB for every waiting Worker. One listener at a time needs none of it. Only one Worker can exist, so the 002 `reap.sh` and `clean.sh` stay almost unchanged.
 
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Two repositories, one runner (Priority: P1)
 
-The owner lists `owner/repo-a owner/repo-b` in `GH_RUNNER_REPO`. After the next `vm-setup` run both runners show online, and a job queued in either repository runs on the VM.
+The owner lists `owner/repo-a owner/repo-b` in `GH_RUNNER_REPO`. After the next `vm-setup` run, a job queued in either repository starts within about 4.5 minutes and runs on the VM.
 
-**Independent test**: AC-301, AC-304, AC-306, AC-317, AC-323.
+**Independent test**: AC-301, AC-305, AC-317, AC-323.
 
-**Acceptance scenarios**:
-1. Given one repository listed and online, when the list grows to two, then the second runner registers and both are online.
-2. Given two online runners, when a job is queued in each repository at the same moment, then one runs, the other waits, and both finish.
+1. Given two registered runners, when a job is queued in the repository whose runner is offline, then the next rotation starts that listener and the job runs.
+2. Given jobs queued in both, when one job finishes, then the other runs after it.
 
-### User Story 2 - Nothing breaks for the single-repository setup (Priority: P1)
+### User Story 2 - The single-repository setup keeps working (Priority: P1)
 
-The owner's current setup has one repository in `GH_RUNNER_REPO` and a registered runner in the 002 layout. After this feature ships, that runner keeps working with no new registration and no change to the Bitwarden value.
+The current setup has one repository in `GH_RUNNER_REPO` and a runner registered in the 002 layout. After this feature ships, that runner keeps working with no new registration. With one repository the listener never rotates.
 
-**Independent test**: AC-301, AC-314, AC-322.
+**Independent test**: AC-301, AC-312, AC-322.
 
-**Acceptance scenarios**:
-1. Given a registered 002 runner and an unchanged single-value `GH_RUNNER_REPO`, when `vm-setup` runs, then the credentials move to the per-repository layout, the runner stays online and CI requests no registration token.
-2. Given the same VM, when the change is rolled back to 002, then the runner is re-registered once, automatically.
+### User Story 3 - A broken repository does not take the runner down (Priority: P1)
 
-### User Story 3 - A job waits, and a stuck job cannot wedge the runner (Priority: P1)
+The runner entry for repository B is deleted in GitHub. The listener for B fails at start. The container keeps serving A, logs the failure by position, backs off, and CI's next run re-registers B.
 
-A job in repository B waits for the job in repository A. If A's Worker dies, B does not wait for ever.
+**Independent test**: AC-307, AC-311.
 
-**Independent test**: AC-307, AC-308, AC-309, AC-310.
+### User Story 4 - The runner stays out of feiyi's way (Priority: P1)
 
-**Acceptance scenarios**:
-1. Given a job running in A, when a job starts in B, then B's job-started hook waits and A's job-completed hook does not kill B's Worker.
-2. Given A's Worker was killed without running its completion hook, when B polls, then B takes the lock within one poll.
-3. Given A runs longer than the wait bound, when B's wait reaches the bound, then B's job fails with a message that says the runner was busy.
+The runner container has a hard memory cap, the first place the kernel looks to kill, the lowest CPU weight, and small tmpfs mounts. Rotation costs a measured amount of CPU.
 
-### User Story 4 - Removing a repository (Priority: P2)
+**Independent test**: AC-315, AC-324.
 
-The owner deletes `owner/repo-b` from the list. The VM drops its credentials and stops its listener. The stale runner entry in GitHub is removed by hand, or by GitHub after 14 days offline.
+### User Story 5 - Roll back to 002 (Priority: P1)
 
-**Independent test**: AC-315, AC-321.
+The owner restores the single-value `GH_RUNNER_REPO`, pins the previous digest, and the 002 script takes over with the 002 runner's files, which 003 never deleted.
 
-### User Story 5 - It still fits on the e2-micro (Priority: P1)
+**Independent test**: AC-322.
 
-Three idle listeners and one job fit in 512 MiB. The run output reports the container's memory so the owner can see it.
+### User Story 6 - Removing a repository (Priority: P2)
 
-**Independent test**: AC-305, AC-320, AC-323.
+The owner deletes `owner/repo-b` from the list. The VM drops its state after the new container is healthy. The runner entry in GitHub is deleted by hand, or by GitHub after 14 days offline.
+
+**Independent test**: AC-313, AC-321.
 
 ### Edge Cases
 
-- A single repository, three repositories, zero, four. Zero and four are refused before any change.
-- Duplicates, including `Owner/Repo` and `owner/repo`. Refused.
-- A separator other than a space (comma, tab, newline). Refused.
-- Names whose slugs would collide under a naive replacement (`a_/_b` against `a/__b`). The slug uses `+`, which a repository name cannot contain.
-- A listener that exits, a Worker that dies mid-job, a container restart in the middle of a job, a VM reboot.
-- Two jobs that start in the same second and try to take the lock together.
-- A lock owner whose pid was reused by another process.
-- State partly migrated when the run is killed.
-- A registration that fails for the second of two repositories.
-- The registration token for one repository is offered for another (position mismatch).
-- The state volume holds a directory for a repository that is no longer listed.
+- One repository, two, zero, three. Zero and three are refused.
+- A list with a double space, a tab, a CR, a newline, a comma, a trailing space. Refused.
+- Duplicates in any case. Refused. A name part starting with `.` or `-`. Refused.
+- Two repositories whose slugs would collide under a naive replacement. The slug uses `+`, outside the repository character class.
+- A repository owned by another account, a fork, a public repository, the infra repository. Refused.
+- A job assigned between the "no Worker" check and the stop signal (the stop race, plan.md).
+- The listener exits on its own seconds after start (bad credentials, session conflict). Backoff, not a crash loop.
+- The listener exits after a long healthy run or a job. The container exits and restarts (002 behaviour).
+- State directory present but incomplete, a symlink, or naming a different repository.
+- Migration killed half way. The next run heals.
+- Every listed repository failing. The container stays up and retries with backoff.
+- The VM reboots mid-rotation. The container restarts at a random repository.
+- A tailscale address reachable from the container if the firewall rule is missing.
 
 ## Requirements *(mandatory)*
 
 ### Functional Requirements
 
-- **FR-301**: `GH_RUNNER_REPO` MUST be read as a list of one to three `owner/name` values separated by single spaces. CI and `runner.sh` MUST both validate each value against the 002 character class, refuse `.` and `..` parts, lower-case it, refuse duplicates after lower-casing, and refuse a list of zero or more than three. A single value MUST behave as in 002.
-- **FR-302**: One container MUST run one `Runner.Listener` per listed repository. Each listener MUST have its own runner root, state, work directory and diagnostics directory.
-- **FR-303**: The runner root MUST be a real directory whose `bin` files are hard links of the shared `bin`, created at image build time, because the .NET host resolves symlinks before it derives the root. The image smoke test MUST prove that each listener reports its own root, before any other step relies on it.
-- **FR-304**: Credentials MUST live in `/state/<slug>/` (`.runner`, `.credentials`, `.credentials_rsaparams`), root-owned directory, files `0400` and owned by uid 10001. The slug is the lower-cased repository with `/` replaced by `+`. A slug MUST be deterministic, filename-safe and unique per repository, and MUST NOT be printed in any CI log.
-- **FR-305**: A 002 state (`/state/.runner` at the top) MUST be copied into the matching `/state/<slug>/` without re-registering. The 002 files MUST stay until the new container has passed its health checks, then be removed.
-- **FR-306**: The entrypoint `run` mode MUST take the slugs as arguments, start one listener per slug, and supervise them. When any listener exits, the container MUST stop the others and exit non-zero so Docker restarts it. A TERM from `docker stop` MUST reach every listener.
-- **FR-307**: Only one job MUST run at a time across all repositories. The job-started hook MUST take a lock on a tmpfs shared by all listeners, waiting at most 900 s, and MUST fail the job with a clear message at the bound. The job-completed hook MUST release it last.
-- **FR-308**: The lock MUST record the owning Worker's pid. A lock whose owner is not a live `Runner.Worker` MUST be taken over, and taking it over MUST be safe when two jobs try at once. The container start-up MUST clear the lock.
-- **FR-309**: `reap.sh` MUST keep every `Runner.Listener` and its ancestors, and every process inside another `Runner.Worker`'s tree, in addition to what it kept in 002. It MUST still kill the strays of its own Worker and every orphan.
-- **FR-310**: `clean.sh` MUST wipe only the current slot's work directory (plus HOME and `/tmp`, as in 002). The container start-up MUST wipe every slot's work directory, the leftovers of the 002 layout and HOME.
-- **FR-311**: `runner.sh` MUST register every repository whose runner is offline, one token per repository, read from stdin, never in argv, environment of a child, a file or fd 3. It MUST keep the 002 replacement, rollback, firewall, isolation and limit behaviour, and bump `CONFIG_REV`.
-- **FR-312**: `runner.sh` MUST remove the state of unlisted repositories after the new container is healthy, and MUST replace the container when the listed set differs from the running one. Deregistering in GitHub is manual (FR-318).
-- **FR-313**: `gh-runner-api.sh` MUST offer `repos` (the normalised list), `token` (one line, one token or `-` per repository, in list order) and `online` (all repositories online, same poll budget as 002). It MUST check every repository for privacy and against the infra repository. The PAT MUST travel only on curl's stdin config.
-- **FR-314**: In `ci.yml` the `vm-setup` job MUST keep its two steps, its `DILU_KEYS` and its guard. It MUST mask each normalised repository and each token before use, and MUST NOT put a PAT, token or repository in a `--command` string.
-- **FR-315**: Every message on fd 3, in the helper's output, and in CI logs MUST name a repository by its position ("repository 2 of 3"), never by name.
-- **FR-316**: After a container start the script MUST check that the count of `Runner.Listener` processes equals the count of repositories, and MUST print the container's memory use.
-- **FR-317**: The entrypoint MUST verify, after starting the listeners, that each listener's executable resolves to its own slot (`/proc/<pid>/exe`), and MUST exit non-zero otherwise.
-- **FR-318**: Docs MUST state: the shared-uid trade-off, that only private same-owner repositories may be listed, how to remove a runner entry by hand, and the 14-day automatic removal of an offline runner.
-- **FR-319**: The image MUST not grow by a copy of `bin` per slot. The compressed and unpacked ceilings in `smoke.sh` apply, adjusted only with measured evidence in the pull request.
+- **FR-301** (list): `GH_RUNNER_REPO` MUST match `^R( R)?$`, where `R` is `[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}`. No other whitespace, CR or separator is allowed. Names are lower-cased, duplicates after lower-casing are refused, and one or two entries are accepted. CI and `runner.sh` MUST both check.
+- **FR-302** (repository checks): For every listed repository CI MUST check that it is private, is not a fork, has an `owner.login` equal to `GITHUB_REPOSITORY_OWNER` (case-insensitive) and is not the infra repository.
+- **FR-303** (order and slug): The list is ordered by slug, ascending in the `C` locale, in the helper, in `runner.sh` and in the entrypoint, so position equals rotation order. The slug is the lower-cased repository with `/` replaced by `+`, and no log shows one.
+- **FR-304** (state): Credentials live in `/state/<slug>/` (`.runner`, `.credentials`, `.credentials_rsaparams`): a root-owned directory (0755) holding three regular files, mode 0400, owner 10001, none a symlink. After `register`, and again in `run` for each slug before its listener starts, the `.runner` `gitHubUrl` MUST name the slug's repository. The container mounts `/state` read-only.
+- **FR-305** (one root): There is one install root. `/home/runner/.runner`, `.credentials` and `.credentials_rsaparams` are symlinks to `/run/gh/<name>`, and the entrypoint repoints `/run/gh/<name>` to the current repository's files before each listener starts.
+- **FR-306** (rotation): With two repositories the supervisor stops the listener after an idle window of 120 s (a constant) with no `Runner.Worker` child, then starts the next repository's listener. A child counts only when its parent is the listener and its executable is `/home/runner/bin/Runner.Worker`. With one repository there is no rotation. The first repository is chosen with `$RANDOM`. A job running or just finished resets the window.
+- **FR-307** (stop): The supervisor checks twice, one second apart, that no Worker child exists, sends SIGTERM, waits up to 30 s, then SIGKILL. The stop race, its outcomes and what the owner does are in plan.md and the quickstart.
+- **FR-308** (listener exit): If a listener exits by itself after running at least 60 s or after a Worker was seen, the container MUST exit 1 so Docker restarts it with a fresh tmpfs (002 behaviour, including `reap.sh kill-listener`). If it exits sooner without a Worker, the supervisor MUST mark that repository failing, log its position and the exit code, skip it with a backoff that starts at 60 s and doubles to 30 minutes, and go on with the other. When every repository is backing off, the supervisor waits and retries. It never exits for a start failure.
+- **FR-309** (hooks): The 002 hooks, `probe.sh`, `reap.sh` and `clean.sh` keep their behaviour. `reap.sh` MUST keep the supervisor in its ancestor chain. The supervisor empties `_diag` before every listener start.
+- **FR-310** (CI tokens): CI MUST mint a registration token for every listed repository on each `vm-setup` run and send them over SSH stdin. For each repository it also sends a flag: `1` when GitHub shows no runner entry with the runner's name (registration is stale or gone), else `0`.
+- **FR-311** (registration): `runner.sh` MUST register a repository only when its state is missing, incomplete or inconsistent, or its flag is `1`. It MUST discard the other tokens unused. Tokens never appear in argv, a child environment, a file, fd 3 or a log.
+- **FR-312** (migration): A 002 state (`/state/.runner` and its two siblings) MUST be copied into `/state/<slug>/` for the listed repository it names, through a tar pipe between a `--user 10001 --network none` reader and a `--user 0 --cap-drop ALL --cap-add CHOWN --network none` writer. The writer refuses anything but three regular files and removes its staging directory with `rm -rf --`. The 002 files stay in place permanently. An interrupted migration heals on the next run.
+- **FR-313** (unlisted state): After health, `/state` directories matching the slug class that are not listed, and leftover staging directories, MUST be removed. The 002 files are never removed.
+- **FR-314** (image protocol): The image carries `LABEL io.gh-runner.proto=3`. `runner.sh` MUST check it right after the pull and stop before any change when it differs. `tests/vm-runner.sh` and `smoke.sh` share one fixture of the container's layout flags.
+- **FR-315** (footprint): The container runs with `--memory 384m --memory-swap 384m` until Q5 measures `memory.peak` (final cap is peak times 1.2, rounded up to a multiple of 64 MiB), `--oom-score-adj 1000`, `--cpu-shares 128`, `--cpus 1`, `/tmp` tmpfs 32m, `_diag` tmpfs 16m, no `--blkio-weight`. `CONFIG_REV` is 3. The listener's `runtimeconfig.json` (not the environment) sets `System.GC.HeapHardLimit` to 96 MiB.
+- **FR-316** (tailscale): `GHR_FW` MUST reject `-i docker0 -d 100.64.0.0/10`, and its IPv6 counterpart `fd7a:115c:a1e0::/48` where ip6tables has a `DOCKER-USER` chain, in both `boot.sh` and `runner.sh`. `BOOT_REV` and `BOOT_REV_EXPECTED` are bumped, and the isolation check tries the tailscale resolver address.
+- **FR-317** (health): After a start or replace, `runner.sh` MUST poll up to 120 s, never a fixed sleep, until `docker top` lists a `Runner.Listener`. It MUST print RestartCount, OOMKilled, the cgroup `oom_kill` count and the current and peak memory. CI MUST then poll until at least one listed runner is online, within `N x 120 + 60` s.
+- **FR-318** (deadlines): The helper and `runner.sh` MUST keep a `SECONDS` deadline. `runner.sh` skips its optional steps (image prune, journal vacuum, state cleanup, `df`, the memory report) after about 700 s. The 840 s and 900 s command timeouts stay.
+- **FR-319** (daily check): A second cron runs the same `vm-setup` job in an online-only mode (no SSH, no token), so a repository whose runner never comes online turns a daily run red.
+- **FR-320** (no leaks): No message on fd 3, no helper output other than the wire lines, no CI log line names a repository. CI masks the normalised repositories, each original-case entry of `GH_RUNNER_REPO` and each token before use. Nothing is written to `GITHUB_ENV`, `GITHUB_OUTPUT` or the job summary.
+- **FR-321** (test knobs): Scripts read test overrides (`GH_PROC_DIR`, `GH_REAP_SELF`, `GH_CLEAN_WORK`, `GH_CLEAN_TMP`, the rotation constants, `GH_RUNNER_CURL`, `GH_RUNNER_NOW`, `GH_RUNNER_DOCKERFILE`) only when `GH_TEST=1`. Image scripts also need the file `.test-mode` beside them, which the image never contains. Nothing security-relevant comes from the job environment.
+- **FR-322** (rollback): Rolling back needs no manual file step: the 002 files exist, the 002 script runs against the state, and the docs give the order: restore a single-value `GH_RUNNER_REPO`, then pin digest `sha256:bd41e87bc94edb93991d1bdf612530c629fbf393d0ce7696272d465f9604dd27`.
+- **FR-323** (docs): README and the quickstart state the shared-uid trade-off (R1), the same-writers rule, the PAT setup ("Only select repositories", the listed ones only, at most 90 days), the compromise procedure, manual runner removal and the 14-day removal, and that the owner re-pastes `boot.sh`.
+- **FR-324** (host priority): The container flags above are pinned by a test, and the live proof records `memory.peak`, the rotation CPU cost and that a memory-pressure test kills the runner container first.
 
 ### Key Entities
 
-- **Slot**: index 0 to 2. Owns `/home/runner/slots/<i>/` (root), `/home/runner/_work/slot<i>/`, `/home/runner/_diag/<i>/`, `/run/gh/<i>/`. Assigned by sorting the slugs.
 - **Slug**: `owner+name`, lower case. Names the state directory.
-- **Lock**: `/run/gh/lock`, a file holding `<worker pid> <slot>`, guarded by `/run/gh/guard` (flock).
+- **Visit**: one listener run for one repository, ending after the idle window.
+- **Backoff table**: in the supervisor, per slug: next allowed start and current delay.
 
 ## Acceptance Criteria
 
-"Static" tests are bash scripts in `tests/`. "Smoke" cases run in `images/gh-runner/smoke.sh` in the image workflow, because they need Docker, `flock` and real processes. A `tests/image.sh` check proves each smoke case title exists. "Live" checks run after merge, from the quickstart.
+"Static" tests are bash scripts in `tests/`. "Smoke" cases run in `images/gh-runner/smoke.sh` in the image workflow (Docker, coreutils). A `tests/image.sh` check proves each smoke case title exists. "Live" checks run after merge (quickstart).
 
-| ID | Criterion | Test |
-|----|-----------|------|
-| AC-301 | A single repository value works as in 002 end to end: helper output, wire format, container args | `tests/runner-api.sh`, `tests/vm-runner.sh`: one-value cases, 002 cases kept |
-| AC-302 | Empty list, four repositories, a duplicate (any case), a bad entry, `.`/`..` parts, tab, newline or comma separators: exit 2, no API call, no stub call after `docker version` | `tests/runner-api.sh`, `tests/vm-runner.sh`: bad-input table and a property over generated lists |
-| AC-303 | The slug of a repository is deterministic, matches `^[a-z0-9._-]+\+[a-z0-9._-]+$`, and two different (case-folded) repositories never share a slug; `runner.sh`, the entrypoint and the migration agree | `tests/vm-runner.sh` and `tests/image.sh`: table plus property; `smoke.sh`: `register` writes `/state/<slug>/` |
-| AC-304 | Each listener reports `Well known directory 'Root'` equal to its slot directory; a control with a symlinked `bin` reports the shared root | `smoke.sh` case `root-resolution`; `tests/image.sh` checks the case exists |
-| AC-305 | Every file of each slot's `bin` is a hard link of the shared one (link count 4); install trees are not writable; image within the size ceilings | `smoke.sh` cases `slot-links`, size check |
-| AC-306 | `run` takes 1 to 3 valid slugs (else exit 2, before the probe), needs `/state/<slug>/.runner` for each (else 78), starts one listener each with `GH_RUNNER_SLOT` set, exits 1 when one exits, forwards TERM, and fails when a listener's exe is not its slot | `smoke.sh` cases with a stub listener; `tests/image.sh`: refusal paths |
-| AC-307 | A second job-started waits while the lock is held, proceeds when it is released, and fails with exit 1 and a message after `GH_LOCK_WAIT` | `smoke.sh` case `lock-wait` |
-| AC-308 | A lock owned by a dead pid or a non-Worker pid is taken over; one owned by a live Worker is not; of N simultaneous takers of a dead owner's lock exactly one wins | `smoke.sh` cases `lock-stale`, `lock-race` |
-| AC-309 | Container start clears the lock, every slot's work directory, legacy top-level work entries and HOME, and keeps no `_temp` | `smoke.sh` case `startup-wipe` |
-| AC-310 | `reap.sh` run by Worker A keeps all Listeners, their ancestors and every process under another Worker; kills A's strays and orphans; a new process appearing under another Worker during the freeze passes is also kept | `tests/image.sh` with fake `/proc`; `smoke.sh` case `reap-multi` with real processes |
-| AC-311 | `clean.sh` with a slot wipes that slot's work directory only; a missing or invalid `GH_RUNNER_SLOT` exits 1 and removes nothing | `tests/image.sh`, `smoke.sh` |
-| AC-312 | job-started order is probe, lock, reap, clean; a failure after the lock releases it; job-completed order is reap, clean, release, and exits 0 whatever fails | `tests/image.sh` with stubs |
-| AC-313 | `runner.sh` registers exactly the repositories with a token, in list order, each over stdin to its own container; no token in argv, environment, fd 3 or log; no repository name on fd 3 | `tests/vm-runner.sh`: argv and env checker, I3 property |
-| AC-314 | A 002 state is copied into its slug directory, the legacy files are removed only after the health step, and a second run changes nothing | `tests/vm-runner.sh` step-order cases; `smoke.sh` case `migrate` |
-| AC-315 | After health, state directories not in the list are removed; only names matching the slug class are touched; nothing at all is removed when a step before fails | `tests/vm-runner.sh` |
-| AC-316 | The container is replaced when `CONFIG_REV`, the image or the `io.gh-runner.repos` label differs, and only then; its flags hold the 002 limits plus the `/run/gh` tmpfs | `tests/vm-runner.sh`: argv checker, I5, I8, I20 |
-| AC-317 | The helper checks every repository (private, not infra), prints one aligned token line, polls all for `online`, keeps exit codes 20 to 27, and names no repository | `tests/runner-api.sh` |
-| AC-318 | `ci.yml` keeps two steps, the same `DILU_KEYS`, the same guard, masks repositories and tokens before use, and uses the plural wrapper names | `tests/vm-setup.sh`, `tests/repo.sh` |
-| AC-319 | No output channel of the scripts holds a repository name or a token, for any list | `tests/vm-runner.sh`, `tests/runner-api.sh`: property |
-| AC-320 | The health step fails and rolls back when the listener count is wrong, and prints a `mem` line | `tests/vm-runner.sh` |
-| AC-321 | README and the 003 quickstart state the shared-uid trade-off, the private same-owner rule, manual runner removal and the 14-day removal | `tests/repo.sh` text check |
-| AC-322 | Every 002 behaviour test still passes: busy exit 75, replacement and restore, firewall, isolation, swap, boot order | `tests/vm-runner.sh` existing cases |
-| AC-323 | Two repositories online; two simultaneous jobs run one after the other; a 002 runner migrates with no new token; idle memory with 2 and 3 listeners recorded | Live: quickstart Q1 to Q5 |
+| ID | Covers | Criterion | Test |
+|----|--------|-----------|------|
+| AC-301 | FR-301 | A single value works as in 002; two work; zero, three, a double space, tab, CR, newline, comma, trailing space, a duplicate in any case, a part starting with `.` or `-` exit 2 with no API call and no stub call after `docker version` | `tests/runner-api.sh`, `tests/vm-runner.sh`: table and a generated-list property |
+| AC-302 | FR-302 | Each repository must be private, not a fork, owned by `GITHUB_REPOSITORY_OWNER` (any case), not the infra repository; exit 25, 29, 28, 26 before any token request | `tests/runner-api.sh` |
+| AC-303 | FR-303 | `repos` output, `runner.sh` and the entrypoint order agree (sorted by slug, not by repository text); slugs are unique, filename-safe and never printed | `tests/runner-api.sh`, `tests/vm-runner.sh`, `tests/image.sh`: table where text order and slug order differ, property |
+| AC-304 | FR-304 | `run` refuses a state with a symlink, a missing file, a wrong mode or owner, or a `gitHubUrl` that names another repository; `register` checks the URL; `/state` is mounted `:ro` in the argv | `smoke.sh` `state-checks`, `tests/vm-runner.sh` argv |
+| AC-305 | FR-305, FR-306 | The credential chain works with the real binary (`--version` through `/home/runner/.runner`, `/run/gh`, `/state/<slug>`); a second repointing switches repositories | `smoke.sh` `credential-chain` |
+| AC-306 | FR-306 | The supervisor rotates after the idle window with a stub listener, keeps a listener that has a real Worker child, ignores a process named `Runner.Worker` that is not the listener's child, resets the window after a job, never rotates with one repository, starts at a random repository | `smoke.sh` `rotation`, `tests/image.sh` (window logic with fake `/proc`) |
+| AC-307 | FR-308 | A fast failure backs off and skips; the other repository is served; all failing means wait, not exit; the delay doubles to a cap; a slow exit or one after a Worker exits the container with 1 | `smoke.sh` `fast-failure`, `slow-exit` |
+| AC-308 | FR-307 | The real `Runner.Listener` offline, started as the supervisor starts it, stops on SIGTERM within 30 s with the shutdown trace; the result for SIGINT is recorded | `smoke.sh` `graceful-stop` |
+| AC-309 | FR-309 | `reap.sh` run from a hook keeps the supervisor, the Listener and PID 1 and kills strays, with the supervisor in the chain | `tests/image.sh` fake tree; `smoke.sh` |
+| AC-310 | FR-309 | `_diag` is empty at every listener start; it never fills over many rotations | `smoke.sh` `diag-wipe` |
+| AC-311 | FR-310, FR-311 | `token` prints exactly two lines (tokens, flags), field `i` of each belongs to repository `i`; `runner.sh` registers exactly the repositories with missing or inconsistent state or flag 1, one stdin per container, none otherwise | `tests/runner-api.sh`, `tests/vm-runner.sh`, I3 and I4 properties |
+| AC-312 | FR-312 | A 002 state is copied into the slug directory by the tar pipe, the 002 files stay, a second run changes nothing, a half-done migration heals, a symlink or extra file in the tar is refused | `smoke.sh` `migrate`, `tests/vm-runner.sh` step order |
+| AC-313 | FR-313 | After health only unlisted slug-class directories and staging leftovers are removed, never the 002 files; nothing is removed when an earlier step failed | `tests/vm-runner.sh` |
+| AC-314 | FR-314 | `runner.sh` checks the proto label right after the pull and exits before volumes when it differs; the layout fixture is read by both suites and equals `runner.sh`'s argv | `tests/vm-runner.sh`, `smoke.sh` |
+| AC-315 | FR-315, FR-324 | The `docker run` argv holds `--memory 384m --memory-swap 384m --oom-score-adj 1000 --cpu-shares 128 --cpus 1`, the 32m and 16m tmpfs, `/run/gh`, the repos label and `run <slugs>`, `CONFIG_REV` 3, no `--blkio-weight`; the listener runtimeconfig holds the heap limit and the Worker's does not | `tests/vm-runner.sh` I8, `smoke.sh` `heap-limit` |
+| AC-316 | FR-316 | Both scripts hold the same rules, in order, including the tailscale reject and the conditional IPv6 rule; revs bumped; the isolation script tries the tailscale resolver address | `tests/vm-runner.sh` |
+| AC-317 | FR-317 | The health step polls and returns as soon as a Listener shows; fails and rolls back after 120 s; prints RestartCount, OOMKilled, oom_kill, memory; `online` passes on the first online repository within the budget and exits 24 after it | `tests/vm-runner.sh`, `tests/runner-api.sh` |
+| AC-318 | FR-318 | Helper deadline; `runner.sh` skips each optional step after 700 s and still prints `ok` | `tests/vm-runner.sh`, `tests/runner-api.sh` with a stubbed clock |
+| AC-319 | FR-319 | `ci.yml` has two crons (weekly, daily), `vm-setup` runs the daily one online-only with no SSH and no token, the weekly one in full; the guard text is exact | `tests/vm-setup.sh`, `tests/repo.sh` |
+| AC-320 | FR-320 | No output channel holds a name or a token; masks cover normalised, original-case and token values before first use; no `GITHUB_ENV`, `GITHUB_OUTPUT` or summary write | `tests/vm-runner.sh`, `tests/runner-api.sh`, `tests/vm-setup.sh` |
+| AC-321 | FR-323 | README and quickstart carry the required statements | `tests/repo.sh` text check |
+| AC-322 | FR-322, FR-312 | The frozen 002 script, run against the 003 state with stubs, replaces the container, finds `/state/.runner` and registers nothing when the runner is online; the docs name the digest and the order | `tests/vm-runner.sh` `rollback-002`, `tests/repo.sh` |
+| AC-323 | FR-306 | Live: two repositories, a job in each, both run; a queued job in the offline repository starts within about 4.5 minutes | Live Q1 to Q4 |
+| AC-324 | FR-315, FR-324 | Live: `memory.peak`, rotation CPU, the oom-first behaviour recorded | Live Q5 |
+| AC-325 | FR-321 | Test knobs are ignored without `GH_TEST=1`, and in the image without `.test-mode`; no workflow sets `GH_TEST`; the Dockerfile does not copy `.test-mode` | `tests/image.sh`, `tests/repo.sh`, `smoke.sh` |
+| AC-326 | all | Every 002 behaviour test still passes | `tests/vm-runner.sh` existing cases |
 
 ## Success Criteria
 
-- With two repositories listed, a run of `vm-setup` ends with both runners online.
-- A second run on a converged VM prints `unchanged` for every step and requests no token.
-- Two jobs queued together finish one after the other, none fails because of the lock.
-- Idle memory with two listeners is below 200 MiB of the 512 MiB (an estimate to confirm in Q5).
+- With two repositories listed, a `vm-setup` run ends with at least one runner online and a queued job in the other repository runs within about 4.5 minutes.
+- A second run on a converged VM prints `unchanged` for every step.
+- Container memory peak is below the cap with room (Q5), and the runner container is the first thing the kernel kills.
 
 ## Out of Scope
 
-- One container per repository, an organisation-level runner, ephemeral runners.
-- Parallel jobs across repositories.
-- Isolating repositories from each other (they share uid 10001; see plan.md R1).
-- Deregistering a removed repository through the API (the removed repository is no longer in the list CI reads, and the PAT may not go to the VM).
-- A process manager, per-listener restart, a scheduler or fair queueing.
-- More than three repositories.
-- Changing the firewall, the swap, the boot hook or the base image.
+- One container per repository, an organisation-level runner, ephemeral runners, parallel jobs across repositories.
+- More than two repositories.
+- Isolating the repositories from each other (R1).
+- Deregistering a removed repository through the API.
+- A process manager, per-repository fair queueing, a scheduler.
+- Changing the base image, the swap file or the boot-hook mechanism (only its rules and rev).

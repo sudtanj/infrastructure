@@ -1,118 +1,109 @@
-# Tasks: One runner container for several private repositories
+# Tasks: One runner process that rotates between private repositories
 
-**Input**: [plan.md](./plan.md), [spec.md](./spec.md), and the 002 docs for conventions.
+**Input**: [plan.md](./plan.md), [spec.md](./spec.md), [devops-assessment.md](./devops-assessment.md), [security-assessment.md](./security-assessment.md), and the 002 docs for conventions.
 
 **Tests**: Requested (Principle V). In every phase the test task comes before the code it checks. Case titles carry their AC tag.
 
 ## Format: `[ID] [P?] [Step] Description`
 
 - **[P]**: can run in parallel (different files, no open dependency).
-- **[Step]**: S1 to S8 from plan.md.
+- **[Step]**: S1 to S9 from plan.md.
 - **[OWNER]**: only the owner can do it.
 
 ## Rules that apply to every task
 
-- Principle VI: no real repository name, project ID, VM name, zone, email, token or PAT in any file, test, fixture, commit or PR text. Use `owner/repo-a` style placeholders and `example-owner+example-repo` slugs.
+- Principle VI: no real repository name, project ID, VM name, zone, email, token or PAT in any file, test, fixture, commit or PR text. Use `owner/repo-a` and `example-owner+example-repo`.
 - The dev machine has 1 GB. No Docker, builds or test runs there. Check with `bash -n`; CI runs the suites and the image workflow runs the smoke test.
-- Tests under `tests/` use bash builtins only (dilu-runner has no `grep`, `sed`, `mktemp`, `rm`, `mkdir`, `flock`). Cases that need those go in `images/gh-runner/smoke.sh`, with a check in `tests/image.sh` that the case title exists.
+- Tests under `tests/` use bash builtins only (dilu-runner has no `grep`, `sed`, `mktemp`, `rm`, `mkdir`, `tar`). Cases that need those go in `images/gh-runner/smoke.sh`, with a check in `tests/image.sh` that the case title exists.
+- Test overrides are read only under `GH_TEST=1` (and `.test-mode` in the image); no workflow sets `GH_TEST`.
 - VM scripts keep the 002 shape: only comments, `main()` and the last line at the top level.
 - Prose: no em dashes, no filler. Commits end with the Co-Authored-By line the repository uses.
 - PR-A is Phase 1 and 2 (image). PR-B is Phase 3 to 6, opened after PR-A has merged and published.
 
-## Phase 1: Feasibility gate (S1, PR-A, first)
+## Phase 1: Gate (S1, PR-A, first)
 
-- [ ] T301 [S1] Tests first: in `tests/image.sh`, fail unless `smoke.sh` contains the case titles `root-resolution`, `slot-links` (AC-304, AC-305); text rules on the Dockerfile: three slots, `cp -al` of `bin` in the `fetch` stage in the same `RUN` as the extraction, no `/home/runner/.runner*` symlink left, `/run/gh` created.
-- [ ] T302 [S1] Dockerfile slots and symlinks; `slots.sh` (`slug_of`, `slug_ok`, `prepare_slot`).
-- [ ] T303 [S1] `smoke.sh` cases `root-resolution` (two slots plus a symlink control) and `slot-links` (link count 4, not writable, symlink targets). Record unpacked and compressed sizes before and after in the PR text.
-- [ ] T304 [S1] Gate: the image workflow of PR-A is green with both cases. If not, apply fallback F1, F2, F3 of plan.md in order. Nothing in Phase 2 merges before this passes.
+- [ ] T301 [S1] Tests first, `tests/image.sh`: fail unless `smoke.sh` holds the case titles `credential-chain`, `graceful-stop`, `heap-limit`, `state-checks`, `rotation`, `fast-failure`, `slow-exit`, `migrate`, `register-twice`, `diag-wipe`, `reap-supervisor`, `knobs-off`; Dockerfile text rules (proto label, `/run/gh` symlinks, heap edit with a `grep -q`, no `.test-mode` in any `COPY`); `.dockerignore` lists `.test-mode` (AC-305, AC-308, AC-315, AC-325).
+- [ ] T302 [S1] `tests/fixtures/gh-runner/layout.args` (the container's layout flags, one per line).
+- [ ] T303 [S1] Dockerfile, `slugs.sh`, `.test-mode`, `.dockerignore`.
+- [ ] T304 [S1] `smoke.sh` cases `credential-chain`, `graceful-stop` (SIGTERM asserted, SIGINT recorded), `heap-limit`; adapt the 002 cases to the new links and to `run <slug>`.
+- [ ] T305 [S1] Gate: the image workflow of PR-A is green with `graceful-stop`. If the real listener does not stop on SIGTERM within 30 s with the shutdown trace, stop and report to the lead. Nothing in Phase 2 merges before this passes.
 
-## Phase 2: Image runtime (S2, PR-A)
+## Phase 2: Entrypoint, hooks (S2, S3, PR-A)
 
-Tests first, then code. T305 to T312 can run in parallel by file.
+T306 to T309 can run in parallel by file.
 
-- [ ] T305 [P] [S2b] Fake `/proc` fixtures and `tests/image.sh` cases for `reap.sh` (AC-310): two Workers, three Listeners, strays, orphans, a process spawned under another Worker during a freeze pass, property I9.
-- [ ] T306 [P] [S2c] `tests/image.sh` cases for `clean.sh` per slot, missing and invalid slot, `all` mode (AC-309, AC-311, I10).
-- [ ] T307 [P] [S2a] `tests/image.sh` cases for the hooks with stubbed `probe`, `lock.sh`, `reap.sh`, `clean.sh`: order, release on failure after acquire, job-completed exit 0 (AC-312).
-- [ ] T308 [P] [S2d] `tests/image.sh` entrypoint refusals: `run` with no slug, four slugs, a duplicate, a bad slug, `register` bad token or repo, `migrate` bad input, unknown mode, all exit 2 and echo nothing; slug table and property I2 (AC-303, AC-306).
-- [ ] T309 [P] [S2a] `smoke.sh` cases `flock-present`, `lock-wait`, `lock-stale`, `lock-race`, release by a non-owner (AC-307, AC-308), with `tests/image.sh` title checks.
-- [ ] T310 [P] [S2b] `smoke.sh` case `reap-multi` with real processes named `Runner.Worker` and `Runner.Listener` (copies of `bash`).
-- [ ] T311 [P] [S2c] `smoke.sh` case `startup-wipe` (slots, legacy entries, lock, `_home`; AC-309).
-- [ ] T312 [P] [S2d] `smoke.sh` cases `run-supervisor`, `migrate`, `register-twice` adapted, and the 002 refusal cases adapted to `run <slug>` (AC-306, AC-314).
-- [ ] T313 [S2a] `lock.sh`, the two hooks, Dockerfile copy of `lock.sh`.
-- [ ] T314 [S2b] `reap.sh` with the `kept` function.
-- [ ] T315 [S2c] `clean.sh`.
-- [ ] T316 [S2d] `entrypoint.sh` (`register`, `migrate`, `run`, supervisor, exe check).
-- [ ] T317 [S2] Integrate: image workflow green on PR-A; sizes in the PR text; merge; `publish` runs; record the new digest.
+- [ ] T306 [P] [S2] `tests/image.sh`: entrypoint refusals (`run` with no slug, three slugs, a duplicate, a bad slug; `register` bad token or repository; `migrate` bad input; unknown mode; all exit 2 and echo nothing); slug table and property I2; fake-`/proc` tests of the window logic (AC-303, AC-306).
+- [ ] T307 [P] [S2] `smoke.sh` cases `rotation`, `fast-failure`, `slow-exit`, `state-checks`, `migrate`, `register-twice`, `diag-wipe` (AC-304, AC-306, AC-307, AC-310, AC-312).
+- [ ] T308 [P] [S3] `tests/image.sh` fake tree with tini, supervisor, Listener, Worker, hook, stray, orphan; knob-gate cases for `reap.sh`, `clean.sh`, `probe.sh`, hooks (AC-309, AC-325, I9, I14).
+- [ ] T309 [P] [S3] `smoke.sh` cases `reap-supervisor` and `knobs-off`.
+- [ ] T310 [S2] `entrypoint.sh`: `register` (stage, URL check, exchange), `migrate`, `state-ok`, `run` with the supervisor.
+- [ ] T311 [S3] Knob gate in `reap.sh`, `clean.sh`, `probe.sh`, hooks.
+- [ ] T312 [S2] Integrate: image workflow green; sizes in the PR text; merge; `publish` runs; record the new digest.
 
-## Phase 3: CI helper (S3, PR-B, can start with Phase 1)
+## Phase 3: CI helper (S4, PR-B, can start with Phase 1)
 
-- [ ] T318 [S3] `tests/runner-api.sh`: stub `curl` keyed by URL path; bad-list table (AC-302); `repos`; per-repository private and infra checks; aligned token line and property I4; `online` over N repositories; exit codes; no name in any output channel (AC-301, AC-317, AC-319, I1, I3).
-- [ ] T319 [S3] `scripts/ci/gh-runner-api.sh`: list parsing, `repos`, per-repository loop, positions in messages, version check once.
+- [ ] T313 [S4] `tests/runner-api.sh` first: bad-list table; `repos` sorted by slug (pairs whose text order and slug order differ); per-repository private, fork, owner (any case), infra checks with exits 25, 29, 28, 26; `token` two lines and properties I3, I4; `online` first-online and budget (I15); deadline; advisory PAT warning; knobs gated (AC-301, 302, 303, 311, 317, 318, 320, 325).
+- [ ] T314 [S4] `scripts/ci/gh-runner-api.sh`.
 
-## Phase 4: VM script (S4, PR-B, parallel with Phase 3)
+## Phase 4: VM script and boot hook (S5, PR-B, parallel with Phase 3)
 
-- [ ] T320 [S4] `tests/vm-runner.sh`: update the argv checker (`--tmpfs /run/gh`, the label, `run <slugs>`), the wrapper names, the bad-input table, step order (migrate, register, container, isolation, health, cleanup), tokens on stdin per repository, label-differs replacement, registration failure at repository k with restore, health count failure with rollback, cleanup limited to the slug class and to after health, no name on fd 3 or in the log, converged run changes nothing (AC-301 to AC-303, AC-313 to AC-316, AC-319, AC-320, AC-322; I3, I5, I6, I12, I13).
-- [ ] T321 [S4] `scripts/vm/runner.sh`: `CONFIG_REV=3`, list validation, `migrate`, per-repository `register`, label and args, `/run/gh` tmpfs, `_diag` 32m, health count and `mem` line, legacy and prune step. `BOOT_REV_EXPECTED` stays 4; `boot.sh` unchanged.
+- [ ] T315 [S5] `tests/fixtures/runner-002.sh`: a frozen copy of the 002 `scripts/vm/runner.sh` (from `git show 746a546:scripts/vm/runner.sh`), with a header comment saying it is a fixture and must not be edited.
+- [ ] T316 [S5] `tests/vm-runner.sh` first: argv checker with every FR-315 flag and the layout fixture (I6, AC-315); bad-input table; step order (firewall, proto, volumes, migrate, register, container, isolation, health, cleanup); proto mismatch exits before volumes; tar-pipe argv; tokens on stdin only; the flag-1 case; failure of repository 2 restores the old container; health poll with a stubbed clock (returns on the first Listener, rolls back at 120 s); optional steps skipped after 700 s; converged run changes nothing (I5); no name or token on fd 3 or in the log (I3); firewall list equal in both scripts with mutation cases (I13); `rollback-002` (AC-322); the 002 cases that still apply (AC-326).
+- [ ] T317 [S5] `scripts/vm/runner.sh` and `scripts/vm/boot.sh` (`CONFIG_REV` 3, `BOOT_REV` 5, `BOOT_REV_EXPECTED` 5).
 
-## Phase 5: Workflow and docs (S5, S7, PR-B)
+## Phase 5: Workflow and docs (S6, S8, PR-B)
 
-- [ ] T322 [S5] `tests/vm-setup.sh` and `tests/repo.sh`: wrapper with plural names, stream order, masks of repositories and tokens before first use, no `pat`, `tok` or `repos` in a `--command`, `DILU_KEYS` unchanged, two steps (AC-318).
-- [ ] T323 [S5] `.github/workflows/ci.yml` run block.
-- [ ] T324 [P] [S7] `tests/repo.sh` text check on README (trade-off, private same-owner rule, manual removal, 14 days; AC-321), then README and the 002 quickstart.
-- [ ] T325 [S6] Replace the digest in `runner.sh` with the one T317 recorded, in its own commit, after PR-A is published. Update any test pin.
-- [ ] T326 [S5] Open PR-B when T318 to T325 are done and the `test` job is green.
+- [ ] T318 [S6] `tests/vm-setup.sh` and `tests/repo.sh` first: the wrapper with three reads, the four-line stream, masks before first use, the two crons and the exact guard, the daily branch before any SSH, no `GITHUB_ENV`, `GITHUB_OUTPUT` or summary write, `DILU_KEYS` unchanged, two steps, no workflow sets `GH_TEST` (AC-319, 320, 325).
+- [ ] T319 [S6] `.github/workflows/ci.yml`.
+- [ ] T320 [P] [S8] `tests/repo.sh` text checks on README and quickstart (R1 statements, same writers, fork-PR workflows off, SHA pins, PAT setup, compromise procedure, manual removal, 14 days, boot-hook re-paste, rollback order and the digest; AC-321, AC-322), then the docs.
+- [ ] T321 [S7] Replace the digest in `runner.sh` with the one T312 recorded, in its own commit, after PR-A is published. Update any test pin.
+- [ ] T322 Open PR-B when T313 to T321 are done and the `test` job is green.
 
-## Phase 6: Live proof (S8, owner, after PR-B merges)
+## Phase 6: Live proof (S9, owner, after PR-B merges)
 
-- [ ] T327 [OWNER] Q1 to Q5 of plan.md: two repositories online after one run; a second run changes nothing and requests no token; two jobs queued together run one after the other; a 002 runner migrates with no token; `mem` line with two listeners idle and during a job with a waiting job; with three if listed. An agent writes the numbers into plan.md R2 (replacing the estimates) and the AC-323 result into this file.
-- [ ] T328 [OWNER] Add the second repository to `GH_RUNNER_REPO` and to the PAT's repository access before T327.
+- [ ] T323 [OWNER] Re-paste `scripts/vm/boot.sh` into the startup-script metadata key (rev 5).
+- [ ] T324 [OWNER] Add the second repository to `GH_RUNNER_REPO`, and create or edit the PAT: "Only select repositories" set to exactly the listed ones, Administration read and write, at most 90 days.
+- [ ] T325 [OWNER] Q1 to Q5 of plan.md. An agent writes the numbers into plan.md (R-C, R-D, R2) replacing the estimates, sets the memory cap to `memory.peak` times 1.2 rounded up to 64 MiB in a follow-up change (`CONFIG_REV` 4), and records AC-323 and AC-324.
 
 ## Dependencies and order
 
 ```text
-T301 -> T302 -> T303 -> T304 (gate) -> T305..T312 (parallel) -> T313..T316 (parallel, each after its test) -> T317 (PR-A merges, publishes)
-T318 -> T319                              (can start with Phase 1)
-T320 -> T321                              (can start with Phase 1; needs the S2d interface in plan.md only)
-T322 -> T323 (after T319, T321)
-T324 (after T321)
-T325 (after T317)
-T326 (after T319, T321, T323, T324, T325)
-T327, T328 (after T326 merges)
+T301 -> T302 -> T303 -> T304 -> T305 (gate) -> T306..T309 (parallel) -> T310, T311 (each after its tests) -> T312 (PR-A merges, publishes)
+T313 -> T314                              (can start with Phase 1)
+T315 -> T316 -> T317                      (can start with Phase 1; needs the entrypoint interface in plan.md only)
+T318 -> T319 (after T314, T317)
+T320 (after T317)
+T321 (after T312)
+T322 (after T314, T317, T319, T320, T321)
+T323..T325 (after T322 merges)
 ```
 
 ## Test and acceptance map
 
-| AC | Test file | Case tag | Needs live or CI smoke |
-|----|-----------|----------|------------------------|
-| AC-301 | `tests/runner-api.sh`, `tests/vm-runner.sh` | one-value cases | no |
-| AC-302 | `tests/runner-api.sh`, `tests/vm-runner.sh` | bad-list table, property | no |
-| AC-303 | `tests/vm-runner.sh`, `tests/image.sh`, `smoke.sh` | slug table, property, `register` directory | smoke for the directory |
-| AC-304, AC-305 | `smoke.sh` | `root-resolution`, `slot-links` | yes (image workflow) |
-| AC-306 | `smoke.sh`, `tests/image.sh` | `run-supervisor`, refusals | smoke |
-| AC-307, AC-308 | `smoke.sh` | `lock-wait`, `lock-stale`, `lock-race` | yes |
-| AC-309 | `smoke.sh` | `startup-wipe` | yes |
-| AC-310 | `tests/image.sh`, `smoke.sh` | fake tree, `reap-multi` | smoke for real kills |
-| AC-311, AC-312 | `tests/image.sh`, `smoke.sh` | clean per slot, hook order | no for the stubs |
-| AC-313, AC-315, AC-316, AC-319, AC-320, AC-322 | `tests/vm-runner.sh` | argv checker, step order, properties | no |
-| AC-314 | `tests/vm-runner.sh`, `smoke.sh` | step order, `migrate` | smoke |
-| AC-317 | `tests/runner-api.sh` | per-repository table, I4 | no |
-| AC-318 | `tests/vm-setup.sh`, `tests/repo.sh` | run block text | no |
-| AC-321 | `tests/repo.sh` | README text | no |
-| AC-323 | none | live Q1 to Q5 | yes |
+Every requirement has an acceptance criterion and a test (spec.md table). Summary by file:
+
+| File | AC |
+|------|----|
+| `tests/runner-api.sh` | 301, 302, 303, 311, 317, 318, 320, 325 |
+| `tests/vm-runner.sh` | 301, 303, 304, 311 to 318, 320, 322, 326 |
+| `tests/vm-setup.sh`, `tests/repo.sh` | 319 to 322, 325 |
+| `tests/image.sh` | 303, 306, 309, 325, existence of smoke titles |
+| `smoke.sh` | 304 to 310, 312, 315, 325 |
+| Live | 323, 324 |
 
 ## Test-first map (written before any code)
 
 | Tests that fail first | Because the code is missing |
 |-----------------------|-----------------------------|
-| T301 | no slots, no smoke case titles |
-| T305 to T308 | `reap.sh`, `clean.sh`, hooks and entrypoint do not know slots, the lock or `run <slug>` |
-| T318 | the helper has no `repos`, one repository only |
-| T320 | `runner.sh` takes one repository and a single token |
-| T322 | `ci.yml` has the 002 wrapper |
-| T324 | README has no trade-off text |
+| T301 | no new smoke titles, no label, no `/run/gh` links |
+| T306, T308 | the entrypoint has no `run <slug>` supervisor or gate |
+| T313 | the helper has no `repos`, no second line, no owner or fork checks |
+| T316 | `runner.sh` takes one repository and one token |
+| T318 | `ci.yml` has the 002 wrapper, one cron and no daily branch |
+| T320 | README has no R1 text |
 
 A red `test` job is the to-do list; no test is skipped or marked.
 
 ## Implementation strategy
 
-Settle S1 first: it decides whether the whole design stands, and it is cheap. Then the image runtime and the CI side proceed in parallel. PR-A publishes the digest PR-B pins. The owner's live proof replaces the memory estimates with measurements; if Q5 shows pressure, plan.md R2 lists the levers in order.
+Settle S1 first: the whole rotation depends on the real listener stopping on SIGTERM, and the check is cheap. The image and the CI side then proceed in parallel. PR-A publishes the digest PR-B pins. The owner's live proof replaces the memory and CPU estimates with measurements and sets the final memory cap.
