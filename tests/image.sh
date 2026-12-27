@@ -158,6 +158,31 @@ else
 	add "$entrypoint" missing "the entrypoint does not exist yet (plan S2, task T009)"
 fi
 
+
+# clean.sh and job-completed.sh run against scratch paths and a fake process tree. They need rm, df
+# and mkdir, which dilu-runner lacks, so this runs only where those exist; the image smoke step covers
+# the rest (and the kill against a real process).
+if [[ -f images/gh-runner/clean.sh ]] && command -v rm >/dev/null && command -v df >/dev/null && command -v mkdir >/dev/null; then
+	cl=${TMPDIR:-/tmp}
+	[[ -d $cl && -w $cl ]] || cl=$PWD
+	export cl=$cl/image-clean.$$
+	mkdir -p "$cl/work/job1" "$cl/work/_tool" "$cl/work/_actions" "$cl/work/_home" "$cl/tmp" "$cl/proc/900001" "$cl/proc/900002"
+	: >"$cl/work/job1/f" && : >"$cl/work/.hidden" && : >"$cl/work/_home/x" && : >"$cl/tmp/t"
+	printf 'Name:\tx\nPPid:\t1\nUid:\t%s\t%s\n' "$UID" "$UID" >"$cl/proc/900001/status"
+	printf 'Name:\tx\nPPid:\t1\nUid:\t%s\t%s\n' "$((UID + 1))" "$((UID + 1))" >"$cl/proc/900002/status"
+	export GH_CLEAN_WORK=$cl/work GH_CLEAN_TMP=$cl/tmp
+	"$BASH" images/gh-runner/clean.sh check-disk || add clean.sh run "clean.sh check-disk failed on a scratch tree"
+	[[ ! -e $cl/work/job1 && ! -e $cl/work/.hidden && ! -e $cl/tmp/t ]] || add clean.sh wipe "workspace or /tmp entries survived"
+	[[ -d $cl/work/_tool && -d $cl/work/_actions ]] || add clean.sh wipe "_tool or _actions was removed with plenty of disk"
+	[[ -d $cl/work/_home && ! -e $cl/work/_home/x ]] || add clean.sh wipe "_home was not emptied and recreated"
+	kill() { printf '%s\n' "$*" >>"$cl/kills"; }
+	export -f kill
+	GH_PROC_DIR=$cl/proc "$BASH" images/gh-runner/hooks/job-completed.sh || add job-completed.sh exit "the hook must exit 0"
+	[[ $(<"$cl/kills") == "-9 900001" ]] || add job-completed.sh kill "want only the stray process of this uid killed, got: $(<"$cl/kills")"
+	unset -f kill
+	unset GH_CLEAN_WORK GH_CLEAN_TMP
+	rm -rf "$cl"
+fi
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
 	real_fail=1
