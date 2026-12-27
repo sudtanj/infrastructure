@@ -24,6 +24,7 @@ runlog=$dir/$id.log
 lockf=$dir/$id.lock
 swapf=$dir/$id.swap
 swappf=$dir/$id.swappiness
+memf=$dir/$id.meminfo
 statef=$dir/$id.state
 copy=$dir/$id.sh
 envf=$dir/$id.env
@@ -103,6 +104,7 @@ docker() {
 	exec)
 		case "$*" in
 		*memory.peak*) [[ -n ${STUB_PEAK:-} ]] && echo "$STUB_PEAK"; return "${STUB_MEM_RC:-0}" ;;
+		*memory.swap.peak*) [[ -n ${STUB_SWAP_PEAK:-} ]] && echo "$STUB_SWAP_PEAK"; return "${STUB_MEM_RC:-0}" ;;
 		*memory.events*) [[ -n ${STUB_OOM:-} ]] && echo "$STUB_OOM"; return "${STUB_MEM_RC:-0}" ;;
 		esac
 		return "${STUB_EXEC_RC:-0}"
@@ -139,10 +141,13 @@ iptables() {
 	esac
 	return 0
 }
-swapon() { rec "swapon $*"; [[ " $* " == *--show* ]] && { [[ -n ${STUB_SWAP_ON:-} ]] && echo "$STUB_SWAPFILE"; return 0; }; [[ -z ${STUB_SWAPON_FAIL:-} ]]; }
-mkswap() { rec "mkswap $*"; }
+swapon() { rec "swapon $*"; [[ " $* " == *--show* ]] && { [[ -n ${STUB_SWAP_ON:-} ]] && echo "${STUB_SWAP_NAME:-$STUB_SWAPFILE}"; return 0; }; [[ -z ${STUB_SWAPON_FAIL:-} ]]; }
+mkswap() { rec "mkswap $*"; return "${STUB_MKSWAP_RC:-0}"; }
+swapoff() { rec "swapoff $*"; case "$*" in *.new*) return "${STUB_SWAPOFF_NEW_RC:-0}" ;; esac; return "${STUB_SWAPOFF_RC:-0}"; }
+stat() { rec "stat $*"; case "$*" in *.new*) echo "${STUB_NEW_BYTES:-2147483648}" ;; *) echo "${STUB_SWAP_BYTES:-2147483648}" ;; esac; }
+rm() { rec "rm $*"; }
 fallocate() { rec "fallocate $*"; [[ -z ${STUB_FALLOCATE_FAIL:-} ]]; }
-dd() { rec "dd $*"; }
+dd() { rec "dd $*"; return "${STUB_DD_RC:-0}"; }
 journalctl() { rec "journalctl $*"; case "$*" in *vacuum*) echo "Vacuuming done, freed ${STUB_FREED:-0B} of archived journals" ;; *) [[ -n ${STUB_BOOT_REV:-} ]] && echo "vm-boot: rev $STUB_BOOT_REV" ;; esac; return 0; }
 flock() { rec "flock $*"; return "${STUB_FLOCK_RC:-0}"; }
 timeout() { rec "timeout $*"; [[ $1 == -k ]] && shift 2; shift; "$@"; }
@@ -222,6 +227,7 @@ make_copy() {
 	s=${s//"/var/log/vm-runner.log"/$runlog}
 	s=${s//"/mnt/stateful_partition/swapfile"/$swapf}
 	s=${s//"/proc/sys/vm/swappiness"/$swappf}
+	s=${s//"/proc/meminfo"/$memf}
 	s=${s//"/var/lib/vm-runner/docker"/$statef}
 	s=${s//"/run/ghr-fw.lock"/$dir/$id.fwlock}
 	printf '%s' "$s"
@@ -322,8 +328,10 @@ if [[ -f $runner ]]; then
 	text=$(make_copy "$runner")
 	unset STUB_IMAGE STUB_VOLS STUB_CONTAINER STUB_RULES STUB_SWAP_ON STUB_BUSY STUB_DOCKER_DOWN STUB_NO_IPTABLES STUB_NO_CHAIN
 	unset STUB_FAIL_RUN STUB_FAIL_PULL STUB_NO_REG STUB_POLICY STUB_LABEL STUB_RUNNING STUB_CONTAINER_IMAGE STUB_MISSING
-	unset STUB_SWAPON_FAIL STUB_FALLOCATE_FAIL STUB_FLOCK_RC STUB_EXEC_RC STUB_PEAK STUB_OOM STUB_MEM_RC STUB_NO_DNS STUB_BOOT_REV STUB_FREED STUB_DF_KB
+	unset STUB_SWAPON_FAIL STUB_FALLOCATE_FAIL STUB_FLOCK_RC STUB_EXEC_RC STUB_PEAK STUB_SWAP_PEAK STUB_OOM STUB_MEM_RC STUB_SWAPOFF_RC STUB_SWAPOFF_NEW_RC STUB_DD_RC STUB_MKSWAP_RC STUB_NEW_BYTES STUB_SWAP_BYTES STUB_SWAP_NAME STUB_NO_DNS STUB_BOOT_REV STUB_FREED STUB_DF_KB
 	printf '20\n' >"$swappf"
+	meminfo() { printf "MemAvailable: %s kB\nSwapTotal: %s kB\nSwapFree: %s kB\n" "$1" "$2" "$3" >"$memf"; }
+	meminfo 500000 2097152 2097152
 
 	t AC-001 "docker not answering: stops before any other call, exit 1"
 	STUB_DOCKER_DOWN=1 run_copy "$text"
@@ -418,7 +426,7 @@ fi
 # --- behaviour: converged VM, drift, restore, busy, registration, swap, journal -----------------
 
 if [[ -f $runner ]]; then
-	forbidden_when_converged=('docker stop*' 'docker rm*' 'docker rename*' 'docker pull*' 'docker volume create*' 'docker run -d*' 'docker start*' 'iptables*-I*' 'iptables*-D*' 'iptables*-A *' 'iptables* -F *' 'iptables* -N *' 'swapon [!-]*' 'mkswap*' 'fallocate*' 'dd *')
+	forbidden_when_converged=('docker stop*' 'docker rm*' 'docker rename*' 'docker pull*' 'docker volume create*' 'docker run -d*' 'docker start*' 'iptables*-I*' 'iptables*-D*' 'iptables*-A *' 'iptables* -F *' 'iptables* -N *' 'swapon [!-]*' 'swapoff*' 'rm *' 'mkswap*' 'fallocate*' 'dd *')
 
 	t AC-003 "converged VM, empty token: every step unchanged, no create or replace call (I5)"
 	present
@@ -523,13 +531,15 @@ if [[ -f $runner ]]; then
 
 	t AC-003 "the health step prints one mem line, unknown when the cgroup files cannot be read, and the run still passes"
 	STUB_LABEL=0-old RT= RR= run_copy "$text"
-	[[ $rc == 0 && $out == *'mem peak unknown, oom_kill unknown'* ]] || bad "mem line missing or run failed (exit $rc): $out"
+	[[ $rc == 0 && $out == *'mem peak unknown, swap peak unknown, oom_kill unknown'* ]] || bad "mem line missing or run failed (exit $rc): $out"
+	STUB_PEAK=268435456 STUB_SWAP_PEAK=104857600 STUB_OOM=2 STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out == *'mem peak 256 MiB, swap peak 100 MiB, oom_kill 2'* ]] || bad "readable values not printed as MiB and count (exit $rc): $out"
 	STUB_PEAK=268435456 STUB_OOM=2 STUB_LABEL=0-old RT= RR= run_copy "$text"
-	[[ $rc == 0 && $out == *'mem peak 256 MiB, oom_kill 2'* ]] || bad "readable values not printed as MiB and count (exit $rc): $out"
-	STUB_PEAK=junk STUB_OOM=x STUB_LABEL=0-old RT= RR= run_copy "$text"
-	[[ $rc == 0 && $out == *'mem peak unknown, oom_kill unknown'* ]] || bad "non-numeric values must print unknown (exit $rc): $out"
-	STUB_PEAK=268435456 STUB_OOM=1 STUB_MEM_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
-	[[ $rc == 0 && $out == *'mem peak unknown, oom_kill unknown'* ]] || bad "a failing cgroup read must print unknown and not fail the run (exit $rc): $out"
+	[[ $rc == 0 && $out == *'mem peak 256 MiB, swap peak unknown, oom_kill 2'* ]] || bad "an unreadable swap peak must print unknown on its own (exit $rc): $out"
+	STUB_PEAK=junk STUB_SWAP_PEAK=y STUB_OOM=x STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out == *'mem peak unknown, swap peak unknown, oom_kill unknown'* ]] || bad "non-numeric values must print unknown (exit $rc): $out"
+	STUB_PEAK=268435456 STUB_SWAP_PEAK=1 STUB_OOM=1 STUB_MEM_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out == *'mem peak unknown, swap peak unknown, oom_kill unknown'* ]] || bad "a failing cgroup read must print unknown and not fail the run (exit $rc): $out"
 
 	t AC-003 "a failed isolation check on an unchanged container stops it"
 	STUB_EXEC_RC=1 RT= RR= run_copy "$text"
@@ -608,25 +618,126 @@ if [[ -f $runner ]]; then
 	[[ $out == *'vm-runner: not registered and no token'* ]] || bad "message missing: $out"
 	[[ $(idx 'docker run -d*') == -1 ]] || bad "the container was started without a registration"
 
-	t AC-008 "swap: fallocate, chmod 600, mkswap, swapon; one dd retry when swapon rejects the file"
+	t AC-008 "swap: a fresh 2 GiB file by fallocate, chmod 600, mkswap, swapon; one dd retry when swapon rejects the file"
 	absent
 	run_copy "$text"
-	a=$(idx 'fallocate -l 512M*')
+	a=$(idx 'fallocate -l 2048M*')
 	b=$(idx 'chmod 600*')
 	c=$(idx 'mkswap*')
 	d=$(idx "swapon*$swapf*")
 	((a >= 0 && b > a && c > b && d > c)) || bad "swap order: fallocate $a chmod $b mkswap $c swapon $d"
 	[[ $out == *'swap changed'* ]] || bad "no 'swap changed'"
+	[[ $(idx 'swapoff*') == -1 ]] || bad "a fresh swap file must not call swapoff"
+	[[ $(idx "mv $swapf.new $swapf") != -1 ]] || bad "a fresh swap file is built at the temp path and moved into place"
+	[[ $(idx "timeout 300 dd*") == -1 ]] || bad "dd ran without a failed fallocate"
 	STUB_SWAPON_FAIL=1 run_copy "$text"
 	[[ $rc == 0 ]] || bad "a failing swapon must not fail the run, exit $rc"
 	[[ $(count 'dd *') == 1 ]] || bad "want exactly one dd retry, got $(count 'dd *')"
+	[[ ${calls[$(idx "timeout 300 dd*")]} == *"count=2048"* ]] || bad "the dd retry must write 2048 MiB: ${calls[$(idx 'dd *')]}"
 	[[ $out == *'vm-runner: swap skipped ('* ]] || bad "no 'swap skipped (<reason>)': $out"
 	[[ $out == *'vm-runner: ok' ]] || bad "the run did not end ok after swap skipped"
 	unset STUB_SWAPON_FAIL
 	STUB_DF_KB=1000000 run_copy "$text"
 	[[ $(idx 'fallocate*') == -1 && $(idx 'dd *') == -1 ]] || bad "low disk must skip swap"
 	[[ $out == *'swap skipped'* && $rc == 0 ]] || bad "low disk: want 'swap skipped' and exit 0"
+	STUB_DF_KB=5000000 run_copy "$text"
+	[[ $(idx 'fallocate*') == -1 && $out == *'swap skipped (low disk)'* ]] || bad "5 GiB free is under the 6 GiB floor and must skip swap"
+	STUB_DF_KB=7000000 run_copy "$text"
+	[[ $(idx 'fallocate*') != -1 && $out == *'swap changed'* ]] || bad "7 GiB free must create swap"
 	unset STUB_DF_KB
+
+	t AC-008 "swap: a 2 GiB file in use stays, whole-line match only"
+	present
+	run_copy "$text"
+	[[ $out == *'swap unchanged'* && $(idx 'swapoff*') == -1 && $(idx 'fallocate*') == -1 && $(idx 'rm *') == -1 ]] || bad "a correctly sized swap file was touched: $out"
+	STUB_SWAP_NAME=${swapf}2 run_copy "$text"
+	[[ $out != *'swap unchanged'* && $(idx "fallocate*$swapf.new*") != -1 ]] || bad "a swap area named ${swapf##*/}2 must not count as the swap file: $out"
+
+	t AC-008 "swap: a 512 MiB file is replaced in the order create temp, swapon temp, swapoff old, mv"
+	STUB_SWAP_BYTES=536870912 run_copy "$text"
+	a=$(idx "fallocate -l 2048M $swapf.new")
+	b=$(idx "mkswap $swapf.new")
+	c=$(idx "swapon $swapf.new")
+	d=$(idx "timeout 120 swapoff $swapf")
+	e=$(idx "mv $swapf.new $swapf")
+	((a >= 0 && b > a && c > b && d > c && e > d)) || bad "resize order: fallocate $a mkswap $b swapon $c swapoff $d mv $e"
+	[[ $out == *'swap changed'* && $rc == 0 ]] || bad "resize: want 'swap changed' and exit 0: $out"
+
+	t AC-008 "swap: creating the new file fails while the old one is active: old kept, temp removed, run ok"
+	STUB_SWAP_BYTES=536870912 STUB_SWAPON_FAIL=1 run_copy "$text"
+	[[ $(idx "swapoff $swapf") == -1 && $(idx 'mv *') == -1 ]] || bad "the old swap file was switched off or replaced after a failed create"
+	l=-1
+	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
+	((l > $(idx "swapon $swapf.new") && l > $(idx 'dd *'))) || bad "the temp file was not removed after the failed create (last rm $l)"
+	[[ $out == *'swap resize skipped'* && $rc == 0 && $out == *'vm-runner: ok' ]] || bad "failed create: want 'swap resize skipped' and ok (exit $rc): $out"
+
+	t AC-008 "swap: swap in use at or above half of MemAvailable: old not switched off, resize skipped"
+	meminfo 500000 2097152 1847152
+	STUB_SWAP_BYTES=536870912 run_copy "$text"
+	[[ $(idx "swapoff $swapf") == -1 && $(idx 'mv *') == -1 && $out == *'swap resize skipped'* && $rc == 0 ]] || bad "250000 kB in use of 500000 kB available must skip (exit $rc): $out"
+	meminfo 500000 2097152 1847153
+	STUB_SWAP_BYTES=536870912 run_copy "$text"
+	[[ $(idx "swapoff $swapf") != -1 && $out == *'swap changed'* ]] || bad "just under half must resize: $out"
+	meminfo 500000 2097152 2097152
+
+	t AC-008 "swap: unreadable /proc/meminfo or heavy swap use: nothing is switched off or removed, both areas stay"
+	meminfo 500000 2097152 1847152
+	STUB_SWAP_BYTES=536870912 run_copy "$text"
+	[[ $(idx "swapon $swapf.new") != -1 && $(idx "swapoff*") == -1 && $(idx "mv *") == -1 ]] || bad "heavy swap use: nothing may be switched off or moved"
+	l=-1
+	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
+	((l < $(idx "swapon $swapf.new"))) || bad "heavy swap use: rm of the active new file (last rm $l)"
+	[[ $out == *'swap resize skipped'* && $rc == 0 && $out == *'vm-runner: ok' ]] || bad "heavy swap use must skip and end ok (exit $rc): $out"
+	meminfo 500000 2097152 2097152
+	memf_kept=$memf memf=$dir/$id.nomem
+	text_nomem=$(make_copy "$runner")
+	memf=$memf_kept
+	STUB_SWAP_BYTES=536870912 run_copy "$text_nomem"
+	l=-1
+	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
+	[[ $(idx "swapoff*") == -1 && $(idx "mv *") == -1 && $out == *"swap resize skipped"* && $rc == 0 && $out == *"vm-runner: ok" ]] || bad "unreadable meminfo must skip the resize and end ok (exit $rc): $out"
+	((l < $(idx "swapon $swapf.new"))) || bad "unreadable meminfo: rm of the active new file (last rm $l)"
+
+	t AC-008 "swap: swapoff of the old file fails or times out: resize skipped, new file switched off and removed, run ok"
+	for rc_off in 1 124; do
+		STUB_SWAP_BYTES=536870912 STUB_SWAPOFF_RC=$rc_off run_copy "$text"
+		[[ $out == *'swap resize skipped'* && $rc == 0 && $out == *'vm-runner: ok' ]] || bad "swapoff rc $rc_off: want 'swap resize skipped' and ok (exit $rc): $out"
+		[[ $(idx "mv *") == -1 ]] || bad "swapoff rc $rc_off: the new file was moved over the old one"
+		l=-1
+		for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
+		((l > $(idx "swapoff $swapf.new") && $(idx "swapoff $swapf.new") != -1)) || bad "swapoff rc $rc_off: the new file was not switched off then removed (last rm $l)"
+		[[ $(idx "timeout 120 swapoff $swapf.new") != -1 ]] || bad "swapoff rc $rc_off: the failure-path swapoff of the new file must run under timeout 120"
+	done
+	STUB_SWAP_BYTES=536870912 STUB_SWAPOFF_RC=1 STUB_SWAPOFF_NEW_RC=1 run_copy "$text"
+	l=-1
+	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
+	[[ $(idx "swapoff $swapf.new") != -1 && $l -lt $(idx "swapon $swapf.new") && $out == *'swap resize skipped'* && $rc == 0 && $out == *'vm-runner: ok' ]] || bad "both swapoffs fail: the active new file must stay, no rm after swapon (last rm $l, exit $rc): $out"
+	STUB_SWAP_BYTES=536870912 STUB_DF_KB=1000000 run_copy "$text"
+	[[ $(idx 'swapoff*') == -1 && $(idx 'rm *') == -1 && $out == *'swap skipped (low disk)'* ]] || bad "low disk must keep the old swap file: $out"
+
+	t AC-008 "swap: a failed fallocate then a truncated dd (rc 124) is never formatted, activated or moved"
+	for old_on in 1 ""; do
+		if [[ -n $old_on ]]; then present; else absent; fi
+		STUB_SWAP_BYTES=536870912 STUB_FALLOCATE_FAIL=1 STUB_DD_RC=124 run_copy "$text"
+		[[ $(idx 'mkswap*') == -1 && $(idx "swapon $swapf.new") == -1 && $(idx 'mv *') == -1 && $(idx 'swapoff*') == -1 && $rc == 0 && $out == *'vm-runner: ok'* ]] || bad "truncated dd (old active '$old_on'): mkswap/swapon/mv/swapoff ran or the run failed (exit $rc): $out"
+		[[ $out == *'swap resize skipped'* || -z $old_on ]] || bad "truncated dd with an old file: want 'swap resize skipped': $out"
+		[[ -n $old_on || $out == *'swap skipped ('* ]] || bad "truncated dd, no old file: want 'swap skipped (<reason>)': $out"
+	done
+	absent
+	STUB_MKSWAP_RC=1 run_copy "$text"
+	[[ $(idx "swapon $swapf.new") == -1 && $(idx 'mv *') == -1 && $rc == 0 ]] || bad "a failed mkswap must stop before swapon and mv (exit $rc)"
+	present
+
+	t AC-008 "swap: the new file listed active is never unlinked; moved into place when complete, else skipped"
+	STUB_SWAP_NAME=$swapf.new run_copy "$text"
+	[[ $out == *'swap unchanged'* && $(idx 'rm *') == -1 && $(idx 'swapoff*') == -1 && $(idx 'fallocate*') == -1 && $(idx 'mv *') == -1 ]] || bad "a moved new file listed as .new must count as in place: $out"
+	STUB_SWAP_NAME=$swapf.new STUB_SWAP_BYTES=536870912 run_copy "$text"
+	[[ $(idx "mv $swapf.new $swapf") != -1 && $out == *'swap changed'* && $(idx 'rm *') == -1 && $(idx 'fallocate*') == -1 && $(idx 'swapoff*') == -1 ]] || bad "an interrupted resize (.new active, complete, old inactive) must be finished with a mv: $out"
+	STUB_SWAP_NAME=$swapf.new STUB_SWAP_BYTES=536870912 STUB_DF_KB=1000000 run_copy "$text"
+	[[ $(idx "mv $swapf.new $swapf") != -1 && $out == *'swap changed'* && $out != *'low disk'* ]] || bad "an active complete .new must be moved even when disk is low: $out"
+	STUB_SWAP_NAME=$swapf.new STUB_SWAP_BYTES=536870912 STUB_NEW_BYTES=1048576 run_copy "$text"
+	[[ $(idx 'rm *') == -1 && $(idx 'mv *') == -1 && $(idx 'fallocate*') == -1 && $out == *'swap resize skipped'* && $rc == 0 && $out == *'vm-runner: ok' ]] || bad ".new active with the wrong size must be skipped, not unlinked (exit $rc): $out"
+	absent
 
 	t AC-008 "sysctl: swappiness written 20 when different, left alone when 20"
 	printf '60\n' >"$swappf"
@@ -736,7 +847,7 @@ fi
 check_argv() {
 	local name=$1 a=" $2 " p n_v=0 w
 	local -a need=(
-		' docker run -d ' ' --name gh-runner ' ' --init ' ' --restart unless-stopped ' ' --memory 384m ' ' --memory-swap 384m '
+		' docker run -d ' ' --name gh-runner ' ' --init ' ' --restart unless-stopped ' ' --memory 256m ' ' --memory-swap 512m '
 		' --cpus 1 ' ' --cpu-shares 128 ' ' --oom-score-adj 1000 ' ' --pids-limit ' ' --cap-drop ALL ' ' --security-opt no-new-privileges ' ' --read-only '
 		' --log-driver local ' ' --log-opt max-size=' ' --log-opt max-file=' ' -v gh-runner-state:/state:ro '
 		' -v gh-runner-work:/home/runner/_work ' ' --tmpfs /tmp:' ' --tmpfs /home/runner/_diag:' ' -e HOME=/home/runner/_work/_home '
@@ -746,7 +857,7 @@ check_argv() {
 		[[ $a == *"$p"* ]] || { echo "FAIL $name: [argv] lacks:$p"; fail=1; }
 	done
 	[[ $a =~ [[:space:]]--restart[[:space:]]+([^[:space:]]+) && ${BASH_REMATCH[1]} != unless-stopped ]] && { echo "FAIL $name: [argv] restart policy ${BASH_REMATCH[1]}"; fail=1; }
-	for w in '--privileged' '--network' '--net ' '--net=' '--pid host' '--pid=host' '--ipc host' '--ipc=host' '--device' '--cap-add' 'apparmor=unconfined' 'seccomp=unconfined' 'docker.sock' '/mnt/stateful_partition' '--user 0' '--userns' '--uts' 'RUNNER_ALLOW_RUNASROOT' ' -p ' '--publish' '--memory-swap 1' '--restart always' '--restart no' '--restart=always'; do
+	for w in '--privileged' '--network' '--net ' '--net=' '--pid host' '--pid=host' '--ipc host' '--ipc=host' '--device' '--cap-add' 'apparmor=unconfined' 'seccomp=unconfined' 'docker.sock' '/mnt/stateful_partition' '--user 0' '--userns' '--uts' 'RUNNER_ALLOW_RUNASROOT' ' -p ' '--publish' '--memory-swappiness' '--restart always' '--restart no' '--restart=always'; do
 		[[ $a != *"$w"* ]] || { echo "FAIL $name: [argv] forbidden: $w"; fail=1; }
 	done
 	[[ $a =~ -v[[:space:]]+[^[:space:]]+:[^[:space:]]+:rw ]] && { echo "FAIL $name: [argv] a :rw mount"; fail=1; }
@@ -758,7 +869,7 @@ check_argv() {
 	((n_v == 2)) || { echo "FAIL $name: [argv] want exactly two -v, found $n_v"; fail=1; }
 }
 
-good_argv="docker run -d --name gh-runner --init --restart unless-stopped --memory 384m --memory-swap 384m --cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
+good_argv="docker run -d --name gh-runner --init --restart unless-stopped --memory 256m --memory-swap 512m --cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
 argv_mut() { # name old new: the mutated argv must produce a message
 	local t=${good_argv/"$2"/"$3"} before=$fail
 	[[ $t == "$good_argv" ]] && { echo "FAIL self-test: $1 did not change the fixture"; fail=1; return; }
@@ -773,8 +884,8 @@ fail=0
 [[ -z $(check_argv fixture "$good_argv") ]] || { fail=1; echo "FAIL self-test: the good argv fails: $(check_argv fixture "$good_argv")"; }
 ((fail)) && before=1
 fail=$before
-argv_mut "memory 1g" "--memory 384m" "--memory 1g"
-argv_mut "container swap" "--memory-swap 384m" "--memory-swap 1g"
+argv_mut "memory 1g" "--memory 256m" "--memory 1g"
+argv_mut "container swap" "--memory-swap 512m" "--memory-swap 1g"
 argv_mut "no cpus" "--cpus 1 " ""
 argv_mut "no oom-score-adj" "--oom-score-adj 1000 " ""
 argv_mut "no cpu-shares" "--cpu-shares 128 " ""
@@ -812,7 +923,7 @@ if [[ -f $runner ]]; then
 	if [[ -n $run_call ]]; then check_argv "$runner" "$run_call"; else bad "no docker run -d call for gh-runner"; fi
 	[[ $run_call == *"$img_ref"* ]] || bad "the run container does not use the pinned image reference"
 	[[ $run_call == *' --tmpfs /tmp:rw,exec,nosuid,size=32m '* ]] || bad "/tmp tmpfs must be size=32m: $run_call"
-	[[ $rev == 3 ]] || bad "CONFIG_REV is $rev, want 3"
+	[[ $rev == 5 ]] || bad "CONFIG_REV is $rev, want 5"
 	[[ $boot_rev_expected == 5 ]] || bad "BOOT_REV_EXPECTED is $boot_rev_expected, want 5"
 
 	t AC-026 "the eight rules have the same text in runner.sh and boot.sh"

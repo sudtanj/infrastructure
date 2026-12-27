@@ -58,9 +58,9 @@ main() {
 
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
 	local image="ghcr.io/sudtanj/gh-runner@sha256:bd41e87bc94edb93991d1bdf612530c629fbf393d0ce7696272d465f9604dd27"
-	local CONFIG_REV=3 BOOT_REV_EXPECTED=5
+	local CONFIG_REV=5 BOOT_REV_EXPECTED=5
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
-	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition
+	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition swap_mib=2048
 	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
 	# the order is checked with one line and a repair never leaves a half-applied set in front of traffic.
 	local -a chains=(GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_IN)
@@ -74,7 +74,7 @@ main() {
 		"-i docker0 -d 100.64.0.0/10 -j REJECT"
 		"-i docker0 -m conntrack --ctstate NEW -j REJECT"
 	)
-	local i out avail rows changed peak oom
+	local i out avail rows changed peak swap_peak oom have
 
 	# free_kb: free space of the stateful partition in KiB.
 	free_kb() {
@@ -124,27 +124,66 @@ main() {
 		fi
 	fi
 
-	# new_swap HOW: builds, formats and activates the swap file with fallocate or dd.
+	# swap_on FILE: true when FILE is one whole line of the active swap areas.
+	swap_on() {
+		local line
+		while IFS= read -r line; do [[ $line == "$1" ]] && return 0; done < <(swapon --show=NAME --noheadings)
+		return 1
+	}
+	# swap_idle_enough: the swap in use is under half of MemAvailable, so turning swap off cannot
+	# push the host into an OOM kill. An unreadable /proc/meminfo counts as not enough.
+	swap_idle_enough() {
+		local key val total=0 free=0 avail=0
+		while read -r key val _; do
+			case $key in
+			SwapTotal:) total=$val ;;
+			SwapFree:) free=$val ;;
+			MemAvailable:) avail=$val ;;
+			esac
+		done </proc/meminfo
+		((total - free < avail / 2))
+	}
+	# new_swap HOW FILE: builds, formats and activates FILE with fallocate or dd. It runs in a
+	# condition, where set -e is off, so every step must return on failure: a truncated file is never
+	# formatted or activated. FILE must not be an active swap area.
 	new_swap() {
+		rm -f "$2"
 		if [[ $1 == dd ]]; then
-			dd if=/dev/zero of="$swapfile" bs=1M count=512
+			timeout 300 dd if=/dev/zero of="$2" bs=1M count="$swap_mib" || return 1
 		else
-			fallocate -l 512M "$swapfile"
+			fallocate -l "${swap_mib}M" "$2" || return 1
 		fi
-		chmod 600 "$swapfile"
-		mkswap "$swapfile"
-		swapon "$swapfile"
+		chmod 600 "$2" && mkswap "$2" && swapon "$2"
 	}
 
+	# The new file is built and activated at $swapfile.new first, so the old one is only switched off
+	# once the new one works. After the move the kernel still lists it under the .new name until the
+	# next boot, where boot.sh activates $swapfile. A listed .new is never unlinked: it is moved into
+	# place when it has the target size, else the resize waits for the next boot. When the old file
+	# cannot be switched off, the new one is switched off and removed if that works, else both stay
+	# active and the next run finishes the move.
 	step=swap
-	if [[ $(swapon --show=NAME --noheadings) == *"$swapfile"* ]]; then
+	local swap_new=$swapfile.new old=0 newact=0 want=$((swap_mib * 1048576))
+	swap_on "$swapfile" && old=1
+	swap_on "$swap_new" && newact=1
+	have=0
+	if ((old || newact)); then have=$(stat -c %s "$swapfile" 2>/dev/null) || have=0; fi
+	if ((have == want)); then
 		say "$step unchanged"
-	elif (($(free_kb) < 4 * 1024 * 1024)); then
+	elif ((newact)) && [[ $(stat -c %s "$swap_new" 2>/dev/null) != "$want" ]]; then
+		say "$step resize skipped"
+	elif ((!newact)) && (($(free_kb) < 6 * 1024 * 1024)); then
 		say "$step skipped (low disk)"
-	elif new_swap fallocate || new_swap dd; then
+	elif ((!newact)) && ! { new_swap fallocate "$swap_new" || new_swap dd "$swap_new"; }; then
+		rm -f "$swap_new"
+		if ((old)); then say "$step resize skipped"; else say "$step skipped (kernel refused the swap file)"; fi
+	elif ((old)) && ! { swap_idle_enough && timeout 120 swapoff "$swapfile"; }; then
+		if swap_idle_enough && timeout 120 swapoff "$swap_new"; then rm -f "$swap_new"; fi
+		say "$step resize skipped"
+	elif mv "$swap_new" "$swapfile"; then
 		say "$step changed"
 	else
-		say "$step skipped (kernel refused the swap file)"
+		say "$step resize skipped"
 	fi
 
 	step=sysctl
@@ -291,7 +330,7 @@ main() {
 			timeout 60 docker rename "$name" gh-runner-old
 			phase=2
 		fi
-		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 384m --memory-swap 384m \
+		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 256m --memory-swap 512m \
 			--cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges \
 			--ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m \
 			--tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home \
@@ -340,10 +379,12 @@ main() {
 	say "$step unchanged"
 
 	peak=$(timeout 10 docker exec "$name" cat /sys/fs/cgroup/memory.peak 2>/dev/null) || peak=
+	swap_peak=$(timeout 10 docker exec "$name" cat /sys/fs/cgroup/memory.swap.peak 2>/dev/null) || swap_peak=
 	oom=$(timeout 10 docker exec "$name" sed -n 's/^oom_kill //p' /sys/fs/cgroup/memory.events 2>/dev/null) || oom=
 	[[ $peak =~ ^[0-9]+$ ]] && peak="$((peak / 1048576)) MiB" || peak=unknown
+	[[ $swap_peak =~ ^[0-9]+$ ]] && swap_peak="$((swap_peak / 1048576)) MiB" || swap_peak=unknown
 	[[ $oom =~ ^[0-9]+$ ]] || oom=unknown
-	say "mem peak $peak, oom_kill $oom"
+	say "mem peak $peak, swap peak $swap_peak, oom_kill $oom"
 
 	# The old container stays until both checks pass.
 	if ((phase == 2)); then timeout 60 docker rm gh-runner-old >/dev/null; fi

@@ -21,7 +21,7 @@ pinned image contains `dilu-gcp-ssh`.
 ### The self-hosted runner (feature `002-vm-gh-runner`)
 
 The VM also runs one GitHub Actions runner for one private repository, in a Docker container with
-a 384 MiB memory limit, no capabilities, a read-only root and no Docker socket. A second SSH
+a 256 MiB memory limit, no capabilities, a read-only root and no Docker socket. A second SSH
 session in `vm-setup` streams `scripts/vm/runner.sh`. Before that session, `scripts/ci/gh-runner-api.sh`
 checks that the runner repository is private and is not this one, asks GitHub whether the runner
 is online, and fetches a one-hour registration token only when it is not. After the session it
@@ -33,7 +33,10 @@ ever sees the one-hour token, on stdin.
 - Target it with `runs-on: [self-hosted, e2micro]` and a `timeout-minutes` of 20 or less.
 - The runner yields to the feiyi daemon on the same VM: `--cpu-shares 128` loses CPU contention and
   `--oom-score-adj 1000` makes it the first victim of a host OOM. `runner.sh` prints the container's
-  memory peak and OOM kill count on every run, to tune the 384 MiB cap.
+  memory peak, swap peak and OOM kill count on every run, to tune the 256 MiB cap. The container gets
+  256 MiB of RAM and up to 256 MiB of swap in a 2 GiB host swap file. Jobs that spill into swap run
+  slower on the standard persistent disk, and the runner keeps the lowest OOM and CPU priority.
+  `swap peak` prints `unknown` on kernels older than 6.5, which have no `memory.swap.peak`.
 - The runner is not a sandbox. It serves one private repository and limits what a job reaches
   (no metadata server, no VPC, no host SSH); it does not stop a kernel escape.
 - The image comes from `images/gh-runner/` and is published to ghcr.io by `runner-image.yml` from
