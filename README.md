@@ -9,7 +9,7 @@ defaults, names and limits chosen for one owner, and no promise of support or st
 
 Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.com/r/sudtanj/dilu-runner)
 ([source](https://github.com/sudtanj/dilu)), pinned by digest. The two jobs in
-`docker-images.yml` are the exception: they build Docker images and need a Docker daemon. The image has static bash 5.3,
+`docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of `feiyi-versions.yml` and job `scope` of `ci.yml` are the others (they need `git` and `gh`). The image has static bash 5.3,
 the Bitwarden Secrets Manager CLI `bws`, `dilu-env` and `dilu-gcp-ssh`, and nothing else: no
 coreutils, no package manager, no `curl` or `git`. Scripts here use bash builtins. The `vm-setup`
 job (feature `001-ci-vm-iap`) runs `scripts/vm/setup.sh` on a GCP VM with `dilu-gcp-ssh`, which
@@ -48,6 +48,49 @@ ever sees the one-hour token, on stdin.
   activity in a public repository; a push to `main` re-enables it.
 - One-time owner steps (PAT, Bitwarden, the `vm` environment, the public package, the boot hook)
   are in `specs/002-vm-gh-runner/quickstart.md`.
+
+### The feiyi image (feature `007-feiyi-image`)
+
+`docker-images/feiyi/` builds `sudtanj/feiyi` (the feiyi daemon with the Claude Code and Codex CLIs, amd64
+only) from pinned versions. `versions.env` holds the five pins: the Claude Code and Codex versions and hashes
+and the hash of the feiyi binary. The Dockerfile checks every download against its hash. `tags` lists the
+extra tags `publish` pushes next to `sha-<12>`: `latest`, `claude-<v>-codex-<v>` and `feiyi-<12 hex>`. They
+move only while the pushed commit is still the head of `main`.
+
+`feiyi-versions.yml` runs once a day and by hand, from `main`, with `GITHUB_TOKEN` only:
+
+1. The backstop (`scripts/ci/feiyi-backstop.sh`) asks Docker Hub for the readable and `feiyi-` tags, checks that `latest` has the same digest as the readable tag, and
+   dispatches the publish when one is missing. A merge made with `GITHUB_TOKEN` starts no push run, so this is
+   how a merged bump reaches Docker Hub, within a day.
+2. The resolver (`feiyi-resolve.sh`) picks the newest Claude Code (signed manifest) and Codex (release API
+   digest) that is at least 72 hours old, and the current feiyi binary (no cooldown: the release asset is rolling) after cross-checking its hash. It never
+   downgrades. A failing source keeps its pin and turns the run red; the others still move.
+3. The proposer (`feiyi-propose.sh`) pushes `bot/feiyi-versions`, opens one pull request assigned to the owner,
+   dispatches `ci.yml` and `docker-images.yml` on the branch so `test`, `build` and `scope` report on its head,
+   and enables squash auto-merge when `FEIYI_AUTOMERGE` is `true` and the `main` ruleset requires those three
+   checks from GitHub Actions. The `scope` job fails a bump that changes anything but the two pin files.
+
+Every external tool sits in `scripts/ci/feiyi-io.sh`; the tests stub it. Those wrappers run only on the hosted
+runner, so the first manual run is their live proof.
+
+Owner steps, in order (details in `specs/007-feiyi-image/quickstart.md`): prove the auto-merge mechanism in a
+scratch repository; settings for Actions (allow pull request creation, read-only default token, approval for
+outside collaborators); merge; run the checker once by hand with `FEIYI_AUTOMERGE` unset; make `test`, `build`
+and `scope` required checks; enable "Allow auto-merge"; only then set the variable `FEIYI_AUTOMERGE` to `true`.
+Until then the checker opens bump pull requests and runs their checks, and you merge by hand.
+
+Runbook:
+
+- Pause with `gh workflow disable feiyi-versions.yml`, resume with `gh workflow enable feiyi-versions.yml`.
+  GitHub disables scheduled workflows after 60 idle days: monthly, look for `disabled_inactivity` in
+  `gh workflow list --all`.
+- The run is red every day while the pins on `main` have no published image, so once or twice after a bump
+  merges. Red twice in a row with a missing tag means the publish failed: read the last `docker images` run on
+  `main`, fix it, and start it by hand with image `feiyi`.
+- A bump pull request that never merges leaves the backstop red daily: merge or close it.
+- A red bump pull request: read `build`, `test` or `scope`. A Claude Code or Codex version that fails the smoke
+  test waits for the next release; a feiyi hash mismatch heals on the next run.
+- To roll an image back, revert the `versions.env` and `tags` change.
 
 CI holds one secret, `BWS_ACCESS_TOKEN`, a Bitwarden machine-account token. A step that needs
 secrets runs through `dilu-env`, which loads the keys listed in `DILU_KEYS` from Bitwarden,
@@ -120,7 +163,7 @@ The owner sets these in the repository settings; the tests cannot read them:
   runner container, each step checking state first. `scripts/vm/boot.sh`: the owner pastes it into the
   VM's `startup-script` metadata; it restores firewall rules and swap at boot, then starts the container.
 - `scripts/ci/gh-runner-api.sh`: the CI helper (`token` and `online` modes, the version check).
-- `docker-images/<name>/`: one folder per image. `gh-runner/` is the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`).
+- `docker-images/<name>/`: one folder per image. `gh-runner/` is the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`). `feiyi/` is the feiyi image.
 - `.github/workflows/runner-image.yml`: builds and smoke-tests the image on pull requests, publishes
   from `main`. `.github/dependabot.yml` bumps the action SHA pins.
 - `tests/vm-runner.sh`, `tests/runner-api.sh`, `tests/image.sh`: check the scripts above against stubs.

@@ -26,6 +26,13 @@ promise of support or stable interfaces.
   smoke code runs in a job that holds a secret. `main` is protected by a ruleset (pull request required, no
   bypass, no force push, no deletion). Images carry only content that is already public. `tests/repo.sh`
   enforces each rule.
+- Exception: job `check` of `.github/workflows/feiyi-versions.yml` runs without a job container, because
+  it needs `curl`, `gh`, `git`, `gpg` and `jq`. It holds no secret but `github.token` with `contents`,
+  `pull-requests` and `actions` write, runs only from `main` on a schedule or a manual start, and has no
+  pull request trigger. Job `scope` of `.github/workflows/ci.yml` runs on a bare `ubuntu-24.04` hosted
+  runner with `permissions: contents: read` and no secret, because it needs `git` and a full history that
+  dilu-runner lacks. The 002 FR-021 rule is amended with them: `workflow_dispatch` is allowed in a workflow
+  that holds `vm-setup` only when the `vm-setup` job's `if:` excludes dispatch events.
 
 Rationale: one small, known image makes every job reproducible and keeps secret handling in one
 audited place, whichever CI vendor runs it.
@@ -113,6 +120,10 @@ every push.
 - Changes reach `main` through a pull request with green CI.
 - A change to what the repo holds, how it is set up or its rules updates `README.md` in the same
   pull request, and the GitHub description when it merges.
+- Auto-merge stays off, except on the one pull request from `bot/feiyi-versions` that the checker opens. It
+  changes only `docker-images/feiyi/versions.env` and `docker-images/feiyi/tags`, and the owner enables it
+  with the repository variable `FEIYI_AUTOMERGE`. An image folder may carry a `tags` file that opts it into
+  extra published tags.
 
 ## Governance
 
@@ -125,4 +136,4 @@ every push.
   Complexity Tracking entry blocks merge.
 - Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 1.4.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-27
+**Version**: 1.5.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-27

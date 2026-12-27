@@ -316,6 +316,23 @@ PATHS=(.github/workflows/docker-images.yml.bak scripts/ci/detect-images.sh2 x/sc
 run pull_request "" ""
 ok ""
 
+# 007 plan Files row: scripts/ci/image-inputs.sh joins the select-all list next to detect-images.sh
+t AC-001 "007: PR, image-inputs.sh edited: all images"
+PATHS=(scripts/ci/image-inputs.sh)
+run pull_request "" ""
+ok "a b c"
+t AC-001 "007: push, image-inputs.sh edited: nothing, exit 0"
+run push "$sha" ""
+ok ""
+t AC-001 "007: PR, image-inputs.sh edit plus one folder: all images"
+PATHS=(docker-images/b/x scripts/ci/image-inputs.sh)
+run pull_request "" ""
+ok "a b c"
+t AC-001 "007: PR, look-alike image-inputs paths select nothing"
+PATHS=(scripts/ci/image-inputs.sh2 x/scripts/ci/image-inputs.sh scripts/ci/feiyi-pins.sh)
+run pull_request "" ""
+ok ""
+
 # AC-012, AC-013, AC-014: dispatch
 t AC-012 "dispatch with a name: exactly that name, no git call"
 reset

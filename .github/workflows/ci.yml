@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
   schedule:
     - cron: '17 4 * * 1'
 
@@ -42,6 +43,32 @@ jobs:
           rc=0
           dilu-gcp-ssh >/dev/null 2>&1 || rc=$?
           [[ $rc == 200 ]] || { echo "dilu-gcp-ssh exited $rc, expected 200 (usage error); is the image digest right?"; exit 1; }
+
+  # The bump branch of the feiyi checker may change only its two pin files. This is a required check, so an
+  # auto-merged bump cannot carry anything else. It runs on a bare hosted runner because dilu-runner has no git.
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Bump branch changes only the two pin files
+        env:
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          [[ $HEAD_REF == bot/feiyi-versions ]] || exit 0
+          changed=$(git diff --name-only origin/main...HEAD)
+          want=$'docker-images/feiyi/tags\ndocker-images/feiyi/versions.env'
+          if [[ $changed != "$want" ]]; then
+            echo "::error::the bump branch must change exactly docker-images/feiyi/tags and docker-images/feiyi/versions.env"
+            printf 'changed: %q\n' "$changed"
+            exit 1
+          fi
 
   vm-setup:
     needs: test
