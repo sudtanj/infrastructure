@@ -551,6 +551,90 @@ t AC-014 "executed, dispatch naming a dotted image exits 1"
 out=$(PATH= EVENT=workflow_dispatch INPUT_IMAGE=gh.runner BASE="" "$BASH" "$script" 2>"$errf")
 rc=$?
 ((rc == 1)) && [[ -z $out && $(<"$errf") == "detect-images: invalid image folder name: gh.runner"* ]] || bad "rc $rc, stdout '$out', stderr: $(<"$errf")"
+
+# end to end: the executed script in a fixture checkout, git replaced by an exported function (no git
+# binary, empty PATH). Covers every event with the real has_dockerfile and all_images.
+if command -v mkdir >/dev/null; then
+	fx=$dir/$id.fx
+	mkdir -p "$fx/docker-images/alpha" "$fx/docker-images/beta" "$fx/docker-images/nodf" \
+		"$fx/docker-images/dirdf/Dockerfile"
+	: >"$fx/docker-images/alpha/Dockerfile"
+	: >"$fx/docker-images/beta/Dockerfile"
+	: >"$fx/docker-images/README.md"
+	git() {
+		printf '%s\n' "git $*" >>"$glog"
+		case $1 in
+		fetch) return "${E2E_FETCH_RC:-0}" ;;
+		diff)
+			local -a ps
+			read -r -a ps <<<"${E2E_DIFF-}"
+			((${#ps[@]})) && printf '%s\0' "${ps[@]}"
+			return "${E2E_DIFF_RC:-0}"
+			;;
+		esac
+		return 99
+	}
+	export glog
+	export -f git
+	e2e() { # event base input; E2E_* in the environment: runs the executed script, sets out rc
+		: >"$glog"
+		out=$(cd "$fx" && PATH= EVENT=$1 BASE=$2 INPUT_IMAGE=$3 "$BASH" "$OLDPWD/$script" 2>"$errf")
+		rc=$?
+	}
+	zero=0000000000000000000000000000000000000000
+	sha=1111111111111111111111111111111111111111
+	t AC-020 "e2e push with an all-zero before SHA: every valid image, no git call"
+	e2e push $zero ""
+	((rc == 0)) && [[ $out == $'alpha\nbeta' && ! -s $glog ]] || bad "rc $rc, out '$out', git: $(<"$glog"), stderr: $(<"$errf")"
+	t AC-020 "e2e push with a failed fetch: every valid image"
+	E2E_FETCH_RC=128 e2e push $sha ""
+	((rc == 0)) && [[ $out == $'alpha\nbeta' && $(<"$glog") == "git fetch --no-tags --depth=1 origin $sha" ]] || bad "rc $rc, out '$out', git: $(<"$glog"), stderr: $(<"$errf")"
+	t AC-001 "e2e push touching one image"
+	E2E_DIFF="docker-images/beta/a docker-images/beta/b README.md" e2e push $sha ""
+	((rc == 0)) && [[ $out == beta ]] || bad "rc $rc, out '$out', stderr: $(<"$errf")"
+	t AC-008 "e2e pull_request touching one image"
+	E2E_DIFF="docker-images/alpha/Dockerfile" e2e pull_request "" ""
+	((rc == 0)) && [[ $out == alpha && $(<"$glog") == "git diff -z --name-only --no-renames HEAD^1 HEAD" ]] || bad "rc $rc, out '$out', git: $(<"$glog"), stderr: $(<"$errf")"
+	t AC-021 "e2e pull_request touching the workflow selects every image"
+	E2E_DIFF=".github/workflows/docker-images.yml" e2e pull_request "" ""
+	((rc == 0)) && [[ $out == $'alpha\nbeta' ]] || bad "rc $rc, out '$out', stderr: $(<"$errf")"
+	t AC-021 "e2e push touching the workflow selects nothing"
+	E2E_DIFF=".github/workflows/docker-images.yml" e2e push $sha ""
+	((rc == 0)) && [[ -z $out ]] || bad "rc $rc, out '$out', stderr: $(<"$errf")"
+	t AC-012 "e2e dispatch naming an image: no git call"
+	e2e workflow_dispatch "" beta
+	((rc == 0)) && [[ $out == beta && ! -s $glog ]] || bad "rc $rc, out '$out', git: $(<"$glog"), stderr: $(<"$errf")"
+	t AC-013 "e2e dispatch with an empty input: every valid image"
+	e2e workflow_dispatch "" ""
+	((rc == 0)) && [[ $out == $'alpha\nbeta' && ! -s $glog ]] || bad "rc $rc, out '$out', git: $(<"$glog"), stderr: $(<"$errf")"
+	t AC-022 "e2e deleted image folder: not selected, exit 0"
+	E2E_DIFF="docker-images/gone/Dockerfile" e2e push $sha ""
+	((rc == 0)) && [[ -z $out ]] || bad "rc $rc, out '$out', stderr: $(<"$errf")"
+	t AC-023 "e2e folder without a Dockerfile (or with a Dockerfile directory): skipped"
+	E2E_DIFF="docker-images/nodf/x docker-images/dirdf/Dockerfile/y docker-images/alpha/x" e2e push $sha ""
+	((rc == 0)) && [[ $out == alpha ]] || bad "rc $rc, out '$out', stderr: $(<"$errf")"
+	t AC-014 "e2e dispatch naming a folder without a Dockerfile exits 1"
+	e2e workflow_dispatch "" nodf
+	((rc == 1)) && [[ -z $out && $(<"$errf") == "detect-images: no Dockerfile for image: nodf" ]] || bad "rc $rc, out '$out', stderr: $(<"$errf")"
+	mkdir -p "$fx/docker-images/Bad_Name"
+	: >"$fx/docker-images/Bad_Name/Dockerfile"
+	t AC-025 "e2e invalid folder name with a Dockerfile fails the run, stdout empty"
+	E2E_DIFF="docker-images/alpha/x docker-images/Bad_Name/Dockerfile" e2e push $sha ""
+	((rc == 1)) && [[ -z $out && $(<"$errf") == "detect-images: invalid image folder name: Bad_Name" ]] || bad "rc $rc, out '$out', stderr: $(<"$errf")"
+	t AC-025 "e2e invalid folder name fails the all-images run too"
+	e2e push $zero ""
+	((rc == 1)) && [[ -z $out ]] || bad "rc $rc, out '$out'"
+	t AC-025 "e2e dispatch with an invalid name exits 1"
+	e2e workflow_dispatch "" "../x"
+	((rc == 1)) && [[ -z $out && $(<"$errf") == "detect-images: invalid image folder name: "* ]] || bad "rc $rc, out '$out', stderr: $(<"$errf")"
+	t AC-008 "e2e git diff failure exits 1"
+	E2E_DIFF_RC=128 e2e pull_request "" ""
+	((rc == 1)) && [[ -z $out && $(<"$errf") == "detect-images: "* ]] || bad "rc $rc, out '$out', stderr: $(<"$errf")"
+	unset -f git
+	command -v rm >/dev/null && rm -rf "$fx"
+else
+	echo "skip detect-images e2e: no mkdir on this PATH"
+fi
 t AC-004 "the script file is executable"
 [[ -x $script ]] || bad "$script must have mode 755"
 
