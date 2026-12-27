@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-27
 
-**Status**: Draft (planning only: no Dockerfile, no script, no workflow is written by this work)
+**Status**: Draft, revised 2026-12-27 after the devops and security reviews (planning only: no Dockerfile, no script, no workflow is written by this work)
 
 **Input**: User description: "A bash script under scripts/ that sets up a minimal, resource-optimised GitHub Actions self-hosted runner on the owner's free-tier GCP VM, running inside a custom optimised Docker image." The VM is an e2-micro (2 shared vCPU, 1 GB RAM, about 30 GB standard disk) running Container-Optimized OS (COS). The image is built and published from this repository.
 
@@ -23,10 +23,25 @@ This document covers what the owner gets and how it is judged. The base image, r
 The owner was not available; the planner answered from the owner's fixed decisions and the sources in [research.md](./research.md). Questions that stay open are under "Open questions for the owner".
 
 - Q: Should the runner be ephemeral (one job, then re-register) or long-running? → A: Long-running and non-ephemeral. An ephemeral runner needs a fresh registration per job, which needs the PAT or a new one-use config on the VM after every job; the owner ruled the PAT off the VM. The cost (state shared between jobs, runner credentials on the VM) is handled by the work-directory cleanup hooks and the threat model (research D3).
-- Q: Which mechanism stops a job reaching the cloud metadata server? → A: A host firewall rule in the `DOCKER-USER` chain that rejects container traffic to `169.254.169.254` on ports 80 and 443, re-applied by the script and by the boot hook, plus an entrypoint that refuses to start when the server answers. A blackhole route inside the container was rejected: on GCE the metadata address is also the DNS server, so the route would break name resolution (research D6).
+- Q: Which mechanism stops a job reaching the cloud metadata server? → A: Host firewall rules in the `DOCKER-USER` chain that reject container traffic to `169.254.169.254` except DNS (port 53), re-applied by the script and by the boot hook, plus a probe that refuses to start the runner (and any job) when the server answers; the first draft rejected only ports 80 and 443, widened after the security review. A blackhole route inside the container was rejected: on GCE the metadata address is also the DNS server, so the route would break name resolution (research D6).
 - Q: When does CI request a registration token? → A: Only when GitHub's runner list shows no `online` runner with the configured name. Otherwise CI passes an empty token line and the VM keeps its stored registration (FR-006, AC-013).
 - Q: Does the runner setup go into `scripts/vm/setup.sh` or a new file? → A: A new `scripts/vm/runner.sh`, streamed in a second SSH session of the same CI step. The VM holds no repository files, so one script cannot call the other; separate sessions keep the registration token out of `setup.sh`, give each script its own lock, log and test, and let the owner re-run the runner part alone (research D8).
 - Q: Which base for the image, the official `ghcr.io/actions/actions-runner` or the runner tarball on a slim base? → A: The runner tarball, checksum-pinned, on a digest-pinned `debian:bookworm-slim`. The official image adds `sudo`, the Docker CLI, buildx, `jq`, `unzip` and a PPA git, none of which a socket-less runner uses. Alpine is out: the runner ships no musl build (research D1).
+
+### Session 2026-12-27 (after the devops and security reviews)
+
+The lead resolved the conflicts between [devops-assessment.md](./devops-assessment.md) and [security-assessment.md](./security-assessment.md). Each answer below replaces the first-draft answer it touches.
+
+- Q: Keep the custom image, or use the official one? → A: Keep the custom slim image; the owner asked for a customised image (rejects devops 5.1).
+- Q: Self-update or `--disableupdate`? → A: `--disableupdate`, because the read-only, root-owned install tree (security B3) cannot update itself. A weekly read-only watcher fails when the runner is offline, when the pinned release is more than 45 days old, or when it is more than 63 days older than the latest release (closes devops B1 and B2).
+- Q: Which restart policy? → A: `--restart no`. `boot.sh` installs the firewall rules first and then runs `docker start`. The probe passes only on an immediate refusal and also runs in the job-start hook. A failed replacement restarts the old container (security B2).
+- Q: Which resource limits? → A: `--memory 512m --memory-swap 512m` (no container swap), `--cpus 1`, a `fallocate` swap file, a 420 s pull timeout, an unconditional journal vacuum, `docker image prune -a -f`, a log truncated above 1 MiB and no build cache (devops B3).
+- Q: What can a job write? → A: Only `_work`, a small `_diag` and home tmpfs and `/tmp`. `/state` is read-only, `.env` and `.path` are not persisted, the install tree is root-owned, and the completion hook kills stray processes (security B3).
+- Q: Where may the image publish job run? → A: Only from `main`: a job-level `if`, `push` branches `[main]`, `persist-credentials: false`, asserted by `tests/repo.sh` (security B4).
+- Q: May the runner serve a public repository? → A: No. The helper checks `"private": true` and refuses this repository (devops B4, security R-PRIV).
+- Q: Where does `BWS_ACCESS_TOKEN` live? → A: In the `vm` environment, not as a repository secret; the owner moves it. Rotation is optional (security B1).
+- Q: How long may the PAT live? → A: 90 days, charset-checked, unset from the step environment before any SSH call, used with `curl --proto =https` and no redirects.
+- Q: Dependabot? → A: Yes. A five-line flow-style `.github/dependabot.yml` covers `github-actions` at `/` and `docker` at `/images/gh-runner`. It cannot bump the runner version or its checksum, which the watcher covers.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -57,7 +72,7 @@ The owner re-runs the job, the VM reboots, or the runner disappears from GitHub.
 **Acceptance Scenarios**:
 
 1. **Given** the runner is online and the image digest is the pinned one, **When** the script runs again, **Then** every step reports `unchanged`, no container restarts and no token is used.
-2. **Given** the VM rebooted, **When** Docker starts, **Then** the runner container starts by itself and keeps its registration.
+2. **Given** the VM rebooted and the boot hook is installed, **When** Docker is up, **Then** the hook installs the firewall rules and swap first, starts the container, and the runner keeps its registration. Without the hook the container stays stopped until the next CI run.
 3. **Given** GitHub removed the runner (offline over 14 days, or deleted by hand), **When** the next CI run finds it missing, **Then** the script registers it again.
 4. **Given** the script changed the pinned image digest, **When** it runs, **Then** the new image is pulled, the container is replaced and the old image is removed.
 
@@ -74,7 +89,7 @@ The runner and its host stay inside 1 GB of RAM and 30 GB of disk through many j
 **Acceptance Scenarios**:
 
 1. **Given** the runner is idle, **When** memory is read, **Then** the container uses no more than the idle budget in the plan, and the host keeps the free memory the plan reserves.
-2. **Given** a job uses more memory than the container limit, **When** the limit is hit, **Then** the job is killed, the VM and the runner process survive and the container restarts.
+2. **Given** a job uses more memory than the container limit, **When** the limit is hit, **Then** the job is killed and the VM and its SSH path stay up. The runner container stops (`--restart no`) and the next CI run starts it.
 3. **Given** many jobs ran, **When** disk use is read, **Then** logs, the work directory and old images stay under their caps.
 4. **Given** the image, **When** its size is read, **Then** it is within the size budget in the plan, enforced in CI.
 
@@ -151,13 +166,16 @@ The owner can set the three Bitwarden values, make the package public, install t
 - The registration token expired (older than one hour) or is malformed: registration fails with GitHub's status, no retry loop, the previous state stays.
 - Two runs overlap: the second exits busy (same lock rule as 001).
 - The stream drops mid-script: nothing runs from a cut copy (same wrapper rule as 001).
-- The runner version is older than GitHub accepts: the runner stops taking jobs; the plan names the 63-day update rule and where the reminder lives.
+- The pinned runner version is old: the weekly watcher fails at 45 days (the reminder) and again once the pin is more than 63 days older than the latest release, GitHub's cutoff for a runner with self-update off.
 - The swap file cannot be created or the kernel refuses `swapon`: the script reports `swap skipped` with the reason and continues; it never fails the run for swap alone.
-- The boot hook is not installed and the VM rebooted: the runner container refuses to start until the metadata block is back (fail closed), so jobs wait instead of running exposed.
+- The boot hook is not installed and the VM rebooted: nothing starts the container, so no job runs exposed (fail closed). The next CI run starts it, and the weekly watcher fails if no run does.
+- The firewall rules are lost while the runner runs (a Docker restart, a manual flush): the probe in the job-start hook fails the next job at its first step instead of running it exposed.
+- A replacement container fails to start after the old one stopped: the script removes the new one, renames the old one back and starts it.
+- The runner repository was made public by mistake: the helper exits before any runner request, in `vm-setup` and in the weekly watcher.
 - Disk is nearly full: the job-start hook cleans caches, then fails the job with a clear message instead of filling the disk.
-- A job forks a process that outlives it: the next job-completed hook and the container limits bound it; a stuck container is restarted by the restart policy.
+- A job forks a process that outlives it: the job-completed hook kills stray processes of the runner user, and the container limits bound the rest.
 - The runner repository name is wrong or the PAT lacks access: the token call fails with a distinct message; nothing is changed on the VM.
-- GitHub is unreachable from the VM: the container restarts with backoff; the script reports not-online and does not loop forever.
+- GitHub is unreachable from the VM: the runner reconnects by itself while the container runs; the script reports not-online and does not loop forever. A container that exited stays stopped (`--restart no`) until the next run or the weekly watcher reports it.
 - The `main` push that changes the digest lands while a job is running on the runner: the replacement waits for the job to finish (or is skipped as busy) and does not kill it.
 
 ## Requirements *(mandatory)*
@@ -168,35 +186,42 @@ The owner can set the three Bitwarden values, make the package public, install t
 - **FR-002**: The script MUST run one runner, registered to the one private repository named by a Bitwarden value (`GH_RUNNER_REPO`, `owner/name` form). The repository name MUST NOT appear in any tracked file or public log.
 - **FR-003**: The script MUST pull the runner image by digest from ghcr.io and run it as a Docker container. The digest MUST be pinned in the script; a tag MUST NOT be accepted.
 - **FR-004**: The script MUST be idempotent in the style of 001: each step checks state first and prints `changed` or `unchanged`, a second run on a converged VM changes nothing, only comments, `main()` and the final call sit at the top level, and a stream cut short runs nothing.
-- **FR-005**: The runner MUST survive a VM reboot with no CI run, using what COS keeps across reboots. The plan MUST say which per-boot state (swap, metadata block) needs a boot hook and what happens when the hook is missing.
-- **FR-006**: The PAT (`GH_RUNNER_PAT`) MUST stay in Bitwarden and CI memory. CI MUST use it to ask GitHub whether the runner is online and, only when it is not, to request a registration token. Only the token, never the PAT, MUST be sent to the VM.
+- **FR-005**: The runner MUST come back after a VM reboot with no CI run, using what COS keeps across reboots. With `--restart no`, the boot hook installs the firewall rules and swap and then starts the container; without the hook the container stays stopped (fail closed) until the next CI run. The plan MUST say which per-boot state needs the hook.
+- **FR-006**: The PAT (`GH_RUNNER_PAT`, 90-day lifetime, charset validated) MUST stay in Bitwarden and CI memory, and MUST be unset from the step environment before any SSH call. CI MUST use it to check the repository, ask GitHub whether the runner is online and, only when it is not, to request a registration token. Only the token, never the PAT, MUST be sent to the VM.
 - **FR-007**: The registration token MUST reach the VM over the SSH stream, never as a command-line argument, and MUST NOT be written to disk, printed, put in a container's environment as seen by `docker inspect`, or kept after registration.
 - **FR-008**: Every value derived from a secret (the registration token) MUST be masked in the CI log before first use (constitution III). The run MUST print only HTTP status and fixed text on a failed API call, never a response body.
 - **FR-009**: The image MUST be a custom image built from a Dockerfile in this repository, linux/amd64, with only what the runner needs, a non-root user and the runner's self-update disabled. Its size and idle memory MUST fit the budgets in the plan.
-- **FR-010**: CI MUST build and smoke-test the image on pull requests that touch it, and on `main` publish it to a public ghcr.io package using only `GITHUB_TOKEN` with `packages: write`. No new CI secret is allowed.
+- **FR-010**: CI MUST build and smoke-test the image on pull requests that touch it, and on `main` publish it to a public ghcr.io package using only `GITHUB_TOKEN` with `packages: write`. No new CI secret is allowed. The image that was smoke-tested is the image that is pushed.
 - **FR-011**: The runner MUST run in a mode that keeps the PAT off the VM (see research D3), with a documented trade-off against ephemeral mode.
-- **FR-012**: The container MUST have a memory limit, a CPU limit, a process limit, a restart policy and a bounded log, so a runaway job cannot take the VM.
-- **FR-013**: The VM MUST have a swap file on the stateful partition, activated by the script and re-activated on boot, and the script MUST degrade to `swap skipped` rather than fail when the kernel refuses.
+- **FR-012**: The container MUST have a memory limit (512 MiB with no container swap), a CPU limit (1), a process limit, `--restart no` and a bounded log, so a runaway job cannot take the VM. If a replacement fails after the old container stopped, the script MUST restart the old one.
+- **FR-013**: The VM MUST have a 512 MiB swap file on the stateful partition, created with `fallocate`, activated by the script and re-activated by the boot hook, and the script MUST degrade to `swap skipped` rather than fail when the kernel refuses. The container itself MUST get no swap.
 - **FR-014**: The work directory MUST be cleaned between jobs, and the volume MUST have a disk-use guard. Old runner images MUST be removed after an update.
-- **FR-015**: A job MUST NOT get the Docker socket, any host mount other than the work volume, extra capabilities, or privileged mode. The container user MUST be non-root with no way to gain root.
-- **FR-016**: A job MUST NOT reach the GCP metadata server. The plan MUST name the mechanism, how it survives reboot and what happens in the window before it is applied.
-- **FR-017**: The script MUST NOT call a tool the COS image lacks. It MUST use only bash builtins plus `docker`, `iptables`, `swapon` and the coreutils COS ships (the VM, unlike the CI image, has them), and MUST say which in the plan.
+- **FR-015**: A job MUST NOT get the Docker socket, any mount other than the work volume and the read-only state volume, extra capabilities, or privileged mode. The container user MUST be non-root with no way to gain root.
+- **FR-016**: A job MUST NOT reach the GCP metadata server except for DNS. The plan MUST name the mechanism, how it survives reboot and what happens in the window before it is applied (the container does not start until the rules exist: `--restart no`, with the boot hook starting it after installing the rules, and a probe at container start and at every job start).
+- **FR-017**: The script MUST NOT call a tool the COS image lacks. It MUST use only bash builtins plus `docker`, `iptables`, `swapon`, `fallocate` and the coreutils COS ships (the VM, unlike the CI image, has them), and MUST say which in the plan.
 - **FR-018**: Tests for the script and the workflow MUST run in the dilu-runner CI image with bash builtins and stubs only, in the style of `tests/bootstrap.sh`.
 - **FR-019**: The change MUST update the constitution, `tests/repo.sh`, the README and the `vm-setup` job where they contradict it (publish job without dilu-runner, `GITHUB_TOKEN`, the second SSH session).
 - **FR-020**: The runbooks MUST cover first setup, PAT rotation, forced re-registration, runner removal and image update, each needing no repository change except the digest bump.
 - **FR-021**: The `vm-setup` job MUST fail, with a message that names the cause, when the PAT is invalid or lacks access, when the runner repository is not found, when registration fails, and when the runner does not become `online` within a fixed time.
 - **FR-022**: No real project ID, VM name, zone, email, repository name or secret MUST appear in any tracked file or commit; docs use placeholders (constitution VI).
+- **FR-023**: A weekly read-only workflow on `main` MUST fail when the runner is not `online`, when the pinned runner release is more than 45 days old, or when it is more than 63 days older than the latest release. It MUST NOT write an issue, an artifact or a package.
+- **FR-024**: CI MUST confirm through the GitHub API that the runner repository is private and is not the repository running the workflow, and MUST refuse to register or to request a token otherwise.
+- **FR-025**: The runner MUST get its registration files from a read-only mount, MUST NOT persist `.env` or `.path`, MUST run from an install tree its user cannot write, and the job-completed hook MUST kill stray processes of the runner user.
+- **FR-026**: The image publish job MUST run only from `main` (job-level guard and `push` branch filter), every checkout in the image workflow MUST set `persist-credentials: false`, the build MUST use no cache, and the smoke test MUST run with no network before any registry login.
+- **FR-027**: `BWS_ACCESS_TOKEN` MUST be a secret of the `vm` environment, limited to `main`, not a repository secret. The owner moves it before the first live run.
+- **FR-028**: The host firewall MUST refuse container traffic to the host's own listeners, to the RFC 1918 ranges and to the metadata address except DNS; the isolation check MUST fail the run if the IPv6 metadata address is reachable or the container has a global or unique-local IPv6 address.
+- **FR-029**: A Dependabot configuration MUST keep the action SHA pins and the base-image digest current by pull request. Every job whose `runs-on` includes `self-hosted` MUST set `timeout-minutes` of 20 or less (enforced by `tests/repo.sh`).
 
 ### Key Entities
 
 - **VM**: the one e2-micro COS instance from 001.
 - **Runner image**: `ghcr.io/sudtanj/gh-runner`, built from `images/gh-runner/`, pinned by digest in the script.
-- **Runner container**: one container named `gh-runner` on the VM, restarted by Docker.
-- **Runner state volume**: a Docker volume holding the runner's registration files, so a restart keeps the registration.
+- **Runner container**: one container named `gh-runner` on the VM, started by the script and, after a reboot, by the boot hook (`--restart no`).
+- **Runner state volume**: a Docker volume holding the runner's registration files; the runner mounts it read-only, only the one-shot registration container writes it.
 - **Work volume**: a Docker volume mounted as the runner's work directory, cleaned between jobs.
-- **Bitwarden secrets**: `GH_RUNNER_PAT` and `GH_RUNNER_REPO`, added to the `DILU_KEYS` list of `vm-setup`.
+- **Bitwarden secrets**: `GH_RUNNER_PAT` (90 days) and `GH_RUNNER_REPO`, added to the `DILU_KEYS` list of `vm-setup` and of the weekly watcher.
 - **Registration token**: a one-hour GitHub token, requested by CI, passed to the VM, used once.
-- **Boot hook**: a short script in the repository that the owner points the VM's `startup-script` metadata at once; it re-applies swap and the metadata block on each boot.
+- **Boot hook**: a short script in the repository that the owner pastes into the VM's `startup-script` metadata once; on each boot it installs the firewall rules, activates swap and then starts the runner container.
 
 ## Acceptance Criteria
 
@@ -210,13 +235,13 @@ Each row maps to a test in the implementation. "Static" tests are bash scripts i
 | AC-004 | The script file is `main() { ... }` plus a last line `main "$@"`, under 64 KB, with `set -euo pipefail`, no `set -x`, no `env` or `printenv`, and a lock that exits 75 when busy; any cut copy is a syntax error | `tests/vm-runner.sh`: structure check, parse of truncated copies |
 | AC-005 | The token is read from stdin by `read`, never from `$1` or a command line, never echoed, never written to a file, never passed with `docker run -e KEY=value` or in an argv; it is validated against a character class before use | `tests/vm-runner.sh`: text checks and a stub `docker` that records its argv and stdin |
 | AC-006 | The repository value is validated as `owner/name` before use; anything else exits with a message and changes nothing | `tests/vm-runner.sh`: behaviour test with bad values (empty, space, newline, `..`, quote, too long) |
-| AC-007 | The container is started with a memory limit, memory-swap limit, CPU limit, pids limit, `--restart unless-stopped`, a `local` log driver with size and file caps, `--cap-drop ALL`, `--security-opt no-new-privileges`, and without `--privileged`, `--net host`, `--pid host`, the Docker socket or any `-v` other than the two named volumes | `tests/vm-runner.sh`: argv recorded by the stub `docker`, plus mutation fixtures |
-| AC-008 | The script creates and enables a swap file on the stateful partition with mode 600 and `swapon`, and reports `swap skipped` without failing when `swapon` fails | `tests/vm-runner.sh`: stubbed `swapon` failing; text check |
-| AC-009 | The metadata block is an iptables rule in `DOCKER-USER`, added only when `-C` says it is missing, and the same rule is in the boot hook | `tests/vm-runner.sh` (covers `scripts/vm/boot.sh` too): stub `iptables` records calls |
-| AC-010 | The container's entrypoint refuses to start when the metadata server answers on port 80 | `tests/image.sh`: text check that the guard runs before `exec`; live check Q5 in the quickstart (the CI smoke test cannot run it, because a hosted runner can itself reach a metadata address) |
+| AC-007 | The runner container is started with `--memory 512m --memory-swap 512m`, `--cpus 1`, a pids limit, `--restart no`, a `local` log driver with size and file caps, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--read-only`, and without `--privileged`, `--net host`, `--pid host`, `--ipc host`, `--cap-add`, an unconfined seccomp or AppArmor profile, the Docker socket or any `-v` other than the state volume (`:ro`) and the work volume | `tests/vm-runner.sh`: argv recorded by the stub `docker`, plus mutation fixtures |
+| AC-008 | The script creates a 512 MiB swap file with `fallocate` (retrying once with `dd`) on the stateful partition with mode 600 and `swapon`, and reports `swap skipped` without failing when it cannot | `tests/vm-runner.sh`: stubbed `fallocate`, `swapon` failing; text check |
+| AC-009 | The firewall step adds its rules only when `iptables -C` says one is missing, `DOCKER-USER` must exist or the run fails, and `boot.sh` uses the same rule text | `tests/vm-runner.sh` (covers `scripts/vm/boot.sh` too): stub `iptables` records calls |
+| AC-010 | The entrypoint and the job-start hook run a probe that passes only when egress works and the metadata server refuses a connection at once, and fail closed on a successful connect, a timeout or no network | `tests/image.sh`: text check that the probe runs before `exec` and at job start; live check Q5 in the quickstart (the CI smoke test cannot run it, because a hosted runner can itself reach a metadata address) |
 | AC-011 | In `ci.yml`, the `vm-setup` job still has exactly two steps, runs both sessions in the one `dilu-env` step, adds only `GH_RUNNER_PAT` and `GH_RUNNER_REPO` to `DILU_KEYS`, has no new `secrets.` reference, and masks the token with `::add-mask::` before any use | `tests/repo.sh`, `tests/vm-setup.sh`: text checks and fixtures |
-| AC-012 | The token and PAT never appear in a `run:` line, in `GITHUB_ENV`, in an artifact or in a printed API response; the API call passes the PAT through a stdin curl config, not an argument | `tests/repo.sh`: text checks |
-| AC-013 | CI sends a registration-token request only when the list call shows no runner with the configured name in `online` state | `tests/runner-token.sh`: behaviour test against a stub curl |
+| AC-012 | The token and PAT never appear in a `run:` line, a `--command` string, `GITHUB_ENV`, an artifact or a printed API response; the PAT is unset from the step environment before the first SSH call; the API call passes the PAT through a stdin curl config, not an argument, with `--proto =https`, no redirect, no verbose flag and a validated PAT charset | `tests/repo.sh`, `tests/runner-api.sh`: text checks and a stub curl |
+| AC-020 | From a job, the Docker socket is absent, the user is not root, the metadata server and the host's sshd refuse a connection, an RFC 1918 address is unreachable, and DNS still resolves | Live: quickstart Q5 and Q10, run as a test workflow in the runner repository |
 | AC-014 | The image workflow builds on pull requests touching `images/gh-runner/**` with no push and no `packages: write`, and on `main` pushes with only `GITHUB_TOKEN`; every action is pinned by SHA | `tests/repo.sh` (extended for the publish job), `tests/image.sh` |
 | AC-015 | The Dockerfile pins the base image by digest and the runner tarball by `sha256`, installs with `--no-install-recommends`, sets `USER` to a non-root uid, sets the invariant-globalization and diagnostics-off variables, and does not install `sudo` or the Docker CLI | `tests/image.sh`: text checks |
 | AC-016 | The built image is within the size budget in the plan and its smoke test passes (runner binary runs, user is not root, no `sudo`) | CI: image workflow step; not in `tests/` (needs Docker) |
@@ -224,14 +249,21 @@ Each row maps to a test in the implementation. "Static" tests are bash scripts i
 | AC-018 | A second CI run on a converged VM prints `unchanged` for every step, requests no registration token and the runner stays `online` | Live: two dispatches (quickstart Q2) |
 | AC-019 | After a job that writes data, the work volume is empty at the next job start and free disk returns to within 100 MB | Live: quickstart Q4 |
 | AC-020 | From a job, the Docker socket is absent, the user is not root, and a connection to the metadata server is refused | Live: quickstart Q5, run as a test workflow in the runner repository |
-| AC-021 | After a reboot, the container is running and the runner is `online` without a CI run | Live: quickstart Q3 |
+| AC-021 | After a reboot with the boot hook installed, the firewall rules are present and the container is running without a CI run; without the hook the container stays stopped | Live: quickstart Q3 |
 | AC-022 | Rotation, forced re-registration and removal runbooks work as written | Live: quickstart Q6 to Q8 |
+| AC-023 | A weekly read-only workflow on `main` fails when the runner is not `online`, when the pinned runner release is more than 45 days old, or when it is more than 63 days older than the latest release; it holds `contents: read` only, has a timeout of 10 minutes or less, writes no issue, artifact or publish, and reads only `GH_RUNNER_PAT` and `GH_RUNNER_REPO` from Bitwarden | `tests/runner-api.sh` (`watch` mode, stub clock, boundary cases), `tests/repo.sh` (workflow shape); live Q9 |
+| AC-024 | The helper requests nothing from the runner endpoints until it has confirmed the runner repository is `"private": true` and is not the repository running the workflow | `tests/runner-api.sh`: stub answers public, infra repository, and private |
+| AC-025 | `publish` has the job-level guard `github.event_name != 'pull_request' && github.ref == 'refs/heads/main'`, runs on `push` to `branches: [main]`, and every checkout in the image workflow sets `persist-credentials: false`; the workflow has no build cache; the smoke test runs with `--network none` before any login | `tests/repo.sh`, `tests/image.sh`: text checks and fixtures |
+| AC-026 | The host firewall holds the seven rules in the plan (DNS only to the metadata address, RFC 1918 ranges and host listeners refused), applied whole by `runner.sh` and `boot.sh`, which run `iptables` before `docker start` | `tests/vm-runner.sh`: stub `iptables` and `docker` record call order and text |
+| AC-027 | The runner runs with `/state` mounted read-only, no `.env` or `.path` in the image or the state volume, a root-owned install tree, a read-only root filesystem, and a job-completed hook that kills stray processes | `tests/vm-runner.sh` (argv), `tests/image.sh` (text); live Q5 |
+| AC-028 | `BWS_ACCESS_TOKEN` is a secret of the `vm` environment, deployment branches limited to `main`, and the repository-level secret list is empty | Owner check (quickstart step 9); `tests/repo.sh` checks `environment: vm` and the `main` guard only |
+| AC-029 | `.github/dependabot.yml` covers the `github-actions` ecosystem at `/` and the `docker` ecosystem at `/images/gh-runner` | `tests/image.sh`: text check |
 
 The grep-style checks prove that a file says something. The behaviour is proven by the live checks.
 
 ### Gaps against Principle V
 
-AC-010 (live half), AC-016, AC-018 to AC-022 need Docker, a real VM or real GitHub and cannot run inside dilu-runner on a pull request. The plan covers each with a CI step on the image workflow, a check the `vm-setup` job performs on `main`, or an owner command in the quickstart.
+AC-010 (live half), AC-016, AC-018 to AC-023 (live half) and AC-028 need Docker, a real VM, real GitHub or the owner and cannot run inside dilu-runner on a pull request. The plan covers each with a CI step on the image workflow, a check the `vm-setup` job performs on `main`, or an owner command in the quickstart.
 
 ## Success Criteria *(mandatory)*
 
@@ -239,9 +271,9 @@ AC-010 (live half), AC-016, AC-018 to AC-022 need Docker, a real VM or real GitH
 
 - **SC-001**: From the merge of the script to a runner showing `online`, no more than 10 minutes pass on a VM that has never pulled the image.
 - **SC-002**: Ten consecutive CI runs on a converged VM print `unchanged` for every step and request zero registration tokens.
-- **SC-003**: The idle runner container uses no more than the idle memory budget in the plan, and the host keeps at least 250 MB of memory available for itself with the runner idle.
+- **SC-003**: The idle runner container uses no more than the idle memory budget in the plan, the host keeps at least 250 MB of memory available with the runner idle and at least 100 MB with a checkout-sized job running, and a job that exceeds the 512 MiB limit dies without taking the VM or its SSH path down.
 - **SC-004**: The image is within the compressed and unpacked size budgets in the plan.
-- **SC-005**: After 50 jobs, the work volume plus logs plus old images use less than the disk budget in the plan (5 GiB).
+- **SC-005**: After 50 jobs, the work volume, logs and images use less than the disk budget in the plan (5 GiB), and `vm-runner.log` is under 1 MiB at the start of every run.
 - **SC-006**: Zero GitHub credentials exist on the VM's disk; the PAT lives only in Bitwarden.
 - **SC-007**: In every attempt the live check makes (Q5), a job cannot reach the metadata server, the Docker daemon or a root shell.
 - **SC-008**: A pull request that edits the image publishes nothing; a merge publishes exactly one digest.
@@ -256,7 +288,7 @@ AC-010 (live half), AC-016, AC-018 to AC-022 need Docker, a real VM or real GitH
 - Managing the VM's GCP IAM, firewall or the service account (feature 001 owns them), and Cloud NAT.
 - GitHub Apps, organisation runners and webhooks.
 - Log shipping from the runner to Grafana or Cloud Logging. The container log is bounded and local.
-- Automatic image or runner-version updates. The owner bumps the digest in a pull request.
+- Automatic image or runner-version updates. The owner bumps the version, the checksum and the digest in pull requests; the weekly watcher and Dependabot only remind or propose.
 
 ## Owner Decisions
 
@@ -272,27 +304,46 @@ Fixed by the owner (recorded here, not reopened):
 
 Chosen in the plan (the owner reviews; each has a default):
 
-8. **Runner mode.** Long-running, non-ephemeral, registered once with a short-lived token, with `--disableupdate`. Reason: an ephemeral runner needs a new registration per job, which needs the PAT on the VM. Plan D3.
+8. **Runner mode.** Long-running, non-ephemeral, registered once with a short-lived token, with `--disableupdate`. Reason: an ephemeral runner needs a new registration per job, which needs the PAT on the VM; self-update would need a writable install tree that a job could also write. Plan D3.
 9. **Script layout.** A new `scripts/vm/runner.sh`, streamed in a second SSH session of the same CI step. Plan D8.
-10. **Constitution amendment (MINOR, 1.3.0).** Allow one job outside dilu-runner (the image publish job, which needs a Docker daemon) and state that the automatic `GITHUB_TOKEN` is not a stored CI secret. Default: approve. Without it the image cannot be built in CI.
+10. **Constitution amendment (MINOR, 1.3.0).** Allow one job class outside dilu-runner (the image build and publish jobs, which need a Docker daemon) and state that the automatic `GITHUB_TOKEN` is not a stored CI secret. Default: approve. Without it the image cannot be built in CI.
+
+Decided by the lead after the devops and security reviews ([devops-assessment.md](./devops-assessment.md), [security-assessment.md](./security-assessment.md)); recorded here so the spec and the plan agree:
+
+11. **Custom image kept.** The owner asked for a customised image; the reviewers' "use the official image" is rejected.
+12. **Restart and boot order.** `--restart no`. `scripts/vm/boot.sh` installs the firewall rules, then runs `docker start`. A probe that passes only on an immediate refusal runs at container start and in the job-start hook. If a replacement fails after the old container stopped, the script restarts the old one.
+13. **Resources.** Container `--memory 512m --memory-swap 512m` (no container swap), `--cpus 1`; a 512 MiB swap file made with `fallocate`; image pull timeout 420 s; journal vacuum every run; `docker image prune -a -f`; `vm-runner.log` truncated above 1 MiB; no build cache.
+14. **Runner hardening.** `/state` read-only for the runner, no `.env` or `.path` persistence, a root-owned install tree, stray processes killed in the job-completed hook, `--read-only` root with small tmpfs mounts.
+15. **Publish only from `main`.** Job-level `if`, `push: branches: [main]`, `persist-credentials: false`, asserted by `tests/repo.sh`.
+16. **Watcher.** A weekly read-only workflow on `main` checks that the runner is online and fails when the pinned runner version is more than 45 days old or more than 63 days older than the latest release. Its failed run is the reminder; it opens no issue and publishes nothing.
+17. **Private repository only.** The CI helper checks through the API that the runner repository is `"private": true` and is not this repository, and fails otherwise.
+18. **`BWS_ACCESS_TOKEN` location.** An owner step moves it from a repository secret into the `vm` environment's secrets and deletes the repository-level one. Rotation is optional: the owner is the only collaborator, and fork workflows need approval.
+19. **Network rules.** The host firewall rejects container traffic to the host's own listeners (sshd), to the RFC 1918 ranges and to everything on the metadata address except DNS (port 53). The isolation check asserts that the IPv6 metadata address is unreachable.
+20. **PAT.** 90-day lifetime, charset validated, unset from the step environment before any SSH call. curl runs with `--proto =https` and no redirects.
+21. **Owner checks.** The VM's service account is not the default compute account, and the CI deploy account cannot set instance metadata.
+22. **Supply chain.** The tarball hash is cross-checked against the release notes; the smoke test runs with `--network none` before any registry login; the ghcr package's Actions access is limited to this repository; a rebuild and bump cadence of 45 days (the watcher's reminder); Dependabot proposes action SHA and base-digest bumps through a five-line `.github/dependabot.yml`.
 
 ## Open questions for the owner
 
-These are the only items the plan could not settle from the sources. Each has a default the plan assumes.
+The reviews and the lead's decisions settled the questions that were open in the first draft (version freshness, the memory split and the PAT lifetime). What remains, each with the default the plan assumes:
 
-1. **Runner version freshness.** With `--disableupdate`, GitHub requires an update within 63 days of a new release (docs, 2026-12-27). Default: no automation; the owner bumps `RUNNER_VERSION` and its checksum in the Dockerfile, with a calendar reminder at 45 days. Alternative: a weekly workflow that fails when the pinned version is older than the latest release (costs one more job outside the table of rules).
-2. **Boot hook via `startup-script` metadata.** Swap and the metadata block do not survive a reboot on COS unless something re-applies them. Default: the owner sets the VM's `startup-script` metadata key to `scripts/vm/boot.sh` once (quickstart step). If the VM already has a startup script, the owner merges the two. Without it, a reboot leaves the runner stopped (fail closed) until the next CI run.
-3. **Where CI gets `curl`.** dilu-runner has no `curl` on `PATH`, only its private `/usr/local/libexec/dilu/curl`. Default: the CI step calls that path directly. Alternative: add a `dilu-gh-runner-token` helper to the dilu repository and bump the digest. Default is cheaper; the alternative is cleaner.
-4. **ghcr package visibility.** A new ghcr package is private until its owner changes it. Default: the owner sets it public once in the package settings after the first publish (quickstart step), because no API exists for a personal account's package visibility (unverified).
-5. **Memory split.** Default: container limit 640 MiB, swap allowance 512 MiB on top, 1 GiB swap file, host reserve 250 MiB or more. The owner may trade job headroom for host headroom.
-6. **PAT lifetime.** Default: one year, the longest a fine-grained PAT lasts on a personal account (unverified). The owner may choose shorter.
-
+1. **Runner version freshness.** Settled: the weekly watcher (decision 16) is the control. Left for the owner: act on its failed run within the 63-day cutoff.
+2. **Boot hook via `startup-script` metadata.** With `--restart no`, the hook is now what starts the runner after a reboot, as well as what re-applies firewall rules and swap. Default: the owner pastes `scripts/vm/boot.sh` (the text, not a URL) into the VM's `startup-script` key once. If the VM already has a startup script, the owner merges the two. Without the hook a reboot leaves the runner stopped until the next push to `main`.
+3. **Where CI gets `curl`.** dilu-runner has no `curl` on `PATH`, only its private `/usr/local/libexec/dilu/curl`. Default: the CI helper calls that path directly. Alternative: add a helper to the dilu repository and bump the digest. Default is cheaper; the alternative is cleaner.
+4. **ghcr package visibility.** A new ghcr package is private until its owner changes it, and no API exists for a personal account (unverified). Default: the owner sets it public once and limits its Actions access to this repository (quickstart steps).
+5. **Memory split.** Settled by the lead (512 MiB container, no container swap). The final limit follows the measurement rule in research D7 after the first live run.
+6. **PAT lifetime.** Settled: 90 days.
+7. **Required reviewer on the `vm` environment.** Optional hardening from the security review: a solo owner can approve their own run, so it pauses an unattended push without adding a second person, and it blocks unattended deploys. Default: not enabled. The owner may add it.
+8. **Reminder channel.** The watcher's failed run (and GitHub's failure email) is the only reminder, because opening an issue needs `issues: write` and the lead kept the workflow read-only. Default: accept. The owner may allow `issues: write` later.
+9. **Runtime crash recovery.** With `--restart no`, an OOM kill or listener crash leaves the runner stopped until the next push to `main` or the next weekly watcher failure (plan R10). Default: accept for fail-closed boots. The owner can run `docker start gh-runner` by hand.
 ## Assumptions
 
-- The VM is the one from 001 (e2-micro, COS, reachable through IAP SSH, `vm-setup` working), and `scripts/vm/setup.sh` runs as root with `flock`, coreutils and `docker` available. COS ships coreutils, `iptables` and `swapon` (unverified; the quickstart has a one-line check).
+- The VM is the one from 001 (e2-micro, COS, reachable through IAP SSH, `vm-setup` working), and `scripts/vm/setup.sh` runs as root with `flock`, coreutils and `docker` available. COS ships coreutils (including `fallocate`), `iptables` and `swapon` (unverified; the quickstart has a one-line check).
 - The VM can reach `ghcr.io`, `github.com`, `api.github.com` and the GitHub Actions endpoints outbound.
-- The runner repository exists, is private and has Actions enabled. The owner created the PAT with only that repository and only the Administration permission.
+- The runner repository exists, is private, has Actions enabled, fork pull request workflows off and forking off. The owner created the PAT with only that repository and only the Administration permission, valid for 90 days. The owner is the only collaborator on this repository, and fork workflows need approval.
 - The image targets linux/amd64 only: e2-micro is x86-64.
 - Jobs in the runner repository use shell steps and JavaScript actions, and the owner accepts that Docker-based actions and `container:` jobs do not work on this runner.
 - The free tier covers one e2-micro, 30 GB of standard disk and 1 GB of North America egress a month (Google Cloud free tier page, checked 2026-12-27). Jobs that upload more than that cost money; the spec does not cap egress.
 - GitHub keeps a private-repository self-hosted runner free of Actions minutes (GitHub docs; verify on the billing page).
+- The VM is IPv4-only and its service account is not the default compute account (owner checks in the quickstart). The VM's disk is a standard persistent disk of about 3.6 MB/s sustained (devops review, unverified), which is why the pull timeout is 420 s and swap is small.
+- The infra repository's own workflows never run on the self-hosted runner: the runner is registered to another repository and cannot pick up their jobs.
