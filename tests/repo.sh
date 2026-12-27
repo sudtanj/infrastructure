@@ -1512,7 +1512,6 @@ vr_file=.github/workflows/vm-run.yml
 re_vr_script='scripts/vm/([A-Za-z0-9_-]+)\.sh(.*)'
 re_vr_if='^if \[\[ \$RUN_([A-Z]+) == true \]\]; then$'
 re_vr_term='\$RUN_([A-Z]+) == true(.*)'
-re_vr_check='== true \]\] [|][|] [{] echo .*; exit 1; [}]'
 
 vr_trim() { REPLY=${1#"${1%%[![:space:]]*}"}; REPLY=${REPLY%"${REPLY##*[![:space:]]}"}; }
 vr_note() { VR_FIND+=("$1|$2|$3"); } # tag line message
@@ -1559,7 +1558,7 @@ vr_parse() {
 	VR_IFS=() VR_TERMS=() VR_RUNLINES=()
 	unset VR_TYPE VR_DEF VR_DESC VR_BLKNAMED
 	declare -gA VR_TYPE=() VR_DEF=() VR_DESC=() VR_BLKNAMED=()
-	VR_IF="" VR_ENV="" VR_TIMEOUT="" VR_GROUP="" VR_CANCEL="" VR_WPERM="" VR_JPERM="" VR_STEPS=0
+	VR_OPTS="" VR_IF="" VR_ENV="" VR_TIMEOUT="" VR_GROUP="" VR_CANCEL="" VR_WPERM="" VR_JPERM="" VR_STEPS=0
 	VR_TOKN=0 VR_TOKSTEP=0 VR_TOKLINE=""
 	while IFS= read -r l || [[ -n $l ]]; do
 		((n++))
@@ -1577,6 +1576,7 @@ vr_parse() {
 			[[ $l == *"$f"* ]] && vr_note vmrun-github-file "$n" "names $f"
 		done
 		[[ $l =~ $re_xtrace ]] && vr_note vmrun-github-file "$n" "turns on xtrace"
+		[[ $t == continue-on-error* || $t == '- continue-on-error'* ]] && vr_note vmrun-steps "$n" "continue-on-error is not allowed (it would hide a failed step)"
 		if ((is_run)) && [[ $l == *'${{'* ]]; then vr_note vmrun-expr "$n" 'no ${{ }} inside a run: block'; fi
 		if [[ $l == *'inputs.'* ]] && ! [[ $top == jobs && $jobk == env && $ind == 6 ]]; then
 			vr_note vmrun-expr "$n" 'inputs. may only appear on a job-level RUN_ line'
@@ -1663,6 +1663,7 @@ vr_parse() {
 				case $jobk in
 				env) VR_ENVS+=("$t") ;;
 				permissions) VR_JPERM+=$t'|' ;;
+				container) [[ $t == options:* ]] && VR_OPTS=${t#options: } ;;
 				concurrency)
 					[[ $t == 'group: '* ]] && VR_GROUP=${t#group: }
 					[[ $t == 'cancel-in-progress: '* ]] && VR_CANCEL=${t#cancel-in-progress: }
@@ -1684,6 +1685,7 @@ vr_parse() {
 				v=$REPLY
 				case $kv in
 				name:*) VR_STNAME[VR_STEPS]=${v//[\"\']/} ;;
+				if:*) vr_note vmrun-steps "$n" "a step-level if: is not allowed (it could skip a step)" ;;
 				shell:*) VR_STSH[VR_STEPS]=$v ;;
 				run:*)
 					if [[ $v =~ ^[\|\>][-+0-9]*$ ]]; then
@@ -1748,7 +1750,7 @@ check_vm_drift() {
 # check_vm_run NAME TEXT CI_TEXT: the structural rules for vm-run.yml (tags vmrun-*). CI_TEXT is ci.yml.
 check_vm_run() {
 	local name=$1 text=$2 cit=$3 f rest ln x e v i s unq
-	local ins="" envl="" terms="" ifs=""
+	local ins="" envl="" terms="" ifs="" want_check sep
 	local -a want=()
 	vr_parse "$text"
 	for f in "${VR_FIND[@]}"; do
@@ -1818,7 +1820,15 @@ check_vm_run() {
 	for f in BWS_ACCESS_TOKEN dilu-env dilu-gcp-ssh gh-runner-api; do
 		[[ ${VR_STT[2]:-} != *"$f"* ]] || add "$name" vmrun-steps "step 2 must not mention $f"
 	done
-	[[ ${VR_STR[2]:-} =~ $re_vr_check ]] || add "$name" vmrun-steps "step 2 must hold the '== true || { echo ...; exit 1; }' check"
+	want_check='[['
+	sep=""
+	for x in "${VR_INPUTS[@]}"; do
+		want_check+="$sep \$RUN_${x^^} == true"
+		sep=" ||"
+	done
+	want_check+=' ]] || { echo "vm-run: tick at least one script"; exit 1; }'
+	[[ ${VR_STR[2]:-} == "$want_check"$'\n' ]] || add "$name" vmrun-steps "step 2 run must be exactly one line: $want_check"
+	[[ $VR_OPTS == '--user 1001' ]] || add "$name" vmrun-container "container options must be exactly --user 1001, found '$VR_OPTS'"
 
 	# vmrun-checkout (AC-014): first step is the SHA-pinned checkout without persisted credentials
 	[[ ${VR_STT[1]:-} =~ ^[[:space:]]*-[[:space:]]+uses:[[:space:]]+actions/checkout@[0-9a-f]{40}([[:space:]]|$) ]] ||
@@ -1934,6 +1944,13 @@ if [[ -n $vr ]]; then
 	vr_mut "step 2 shell loses -euo pipefail" vmrun-steps "shell: bash --noprofile --norc -euo pipefail {0}" "shell: bash --noprofile --norc {0}"
 	vr_mut "step 3 shell loses -euo pipefail" vmrun-steps "shell: dilu-env bash --noprofile --norc -euo pipefail {0}" "shell: dilu-env bash --noprofile --norc {0}"
 	vr_mut "extra job" vmrun-steps $'\n    steps:\n' $'\n  other:\n    runs-on: ubuntu-24.04\n    steps: []\n\n  vm-run2:\n    steps:\n'
+	vr_mut "step 2 continue-on-error" vmrun-steps $'      - name: Select scripts\n' $'      - name: Select scripts\n        continue-on-error: true\n'
+	vr_mut "step 3 continue-on-error" vmrun-steps $'      - name: Run the VM scripts\n' $'      - name: Run the VM scripts\n        continue-on-error: true\n'
+	vr_mut "step 3 if: false" vmrun-steps $'      - name: Run the VM scripts\n' $'      - name: Run the VM scripts\n        if: false\n'
+	vr_mut "job continue-on-error" vmrun-steps $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    continue-on-error: true\n'
+	vr_mut "step 2 check ORed with true" vmrun-steps '[[ $RUN_RUNNER == true ]] || {' '[[ $RUN_RUNNER == true || true == true ]] || {'
+	vr_mut "step 2 check led by true" vmrun-steps '[[ $RUN_RUNNER == true ]] || {' 'true || [[ $RUN_RUNNER == true ]] || {'
+	vr_mut "container runs as another user" vmrun-container "options: --user 1001" "options: --user 0"
 	# token, expr, github files (AC-010)
 	vr_mut "second BWS_ACCESS_TOKEN use" vmrun-token $'    env:\n      RUN_RUNNER' $'    env:\n      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}\n      RUN_RUNNER'
 	# 7. input expression inside a run block
