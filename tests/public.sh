@@ -25,11 +25,29 @@ re_uuid="$uuid"
 re_email='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
 # U15 override: the four Bitwarden secret IDs, only as "<id> > <KEY>" lines in this one file.
 allow_file='.github/workflows/ci.yml'
+# Firewall allow-list (specs/002-vm-gh-runner): the three RFC 1918 block literals, spelled in full
+# dotted form, only in the two VM scripts. A host address in those ranges still fails there.
+allow_block_files=(scripts/vm/runner.sh scripts/vm/boot.sh)
+allow_blocks=("10"".0.0.0/8" "172"".16.0.0/12" "192"".168.0.0/16")
 re_mapping="^[[:space:]]*(-[[:space:]]+)?$uuid[[:space:]]*>[[:space:]]*(GCP_SA_KEY|GCP_PROJECT_ID|GCP_ZONE|GCP_VM_NAME)[[:space:]]*(#.*)?\$"
+
+# strip_blocks TEXT: sets REPLY to TEXT without the allowed block literals. A literal counts only
+# when no digit or dot touches it on the left and no digit on the right.
+strip_blocks() {
+	local s=$1 lit re m
+	for lit in "${allow_blocks[@]}"; do
+		re="(^|[^0-9.])${lit//./\\.}([^0-9]|\$)"
+		while [[ $s =~ $re ]]; do
+			m=${BASH_REMATCH[0]}
+			s=${s/"$m"/"${BASH_REMATCH[1]}${BASH_REMATCH[2]}"}
+		done
+	done
+	REPLY=$s
+}
 
 # check_line TEXT FILE: sets hit[] to the rules TEXT breaks. It never returns TEXT.
 check_line() {
-	local line=$1 file=$2 rest m
+	local line=$1 file=$2 rest m ipline
 	hit=()
 	# Glob prefilters keep the regexes off lines that cannot match. TRE compiles a regex on every
 	# call and is slow on long doc lines otherwise.
@@ -43,7 +61,16 @@ check_line() {
 		[[ $line =~ $re_token_gh || $line =~ $re_token_aws || $line =~ $re_token_bws || $line =~ $re_token_other ]]; then
 		hit+=(token-shape)
 	fi
-	[[ $line == *[0-9].[0-9]*.[0-9]*.[0-9]* && $line =~ $re_ip ]] && hit+=(private-ip)
+	if [[ $line == *[0-9].[0-9]*.[0-9]*.[0-9]* ]]; then
+		ipline=$line
+		for m in "${allow_block_files[@]}"; do
+			if [[ $file == "$m" ]]; then
+				strip_blocks "$line"
+				ipline=$REPLY
+			fi
+		done
+		[[ $ipline =~ $re_ip ]] && hit+=(private-ip)
+	fi
 	rest=$line
 	if [[ $line == *-$h4-$h4-* ]]; then
 		if [[ $file == "$allow_file" && $line =~ $re_mapping ]]; then
@@ -224,6 +251,44 @@ for ((i = 0; i < 60; i++)); do
 	[[ " $got" == *" ${core_rules[k]} "* ]] || st "padded ${core_rules[k]} missed (iteration $i)"
 	rep=$(scan_stream f.txt <<<"$line")
 	[[ $rep != *"${core_text[k]}"* ]] || st "padded ${core_rules[k]} echoed in report (iteration $i)"
+done
+
+# 002 firewall allow-list: AC-017, invariant I14. The blocks pass in the two VM scripts only.
+blk10=${allow_blocks[0]} blk172=${allow_blocks[1]} blk192=${allow_blocks[2]}
+rules_line="-i docker0 -d $blk10 -j REJECT"
+for vf in scripts/vm/runner.sh scripts/vm/boot.sh; do
+	expect "block 10 allowed in $vf" "$rules_line" "$vf" ""
+	expect "block 172.16 allowed in $vf" "-i docker0 -d $blk172 -j REJECT" "$vf" ""
+	expect "block 192.168 allowed in $vf" "-i docker0 -d $blk192 -j REJECT" "$vf" ""
+	expect "all three blocks on one line in $vf" "# $blk10 $blk172 $blk192" "$vf" ""
+	expect "block inside quotes in $vf" "r=\"$blk10\"" "$vf" ""
+	expect "host 10 still fails in $vf" "-d $p10 -j REJECT" "$vf" private-ip
+	expect "host 172.16 still fails in $vf" "-d $p172a" "$vf" private-ip
+	expect "host 172.31 still fails in $vf" "-d $p172b" "$vf" private-ip
+	expect "host 192.168 still fails in $vf" "-d $p192" "$vf" private-ip
+	expect "block plus a host on the line fails in $vf" "$blk10 and $p10" "$vf" private-ip
+	expect "block with another mask fails in $vf" "-d ${blk10%/8}/16" "$vf" private-ip
+	expect "block with a longer mask fails in $vf" "-d ${blk10}0" "$vf" private-ip
+	expect "bare network address fails in $vf" "-d ${blk10%/8}" "$vf" private-ip
+	expect "metadata address is clean in $vf" "-d 169.254.169.254 -j REJECT" "$vf" ""
+done
+for of in README.md scripts/vm/setup.sh tests/vm-runner.sh scripts/vm/runner.sh.bak scripts/ci/gh-runner-api.sh .github/workflows/ci.yml specs/002-vm-gh-runner/plan.md; do
+	expect "block 10 fails in $of" "$rules_line" "$of" private-ip
+	expect "block 172.16 fails in $of" "-d $blk172" "$of" private-ip
+	expect "block 192.168 fails in $of" "-d $blk192" "$of" private-ip
+done
+expect "metadata address is clean in README" "-d 169.254.169.254" README.md ""
+
+# Property: padding never hides a host address in an allowed file and never lets a block into
+# another file.
+RANDOM=19
+hosts=("$p10" "$p172a" "$p192")
+for ((i = 0; i < 40; i++)); do
+	pre="$(rand_pad) " suf=" $(rand_pad)"
+	b=${allow_blocks[i % 3]}
+	expect "padded block allowed (iteration $i)" "$pre$b$suf" scripts/vm/boot.sh ""
+	expect "padded block refused elsewhere (iteration $i)" "$pre$b$suf" README.md private-ip
+	expect "padded host refused in runner.sh (iteration $i)" "$pre${hosts[i % 3]}$suf" scripts/vm/runner.sh private-ip
 done
 
 if ((st_fail)); then
