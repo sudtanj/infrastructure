@@ -29,6 +29,9 @@ re_anchor='(^|[[:space:]])&[A-Za-z0-9_]'
 re_alias='(^|[[:space:]:,[-])\*[A-Za-z0-9_]'
 re_unquoted_gcp='(^|[[:space:]=])\$\{?(GCP_|GH_RUNNER_REPO)'
 image_workflow=.github/workflows/docker-images.yml
+ci_workflow=.github/workflows/ci.yml
+feiyi_workflow=.github/workflows/feiyi-versions.yml
+feiyi_dir=docker-images/feiyi
 login_script=scripts/ci/dockerhub-login.sh
 api_script=scripts/ci/gh-runner-api.sh
 re_dr='^[[:space:]]*DILU_RUNNER:[[:space:]]+(.*)$'
@@ -93,6 +96,21 @@ build_loop() {
 		fi
 	done <<<"$1"
 }
+# step_blocks TEXT: STEPS is one string per step of a job text whose steps start with "      - " (six spaces).
+step_blocks() {
+	local l cur="" started=0
+	STEPS=()
+	while IFS= read -r l; do
+		if [[ $l =~ ^\ \ \ \ \ \ -\  ]]; then
+			((started)) && STEPS+=("$cur")
+			started=1
+			cur=""
+		fi
+		((started)) && cur+=$l$'\n'
+	done <<<"$1"
+	((started)) && STEPS+=("$cur")
+	return 0
+}
 # unwrap_expr VALUE: drops a trailing comment, quotes and a ${{ }} wrapper, so both spellings compare equal.
 unwrap_expr() {
 	local v=$1
@@ -123,6 +141,17 @@ image_build_rules() {
 	done
 	any_line '(^|[^A-Za-z_])failed=[^(]' "$text" || add "$name" image-build-text "build must write failed=<n> to GITHUB_OUTPUT"
 	any_line '(^|[^A-Za-z_])passed=[^(]' "$text" || add "$name" image-build-text "build must write passed=<n> to GITHUB_OUTPUT"
+	# 007: the build arguments and tags come from image-inputs.sh; tags.txt is written on main only; df -h goes to the summary
+	[[ $text == *'bash scripts/ci/image-inputs.sh'* ]] || add "$name" image-build-inputs "build must call scripts/ci/image-inputs.sh per image (FR-002, FR-004)"
+	[[ $text == *'--build-arg'* && $text == *'${args[@]}'* ]] || add "$name" image-build-inputs 'build must pass the validated arguments as --build-arg "${args[@]}"'
+	[[ $text == *'tags.txt'* ]] || add "$name" image-build-inputs "build must write tags.txt into the artifact"
+	[[ $text == *'df -h'* && $text == *GITHUB_STEP_SUMMARY* ]] || add "$name" image-build-df "build must write a df -h line to the step summary (FR-011)"
+	step_blocks "$text"
+	local sb
+	for sb in "${STEPS[@]}"; do
+		[[ $sb == *tags.txt* ]] || continue
+		[[ $sb == *"github.ref == 'refs/heads/main'"* ]] || add "$name" image-build-tags "tags.txt may be written only in a step guarded by github.ref == 'refs/heads/main'"
+	done
 	if any_line "$re_errexit" "$text"; then add "$name" image-loop "build must not use set -e: one failing image would stop the others"; fi
 	build_loop "$text"
 	if [[ -z $LOOP ]]; then
@@ -168,9 +197,25 @@ image_publish_rules() {
 		done <<<"$s"
 	done
 	((n_tok == 1 && login_ok)) || add "$name" image-token "BWS_ACCESS_TOKEN may appear only as the env: entry of the step that runs $login_script"
-	for needle in 'smoke.sh' ':latest'; do
-		[[ $text == *"$needle"* ]] && add "$name" image-publish-code "publish must not contain: $needle"
+	for needle in 'smoke.sh' 'latest'; do
+		[[ $text == *"$needle"* ]] && add "$name" image-publish-code "publish must not contain: $needle (FR-004: the tags come from tags.txt, never a literal)"
 	done
+	# 007 D5: extra tags come from tags.txt, are re-validated, and are pushed after the sha- push and the head-of-main check
+	for needle in 'tags.txt' 'IFS== read -r name tag' '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$' 'git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main' '"$GITHUB_SHA"'; do
+		[[ $text == *"$needle"* ]] || add "$name" image-publish-tags "publish is missing: $needle"
+	done
+	local p_ls p_first_push p_last_push p_dig p_logout
+	pos_of 'ls-remote' "$text" && p_ls=$REPLY
+	pos_of 'docker push' "$text" && p_first_push=$REPLY
+	pos_last 'docker push' "$text" && p_last_push=$REPLY
+	pos_last 'Manifest.Digest' "$text" && p_dig=$REPLY
+	pos_of 'docker logout' "$text" && p_logout=$REPLY
+	((p_ls > p_first_push && p_first_push >= 0)) || add "$name" image-publish-tags "the head-of-main check (ls-remote) must come after the sha- push"
+	((p_last_push > p_ls && p_ls >= 0)) || add "$name" image-publish-tags "the extra-tag push must come after the ls-remote check"
+	((p_dig > p_ls && p_ls >= 0)) || add "$name" image-publish-tags "each extra tag must be digest-compared after the ls-remote check"
+	local tail_after=${text#*docker logout}
+	[[ $tail_after == *tags.txt* && $tail_after == *'imagetools inspect "docker.io/sudtanj/$name:$tag"'* ]] || add "$name" image-publish-tags "the anonymous inspect after docker logout must cover the extra tags (tags.txt)"
+	[[ $p_logout == -1 ]] || ((p_logout > p_ls)) || add "$name" image-publish-tags "the extra tags are pushed before docker logout"
 	any_line '(^|[^A-Za-z0-9_-])docker[[:space:]]+build([[:space:]]|$)' "$text" && add "$name" image-publish-code "publish must not run docker build"
 	any_line '(^|[^A-Za-z0-9_-])buildx[[:space:]]+build([[:space:]]|$)' "$text" && add "$name" image-publish-code "publish must not run buildx build"
 	rest=$text
@@ -232,6 +277,277 @@ check_api_default() {
 	fi
 }
 
+# --- 007 rules: the scope job, the checker workflow, curl hardening, the feiyi image folder ---------------------
+
+# df_lines TEXT: LINES is one string per Dockerfile or shell instruction, continuation lines joined, comments dropped.
+df_lines() {
+	local line cur="" t
+	LINES=()
+	while IFS= read -r line || [[ -n $line ]]; do
+		line=${line%$'\r'}
+		t=${line#"${line%%[![:space:]]*}"}
+		[[ $t == '#'* ]] && continue
+		if [[ $line == *'\' ]]; then
+			cur+="${line%\\} "
+			continue
+		fi
+		cur+=$line
+		[[ -n ${cur//[[:space:]]/} ]] && LINES+=("$cur")
+		cur=""
+	done <<<"$1"
+	[[ -n ${cur//[[:space:]]/} ]] && LINES+=("$cur")
+	return 0
+}
+
+# scope_rules NAME JOBTEXT ENV PERM_READ PERM_OTHER IMAGE IF: the job scope of ci.yml (FR-009, D9, AC-020). It runs on a
+# bare hosted runner with contents: read, no container, no environment, no secret and no GH_TOKEN, and keeps its
+# diff command and file list inline.
+scope_rules() {
+	local name=$1 text=$2 needle
+	[[ -z $3 ]] || add "$name" scope-env "the scope job uses no environment:"
+	[[ -n $4 && -z $5 ]] || add "$name" scope-perms "the scope job needs permissions: contents: read and nothing else"
+	[[ -z $6 && $text != *container:* ]] || add "$name" scope-container "the scope job runs on the bare hosted runner with no container: (dilu-runner has no git)"
+	[[ -z $7 ]] || add "$name" scope-if "the scope job has no job-level if:, it must report on every pull request"
+	[[ $text == *'runs-on: ubuntu-24.04'* ]] || add "$name" scope-runner "the scope job needs runs-on: ubuntu-24.04"
+	[[ $text == *environment:* ]] && add "$name" scope-env "the scope job uses no environment:"
+	[[ $text == *secrets.* ]] && add "$name" scope-secrets "the scope job reads no secrets. context"
+	[[ $text == *GH_TOKEN* ]] && add "$name" scope-token "the scope job has no GH_TOKEN"
+	[[ $text == *id-token* ]] && add "$name" id-token "no id-token permission is allowed"
+	[[ $text == *scripts/* ]] && add "$name" scope-script "the scope job runs no repository script: the diff command and the allowed files stay inline"
+	for needle in 'fetch-depth: 0' 'persist-credentials: false' 'HEAD_REF: ${{ github.head_ref || github.ref_name }}' 'bot/feiyi-versions' \
+		'git diff --name-only origin/main...HEAD' 'docker-images/feiyi/tags' 'docker-images/feiyi/versions.env'; do
+		[[ $text == *"$needle"* ]] || add "$name" scope-text "the scope job is missing: $needle"
+	done
+}
+
+# cron_is_daily EXPR: five fields, a fixed minute that is not round (not 0, not a multiple of 5), a fixed hour, then * * *.
+cron_is_daily() {
+	local m h dom mon dow extra
+	read -r m h dom mon dow extra <<<"$1"
+	[[ -z $extra && $m =~ ^([1-9]|[1-5][0-9])$ && $h =~ ^([0-9]|1[0-9]|2[0-3])$ && $dom == '*' && $mon == '*' && $dow == '*' ]] || return 1
+	((10#$m % 5 != 0))
+}
+
+# feiyi_wf_rules NAME TEXT: the checker workflow (FR-006, D1, invariant 7). TEXT is the whole file.
+feiyi_wf_rules() {
+	local name=$1 text=$2 l ind n_cron=0 in_sched=0 in_perm=0 perms="" pre="" in_pre=1 step="" has_step=0 want
+	local -a steps=()
+	local jif="" jto="" pos_b pos_r pos_p
+	while IFS= read -r l; do
+		[[ $l =~ ^[[:space:]]*# ]] && continue
+		[[ $l =~ ^[[:space:]]*$ ]] && continue
+		ind=${l%%[! ]*}
+		if ((${#ind} == 0)); then
+			in_sched=0
+			in_perm=0
+			[[ $l =~ ^permissions: ]] && in_perm=1
+			if [[ $l =~ ^permissions:[[:space:]]*(.+)$ ]]; then
+				add "$name" fv-perms "permissions must be a block of exactly contents, pull-requests and actions write"
+				in_perm=0
+			fi
+		elif ((in_perm)); then
+			l=${l#"$ind"}
+			perms+=$l$'\n'
+		fi
+		[[ $l =~ ^[[:space:]]*schedule:[[:space:]]*$ ]] && in_sched=1
+		if ((in_sched)) && [[ $l =~ $re_cron ]]; then
+			((n_cron++))
+			cron_is_daily "${BASH_REMATCH[1]}" || add "$name" fv-cron "the cron must be daily, at a fixed hour and a minute that is not round (not 0 and not a multiple of 5)"
+		fi
+		[[ $l =~ ^\ \ \ \ if:[[:space:]]+(.*)$ ]] && jif=${BASH_REMATCH[1]}
+		[[ $l =~ ^\ \ \ \ timeout-minutes:[[:space:]]*(.*)$ ]] && jto=${BASH_REMATCH[1]%%[[:space:]]#*}
+		[[ $l =~ (^|[^A-Za-z0-9_-])pull_request[A-Za-z_]*([^A-Za-z0-9_]|$) ]] && add "$name" fv-trigger "the checker has no pull_request trigger"
+		[[ $l =~ ^[[:space:]]*environment: ]] && add "$name" fv-env "the checker uses no environment:"
+		[[ $l =~ ^[[:space:]]*container: ]] && add "$name" fv-container "job check runs without a container (it needs curl, gh, git, gpg, jq)"
+		[[ $l =~ ^\ \ \ \ \ \ \ \ permissions: || $l =~ ^\ \ \ \ permissions: ]] && add "$name" fv-perms "permissions are set once at the top of the file, not on a job or step"
+		if [[ $l =~ ^\ \ \ \ \ \ -\  ]]; then
+			((has_step)) && steps+=("$step")
+			has_step=1
+			in_pre=0
+			step=""
+		fi
+		if ((in_pre)); then pre+=$l$'\n'; else step+=$l$'\n'; fi
+	done <<<"$text"
+	((has_step)) && steps+=("$step")
+	((n_cron == 1)) || add "$name" fv-cron "the workflow needs exactly one cron under schedule:"
+	any_line '^[[:space:]]+workflow_dispatch:' "$text" || add "$name" fv-trigger "the checker needs a workflow_dispatch trigger (AC-022)"
+	for l in "contents: write" "pull-requests: write" "actions: write"; do
+		[[ $'\n'${perms%%$'\n'}$'\n' == *$'\n'"$l"$'\n'* ]] || add "$name" fv-perms "permissions must include $l"
+	done
+	local n_perm=0 p
+	while IFS= read -r p; do [[ -n $p ]] && ((n_perm++)); done <<<"$perms"
+	((n_perm == 3)) || add "$name" fv-perms "permissions must be exactly the three write scopes, found $n_perm entries"
+	unwrap_expr "$jif"
+	[[ $REPLY == "github.ref == 'refs/heads/main'" ]] || add "$name" fv-if "job check needs exactly: if: github.ref == 'refs/heads/main'"
+	if [[ ! $jto =~ ^[0-9]+$ ]] || ((10#$jto < 1 || 10#$jto > 20)); then
+		add "$name" fv-timeout "job check needs timeout-minutes between 1 and 20"
+	fi
+	[[ $text == *'runs-on: ubuntu-24.04'* ]] || add "$name" fv-runner "job check needs runs-on: ubuntu-24.04"
+	any_line '^[[:space:]]+check:[[:space:]]*$' "$text" || add "$name" fv-job "the workflow needs a job named check"
+	[[ $text == *'fetch-depth: 1'* ]] || add "$name" fv-checkout "the checkout needs fetch-depth: 1"
+	[[ $text == *'group: feiyi-versions'* && $text == *'cancel-in-progress: false'* ]] || add "$name" fv-concurrency "concurrency group feiyi-versions with cancel-in-progress: false"
+	[[ $text == *'AUTOMERGE: ${{ vars.FEIYI_AUTOMERGE }}'* ]] || add "$name" fv-automerge "AUTOMERGE must come from vars.FEIYI_AUTOMERGE"
+	[[ $pre == *GH_TOKEN* ]] && add "$name" fv-gh-token "GH_TOKEN is set on steps only, never on the workflow or the job"
+	local s calls_gh
+	for s in "${steps[@]}"; do
+		calls_gh=0
+		[[ $s == *'gh '* || $s == *scripts/ci/feiyi-backstop.sh* || $s == *scripts/ci/feiyi-resolve.sh* || $s == *scripts/ci/feiyi-propose.sh* ]] && calls_gh=1
+		if [[ $s == *GH_TOKEN* ]]; then
+			((calls_gh)) || add "$name" fv-gh-token "GH_TOKEN appears on a step that does not call gh"
+			[[ $s =~ GH_TOKEN:[[:space:]]+\$\{\{[[:space:]]*github\.token[[:space:]]*\}\} ]] || add "$name" fv-gh-token "GH_TOKEN must be \${{ github.token }}"
+		elif ((calls_gh)) && [[ $s == *scripts/ci/feiyi-* || $s == *'gh auth'* ]]; then
+			add "$name" fv-gh-token "a step that calls gh or a checker script needs GH_TOKEN: \${{ github.token }} in its env:"
+		fi
+	done
+	pos_of 'scripts/ci/feiyi-backstop.sh' "$text" && pos_b=$REPLY
+	pos_of 'scripts/ci/feiyi-resolve.sh' "$text" && pos_r=$REPLY
+	pos_of 'scripts/ci/feiyi-propose.sh' "$text" && pos_p=$REPLY
+	((pos_b >= 0 && pos_r > pos_b && pos_p > pos_r)) || add "$name" fv-steps "the steps run feiyi-backstop.sh, then feiyi-resolve.sh, then feiyi-propose.sh, in that order"
+}
+
+# curl_rules NAME TEXT STRICT: every curl in a script carries the six hardening flags (FR-007, L-1, invariant 10). STRICT=1
+# (the feiyi scripts) also limits an Authorization header to the anonymous registry pull token. A curl command is
+# one that starts a command (line start, after | ; & $( or a backtick, optionally behind "command ").
+curl_rules() {
+	local name=$1 text=$2 strict=${3:-0} l f n=0
+	local re_cmd='(^|[|;&`{]|\$\(|[[:space:]](then|do|else))[[:space:]]*(command[[:space:]]+)?curl[[:space:]]'
+	df_lines "$text"
+	for l in "${LINES[@]}"; do
+		[[ $l =~ $re_cmd ]] || {
+			if ((strict)) && [[ $l == *Authorization* && $l != *registry-1.docker.io* ]]; then
+				add "$name" curl-auth "an Authorization header may only travel to registry-1.docker.io (the anonymous pull token); GitHub goes through gh"
+			fi
+			continue
+		}
+		((n++))
+		l=${l//\'/}
+		l=${l//\"/}
+		for f in '--proto =https' '--proto-redir =https' '--max-redirs ' '--fail' '--max-time ' '--max-filesize '; do
+			[[ $l == *"$f"* ]] || add "$name" curl-flags "a curl command lacks ${f% }"
+		done
+		[[ $l =~ (^|[[:space:]])(-k|--insecure)([[:space:]]|$) ]] && add "$name" curl-flags "curl must not use -k or --insecure"
+		if ((strict)) && [[ $l == *Authorization* && $l != *registry-1.docker.io* ]]; then
+			add "$name" curl-auth "an Authorization header may only travel to registry-1.docker.io (the anonymous pull token); GitHub goes through gh"
+		fi
+		[[ $l =~ \|[[:space:]]*(ba|z)?sh([[:space:]]|$) ]] && add "$name" curl-flags "curl output must not be piped to a shell"
+	done
+	return 0
+}
+
+# feiyi_pins_rules NAME ENVTEXT TAGSTEXT: FR-002 and FR-004 for the real files (the checker re-checks them with feiyi-pins.sh).
+feiyi_pins_rules() {
+	local name=$1 envt=$2 tagt=$3 l i=0 key val
+	local -a keys=(CLAUDE_CODE_VERSION CLAUDE_CODE_SHA256 CODEX_VERSION CODEX_SHA256 FEIYI_SHA256)
+	local -A got=()
+	[[ $envt == *$'\r'* ]] && add "$name" feiyi-pins "versions.env must use LF line ends"
+	[[ -n $envt && $envt == *$'\n' ]] || add "$name" feiyi-pins "versions.env needs a final newline"
+	while IFS= read -r l; do
+		[[ -z $l ]] && continue
+		if ((i >= 5)); then
+			add "$name" feiyi-pins "versions.env holds more than the five keys"
+			break
+		fi
+		key=${l%%=*}
+		val=${l#*=}
+		[[ $key == "${keys[$i]}" ]] || add "$name" feiyi-pins "line $((i + 1)) of versions.env must be ${keys[$i]}"
+		case $key in
+		*_VERSION) [[ $val =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || add "$name" feiyi-pins "$key must be x.y.z" ;;
+		*) [[ $val =~ ^[0-9a-f]{64}$ ]] || add "$name" feiyi-pins "$key must be 64 lowercase hex digits" ;;
+		esac
+		[[ -z ${got[$key]:-} ]] || add "$name" feiyi-pins "duplicate key $key"
+		got[$key]=1
+		((i++))
+	done <<<"$envt"
+	((i == 5)) || add "$name" feiyi-pins "versions.env must hold exactly five keys, found $i"
+	[[ $tagt == *$'\r'* ]] && add "$name" feiyi-tags "tags must use LF line ends"
+	[[ -n $tagt && $tagt == *$'\n' ]] || add "$name" feiyi-tags "tags needs a final newline"
+	local -a seen_t=()
+	local n_t=0 t2
+	while IFS= read -r l; do
+		((n_t++))
+		[[ $l =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || add "$name" feiyi-tags "tags line $n_t is not a valid tag"
+		shopt -s nocasematch
+		[[ $l == sha-* || $l == smoke ]] && add "$name" feiyi-tags "tags line $n_t is reserved (sha- prefix or smoke)"
+		shopt -u nocasematch
+		for t2 in "${seen_t[@]}"; do [[ $t2 == "$l" ]] && add "$name" feiyi-tags "tags line $n_t is a duplicate"; done
+		seen_t+=("$l")
+	done <<<"${tagt%$'\n'}"
+	((n_t >= 1 && n_t <= 5)) || add "$name" feiyi-tags "tags holds 1 to 5 lines, found $n_t"
+}
+
+# feiyi_dockerfile_rules NAME TEXT: FR-003, D6, AC-001, AC-005.
+feiyi_dockerfile_rules() {
+	local name=$1 text=$2 l k n_add=0 first url host
+	local -a keys=(CLAUDE_CODE_VERSION CLAUDE_CODE_SHA256 CODEX_VERSION CODEX_SHA256 FEIYI_SHA256)
+	first=${text%%$'\n'*}
+	[[ $first == '# syntax='* ]] && add "$name" feiyi-df-syntax "no # syntax= line: the runner's BuildKit decides"
+	[[ $text == *versions.env* ]] && add "$name" feiyi-df-source "the Dockerfile must not read versions.env: the pins arrive as build arguments"
+	df_lines "$text"
+	local has_from=0 has_disable=0
+	for l in "${LINES[@]}"; do
+		if [[ $l =~ ^[Ff][Rr][Oo][Mm][[:space:]]+(.*)$ ]]; then
+			has_from=1
+			[[ ${BASH_REMATCH[1]} =~ ^alpine:3\.[0-9]+([[:space:]]|$) ]] || add "$name" feiyi-df-from "FROM must be alpine:3.<n> written out (Dependabot bumps it), no variable in a FROM line"
+		fi
+		if [[ $l =~ (curl|wget)[^|]*\|[[:space:]]*(ba|z|da)?sh([[:space:]]|$) ]]; then
+			add "$name" feiyi-df-pipe "a remote script must not be piped to a shell"
+		fi
+		if [[ $l =~ ^[Aa][Dd][Dd][[:space:]] ]]; then
+			((n_add++))
+			if [[ $l == *http* ]]; then
+				[[ $l =~ --checksum=sha256:[^[:space:]]+ ]] || add "$name" feiyi-df-checksum "every downloaded ADD needs --checksum=sha256:"
+				url=${l##*[[:space:]]https://}
+				[[ $l == *' https://'* ]] || add "$name" feiyi-df-https "downloads use https:// only"
+				host=${url%%/*}
+				[[ $host != *'$'* && -n $host ]] || add "$name" feiyi-df-host "the download host must be written out, no variable in it"
+				[[ $l == *claude* || $l == *feiyi* ]] && { [[ $l == *--chmod=755* ]] || add "$name" feiyi-df-chmod "the feiyi and Claude ADD lines need --chmod=755"; }
+			fi
+		fi
+		[[ $l =~ ^[Ee][Nn][Vv][[:space:]]+DISABLE_UPDATES=1([[:space:]]|$) ]] && has_disable=1
+		if [[ $l =~ ^[Rr][Uu][Nn][[:space:]] ]]; then
+			local rest=$l pre q
+			while [[ $rest =~ \$\{[A-Za-z_] ]]; do
+				pre=${rest%%'${'*}
+				q=${pre//[^\"]/}
+				((${#q} % 2 == 1)) || add "$name" feiyi-df-quote 'every ${X} in a RUN line must sit inside double quotes'
+				rest=${rest#*'${'}
+			done
+		fi
+		for k in "${keys[@]}"; do
+			[[ $l =~ ^[Aa][Rr][Gg][[:space:]]+$k= ]] && add "$name" feiyi-df-default "ARG $k must have no default (an unset pin makes the build fail)"
+		done
+	done
+	((has_from)) || add "$name" feiyi-df-from "the Dockerfile needs a FROM line"
+	((has_disable)) || add "$name" feiyi-df-env "the Dockerfile needs ENV DISABLE_UPDATES=1"
+	for k in "${keys[@]}"; do
+		any_line "^[Aa][Rr][Gg][[:space:]]+$k\$" "$text" || add "$name" feiyi-df-arg "the Dockerfile needs a bare ARG $k"
+		[[ $text == *'${'$k'}'* || $text == *'$'$k* ]] || add "$name" feiyi-df-arg "the Dockerfile never uses $k"
+	done
+	((n_add >= 3)) || add "$name" feiyi-df-checksum "expected the downloads of Codex, the feiyi binary and Claude Code as ADD lines"
+}
+
+# feiyi_smoke_rules NAME TEXT: FR-005, D7, AC-002.
+feiyi_smoke_rules() {
+	local name=$1 text=$2 l n_run=0
+	df_lines "$text"
+	for l in "${LINES[@]}"; do
+		if [[ $l =~ (^|[^A-Za-z0-9_-])docker[[:space:]]+run([[:space:]]|$) ]]; then
+			((n_run++))
+			[[ $l == *'--network none'* ]] || add "$name" feiyi-smoke-net "every docker run needs --network none"
+			[[ $l == *'--entrypoint'* ]] || add "$name" feiyi-smoke-entry "every docker run needs --entrypoint (the entrypoint is bypassed)"
+			[[ $l == *'--rm'* && $l == *'--read-only'* ]] || add "$name" feiyi-smoke-run "every docker run needs --rm and --read-only"
+			[[ $l =~ (^|[[:space:]])(-e|--env|--env-file|-v|--volume|--privileged)([[:space:]=]|$) || $l == *docker.sock* ]] &&
+				add "$name" feiyi-smoke-cred "smoke runs with no credential, no mount and no extra privilege"
+		fi
+		if [[ $l == *bin/feiyi* && $l != *--help* && $l != *sha256sum* && $l != *'test -x'* ]]; then
+			add "$name" feiyi-smoke-run "feiyi may be run with --help only (it would start a daemon)"
+		fi
+	done
+	((n_run >= 1)) || add "$name" feiyi-smoke-run "smoke.sh must docker run the image"
+	[[ $text == *'test -x'* && $text == *claude* ]] || add "$name" feiyi-smoke-claude "smoke must test -x the claude binary"
+	[[ $text == *'--version'* && $text == *sha256sum* && $text == *'--help'* && $text == *'sh -n'* ]] || add "$name" feiyi-smoke-text "smoke checks both --version outputs, the feiyi sha256sum, feiyi --help and sh -n of the scripts"
+}
+
 # scan_workflow NAME: reads a workflow on stdin and appends findings to msgs and dilu digests to
 # dilu_digests.
 scan_workflow() {
@@ -248,7 +564,11 @@ scan_workflow() {
 	local is_img=0 in_on=0 on_ind=-1 on_key="" in_branches=0 wf_pr=0 wf_dispatch=0
 	local push_main=0 push_other=0 n_cron=0 cron_bad=0 in_ck=0 ck_ok=0 in_runs_on=0
 	local step_uses="" cron
+	# 007: is_fv is the checker workflow, is_ci the ci workflow, pr_paths and push_paths the paths: filters
+	local is_fv=0 is_ci=0 pr_paths=0 push_paths=0 push_inputs=0 vline fulltext=""
 	[[ $name == "$image_workflow" ]] && is_img=1
+	[[ $name == "$feiyi_workflow" ]] && is_fv=1
+	[[ $name == "$ci_workflow" ]] && is_ci=1
 	# ck_flush: closes the checkout step being read; one without persist-credentials: false is bad.
 	ck_flush() {
 		((in_ck && !ck_ok)) && f_ckbad[$job]=1
@@ -258,6 +578,7 @@ scan_workflow() {
 	while IFS= read -r line || [[ -n $line ]]; do
 		((n++))
 		line=${line%$'\r'}
+		fulltext+=$line$'\n'
 		[[ $line =~ ^[[:space:]]*$ ]] && continue
 		lead=${line%%[! ]*}
 		indent=${#lead}
@@ -269,7 +590,17 @@ scan_workflow() {
 
 		# text rules, inside block scalars too
 		[[ $line == *id-token* ]] && add "$name:$n" id-token "no id-token permission is allowed"
-		[[ $line =~ (^|[^A-Za-z0-9_.])vars\. ]] && add "$name:$n" vars "vars. is not allowed; settings live in Bitwarden"
+		# 007 amendment: the checker workflow, and only it, reads the one repository variable FEIYI_AUTOMERGE
+		vline=$line
+		((is_fv)) && vline=${line//vars.FEIYI_AUTOMERGE/}
+		[[ $vline =~ (^|[^A-Za-z0-9_.])vars\. ]] && add "$name:$n" vars "vars. is not allowed; settings live in Bitwarden (only $feiyi_workflow may read vars.FEIYI_AUTOMERGE)"
+		if ((is_fv)) && [[ $line == *secrets.* ]]; then
+			add "$name:$n" fv-secrets "$feiyi_workflow holds no secret at all; the token is github.token"
+		fi
+		if ((is_ci)) && [[ $job == scope ]]; then
+			[[ $line == *secrets.* ]] && add "$name:$n" scope-secrets "the scope job reads no secrets. context"
+			[[ $line == *GH_TOKEN* ]] && add "$name:$n" scope-token "the scope job has no GH_TOKEN"
+		fi
 		[[ $line == *pull_request_target* ]] && add "$name:$n" pull-request-target "pull_request_target is not allowed"
 		shopt -s nocasematch
 		if [[ $line =~ $re_strict ]]; then add "$name:$n" host-key "host key checking must stay on"; fi
@@ -307,6 +638,10 @@ scan_workflow() {
 
 		if ((is_img)) && { ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; }; then
 			[[ $line == *'${{'* ]] && add "$name:$n" image-run-expr "no \${{ }} inside a run: block of the image workflow (FR-013)"
+		fi
+		if { ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; } && [[ $line == *'${{'* ]]; then
+			((is_fv)) && add "$name:$n" fv-run-expr "no \${{ }} inside a run: block of the checker workflow (FR-006)"
+			((is_ci)) && [[ $job == scope ]] && add "$name:$n" scope-run-expr "no \${{ }} inside a run: block of the scope job"
 		fi
 		if ((in_blk)); then
 			[[ -n $job ]] && f_stext[$job:$steps_n]+=$line$'\n'
@@ -378,6 +713,13 @@ scan_workflow() {
 				elif [[ $on_key == schedule && $line =~ $re_cron ]]; then
 					((n_cron++))
 					cron_is_weekly "${BASH_REMATCH[1]}" || cron_bad=1
+				fi
+				if ((indent > on_ind)) && [[ $line =~ ^[[:space:]]*paths(-ignore)?:(.*)$ ]]; then
+					[[ $on_key == pull_request ]] && pr_paths=1
+					if [[ $on_key == push ]]; then
+						push_paths=1
+						[[ ${BASH_REMATCH[2]} == *scripts/ci/image-inputs.sh* ]] && push_inputs=1
+					fi
 				fi
 			fi
 		fi
@@ -526,7 +868,13 @@ scan_workflow() {
 		v=${image[$j]:-}
 		img_job=0
 		if [[ -n ${runs[$j]:-} && -z $v ]]; then
-			if ((is_img)) && [[ $j == build || $j == publish ]]; then
+			if ((is_ci)) && [[ $j == scope ]]; then
+				# 007 amendment D10: the job scope of ci.yml, and only it, runs on a bare hosted runner
+				:
+			elif ((is_fv)) && [[ $j == check ]]; then
+				# 007 constitution amendment: job check of feiyi-versions.yml has no container (it needs curl, gh, git, gpg)
+				:
+			elif ((is_img)) && [[ $j == build || $j == publish ]]; then
 				img_job=1
 			elif ((is_img)); then
 				add "$name" image-job-name "job $j has no container; only build and publish may lack one"
@@ -541,6 +889,11 @@ scan_workflow() {
 			add "$name" pin "job $j image is not a digest-pinned dilu-runner"
 		fi
 		[[ -n ${f_ckbad[$j]:-} ]] && add "$name" persist-credentials "every checkout in job $j needs persist-credentials: false"
+		if ((is_ci)) && [[ $j == scope ]]; then
+			jt=""
+			for ((k = 0; k <= ${f_steps[$j]:-0}; k++)); do jt+=${f_stext[$j:$k]:-}; done
+			scope_rules "$name" "$jt" "${f_env[$j]:-}" "${f_perm_read[$j]:-}" "${f_perm_other[$j]:-}" "$v" "${f_if[$j]:-}"
+		fi
 		if [[ -n ${f_self[$j]:-} ]]; then
 			v=${f_timeout[$j]:-}
 			if [[ ! $v =~ ^[0-9]+$ ]] || ((10#$v < 1 || 10#$v > 20)); then
@@ -569,7 +922,6 @@ scan_workflow() {
 		[[ $j == vm-setup ]] || continue
 		((vm_jobs++))
 		((n_cron == 1 && !cron_bad)) || add "$name" schedule "the workflow needs exactly one weekly cron under schedule: (fixed minute off the hour, fixed hour, * * day-of-week)"
-		((wf_dispatch)) && add "$name" dispatch "a workflow holding vm-setup must not have workflow_dispatch"
 		v=${f_env[$j]:-}
 		[[ $v == vm ]] || add "$name" vm-env "vm-setup needs environment: vm"
 		v=${f_if[$j]:-}
@@ -578,6 +930,12 @@ scan_workflow() {
 		v=${v%"${v##*[![:space:]]}"}
 		if [[ $v != "$want_vm_if" ]]; then
 			add "$name" vm-if "vm-setup needs exactly: if: $want_vm_if"
+		fi
+		# 002 FR-021, amended by 007 D10: workflow_dispatch may sit next to vm-setup only while the vm-setup if:
+		# excludes dispatch events. The exact guard above is the one that excludes them, so any other text with a
+		# dispatch trigger present is refused under this tag as well.
+		if ((wf_dispatch)) && [[ $v != "$want_vm_if" ]]; then
+			add "$name" dispatch "workflow_dispatch is allowed next to vm-setup only when the vm-setup if: excludes dispatch events (002 FR-021 as amended by 007)"
 		fi
 		if [[ ${f_steps[$j]:-0} != 2 || -z ${f_step1_checkout[$j]:-} || ${f_dilu_step[$j]:-0} != 2 ]]; then
 			add "$name" vm-steps "vm-setup needs exactly two steps: the SHA-pinned checkout, then the dilu-env step"
@@ -607,6 +965,17 @@ scan_workflow() {
 		unwrap_expr "$conc_cancel"
 		[[ $REPLY == "$want_cancel" ]] || add "$name" image-concurrency "cancel-in-progress must be \${{ $want_cancel }}, found: ${conc_cancel:-nothing}"
 		((wf_pr && wf_dispatch && push_main)) || add "$name" image-trigger "the image workflow needs push on main, pull_request and workflow_dispatch"
+		# 007 FR-009: build must report on every pull request; the push filter stays and names image-inputs.sh
+		((pr_paths)) && add "$name" image-pr-paths "pull_request must have no paths: filter, so build reports on every pull request (FR-009)"
+		((push_paths)) || add "$name" image-push-paths "the push trigger keeps its paths: filter"
+		((push_inputs)) || add "$name" image-push-paths "the push paths: filter must name scripts/ci/image-inputs.sh"
+	fi
+	if ((is_ci)); then
+		[[ -n ${seen[scope]:-} ]] || add "$name" scope-job "ci.yml needs a job named scope (FR-009)"
+		((wf_dispatch)) || add "$name" ci-dispatch "ci.yml needs a workflow_dispatch trigger (FR-009, AC-022)"
+	fi
+	if ((is_fv)); then
+		feiyi_wf_rules "$name" "$fulltext"
 	fi
 }
 
@@ -648,6 +1017,50 @@ else
 	msgs+=("FAIL $api_script: [api-default] the helper does not exist")
 fi
 ((vm_jobs == 1)) || msgs+=("FAIL workflows: [vm-job] expected exactly one job named vm-setup, found $vm_jobs")
+
+# --- 007: the feiyi image, its checker and the rules over scripts/ci -----------------------------------------
+[[ -f $feiyi_workflow ]] || msgs+=("FAIL $feiyi_workflow: [fv-workflow] the checker workflow does not exist yet (007 T015)")
+for f in image-inputs feiyi-resolve feiyi-propose feiyi-backstop; do
+	if [[ ! -f scripts/ci/$f.sh ]]; then
+		msgs+=("FAIL scripts/ci/$f.sh: [feiyi-script] the script does not exist yet (007 T010 to T012)")
+	elif [[ ! -x scripts/ci/$f.sh ]]; then
+		msgs+=("FAIL scripts/ci/$f.sh: [exec-bit] the script must have mode 755")
+	fi
+done
+for f in feiyi-pins feiyi-io; do
+	[[ -f scripts/ci/$f.sh ]] || msgs+=("FAIL scripts/ci/$f.sh: [feiyi-script] the sourced helper does not exist yet (007 T010)")
+done
+for f in scripts/ci/*.sh; do
+	strict=0
+	[[ $f == scripts/ci/feiyi-*.sh || $f == scripts/ci/image-inputs.sh ]] && strict=1
+	curl_rules "$f" "$(<"$f")" "$strict"
+done
+for f in Dockerfile entrypoint.sh configure-codex-provider.sh README.md versions.env tags smoke.sh .dockerignore; do
+	[[ -f $feiyi_dir/$f ]] || msgs+=("FAIL $feiyi_dir/$f: [feiyi-files] FR-001 needs this file (007 T003 to T006)")
+done
+if [[ -f $feiyi_dir/versions.env && -f $feiyi_dir/tags ]]; then
+	IFS= read -r -d '' fe_env <"$feiyi_dir/versions.env" || true
+	IFS= read -r -d '' fe_tags <"$feiyi_dir/tags" || true
+	feiyi_pins_rules "$feiyi_dir" "$fe_env" "$fe_tags"
+fi
+[[ ! -f $feiyi_dir/Dockerfile ]] || feiyi_dockerfile_rules "$feiyi_dir/Dockerfile" "$(<"$feiyi_dir/Dockerfile")"
+[[ ! -f $feiyi_dir/smoke.sh ]] || feiyi_smoke_rules "$feiyi_dir/smoke.sh" "$(<"$feiyi_dir/smoke.sh")"
+if [[ -f $feiyi_dir/.dockerignore ]]; then
+	for f in README.md smoke.sh versions.env tags; do
+		any_line "^$f\$" "$(<"$feiyi_dir/.dockerignore")" || msgs+=("FAIL $feiyi_dir/.dockerignore: [feiyi-files] must list $f")
+	done
+fi
+# FR-012: the constitution and the docs carry the amendment
+constitution=.specify/memory/constitution.md
+if [[ -f $constitution ]]; then
+	ctext=$(<"$constitution")
+	for f in '**Version**: 1.5.0' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions'; do
+		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 1.5.0 amendment must mention: $f (007 T017)")
+	done
+fi
+for f in README.md CLAUDE.md; do
+	[[ -f $f && $(<"$f") == *feiyi* ]] || msgs+=("FAIL $f: [docs] must describe the feiyi image and its checker (007 T018)")
+done
 # A workflow that runs a repo script by path (not via bash or <) needs its exec bit, or the step exits 126.
 for f in .github/workflows/*.yml .github/workflows/*.yaml; do
 	while IFS= read -r line; do
@@ -831,6 +1244,8 @@ mutate "vm-setup guard widened to pull requests" vm-if "github.event_name == 'pu
 mutate "vm-setup guard with an extra clause" vm-if "&& github.ref ==" "&& github.actor == 'x' && github.ref =="
 mutate "vm-setup guard still push only" vm-if "(github.event_name == 'push' || github.event_name == 'schedule') &&" "github.event_name == 'push' &&"
 mutate "vm-setup guard schedule only" vm-if "github.event_name == 'push' || " ""
+# Key asserted: vm-if only. The base fixture has no workflow_dispatch trigger, so only the guard text is wrong here;
+# the D10 rows below (a dispatch trigger plus this same mutation) assert dispatch and vm-if both.
 mutate "vm-setup guard lets workflow_dispatch in" vm-if "github.event_name == 'schedule'" "github.event_name == 'workflow_dispatch'"
 mutate "vm-setup guard without the parentheses" vm-if "(github.event_name == 'push' || github.event_name == 'schedule')" "github.event_name == 'push' || github.event_name == 'schedule'"
 must_pass "vm-setup guard in double quotes with a comment" "${base/"$vm_if_line"/'    if: (github.event_name == "push" || github.event_name == "schedule") && github.ref == "refs/heads/main" # main only'}"
@@ -851,8 +1266,22 @@ mutate "cron hour out of range" schedule "'17 4 * * 1'" "'17 24 * * 1'"
 must_pass "cron by weekday name in double quotes" "${base/"'17 4 * * 1'"/'"17 4 * * Mon" # weekly'}"
 must_pass "cron on Sunday as 0" "${base/"'17 4 * * 1'"/"'17 4 * * 0'"}"
 must_pass "cron on Sunday as 7" "${base/"'17 4 * * 1'"/"'17 4 * * 7'"}"
-mutate "workflow_dispatch next to vm-setup" dispatch "  schedule:" "  workflow_dispatch:
-  schedule:"
+# 007 D10 amends 002 FR-021 here: the row that said "workflow_dispatch next to vm-setup must fail" now passes while the
+# vm-setup if: still excludes dispatch events, and fails once the guard admits them. Both rows are explicit.
+must_pass "workflow_dispatch next to vm-setup passes while the vm-setup if: excludes dispatch (FR-021 as amended by D10)" "${base/"  schedule:"/"  workflow_dispatch:
+  schedule:"}"
+disp_base=${base/"  schedule:"/"  workflow_dispatch:
+  schedule:"}
+# The next row is the :834 mutation (the guard admits workflow_dispatch) with the dispatch trigger present. It
+# asserts BOTH keys: vm-if (the guard text changed) and dispatch (the amended FR-021 rule). The plain :834 row above
+# stays and asserts vm-if alone, because without a dispatch trigger only the guard text is wrong.
+disp_bad=${disp_base/"github.event_name == 'schedule'"/"github.event_name == 'workflow_dispatch'"}
+[[ $disp_bad != "$disp_base" ]] || { echo "FAIL self-test: the D10 guard mutation did not change the fixture (bad test)"; st_fail=1; }
+must_fail "dispatch trigger plus a guard that admits workflow_dispatch: dispatch key" dispatch "$disp_bad"
+must_fail "dispatch trigger plus a guard that admits workflow_dispatch: vm-if key" vm-if "$disp_bad"
+must_fail "dispatch trigger and a vm-setup with no if: at all" dispatch "${disp_base/"$vm_if_line"$'\n'/}"
+must_fail "dispatch trigger and a guard that lets pull requests in" dispatch "${disp_base/"(github.event_name == 'push' || github.event_name == 'schedule') && "/}"
+must_fail "dispatch trigger and a guard widened with || true" dispatch "${disp_base/"refs/heads/main'"/"refs/heads/main' || true"}"
 must_pass "a cron-like word in a job is not a schedule" "${base/'bash "$t"; done'/'bash "$t"; done # cron: x'}"
 
 # 002 FR-029, I19: a self-hosted job has a short timeout and no pull_request trigger in its workflow
@@ -953,9 +1382,8 @@ name: docker images
 on:
   push:
     branches: [main]
-    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/dockerhub-login.sh']
+    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/image-inputs.sh', 'scripts/ci/dockerhub-login.sh']
   pull_request:
-    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/dockerhub-login.sh']
   workflow_dispatch:
     inputs:
       image:
@@ -994,7 +1422,12 @@ jobs:
           failed=()
           passed=()
           while IFS= read -r name; do
-            if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" -t "$name:smoke" "docker-images/$name"; then
+            mapfile -t inputs < <(bash scripts/ci/image-inputs.sh "$name") || { failed+=("$name"); continue; }
+            args=()
+            for l in "${inputs[@]}"; do
+              [[ $l == "arg "* ]] && args+=(--build-arg "${l#arg }")
+            done
+            if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t "$name:smoke" "docker-images/$name"; then
               failed+=("$name")
               continue
             fi
@@ -1005,6 +1438,7 @@ jobs:
             fi
             passed+=("$name")
           done < <(bash scripts/ci/detect-images.sh)
+          df -h / >>"$GITHUB_STEP_SUMMARY"
           printf '%s\n' "${passed[@]}" >"$RUNNER_TEMP/passed.txt"
           echo "failed=${#failed[@]}" >>"$GITHUB_OUTPUT"
           echo "passed=${#passed[@]}" >>"$GITHUB_OUTPUT"
@@ -1016,6 +1450,10 @@ jobs:
           while IFS= read -r name; do
             docker save -o "$dir/$name.tar" "$name:smoke"
             echo "$name=$(docker image inspect --format '{{.Id}}' "$name:smoke")" >>"$dir/ids.txt"
+            mapfile -t inputs < <(bash scripts/ci/image-inputs.sh "$name")
+            for l in "${inputs[@]}"; do
+              [[ $l == "tag "* ]] && echo "$name=${l#tag }" >>"$dir/tags.txt"
+            done
           done <"$RUNNER_TEMP/passed.txt"
       - uses: actions/upload-artifact@@SHA@ # v4
         if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
@@ -1064,6 +1502,20 @@ jobs:
             docker push "$ref"
             docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}'
           done <"$RUNNER_TEMP/images/ids.txt"
+      - name: Push the extra tags
+        run: |
+          head=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main) || head=""
+          if [[ ${head%%[[:space:]]*} != "$GITHUB_SHA" ]]; then
+            echo "extra tags skipped: GITHUB_SHA is not the head of main" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          while IFS== read -r name tag; do
+            [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || continue
+            [[ $tag =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || continue
+            docker tag "$name:smoke" "docker.io/sudtanj/$name:$tag"
+            docker push "docker.io/sudtanj/$name:$tag"
+            docker buildx imagetools inspect "docker.io/sudtanj/$name:$tag" --format '{{.Manifest.Digest}}'
+          done <"$RUNNER_TEMP/images/tags.txt"
       - name: Log out and inspect anonymously
         if: always()
         run: |
@@ -1072,6 +1524,9 @@ jobs:
           unset DOCKER_CONFIG
           docker buildx imagetools inspect "docker.io/sudtanj/gh-runner@sha256:0"
           echo done >>"$GITHUB_STEP_SUMMARY"
+          while IFS== read -r name tag; do
+            docker buildx imagetools inspect "docker.io/sudtanj/$name:$tag" >/dev/null
+          done <"$RUNNER_TEMP/images/tags.txt"
 EOF
 img_base=${img_base//@SHA@/$sha}
 img_base=${img_base//@D1@/$d1}
@@ -1286,8 +1741,19 @@ imutate "push trigger on every branch" publish-push "branches: [main]" "branches
 imutate "push trigger with branches-ignore" publish-push "    branches: [main]" "    branches-ignore: [dev]"
 imutate "push trigger as a block list with another branch" publish-push "    branches: [main]" $'    branches:\n      - main\n      - dev'
 imutate "no pull_request trigger" image-trigger "  pull_request:
-    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/dockerhub-login.sh']
 " ""
+# 007 FR-009: build reports on every pull request, so pull_request has no paths: filter; push keeps its filter
+imutate "paths: back on pull_request" image-pr-paths "  pull_request:
+" "  pull_request:
+    paths: ['docker-images/**']
+"
+imutate "paths-ignore on pull_request" image-pr-paths "  pull_request:
+" "  pull_request:
+    paths-ignore: ['docs/**']
+"
+imutate "push without a paths filter" image-push-paths "    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/image-inputs.sh', 'scripts/ci/dockerhub-login.sh']
+" ""
+imutate "push filter without image-inputs.sh" image-push-paths "'scripts/ci/image-inputs.sh', " ""
 imutate "no workflow_dispatch trigger" image-trigger "  workflow_dispatch:" "  workflow_call:"
 
 # rule 4 (FR-013): no ${{ inside a run: block
@@ -1369,8 +1835,8 @@ imutate "build loop exits after a failed smoke test" image-loop '              b
 imutate "build loop breaks" image-loop '              docker image inspect "$name:smoke" >/dev/null || { failed+=("$name"); continue; }' '              docker image inspect "$name:smoke" >/dev/null || break'
 iall "build loop never fills the failed list" image-loop 'failed+=' 'seen+='
 imutate "no loop around buildx build" image-loop "          while IFS= read -r name; do
-            if ! docker buildx build" "          if true; then
-            if ! docker buildx build"
+            mapfile -t inputs" "          if true; then
+            mapfile -t inputs"
 
 # AC-010: smoke.sh if present, else docker image inspect; the artifact is one day, and empty is an error
 iall "no smoke.sh in build" image-build-text "smoke.sh" "check.sh"
@@ -1388,10 +1854,10 @@ imutate "build drops the GIT_REVISION argument" image-build-text '--build-arg "G
 
 # step order and live-behaviour text checks in publish (AC-003, 006, 007, 027)
 imutate "no image ID check" image-publish-text "docker load" "docker import"
-imutate "publish does not re-validate names" image-publish-text '[[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || continue' 'true'
+iall "publish does not re-validate names" image-publish-text '[[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || continue' 'true'
 imutate "publish pushes with a wrong tag" image-publish-text 'sha-${GITHUB_SHA::12}' 'sha-${GITHUB_SHA}'
-imutate "publish does not read the digest back" image-publish-text "Manifest.Digest" "Manifest.Size"
-imutate "publish writes no summary" image-publish-text 'echo done >>"$GITHUB_STEP_SUMMARY"' "echo done"
+iall "publish does not read the digest back" image-publish-text "Manifest.Digest" "Manifest.Size"
+iall "publish writes no summary" image-publish-text '>>"$GITHUB_STEP_SUMMARY"' '>>/dev/null'
 imutate "publish never logs out" image-publish-text "          docker logout docker.io
 " ""
 imutate "publish keeps the Docker config" image-publish-text '          rm -rf "$DOCKER_CONFIG"
@@ -1445,15 +1911,21 @@ imutate "logout step only on success" image-logout "        if: always()" "     
 img_pass "logout step with always() in an expression is fine" "${img_base/"        if: always()"/'        if: ${{ always() }}'}"
 imutate "logout removed" image-order '          docker logout docker.io
           rm -rf "$DOCKER_CONFIG"' '          rm -rf "$DOCKER_CONFIG"'
-imutate "no anonymous inspect after logout" image-order '          docker buildx imagetools inspect "docker.io/sudtanj/gh-runner@sha256:0"
-' ""
-imutate "anonymous inspect before logout" image-order '          docker logout docker.io
+# 007: the extra-tag loop after logout also inspects; these two rows drop it so they still test the sha- inspect alone
+tag_inspect='            docker buildx imagetools inspect "docker.io/sudtanj/$name:$tag" >/dev/null'
+tmp_t=${img_base/"$tag_inspect"/'            true'}
+tmp_t=${tmp_t/'          docker buildx imagetools inspect "docker.io/sudtanj/gh-runner@sha256:0"
+'/}
+img_fail "no anonymous inspect after logout" image-order "$tmp_t"
+tmp_t=${img_base/"$tag_inspect"/'            true'}
+tmp_t=${tmp_t/'          docker logout docker.io
           rm -rf "$DOCKER_CONFIG"
           unset DOCKER_CONFIG
-          docker buildx imagetools inspect "docker.io/sudtanj/gh-runner@sha256:0"' '          docker buildx imagetools inspect "docker.io/sudtanj/gh-runner@sha256:0"
+          docker buildx imagetools inspect "docker.io/sudtanj/gh-runner@sha256:0"'/'          docker buildx imagetools inspect "docker.io/sudtanj/gh-runner@sha256:0"
           docker logout docker.io
           rm -rf "$DOCKER_CONFIG"
-          unset DOCKER_CONFIG'
+          unset DOCKER_CONFIG'}
+img_fail "anonymous inspect before logout" image-order "$tmp_t"
 imutate "digest check before the push" image-order '            docker push "$ref"
             docker buildx imagetools inspect "$ref" --format '"'{{.Manifest.Digest}}'" '            docker buildx imagetools inspect "$ref" --format '"'{{.Manifest.Digest}}'"'
             docker push "$ref"'
@@ -1496,6 +1968,622 @@ login_bad "set -x on its own line" login-text "${login_base/umask 077/umask 077$
 login_bad "set -o xtrace" login-text "${login_base/umask 077/umask 077$'\n'set -o xtrace}"
 login_bad "mask after the login" login-order "${login_base/echo \"::add-mask::\$token\"/}"$'\n''echo "::add-mask::$token"'
 login_bad "umask after the Docker config" login-order "${login_base/umask 077$'\n'/}"$'\numask 077'
+
+
+# =============================================================================================================
+# 007 (specs/007-feiyi-image, plan Tests and D10): build, publish, scope, checker workflow, curl, feiyi folder
+# =============================================================================================================
+
+# --- docker-images.yml: build calls image-inputs.sh, tags.txt on main only, df -h; publish pushes the extra tags ---
+iall "build never calls image-inputs.sh" image-build-inputs "bash scripts/ci/image-inputs.sh" "ls docker-images"
+imutate "build drops the validated arguments" image-build-inputs '"${args[@]}" ' ""
+iall "build never writes tags.txt" image-build-inputs "tags.txt" "tag.txt"
+imutate "tags.txt written in a step that runs on every ref" image-build-tags '          df -h / >>"$GITHUB_STEP_SUMMARY"' '          df -h / >>"$GITHUB_STEP_SUMMARY"
+          echo x >>"$RUNNER_TEMP/tags.txt"'
+imutate "build without the df -h line" image-build-df '          df -h / >>"$GITHUB_STEP_SUMMARY"' "          true"
+imutate "publish names latest literally" image-publish-code 'echo done >>"$GITHUB_STEP_SUMMARY"' 'echo latest >>"$GITHUB_STEP_SUMMARY"'
+iall "publish ignores tags.txt" image-publish-tags 'images/tags.txt' 'images/ids.txt'
+imutate "publish has no head-of-main check" image-publish-tags 'head=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main) || head=""' 'head=$GITHUB_SHA'
+imutate "publish compares nothing with GITHUB_SHA" image-publish-tags 'if [[ ${head%%[[:space:]]*} != "$GITHUB_SHA" ]]; then' 'if false; then'
+imutate "publish does not re-validate the extra tags" image-publish-tags '            [[ $tag =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || continue
+' ""
+imutate "extra tags are not digest-compared" image-publish-tags "            docker buildx imagetools inspect \"docker.io/sudtanj/\$name:\$tag\" --format '{{.Manifest.Digest}}'" "            true"
+imutate "the anonymous inspect skips the extra tags" image-publish-tags '            docker buildx imagetools inspect "docker.io/sudtanj/$name:$tag" >/dev/null' "            true"
+xt=${img_base#*$'      - name: Push the extra tags\n'}
+xt=${xt%%'      - name: Log out and inspect anonymously'*}
+xt=$'      - name: Push the extra tags\n'$xt
+tmp_t=${img_base/"$xt"/}
+tmp_t=${tmp_t/'      - name: Push and verify'/"$xt"'      - name: Push and verify'}
+[[ $tmp_t != "$img_base" ]] || { echo "FAIL self-test: the reordered publish fixture did not change (bad test)"; st_fail=1; }
+img_fail "extra tags pushed before the sha- tag" image-publish-tags "$tmp_t"
+img_pass "a publish step whose tag loop sits in the same step as the check passes" "$img_base"
+
+# --- D10: the job scope of ci.yml may lack a dilu-runner container, and only it ------------------------------
+IFS= read -r -d '' scope_job <<EOF
+
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Only the two feiyi files may change on the bump branch
+        env:
+          HEAD_REF: \${{ github.head_ref || github.ref_name }}
+        run: |
+          [[ \$HEAD_REF == bot/feiyi-versions ]] || exit 0
+          changed=\$(git diff --name-only origin/main...HEAD)
+          [[ \$changed == \$'docker-images/feiyi/tags\ndocker-images/feiyi/versions.env' ]]
+EOF
+scope_job+=$'\n'
+ci_base=${base/"  schedule:"/"  workflow_dispatch:
+  schedule:"}$scope_job
+ci_run() {
+	clear_state
+	scan_workflow "$ci_workflow" <<<"$1"
+	cross_check
+}
+ci_pass() {
+	ci_run "$2"
+	if ((${#msgs[@]})); then
+		echo "FAIL self-test: $1 should pass but got:"
+		joined
+		st_fail=1
+	fi
+}
+ci_fail() { # name tag text
+	ci_run "$3"
+	if [[ "$(joined)" != *"[$2]"* ]]; then
+		echo "FAIL self-test: $1 should fail with [$2], got: ${msgs[*]:-nothing}"
+		st_fail=1
+	fi
+}
+cmut() { # name tag old new
+	local t=${ci_base/"$3"/"$4"}
+	if [[ $t == "$ci_base" ]]; then
+		echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"
+		st_fail=1
+		return
+	fi
+	ci_fail "$1" "$2" "$t"
+}
+ci_pass "good ci.yml with workflow_dispatch and a scope job without a container" "$ci_base"
+ci_pass "good ci.yml, CRLF" "${ci_base//$'\n'/$'\r\n'}"
+ci_fail "ci.yml without a scope job" scope-job "${base/"  schedule:"/"  workflow_dispatch:
+  schedule:"}"
+ci_fail "ci.yml with a scope job but no workflow_dispatch" ci-dispatch "${base}${scope_job}"
+ci_fail "ci.yml with another job without a container" pin "$ci_base"$'\n  lint:\n    runs-on: ubuntu-24.04\n    steps: []\n'
+ci_fail "a second no-container job in ci.yml (scope2)" pin "$ci_base"$'\n  scope2:\n    runs-on: ubuntu-24.04\n    steps: []\n'
+ci_fail "build in ci.yml without a container" image-job-file "$ci_base"$'\n  build:\n    runs-on: ubuntu-24.04\n    steps: []\n'
+cmut "the test job loses its container" pin "    timeout-minutes: 10
+    container:
+      image: docker.io/sudtanj/dilu-runner@sha256:$d1
+      options: --user 1001" "    timeout-minutes: 10"
+ci_fail "scope is defined twice" yaml "$ci_base$scope_job"
+must_fail "scope without a container in another workflow file" pin "$no_vm$scope_job"
+clear_state
+scan_workflow .github/workflows/other.yml <<<"$no_vm$scope_job"
+if [[ "$(joined)" != *"[pin]"* ]]; then
+	echo "FAIL self-test: scope in .github/workflows/other.yml should fail with [pin], got: ${msgs[*]:-nothing}"
+	st_fail=1
+fi
+clear_state
+scan_workflow "$image_workflow" <<<"${img_base%$'\n'}$scope_job"
+if [[ "$(joined)" != *"[image-job-name]"* ]]; then
+	echo "FAIL self-test: scope in the image workflow should fail with [image-job-name], got: ${msgs[*]:-nothing}"
+	st_fail=1
+fi
+# the scope job's own rules (AC-020, D9)
+cmut "scope runs on ubuntu-latest" scope-runner "    runs-on: ubuntu-24.04
+    timeout-minutes: 5" "    runs-on: ubuntu-latest
+    timeout-minutes: 5"
+cmut "scope with permissions contents: write" scope-perms "    timeout-minutes: 5
+    permissions:
+      contents: read" "    timeout-minutes: 5
+    permissions:
+      contents: write"
+cmut "scope with an extra permission" scope-perms "    timeout-minutes: 5
+    permissions:
+      contents: read" "    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write"
+cmut "scope without a permissions block" scope-perms "    timeout-minutes: 5
+    permissions:
+      contents: read
+" "    timeout-minutes: 5
+"
+cmut "scope with a dilu-runner container" scope-container "    timeout-minutes: 5
+    permissions:
+      contents: read" "    timeout-minutes: 5
+    container:
+      image: docker.io/sudtanj/dilu-runner@sha256:$d1
+    permissions:
+      contents: read"
+cmut "scope with a container in another form" scope-container "    timeout-minutes: 5
+    permissions:
+      contents: read" "    timeout-minutes: 5
+    container: ubuntu:24.04
+    permissions:
+      contents: read"
+# critic nit (b): the scope job has no secrets., no environment: and no GH_TOKEN
+cmut "scope reads secrets.BWS_ACCESS_TOKEN" scope-secrets "          HEAD_REF: \${{ github.head_ref || github.ref_name }}" "          HEAD_REF: \${{ github.head_ref || github.ref_name }}
+          T: \${{ secrets.BWS_ACCESS_TOKEN }}"
+cmut "scope reads secrets.GITHUB_TOKEN" scope-secrets "          HEAD_REF: \${{ github.head_ref || github.ref_name }}" "          HEAD_REF: \${{ github.head_ref || github.ref_name }}
+          T: \${{ secrets.GITHUB_TOKEN }}"
+cmut "scope reads another secret in a with: block" scope-secrets "          fetch-depth: 0" "          fetch-depth: 0
+          token: \${{ secrets.PAT }}"
+cmut "scope uses an environment" scope-env "    timeout-minutes: 5
+    permissions:" "    timeout-minutes: 5
+    environment: vm
+    permissions:"
+cmut "scope uses an environment (docker-hub)" scope-env "    timeout-minutes: 5
+    permissions:" "    timeout-minutes: 5
+    environment: docker-hub
+    permissions:"
+cmut "scope sets GH_TOKEN in a step env" scope-token "          HEAD_REF: \${{ github.head_ref || github.ref_name }}" "          HEAD_REF: \${{ github.head_ref || github.ref_name }}
+          GH_TOKEN: \${{ github.token }}"
+cmut "scope sets GH_TOKEN at job level" scope-token "    timeout-minutes: 5
+    permissions:" "    timeout-minutes: 5
+    env:
+      GH_TOKEN: \${{ github.token }}
+    permissions:"
+cmut "scope runs gh with GH_TOKEN named in the script" scope-token "[[ \$HEAD_REF == bot/feiyi-versions ]] || exit 0" "[[ \$HEAD_REF == bot/feiyi-versions ]] || exit 0
+          export GH_TOKEN=x"
+cmut "scope with a job-level if" scope-if "    runs-on: ubuntu-24.04
+    timeout-minutes: 5" "    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5"
+cmut "scope with an expression in the run block" scope-run-expr "[[ \$HEAD_REF == bot/feiyi-versions ]] || exit 0" "[[ \${{ github.head_ref }} == bot/feiyi-versions ]] || exit 0"
+cmut "scope runs a repository script" scope-script "          changed=\$(git diff --name-only origin/main...HEAD)" "          bash scripts/ci/scope.sh
+          changed=\$(git diff --name-only origin/main...HEAD)"
+cmut "scope without a full history" scope-text "          fetch-depth: 0
+" ""
+cmut "scope checkout without persist-credentials false" persist-credentials "          fetch-depth: 0
+          persist-credentials: false" "          fetch-depth: 0"
+cmut "scope that does not read HEAD_REF the safe way" scope-text "          HEAD_REF: \${{ github.head_ref || github.ref_name }}" "          X: 1"
+cmut "scope without the bot branch name" scope-text "bot/feiyi-versions" "bot/other"
+cmut "scope without the diff command" scope-text "git diff --name-only origin/main...HEAD" "git diff --name-only HEAD"
+cmut "scope without the tags path" scope-text "docker-images/feiyi/tags" "docker-images/feiyi/tagz"
+cmut "scope without the versions.env path" scope-text "docker-images/feiyi/versions.env" "docker-images/feiyi/versions.txt"
+cmut "scope with id-token" id-token "    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          fetch-depth: 0" "    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          fetch-depth: 0"
+cmut "ci.yml reads vars.FEIYI_AUTOMERGE (only the checker may)" vars "          HEAD_REF: \${{ github.head_ref || github.ref_name }}" "          HEAD_REF: \${{ vars.FEIYI_AUTOMERGE }}"
+
+# --- the checker workflow (FR-006, D1) -------------------------------------------------------------------------
+read -r -d '' fv_base <<EOF
+name: feiyi versions
+
+on:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: feiyi-versions
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Let git push with the workflow token
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: gh auth setup-git
+      - name: Publish what main has no image for
+        env:
+          GH_TOKEN: \${{ github.token }}
+          REPO: \${{ github.repository }}
+        run: bash scripts/ci/feiyi-backstop.sh
+      - name: Resolve the newest eligible pins
+        id: resolve
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: bash scripts/ci/feiyi-resolve.sh
+      - name: Open or update the bump pull request
+        if: steps.resolve.outputs.changed == 'true'
+        env:
+          GH_TOKEN: \${{ github.token }}
+          REPO: \${{ github.repository }}
+          OWNER: \${{ github.repository_owner }}
+          AUTOMERGE: \${{ vars.FEIYI_AUTOMERGE }}
+        run: bash scripts/ci/feiyi-propose.sh
+EOF
+fv_base+=$'\n'
+fv_run() {
+	clear_state
+	scan_workflow "$feiyi_workflow" <<<"$1"
+	cross_check
+}
+fv_pass() {
+	fv_run "$2"
+	if ((${#msgs[@]})); then
+		echo "FAIL self-test: $1 should pass but got:"
+		joined
+		st_fail=1
+	fi
+}
+fv_fail() { # name tag text
+	fv_run "$3"
+	if [[ "$(joined)" != *"[$2]"* ]]; then
+		echo "FAIL self-test: $1 should fail with [$2], got: ${msgs[*]:-nothing}"
+		st_fail=1
+	fi
+}
+fvm() { # name tag old new
+	local t=${fv_base/"$3"/"$4"}
+	if [[ $t == "$fv_base" ]]; then
+		echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"
+		st_fail=1
+		return
+	fi
+	fv_fail "$1" "$2" "$t"
+}
+fvdrop() { # name tag line
+	local t=${fv_base/"$3"$'\n'/}
+	if [[ $t == "$fv_base" ]]; then
+		echo "FAIL self-test: $1 line not found in fixture (bad test)"
+		st_fail=1
+		return
+	fi
+	fv_fail "$1" "$2" "$t"
+}
+fv_pass "good checker workflow: no container, vars.FEIYI_AUTOMERGE is allowed here" "$fv_base"
+fv_pass "good checker workflow, CRLF" "${fv_base//$'\n'/$'\r\n'}"
+fv_pass "cron at another non-round minute and hour" "${fv_base/"'37 3 * * *'"/"'41 22 * * *'"}"
+# triggers (FR-006)
+fvm "pull_request trigger" fv-trigger "  workflow_dispatch:" "  workflow_dispatch:
+  pull_request:"
+fvm "pull_request_target trigger" pull-request-target "  workflow_dispatch:" "  workflow_dispatch:
+  pull_request_target:"
+fvm "pull_request in a flow-style on:" fv-trigger "on:
+  schedule:" "on: [pull_request]
+x-ignored:
+  schedule:"
+fvdrop "no workflow_dispatch" fv-trigger "  workflow_dispatch:"
+fvdrop "no cron" fv-cron "    - cron: '37 3 * * *'"
+fvm "two crons" fv-cron "    - cron: '37 3 * * *'" "    - cron: '37 3 * * *'
+    - cron: '41 4 * * *'"
+fvm "cron on the hour" fv-cron "'37 3 * * *'" "'0 3 * * *'"
+fvm "cron at a minute that is a multiple of five" fv-cron "'37 3 * * *'" "'35 3 * * *'"
+fvm "cron at minute 30" fv-cron "'37 3 * * *'" "'30 3 * * *'"
+fvm "cron every hour" fv-cron "'37 3 * * *'" "'37 * * * *'"
+fvm "cron weekly" fv-cron "'37 3 * * *'" "'37 3 * * 1'"
+fvm "cron twice a day" fv-cron "'37 3 * * *'" "'37 3,15 * * *'"
+fvm "cron with six fields" fv-cron "'37 3 * * *'" "'37 3 * * * x'"
+# permissions: exactly the three write scopes
+fvm "permissions with an extra scope" fv-perms "  actions: write
+" "  actions: write
+  packages: write
+"
+fvdrop "permissions without actions" fv-perms "  actions: write"
+fvdrop "permissions without pull-requests" fv-perms "  pull-requests: write"
+fvm "permissions contents read" fv-perms "  contents: write" "  contents: read"
+fvm "permissions write-all" fv-perms "permissions:
+  contents: write
+  pull-requests: write
+  actions: write" "permissions: write-all"
+fvm "permissions on the job" fv-perms "    timeout-minutes: 20" "    timeout-minutes: 20
+    permissions:
+      contents: write"
+fvm "id-token permission" id-token "  actions: write
+" "  actions: write
+  id-token: write
+"
+# no secret, no environment, no container (invariant 7)
+fvm "secrets.GITHUB_TOKEN" fv-secrets "          REPO: \${{ github.repository }}
+        run: bash scripts/ci/feiyi-backstop.sh" "          REPO: \${{ github.repository }}
+          T: \${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/ci/feiyi-backstop.sh"
+fvm "secrets.BWS_ACCESS_TOKEN" fv-secrets "          REPO: \${{ github.repository }}
+        run: bash scripts/ci/feiyi-backstop.sh" "          REPO: \${{ github.repository }}
+          T: \${{ secrets.BWS_ACCESS_TOKEN }}
+        run: bash scripts/ci/feiyi-backstop.sh"
+fvm "GH_TOKEN from a secret" fv-secrets "          GH_TOKEN: \${{ github.token }}
+        run: bash scripts/ci/feiyi-resolve.sh" "          GH_TOKEN: \${{ secrets.GH_PAT }}
+        run: bash scripts/ci/feiyi-resolve.sh"
+fvm "GH_TOKEN from a secret (also not github.token)" fv-gh-token "          GH_TOKEN: \${{ github.token }}
+        run: bash scripts/ci/feiyi-resolve.sh" "          GH_TOKEN: \${{ secrets.GH_PAT }}
+        run: bash scripts/ci/feiyi-resolve.sh"
+fvm "an environment on the job" fv-env "    timeout-minutes: 20" "    timeout-minutes: 20
+    environment: vm"
+fvm "a container on the job" fv-container "    timeout-minutes: 20" "    timeout-minutes: 20
+    container:
+      image: docker.io/sudtanj/dilu-runner@sha256:$d1"
+fvm "vars.OTHER" vars "          AUTOMERGE: \${{ vars.FEIYI_AUTOMERGE }}" "          AUTOMERGE: \${{ vars.FEIYI_AUTOMERGE }}
+          X: \${{ vars.OTHER }}"
+fvm "vars.FEIYI_AUTOMERGE_X look-alike" vars "vars.FEIYI_AUTOMERGE }}" "vars.FEIYI_AUTOMERGE }}
+          Y: \${{ vars.OWNER_X }}"
+fvm "AUTOMERGE not from vars.FEIYI_AUTOMERGE" fv-automerge "AUTOMERGE: \${{ vars.FEIYI_AUTOMERGE }}" "AUTOMERGE: true"
+# the job guard, timeout, checkout
+fvdrop "job without the main guard" fv-if "    if: github.ref == 'refs/heads/main'"
+fvm "guard on another branch" fv-if "refs/heads/main'" "refs/heads/dev'"
+fvm "guard weakened with || true" fv-if "refs/heads/main'" "refs/heads/main' || true"
+fvm "guard that lets a pull request ref in" fv-if "github.ref == 'refs/heads/main'" "github.ref != 'refs/tags/x'"
+fvm "guard with an extra clause" fv-if "github.ref == 'refs/heads/main'" "github.ref == 'refs/heads/main' && github.actor == 'x'"
+must_pass_fv_guard="${fv_base/"    if: github.ref == 'refs/heads/main'"/"    if: \${{ github.ref == 'refs/heads/main' }} # main only"}"
+fv_pass "guard in the expression wrapper with a comment" "$must_pass_fv_guard"
+fvdrop "no timeout" fv-timeout "    timeout-minutes: 20"
+fvm "timeout 21" fv-timeout "timeout-minutes: 20" "timeout-minutes: 21"
+fvm "timeout 0" fv-timeout "timeout-minutes: 20" "timeout-minutes: 0"
+fvm "timeout from an expression" fv-timeout "timeout-minutes: 20" 'timeout-minutes: ${{ inputs.t }}'
+fvm "runner is ubuntu-latest" fv-runner "runs-on: ubuntu-24.04" "runs-on: ubuntu-latest"
+fvm "job renamed" fv-job "  check:" "  verify:"
+fvm "checkout without persist-credentials" persist-credentials "          persist-credentials: false
+          fetch-depth: 1" "          fetch-depth: 1"
+fvm "checkout with persist-credentials true" persist-credentials "persist-credentials: false" "persist-credentials: true"
+fvm "checkout without fetch-depth 1" fv-checkout "          fetch-depth: 1
+" ""
+fvm "action pinned to a tag" sha-pin "actions/checkout@$sha # v7.0.1" "actions/checkout@v4"
+fvm "concurrency cancels in progress" fv-concurrency "cancel-in-progress: false" "cancel-in-progress: true"
+fvm "another concurrency group" fv-concurrency "group: feiyi-versions" "group: other"
+# no expression inside run:
+fvm "expression in a one-line run" fv-run-expr "run: gh auth setup-git" 'run: gh auth setup-git ${{ github.sha }}'
+fvm "expression in a block run" fv-run-expr "        run: bash scripts/ci/feiyi-backstop.sh" '        run: |
+          echo ${{ github.event_name }}
+          bash scripts/ci/feiyi-backstop.sh'
+fv_pass "an expression in env: and if: is fine" "$fv_base"
+# GH_TOKEN only on steps that call gh
+fvm "GH_TOKEN on a step that calls no gh" fv-gh-token "      - name: Let git push with the workflow token" "      - name: Show the date
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: echo hi
+      - name: Let git push with the workflow token"
+fvm "GH_TOKEN on the checkout step" fv-gh-token "        with:
+          persist-credentials: false
+          fetch-depth: 1" "        env:
+          GH_TOKEN: \${{ github.token }}
+        with:
+          persist-credentials: false
+          fetch-depth: 1"
+fvm "GH_TOKEN at job level" fv-gh-token "    timeout-minutes: 20" "    timeout-minutes: 20
+    env:
+      GH_TOKEN: \${{ github.token }}"
+fvm "GH_TOKEN at workflow level" fv-gh-token "concurrency:" "env:
+  GH_TOKEN: \${{ github.token }}
+
+concurrency:"
+fvm "the propose step lacks GH_TOKEN" fv-gh-token "          GH_TOKEN: \${{ github.token }}
+          REPO: \${{ github.repository }}
+          OWNER:" "          REPO: \${{ github.repository }}
+          OWNER:"
+fvm "the backstop step lacks GH_TOKEN" fv-gh-token "          GH_TOKEN: \${{ github.token }}
+          REPO: \${{ github.repository }}
+        run: bash scripts/ci/feiyi-backstop.sh" "          REPO: \${{ github.repository }}
+        run: bash scripts/ci/feiyi-backstop.sh"
+fvm "GH_TOKEN is a literal" fv-gh-token "          GH_TOKEN: \${{ github.token }}
+        run: gh auth setup-git" "          GH_TOKEN: abc
+        run: gh auth setup-git"
+# the order of the scripts
+fvm "propose before resolve" fv-steps "bash scripts/ci/feiyi-resolve.sh" "bash scripts/ci/feiyi-propose.sh"
+fvm "no backstop step" fv-steps "bash scripts/ci/feiyi-backstop.sh" "echo skipped"
+
+# --- every curl in a script carries the six flags (FR-007, L-1, invariant 10) -----------------------------------
+curl_good='io_x() {
+	curl --proto '"'=https'"' --proto-redir '"'=https'"' --max-redirs 5 --fail --max-time 30 --max-filesize 1048576 -sS "$1"
+}'
+curl_msgs() { # text strict
+	clear_state
+	curl_rules fixture "$1" "${2:-0}"
+	joined
+}
+curl_ok() { # name text strict
+	[[ -z $(curl_msgs "$2" "${3:-0}") ]] || { echo "FAIL self-test: $1 should pass but got: $(curl_msgs "$2" "${3:-0}")"; st_fail=1; }
+}
+curl_bad() { # name tag text strict
+	[[ $(curl_msgs "$3" "${4:-0}") == *"[$2]"* ]] || { echo "FAIL self-test: $1 should fail with [$2]"; st_fail=1; }
+}
+auth_h="-H 'Authorization: Bearer x'"
+curl_ok "a fully hardened curl" "$curl_good"
+curl_ok "a fully hardened curl over continuation lines" 'f() {
+	curl --proto "=https" \
+		--proto-redir "=https" \
+		--max-redirs 5 --fail \
+		--max-time 30 --max-filesize 1M "$1"
+}'
+curl_ok "no curl at all" 'echo hi'
+curl_ok "a comment about curl" '# curl is not used here, no flags needed'
+curl_ok "a message that mentions curl" 'die 22 "GitHub did not answer (curl $rc)"'
+curl_ok "a variable named curl" 'resp=$("$curl" "${args[@]}" "$url")'
+for flag in "--proto '=https' " "--proto-redir '=https' " "--max-redirs 5 " "--fail " "--max-time 30 " "--max-filesize 1048576 "; do
+	curl_bad "curl without ${flag% }" curl-flags "${curl_good/"$flag"/}"
+done
+curl_bad "curl with only --proto-redir (no --proto)" curl-flags "${curl_good/"--proto '=https' "/}"
+curl_bad "curl with --proto =http" curl-flags "${curl_good/"--proto '=https'"/"--proto '=http'"}"
+curl_bad "curl with -k" curl-flags "${curl_good/--fail/--fail -k}"
+curl_bad "curl with --insecure" curl-flags "${curl_good/--fail/--fail --insecure}"
+curl_bad "curl in a command substitution without flags" curl-flags 'x=$(curl -sS "$u")'
+curl_bad "curl after a pipe without flags" curl-flags 'echo x | curl -sS -d @- "$u"'
+curl_bad "curl after command without flags" curl-flags 'command curl -sS "$u"'
+curl_bad "curl after then without flags" curl-flags 'if true; then curl -sS "$u"; fi'
+curl_bad "curl after && without flags" curl-flags 'true && curl -sS "$u"'
+curl_bad "curl output piped to a shell" curl-flags "${curl_good/'"$1"'/'"$1" | bash'}"
+curl_bad "an unhardened curl on a continuation line" curl-flags 'f() {
+	curl --fail \
+		"$1"
+}'
+curl_fl="--proto '=https' --proto-redir '=https' --max-redirs 5 --fail --max-time 30 --max-filesize 1048576"
+curl_ok "an Authorization header outside the feiyi scripts (the older helper) is not judged" "f() { curl $curl_fl $auth_h https://api.github.com/x; }" 0
+curl_bad "an Authorization header to api.github.com in a feiyi script" curl-auth "f() { curl $curl_fl $auth_h https://api.github.com/x; }" 1
+curl_bad "an Authorization header with no host named" curl-auth "f() { curl $curl_fl $auth_h \"\$1\"; }" 1
+curl_ok "the anonymous pull token to registry-1.docker.io (decided here, the plan forgot it)" "f() { curl $curl_fl $auth_h https://registry-1.docker.io/v2/x; }" 1
+curl_bad "an Authorization header on its own line in a feiyi script" curl-auth 'h="Authorization: Bearer $x"' 1
+curl_ok "gh api is not curl" 'gh api repos/x/y/releases'
+
+# --- the feiyi folder: versions.env, tags, Dockerfile, smoke.sh -------------------------------------------------
+pins_msgs() { # env tags
+	clear_state
+	feiyi_pins_rules fixture "$1" "$2"
+	joined
+}
+pe_ok() { # name env tags
+	[[ -z $(pins_msgs "$2" "$3") ]] || { echo "FAIL self-test: $1 should pass but got: $(pins_msgs "$2" "$3")"; st_fail=1; }
+}
+pe_bad() { # name tag env tags
+	[[ $(pins_msgs "$3" "$4") == *"[$2]"* ]] || { echo "FAIL self-test: $1 should fail with [$2]"; st_fail=1; }
+}
+hexa=$(printf 'a%.0s' {1..64})
+good_env=$'CLAUDE_CODE_VERSION=2.1.358\nCLAUDE_CODE_SHA256='$hexa$'\nCODEX_VERSION=0.180.0\nCODEX_SHA256='$hexa$'\nFEIYI_SHA256='$hexa$'\n'
+good_tags=$'latest\nclaude-2.1.358-codex-0.180.0\nfeiyi-aaaaaaaaaaaa\n'
+pe_ok "good versions.env and tags" "$good_env" "$good_tags"
+pe_bad "versions.env with four keys" feiyi-pins "${good_env%FEIYI_SHA256=*}" "$good_tags"
+pe_bad "versions.env with six keys" feiyi-pins "${good_env}EXTRA=1"$'\n' "$good_tags"
+pe_bad "versions.env keys out of order" feiyi-pins $'CODEX_VERSION=0.180.0\nCLAUDE_CODE_VERSION=2.1.358\nCLAUDE_CODE_SHA256='$hexa$'\nCODEX_SHA256='$hexa$'\nFEIYI_SHA256='$hexa$'\n' "$good_tags"
+pe_bad "versions.env duplicate key" feiyi-pins $'CLAUDE_CODE_VERSION=2.1.358\nCLAUDE_CODE_VERSION=2.1.358\nCODEX_VERSION=0.180.0\nCODEX_SHA256='$hexa$'\nFEIYI_SHA256='$hexa$'\n' "$good_tags"
+pe_bad "versions.env version with two parts" feiyi-pins "${good_env/2.1.358/2.1}" "$good_tags"
+pe_bad "versions.env upper-case hash" feiyi-pins "${good_env/CODEX_SHA256=$hexa/CODEX_SHA256=${hexa^^}}" "$good_tags"
+pe_bad "versions.env short hash" feiyi-pins "${good_env/FEIYI_SHA256=$hexa/FEIYI_SHA256=${hexa:0:63}}" "$good_tags"
+pe_bad "versions.env without a final newline" feiyi-pins "${good_env%$'\n'}" "$good_tags"
+pe_bad "versions.env with CRLF" feiyi-pins "${good_env//$'\n'/$'\r\n'}" "$good_tags"
+pe_bad "tags with a sha- line" feiyi-tags "$good_env" $'latest\nsha-abc\nx\n'
+pe_bad "tags with SHA- in capitals" feiyi-tags "$good_env" $'latest\nSHA-abc\n'
+pe_bad "tags with smoke" feiyi-tags "$good_env" $'latest\nsmoke\n'
+pe_bad "tags with a duplicate" feiyi-tags "$good_env" $'latest\nlatest\n'
+pe_bad "tags with six lines" feiyi-tags "$good_env" $'a\nb\nc\nd\ne\nf\n'
+pe_bad "tags with a bad character" feiyi-tags "$good_env" $'latest\na/b\n'
+pe_bad "tags without a final newline" feiyi-tags "$good_env" "latest"
+pe_bad "tags with CRLF" feiyi-tags "$good_env" $'latest\r\n'
+pe_bad "tags that are empty" feiyi-tags "$good_env" ""
+
+read -r -d '' fdf_base <<'EOF'
+FROM alpine:3.23 AS codex
+ARG CODEX_VERSION
+ARG CODEX_SHA256
+ADD --checksum=sha256:${CODEX_SHA256} https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-x86_64-unknown-linux-musl.tar.gz /tmp/codex.tgz
+RUN tar -xzf /tmp/codex.tgz -C /tmp && install -m 755 /tmp/codex-x86_64-unknown-linux-musl /usr/local/bin/codex
+
+FROM alpine:3.23
+ARG CLAUDE_CODE_VERSION
+ARG CLAUDE_CODE_SHA256
+ARG CODEX_VERSION
+ARG CODEX_SHA256
+ARG FEIYI_SHA256
+ENV DISABLE_UPDATES=1
+RUN apk add --no-cache git
+COPY --from=codex /usr/local/bin/codex /usr/local/bin/codex
+ADD --checksum=sha256:${FEIYI_SHA256} --chmod=755 https://github.com/sudtanj/feiyi/releases/download/latest/feiyi-x86_64-linux-musl /usr/local/bin/feiyi
+ADD --checksum=sha256:${CLAUDE_CODE_SHA256} --chmod=755 https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/linux-x64-musl/claude /usr/local/bin/claude
+RUN test -x /usr/local/bin/claude && echo "${CLAUDE_CODE_VERSION}" >/etc/claude-version
+EOF
+fdf_base+=$'\n'
+fdf_msgs() {
+	clear_state
+	feiyi_dockerfile_rules fixture "$1"
+	joined
+}
+fdf_ok() { [[ -z $(fdf_msgs "$2") ]] || { echo "FAIL self-test: $1 should pass but got: $(fdf_msgs "$2")"; st_fail=1; }; }
+fdf_bad() { # name tag text
+	[[ $(fdf_msgs "$3") == *"[$2]"* ]] || { echo "FAIL self-test: $1 should fail with [$2], got: $(fdf_msgs "$3")"; st_fail=1; }
+}
+fdfm() { # name tag old new
+	local t=${fdf_base/"$3"/"$4"}
+	[[ $t != "$fdf_base" ]] || { echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"; st_fail=1; return; }
+	fdf_bad "$1" "$2" "$t"
+}
+fdf_ok "good feiyi Dockerfile" "$fdf_base"
+fdf_ok "a comment that names a pipe to a shell is not code" "# never curl x | bash"$'\n'"$fdf_base"
+fdfm "no checksum on the Claude ADD" feiyi-df-checksum "--checksum=sha256:\${CLAUDE_CODE_SHA256} " ""
+fdfm "no checksum on the feiyi ADD" feiyi-df-checksum "--checksum=sha256:\${FEIYI_SHA256} " ""
+fdfm "no checksum on the Codex ADD" feiyi-df-checksum "--checksum=sha256:\${CODEX_SHA256} " ""
+fdfm "plain http download" feiyi-df-https "https://downloads.claude.ai" "http://downloads.claude.ai"
+fdfm "download host from a variable" feiyi-df-host "https://downloads.claude.ai" "https://\${HOST}"
+fdfm "a remote script piped to a shell" feiyi-df-pipe "RUN apk add --no-cache git" "RUN curl -fsSL https://example.org/i.sh | bash"
+fdfm "a remote script piped to sh" feiyi-df-pipe "RUN apk add --no-cache git" "RUN wget -qO- https://example.org/i.sh | sh"
+fdfm "FROM with a variable" feiyi-df-from "FROM alpine:3.23 AS codex" 'FROM alpine:${ALPINE} AS codex'
+fdfm "FROM from another distribution" feiyi-df-from "FROM alpine:3.23 AS codex" "FROM ubuntu:24.04 AS codex"
+fdfm "FROM without a version" feiyi-df-from "FROM alpine:3.23 AS codex" "FROM alpine AS codex"
+fdfm "a default on CLAUDE_CODE_VERSION" feiyi-df-default "ARG CLAUDE_CODE_VERSION" "ARG CLAUDE_CODE_VERSION=2.1.358"
+fdfm "a default on CODEX_SHA256" feiyi-df-default "ARG CODEX_SHA256
+ADD" "ARG CODEX_SHA256=$hexa
+ADD"
+fdfm "a default on FEIYI_SHA256" feiyi-df-default "ARG FEIYI_SHA256" "ARG FEIYI_SHA256=$hexa"
+fdfm "a pin never declared as an ARG" feiyi-df-arg "ARG FEIYI_SHA256
+" ""
+fdfm "a pin declared but never used" feiyi-df-arg "--checksum=sha256:\${FEIYI_SHA256} --chmod=755" "--chmod=755"
+fdfm "no --chmod=755 on the feiyi ADD" feiyi-df-chmod "--checksum=sha256:\${FEIYI_SHA256} --chmod=755" "--checksum=sha256:\${FEIYI_SHA256}"
+fdfm "no --chmod=755 on the Claude ADD" feiyi-df-chmod "--checksum=sha256:\${CLAUDE_CODE_SHA256} --chmod=755" "--checksum=sha256:\${CLAUDE_CODE_SHA256}"
+fdfm "no DISABLE_UPDATES" feiyi-df-env "ENV DISABLE_UPDATES=1
+" ""
+fdfm "DISABLE_UPDATES set to 0" feiyi-df-env "DISABLE_UPDATES=1" "DISABLE_UPDATES=0"
+fdfm "an unquoted \${X} in a RUN line" feiyi-df-quote 'echo "${CLAUDE_CODE_VERSION}" >/etc/claude-version' 'echo ${CLAUDE_CODE_VERSION} >/etc/claude-version'
+fdfm "a RUN line with \${X} after a closed quote" feiyi-df-quote 'echo "${CLAUDE_CODE_VERSION}" >/etc/claude-version' 'echo "x" ${CLAUDE_CODE_VERSION} >/etc/claude-version'
+fdf_bad "a # syntax= first line" feiyi-df-syntax "# syntax=docker/dockerfile:1"$'\n'"$fdf_base"
+fdf_bad "the Dockerfile reads versions.env" feiyi-df-source "$fdf_base"$'RUN . /versions.env\n'
+fdf_bad "the Dockerfile copies versions.env" feiyi-df-source "$fdf_base"$'COPY versions.env /\n'
+
+read -r -d '' fsm_base <<'EOF'
+#!/usr/bin/bash
+set -uo pipefail
+image=$1
+declare -A pin
+while IFS== read -r k v; do pin[$k]=$v; done <"${0%/*}/versions.env"
+run() { docker run --rm --network none --read-only --tmpfs /tmp --tmpfs /home/paseo --entrypoint "$1" "$image" "${@:2}"; }
+run /bin/sh -c 'test -x /usr/local/bin/claude' || echo "smoke: claude is not executable"
+[[ $(run /usr/local/bin/claude --version) == "${pin[CLAUDE_CODE_VERSION]}"* ]] || echo "smoke: claude version"
+[[ $(run /usr/local/bin/codex --version) == *"${pin[CODEX_VERSION]}" ]] || echo "smoke: codex version"
+run /bin/sh -c 'sha256sum /usr/local/bin/feiyi'
+run /usr/local/bin/feiyi --help
+run /bin/sh -c 'sh -n /entrypoint.sh && sh -n /configure-codex-provider.sh'
+EOF
+fsm_base+=$'\n'
+fsm_msgs() {
+	clear_state
+	feiyi_smoke_rules fixture "$1"
+	joined
+}
+fsm_bad() { # name tag text
+	[[ $(fsm_msgs "$3") == *"[$2]"* ]] || { echo "FAIL self-test: $1 should fail with [$2], got: $(fsm_msgs "$3")"; st_fail=1; }
+}
+fsmm() { # name tag old new
+	local t=${fsm_base/"$3"/"$4"}
+	[[ $t != "$fsm_base" ]] || { echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"; st_fail=1; return; }
+	fsm_bad "$1" "$2" "$t"
+}
+[[ -z $(fsm_msgs "$fsm_base") ]] || { echo "FAIL self-test: the good smoke.sh should pass but got: $(fsm_msgs "$fsm_base")"; st_fail=1; }
+fsmm "docker run without --network none" feiyi-smoke-net "--network none " ""
+fsmm "docker run with --network host" feiyi-smoke-net "--network none" "--network host"
+fsmm "docker run without --entrypoint" feiyi-smoke-entry '--entrypoint "$1" ' ""
+fsmm "docker run without --read-only" feiyi-smoke-run "--read-only " ""
+fsmm "docker run without --rm" feiyi-smoke-run "--rm " ""
+fsmm "a credential passed with -e" feiyi-smoke-cred "--tmpfs /tmp " "--tmpfs /tmp -e X=1 "
+fsmm "a credential passed with --env-file" feiyi-smoke-cred "--tmpfs /tmp " "--tmpfs /tmp --env-file /x "
+fsmm "a host mount" feiyi-smoke-cred "--tmpfs /tmp " "--tmpfs /tmp -v /:/host "
+fsmm "the Docker socket" feiyi-smoke-cred "--tmpfs /tmp " "--tmpfs /tmp -v /var/run/docker.sock:/s "
+fsmm "privileged" feiyi-smoke-cred "--tmpfs /tmp " "--tmpfs /tmp --privileged "
+fsmm "feiyi started without --help" feiyi-smoke-run "run /usr/local/bin/feiyi --help" "run /usr/local/bin/feiyi"
+fsmm "feiyi started with another argument" feiyi-smoke-run "run /usr/local/bin/feiyi --help" "run /usr/local/bin/feiyi serve"
+fsmm "no test -x on claude" feiyi-smoke-claude "test -x /usr/local/bin/claude" "ls /usr/local/bin/claude"
+fsmm "no feiyi --help check" feiyi-smoke-text "run /usr/local/bin/feiyi --help" "true"
+fsmm "no hash check of the feiyi binary" feiyi-smoke-text "sha256sum /usr/local/bin/feiyi" "ls /usr/local/bin/feiyi"
+fsmm "no sh -n of the scripts" feiyi-smoke-text "sh -n /entrypoint.sh && sh -n /configure-codex-provider.sh" "true"
+fsm_bad "a second docker run without --network none" feiyi-smoke-net "$fsm_base"$'docker run --rm --read-only --entrypoint /bin/sh "$image" -c true\n'
+fsm_bad "no docker run at all" feiyi-smoke-run "#!/usr/bin/bash"$'\ntest -x claude --version sha256sum --help sh -n\n'
 
 must_fail "checkout without persist-credentials in ci.yml-style job" persist-credentials "${base/$'        with:\n          persist-credentials: false\n      - name: Tests'/$'      - name: Tests'}"
 ((st_fail)) && fail=1
