@@ -8,13 +8,40 @@ defaults, names and limits chosen for one owner, and no promise of support or st
 ## How it runs
 
 Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.com/r/sudtanj/dilu-runner)
-([source](https://github.com/sudtanj/dilu)), pinned by digest. The image has static bash 5.3,
+([source](https://github.com/sudtanj/dilu)), pinned by digest. The two jobs in
+`runner-image.yml` are the exception: they build a Docker image and need a Docker daemon. The image has static bash 5.3,
 the Bitwarden Secrets Manager CLI `bws`, `dilu-env` and `dilu-gcp-ssh`, and nothing else: no
 coreutils, no package manager, no `curl` or `git`. Scripts here use bash builtins. The `vm-setup`
 job (feature `001-ci-vm-iap`) runs `scripts/vm/setup.sh` on a GCP VM with `dilu-gcp-ssh`, which
 does IAP SSH with OS Login without `gcloud` or `ssh`. It runs on `main` only, in the `vm`
 environment, through `dilu-env`, with `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`
-loaded from Bitwarden. The `test` job checks that the pinned image contains `dilu-gcp-ssh`.
+loaded from Bitwarden. It also runs once a week on a schedule. The `test` job checks that the
+pinned image contains `dilu-gcp-ssh`.
+
+### The self-hosted runner (feature `002-vm-gh-runner`)
+
+The VM also runs one GitHub Actions runner for one private repository, in a Docker container with
+a 512 MiB memory limit, no capabilities, a read-only root and no Docker socket. A second SSH
+session in `vm-setup` streams `scripts/vm/runner.sh`. Before that session, `scripts/ci/gh-runner-api.sh`
+checks that the runner repository is private and is not this one, asks GitHub whether the runner
+is online, and fetches a one-hour registration token only when it is not. After the session it
+polls until the runner shows `online`. The PAT stays in Bitwarden and in the CI step; the VM only
+ever sees the one-hour token, on stdin.
+
+- Bitwarden keys: `GH_RUNNER_PAT` (fine-grained PAT, Administration read and write on the runner
+  repository, 90 days) and `GH_RUNNER_REPO` (`<owner>/<repo>`).
+- Target it with `runs-on: [self-hosted, e2micro]` and a `timeout-minutes` of 20 or less.
+- The runner is not a sandbox. It serves one private repository and limits what a job reaches
+  (no metadata server, no VPC, no host SSH); it does not stop a kernel escape.
+- The image comes from `images/gh-runner/` and is published to ghcr.io by `runner-image.yml` from
+  `main`. `runner.sh` pins it by digest. To bump it, merge the image change, read the digest from
+  the `publish` summary, then change the one image line in `runner.sh` in a second pull request.
+- The weekly run restarts a stopped runner and re-registers a deleted one. It then fails when a
+  runner release newer than the pin has been out for more than 45 days: bump `RUNNER_VERSION` and
+  its checksum in the Dockerfile. GitHub disables scheduled workflows after 60 days without
+  activity in a public repository; a push to `main` re-enables it.
+- One-time owner steps (PAT, Bitwarden, the `vm` environment, the public package, the boot hook)
+  are in `specs/002-vm-gh-runner/quickstart.md`.
 
 CI holds one secret, `BWS_ACCESS_TOKEN`, a Bitwarden machine-account token. A step that needs
 secrets runs through `dilu-env`, which loads the keys listed in `DILU_KEYS` from Bitwarden,
@@ -52,6 +79,14 @@ and a run in progress on `main` is never cancelled.
 - `tests/vm-setup.sh` and `tests/bootstrap.sh`: check the VM script, and run the bootstrap against
   a stub `gcloud`.
 - `scripts/vm/setup.sh`: the idempotent presetup the `vm-setup` job streams to the VM over IAP SSH.
+- `scripts/vm/runner.sh`: the second stream. Swap, firewall rules, image pull, registration and the
+  runner container, each step checking state first. `scripts/vm/boot.sh`: the owner pastes it into the
+  VM's `startup-script` metadata; it restores firewall rules and swap at boot, then starts the container.
+- `scripts/ci/gh-runner-api.sh`: the CI helper (`token` and `online` modes, the version check).
+- `images/gh-runner/`: the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`).
+- `.github/workflows/runner-image.yml`: builds and smoke-tests the image on pull requests, publishes
+  from `main`. `.github/dependabot.yml` bumps the action SHA pins.
+- `tests/vm-runner.sh`, `tests/runner-api.sh`, `tests/image.sh`: check the scripts above against stubs.
 - `scripts/gcp/bootstrap.sh`: the one-time, repeatable GCP setup. Run it in Google Cloud Shell: `bash scripts/gcp/bootstrap.sh PROJECT_ID ZONE VM`. It gives `ci-deploy` a custom role with `compute.instances.getGuestAttributes` on the VM (created, undeleted or updated to match), and warns if the VM publishes no ed25519 host key: reboot it once after guest attributes are on. The VM gets the `logging-write` scope, which does nothing until you grant `vm-runner` `roles/logging.logWriter`. A fresh `osAdminLogin` grant can take a minute to apply.
 - `.specify/`: [Spec Kit](https://github.com/github/spec-kit) setup. The constitution in
   `.specify/memory/constitution.md` holds the rules, and the plan and tasks templates default to

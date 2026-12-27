@@ -18,6 +18,13 @@ promise of support or stable interfaces.
 - A step that needs secrets MUST load them through `dilu-env`, list the keys it needs in
   `DILU_KEYS`, and set `BWS_ACCESS_TOKEN` on that step only, never on the job.
 - Moving to a new dilu-runner digest is one change that updates every pin together.
+- Exception: a job whose purpose is to build and publish a container image MAY run without a job
+  container, on a GitHub-hosted runner, because dilu-runner has no Docker daemon. It MUST sit in
+  `.github/workflows/runner-image.yml` as a job named `build` or `publish`; pin every action by
+  commit SHA; set `persist-credentials: false` on every checkout; list `contents: read` in its
+  `permissions` and, for `publish` only, `packages: write`; read no Bitwarden value and no
+  repository secret; use no build cache; and run only for the paths it builds. `publish` MUST
+  run only from `main`. `tests/repo.sh` enforces each rule.
 
 Rationale: one small, known image makes every job reproducible and keeps secret handling in one
 audited place, whichever CI vendor runs it.
@@ -31,6 +38,8 @@ audited place, whichever CI vendor runs it.
   needs.
 - A secret MUST NOT be committed in any file, including examples, fixtures and specs. Docs name
   a secret by its Bitwarden key, never by value.
+- The per-run `GITHUB_TOKEN` is not a stored secret. A workflow MAY reference it only as
+  `github.token` on the registry login step of the `publish` job.
 
 Rationale: a public repo can show its whole setup only if every value lives outside it, and one
 token means one value to rotate and audit.
@@ -117,4 +126,4 @@ every push.
   Complexity Tracking entry blocks merge.
 - Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 1.2.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-26
+**Version**: 1.3.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-27
