@@ -249,6 +249,223 @@ if [[ -f images/gh-runner/clean.sh ]] && command -v rm >/dev/null && command -v 
 	unset GH_CLEAN_WORK GH_CLEAN_TMP
 	rm -rf "$cl"
 fi
+
+# --- reap.sh, clean.sh and the hooks with builtins and stubs only -----------------------------------------
+# dilu-runner has no rm, mkdir, df, chmod, cp or ls, so the block above is skipped there. This one runs
+# everywhere: the fake process and work trees are committed under tests/fixtures/gh-runner (dilu-runner
+# cannot create directories), the status files are written with redirections, and rm, chmod, mkdir, df
+# and kill are exported stubs that log their argv to $BL_LOG ("a process is gone" means its fake status
+# file is emptied). It proves which paths each mode wipes, the exit codes, the fail-closed paths and
+# the hooks' wiring. Real deletion, real kills and the read-only trees are proven by smoke.sh.
+fx=$PWD/tests/fixtures/gh-runner
+if [[ ! -d $fx/proc || ! -d $fx/work || ! -d $fx/hooks-copy ]]; then
+	add "$fx" fixtures "the builtin-only fixtures are missing"
+elif [[ -f images/gh-runner/reap.sh && -f images/gh-runner/clean.sh ]]; then
+	px=$fx/proc
+	wk=$fx/work
+	hc=$fx/hooks-copy
+	bl_dir=${TMPDIR:-/tmp}
+	[[ -d $bl_dir && -w $bl_dir ]] || bl_dir=$PWD
+	export BL_LOG=$bl_dir/image-builtin.$$
+	: >"$BL_LOG"
+
+	bl_set() { # pid name ppid uid [state]
+		printf 'Name:\t%s\nState:\t%s\nPPid:\t%s\nUid:\t%s\t%s\n' "$2" "${5:-S (sleeping)}" "$3" "$4" "$4" >"$px/$1/status"
+	}
+	bl_reset() {
+		local d
+		for d in "$px"/[0-9]*; do : >"$d/status"; done
+		: >"$BL_LOG"
+	}
+	bl_run() { # script args...: sets bl_rc, bl_err (stderr only) and bl_calls
+		: >"$BL_LOG"
+		bl_rc=0
+		bl_err=$("$BASH" "$@" 2>&1 >/dev/null) || bl_rc=$?
+		bl_calls=$(<"$BL_LOG")
+	}
+	bl_tree() { # the listener, its hook and one stray
+		bl_reset
+		bl_set 800010 hook 800011 "$UID"
+		bl_set 800011 Runner.Listener 1 "$UID"
+		bl_set 900001 x 1 "$UID"
+	}
+	bl_count() { # needle: lines of bl_calls containing it
+		local n=0 l
+		while IFS= read -r l; do [[ $l == *"$1"* ]] && ((n++)); done <<<"$bl_calls"
+		echo "$n"
+	}
+	kill() {
+		printf 'kill %s\n' "$*" >>"$BL_LOG"
+		if [[ $1 == -STOP && -n ${STUB_SPAWN:-} && -d $GH_PROC_DIR/$(($2 + 1)) ]]; then
+			printf 'Name:\tx\nPPid:\t1\nUid:\t%s\t%s\n' "$UID" "$UID" >"$GH_PROC_DIR/$(($2 + 1))/status"
+		fi
+		[[ $1 == -9 && -z ${STUB_KEEP:-} ]] && : >"$GH_PROC_DIR/$2/status"
+		return 0
+	}
+	rm() { printf 'rm %s\n' "$*" >>"$BL_LOG"; [[ -z ${STUB_RM_FAIL:-} ]]; }
+	chmod() { printf 'chmod %s\n' "$*" >>"$BL_LOG"; [[ -z ${STUB_CHMOD_FAIL:-} ]]; }
+	mkdir() { printf 'mkdir %s\n' "$*" >>"$BL_LOG"; [[ -z ${STUB_MKDIR_FAIL:-} ]]; }
+	df() {
+		printf 'df %s\n' "$*" >>"$BL_LOG"
+		printf 'Filesystem 1024-blocks Used Available Capacity Mounted\nx 9 9 %s 1%% /\n' "${STUB_AVAIL:-9000000}"
+	}
+	export -f kill rm chmod mkdir df
+	export GH_PROC_DIR=$px GH_CLEAN_WORK=$wk GH_CLEAN_TMP=$fx/tmpd
+
+	# reap.sh (AC-019, AC-027: strays are killed, and failure is closed)
+	bl_reset
+	bl_set 900001 x 1 "$UID"
+	bl_set 900002 x 1 "$((UID + 1))"
+	bl_set 900003 x 1 "$UID" "Z (zombie)"
+	bl_run images/gh-runner/reap.sh
+	((bl_rc == 0)) || add reap.sh builtin "a stray of this uid must be reaped with exit 0, got $bl_rc: $bl_err"
+	[[ $bl_calls == $'kill -STOP 900001\nkill -9 900001' ]] ||
+		add reap.sh builtin "want only the live stray of this uid stopped then killed (not another uid, not a zombie), got: $bl_calls"
+
+	bl_reset
+	bl_run images/gh-runner/reap.sh
+	((bl_rc == 0)) && [[ -z $bl_calls ]] || add reap.sh builtin "no process of this uid: want exit 0 and no kill, got $bl_rc and: $bl_calls"
+
+	bl_reset
+	bl_set 800010 hook 800011 "$UID"
+	bl_set 800011 Runner.Listener 1 "$UID"
+	bl_set 900001 x 1 "$UID"
+	GH_REAP_SELF=800010 bl_run images/gh-runner/reap.sh
+	((bl_rc == 0)) && [[ $bl_calls == $'kill -STOP 900001\nkill -9 900001' ]] ||
+		add reap.sh builtin "the hook and the listener (its ancestors) must be kept, got $bl_rc and: $bl_calls"
+
+	bl_tree
+	STUB_KEEP=1 GH_REAP_SELF=800010 bl_run images/gh-runner/reap.sh kill-listener
+	((bl_rc == 1)) && [[ $bl_err == *'processes survived the kill: 900001'* ]] ||
+		add reap.sh builtin "a survivor must fail with exit 1 naming it, got $bl_rc: $bl_err"
+	[[ $bl_calls == *'kill -9 800011'* && $bl_calls != *'kill -9 800010'* ]] ||
+		add reap.sh builtin "kill-listener must kill the listener and never the hook: $bl_calls"
+	bl_tree
+	STUB_KEEP=1 GH_REAP_SELF=800010 bl_run images/gh-runner/reap.sh
+	((bl_rc == 1)) && [[ $bl_calls != *'kill -9 800011'* ]] ||
+		add reap.sh builtin "without kill-listener a survivor must fail and leave the listener alone, got $bl_rc: $bl_calls"
+	bl_tree
+	STUB_KEEP=1 GH_REAP_SELF=800010 bl_run images/gh-runner/reap.sh bogus-arg
+	((bl_rc == 1)) && [[ $bl_calls != *'kill -9 800011'* ]] || add reap.sh builtin "an unknown argument must not kill the listener"
+
+	bl_reset
+	bl_set 900101 x 1 "$UID"
+	STUB_SPAWN=1 STUB_KEEP=1 bl_run images/gh-runner/reap.sh
+	((bl_rc == 1)) && [[ $bl_err == *'still appearing after 10 passes'* ]] ||
+		add reap.sh builtin "a process that respawns forever must fail reap.sh after 10 passes, got $bl_rc: $bl_err"
+	(($(bl_count 'kill -STOP') <= 11)) && [[ $bl_calls != *'kill -9'* ]] ||
+		add reap.sh builtin "reap.sh must stop freezing after 10 passes and kill nothing when it gives up: $bl_calls"
+	bl_reset
+	bl_set 900101 x 1 "$UID"
+	STUB_SPAWN=1 bl_run images/gh-runner/reap.sh
+	((bl_rc == 1)) || add reap.sh builtin "respawn: a chain longer than 10 passes must fail even when the kill works, got $bl_rc"
+
+	GH_PROC_DIR=$fx/proc-empty bl_run images/gh-runner/reap.sh
+	((bl_rc == 1)) && [[ $bl_err == *'cannot list'* ]] || add reap.sh builtin "a process list with no pid must fail closed, got $bl_rc: $bl_err"
+	GH_PROC_DIR=$fx/no-such-dir bl_run images/gh-runner/reap.sh
+	((bl_rc == 1)) || add reap.sh builtin "a missing process directory must fail closed, got $bl_rc"
+
+	# clean.sh (AC-019: which paths each mode wipes, the exit codes, the logged failures)
+	w=$wk
+	bl_run images/gh-runner/clean.sh start
+	want="chmod -R u+rwX -- $w/_tool"$'\n'"rm -rf -- $w/_tool"$'\n'"chmod -R u+rwX -- $fx/tmpd/t"$'\n'"rm -rf -- $fx/tmpd/t"
+	want+=$'\n'"chmod -R u+rwX -- $w/_home"$'\n'"rm -rf -- $w/_home"$'\n'"mkdir -p -m 700 $w/_home"$'\n'"df -Pk $w"
+	((bl_rc == 0)) && [[ $bl_calls == "$want" ]] ||
+		add clean.sh builtin "start mode must wipe only _tool, /tmp contents and _home, then check space (rc $bl_rc), got: $bl_calls"
+	STUB_AVAIL=1000 bl_run images/gh-runner/clean.sh start
+	((bl_rc == 1)) && [[ $bl_err == *'disk low'* ]] || add clean.sh builtin "start mode under 2 GiB free must exit 1 with 'disk low', got $bl_rc: $bl_err"
+	STUB_AVAIL=2097151 bl_run images/gh-runner/clean.sh start
+	((bl_rc == 1)) || add clean.sh builtin "start mode one KiB under 2 GiB must fail, got $bl_rc"
+	STUB_AVAIL=2097152 bl_run images/gh-runner/clean.sh start
+	((bl_rc == 0)) || add clean.sh builtin "start mode with exactly 2 GiB free must pass, got $bl_rc"
+
+	bl_run images/gh-runner/clean.sh
+	((bl_rc == 0)) || add clean.sh builtin "the full wipe must exit 0 when every removal works, got $bl_rc: $bl_err"
+	for e in job1 _tool _actions _other .hidden link; do
+		[[ $bl_calls == *"rm -rf -- $w/$e"* ]] || add clean.sh builtin "the full wipe did not remove $w/$e: $bl_calls"
+	done
+	[[ $bl_calls != *"-- $w/_temp"* ]] || add clean.sh builtin "the full wipe touched _temp"
+	[[ $bl_calls == *"rm -rf -- $fx/tmpd/t"* && $bl_calls == *"mkdir -p -m 700 $w/_home"* ]] ||
+		add clean.sh builtin "the full wipe must empty /tmp and recreate _home 0700"
+	[[ $bl_calls != *"chmod -R u+rwX -- $w/link"* && $bl_calls == *"chmod -R u+rwX -- $w/job1"* ]] ||
+		add clean.sh builtin "chmod must skip a symlink (never follow it) and cover a real directory"
+	[[ $bl_calls != *'df '* ]] || add clean.sh builtin "the full wipe must not check disk space"
+
+	STUB_RM_FAIL=1 bl_run images/gh-runner/clean.sh
+	((bl_rc == 2)) && [[ $bl_err == *"clean: cannot remove $w/job1"* ]] || add clean.sh builtin "a failed removal must be logged and exit 2, got $bl_rc: $bl_err"
+	[[ $bl_calls == *"mkdir -p -m 700 $w/_home"* ]] || add clean.sh builtin "a failed removal must not stop the rest of the wipe"
+	STUB_CHMOD_FAIL=1 bl_run images/gh-runner/clean.sh
+	((bl_rc == 2)) && [[ $bl_err == *"clean: chmod failed under $w/job1"* && $bl_calls == *"rm -rf -- $w/job1"* ]] ||
+		add clean.sh builtin "a failed chmod must be logged, exit 2 and still try the removal, got $bl_rc: $bl_err"
+	STUB_MKDIR_FAIL=1 bl_run images/gh-runner/clean.sh
+	((bl_rc == 2)) || add clean.sh builtin "a failed _home mkdir must exit 2, got $bl_rc"
+	STUB_RM_FAIL=1 STUB_AVAIL=1000 bl_run images/gh-runner/clean.sh start
+	((bl_rc == 1)) || add clean.sh builtin "start mode with a removal failure and low disk reports the disk (exit 1), got $bl_rc"
+	GH_CLEAN_WORK=relative/path bl_run images/gh-runner/clean.sh
+	((bl_rc == 1)) && [[ -z $bl_calls ]] || add clean.sh builtin "a relative work path must exit 1 before any removal, got $bl_rc: $bl_calls"
+	GH_CLEAN_TMP=tmp bl_run images/gh-runner/clean.sh
+	((bl_rc == 1)) && [[ -z $bl_calls ]] || add clean.sh builtin "a relative tmp path must exit 1 before any removal, got $bl_rc: $bl_calls"
+
+	# the hooks, run from copies whose shebangs name this bash (a copy needs the exec bit, which the
+	# committed placeholders carry, and dilu-runner has no /bin/bash).
+	bl_install() { # src dst
+		local s
+		s=$(<"$1")
+		printf '#!%s\n%s\n' "$BASH" "${s#*$'\n'}" >"$2"
+	}
+	bl_install images/gh-runner/reap.sh "$hc/reap.sh"
+	bl_install images/gh-runner/clean.sh "$hc/clean.sh"
+	bl_install images/gh-runner/hooks/job-started.sh "$hc/hooks/job-started.sh"
+	bl_install images/gh-runner/hooks/job-completed.sh "$hc/hooks/job-completed.sh"
+	printf '#!%s\nprobe() { return "${STUB_PROBE_RC:-0}"; }\n' "$BASH" >"$hc/probe.sh"
+
+	bl_reset
+	bl_set 900001 x 1 "$UID"
+	bl_run "$hc/hooks/job-completed.sh"
+	((bl_rc == 0)) && [[ $bl_calls == *'kill -9 900001'* && $bl_calls == *"rm -rf -- $w/job1"* ]] ||
+		add job-completed.sh builtin "the hook must reap the stray, then wipe the workspace, exit 0 (rc $bl_rc): $bl_calls"
+	[[ ${bl_calls%%kill -9*} != *'rm -rf'* ]] || add job-completed.sh builtin "the wipe ran before the reap"
+
+	bl_reset
+	bl_set 800010 hook 800011 "$UID"
+	bl_set 800011 Runner.Listener 1 "$UID"
+	bl_set 900001 x 1 "$UID"
+	STUB_KEEP=1 GH_REAP_SELF=800010 bl_run "$hc/hooks/job-completed.sh"
+	((bl_rc == 0)) && [[ $bl_calls == *'kill -9 800011'* && $bl_calls == *"rm -rf -- $w/job1"* ]] ||
+		add job-completed.sh builtin "an unreapable stray must kill the listener, still wipe, and the hook must exit 0 (rc $bl_rc): $bl_calls"
+	STUB_KEEP=1 STUB_RM_FAIL=1 GH_REAP_SELF=800010 bl_run "$hc/hooks/job-completed.sh"
+	((bl_rc == 0)) || add job-completed.sh builtin "the hook must exit 0 even when the reap and the wipe both fail, got $bl_rc"
+
+	bl_reset
+	bl_set 900001 x 1 "$UID"
+	bl_run "$hc/hooks/job-started.sh"
+	((bl_rc == 0)) && [[ $bl_calls == *'kill -9 900001'* && $bl_calls == *"rm -rf -- $w/_tool"* && $bl_calls == *"df -Pk"* ]] ||
+		add job-started.sh builtin "the happy path must reap, wipe _tool and HOME, check space and exit 0 (rc $bl_rc): $bl_calls"
+	[[ $bl_calls != *"-- $w/job1"* && $bl_calls != *"-- $w/_actions"* && $bl_calls != *"-- $w/_temp"* ]] ||
+		add job-started.sh builtin "job-started removed the job's workspace, actions or _temp: $bl_calls"
+	STUB_PROBE_RC=1 bl_run "$hc/hooks/job-started.sh"
+	((bl_rc == 1)) && [[ -z $bl_calls ]] || add job-started.sh builtin "a failed probe must fail the job before any kill or removal, got $bl_rc: $bl_calls"
+	bl_reset
+	bl_set 800010 hook 800011 "$UID"
+	bl_set 800011 Runner.Listener 1 "$UID"
+	bl_set 900001 x 1 "$UID"
+	STUB_KEEP=1 GH_REAP_SELF=800010 bl_run "$hc/hooks/job-started.sh"
+	((bl_rc == 1)) && [[ $bl_calls != *'rm -rf'* && $bl_calls != *'kill -9 800011'* ]] ||
+		add job-started.sh builtin "a stray that cannot be killed must fail the job, before any wipe, without killing the listener (rc $bl_rc): $bl_calls"
+	bl_reset
+	STUB_RM_FAIL=1 bl_run "$hc/hooks/job-started.sh"
+	((bl_rc == 0)) && [[ $bl_err == *'clean: cannot remove'* ]] || add job-started.sh builtin "a removal failure is logged and must not fail the job, got $bl_rc: $bl_err"
+	STUB_AVAIL=1000 bl_run "$hc/hooks/job-started.sh"
+	((bl_rc == 1)) || add job-started.sh builtin "low disk must fail the job, got $bl_rc"
+
+	# put the committed placeholders back so a local run leaves the tree clean
+	ph=$'#!/bin/bash\n# placeholder: tests/image.sh writes the real script here at run time, because dilu-runner has no cp\nexit 99'
+	for e in reap.sh clean.sh probe.sh hooks/job-started.sh hooks/job-completed.sh; do printf '%s\n' "$ph" >"$hc/$e"; done
+	bl_reset
+	unset -f kill rm chmod mkdir df bl_set bl_reset bl_tree bl_run bl_count bl_install
+	unset GH_PROC_DIR GH_CLEAN_WORK GH_CLEAN_TMP BL_LOG
+	[[ -d $bl_dir ]] && command -v rm >/dev/null && rm -f "$bl_dir/image-builtin.$$"
+fi
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
 	real_fail=1

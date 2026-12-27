@@ -685,6 +685,32 @@ if [[ -f $runner ]]; then
 	logtxt=$(<"$runlog")
 	((${#logtxt} < 1048576)) || bad "the log was not truncated (${#logtxt} bytes)"
 	[[ $logtxt != "$big"* ]] || bad "the old log content is still at the top"
+
+	# Lifecycle simulation: the runs a VM sees one after another, each with the stubs set the way the
+	# previous run left the VM (first install, a no-change re-run, an upgrade met by a busy runner and
+	# retried, a registration failure that heals, a missing DOCKER-USER chain that heals).
+	t AC-003 "lifecycle: install, re-run, busy upgrade then retry, failed registration then retry, missing chain then retry"
+	absent
+	run_copy "$text"
+	[[ $rc == 0 && $out == *'vm-runner: ok' ]] || bad "step 1 first install: exit $rc: $out"
+	[[ $(count 'docker run -d*') == 1 && $(count 'docker volume create*') == 2 ]] || bad "step 1: want one container and two volumes created"
+	present
+	RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out != *' changed'* && $(count 'docker run -d*') == 0 && $(count 'docker rm*') == 0 ]] || bad "step 2 re-run with no change: exit $rc: $out"
+	STUB_LABEL=0-old STUB_BUSY=1 RT= RR= run_copy "$text"
+	[[ $rc == 75 && $(count 'docker stop*') == 0 && $(count 'docker run -d*') == 0 ]] || bad "step 3 upgrade with a busy runner: exit $rc, want 75 and nothing stopped"
+	STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $rc == 0 && $(count 'docker run -d*') == 1 && $(count 'docker rename gh-runner gh-runner-old*') == 1 && $(count 'docker rm gh-runner-old*') == 1 ]] ||
+		bad "step 4 the retry of the upgrade once idle: exit $rc, run $(count 'docker run -d*'), rename $(count 'docker rename gh-runner gh-runner-old*'), rm old $(count 'docker rm gh-runner-old*')"
+	STUB_FAIL_REG=1 run_copy "$text"
+	[[ $rc != 0 && $rc != 75 && $(count 'docker run -d*') == 0 && $(count 'docker start gh-runner*') -ge 1 ]] || bad "step 5 registration failure: exit $rc, the old runner must be started again and nothing replaced"
+	run_copy "$text"
+	[[ $rc == 0 && $out == *'vm-runner: ok' ]] || bad "step 6 retry after the registration failure: exit $rc: $out"
+	STUB_NO_CHAIN=1 RT= RR= run_copy "$text"
+	[[ $rc != 0 && $rc != 75 && $(count 'docker run -d*') == 0 && $(count 'docker stop gh-runner*') -ge 1 ]] || bad "step 7 missing DOCKER-USER chain: exit $rc, the running container must be stopped and nothing started"
+	RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out != *' changed'* ]] || bad "step 8 chain back: exit $rc: $out"
+	absent
 fi
 
 # --- the run container's argv (AC-007, I8) ----------------------------------------------------------
