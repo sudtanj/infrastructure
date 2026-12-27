@@ -4,21 +4,22 @@
 
 **Created**: 2026-12-27
 
-**Status**: Draft. Builds on `006-docker-images` (PR 15, not merged yet): merge 006 first.
+**Status**: Draft. Builds on `006-docker-images` (merge it first).
 
 **Input**: "Move the feiyi Docker image publish here with the newest Claude Code and Codex CLI versions. It should also run a checker periodically and publish a new image version when a dependency has an update."
 
 ## Who and why
 
-The owner publishes `docker.io/sudtanj/feiyi` from another repository today. Its Dockerfile asks for `latest` of Claude Code, Codex and the feiyi daemon at build time, so the image only changes when someone triggers a build, and nothing records which versions went into it. The owner wants the image under the 006 pipeline (`docker-images/feiyi/`), with every dependency version written in the repository, and a daily check that proposes bumps and ships them without a manual step.
+The owner publishes `docker.io/sudtanj/feiyi` from another repository today. Its Dockerfile asks for `latest` of Claude Code, Codex and the feiyi daemon at build time, so the image changes only when someone triggers a build, and nothing records which versions went into it. The owner wants the image under the 006 pipeline, every version written in the repository, and a daily check that proposes bumps and ships them without a manual step.
 
 Decisions the owner already made, treated as fixed:
 
-- Folder `docker-images/feiyi/`, repository `docker.io/sudtanj/feiyi` (exists on Docker Hub).
-- Tags: `sha-<12>`, `latest`, and a readable tag naming the Claude Code and Codex versions. This is an exception to 006's "only `sha-<12>`" rule, scoped narrowly (FR-004).
-- Every dependency version is pinned in a versions file in the image folder and reaches the build as build arguments.
-- A daily scheduled checker finds the newest Claude Code, Codex CLI and feiyi release (and gh, jadx). On a change it opens a bot pull request that edits the pins. CI builds and smoke-tests it. The pull request merges itself on green, and the merge triggers the normal 006 publish.
-- `infrastructure-tools` is not touched. Both repositories may push `sudtanj/feiyi:latest` until the owner retires the old publisher (known race, R1).
+- Folder `docker-images/feiyi/`, repository `docker.io/sudtanj/feiyi`.
+- Pins live in `docker-images/feiyi/versions.env`. The tags live in `docker-images/feiyi/tags`, one literal tag per line. Both are rewritten by the checker. Other images keep `sha-<12>` only.
+- A daily checker, running with `GITHUB_TOKEN` only (no GitHub App, no second Bitwarden project, no guard workflow), opens a bot pull request, starts its checks by `workflow_dispatch`, and enables auto-merge.
+- Cooldown: Claude Code and Codex releases are adopted only when at least 72 hours old. feiyi is the owner's own rolling release and has no cooldown.
+- gh and jadx stay hand-pinned in the Dockerfile.
+- `infrastructure-tools` is not touched. Both repositories may push `sudtanj/feiyi:latest` until the owner retires the old publisher (R1).
 
 How it works is in [plan.md](./plan.md).
 
@@ -26,114 +27,107 @@ How it works is in [plan.md](./plan.md).
 
 ### User Story 1 - The feiyi image publishes from this repository (Priority: P1)
 
-The owner merges the 007 pull request. `feiyi` is built from pinned versions, smoke-tested without credentials, and pushed as `sha-<12>`, `latest` and `claude-<v>-codex-<v>`.
+The owner merges 007. `feiyi` is built from pinned versions, smoke-tested offline, and pushed as `sha-<12>` plus every tag in its `tags` file.
 
-**Independent Test**: the smoke script against a built image; text checks on the workflow and the tag file; the first publish after merge.
+**Independent Test**: the smoke script against a built image; text checks on the workflow, the Dockerfile and the tag file; the first publish after merge.
 
 **Acceptance Scenarios**:
 
-1. **AC-001** **Given** the pins in `versions.env`, **When** `feiyi` is built, **Then** the build arguments come from that file and no dependency version is read from anywhere else.
-2. **AC-002** **Given** a built image, **When** `smoke.sh` runs with no network and no credential, **Then** `claude --version` and `codex --version` print the pinned versions, `feiyi --help` exits 0 without starting the daemon, the `feiyi` binary hashes to the pinned value, and `gh` and `jadx` report the pinned versions.
-3. **AC-003** **Given** a push to `main` that selects `feiyi` and passes, **When** publish ends, **Then** `sha-<12>`, `latest` and `claude-<claude version>-codex-<codex version>` all resolve to the digest the summary shows, and an anonymous inspect of each passes.
-4. **AC-004** **Given** an image folder without a `tags` file (every image but `feiyi`), **When** publish runs, **Then** it pushes `sha-<12>` only.
-5. **AC-005** **Given** a changed pin whose binary no longer matches its recorded SHA-256, **When** the image builds, **Then** the build fails.
+1. **AC-001** **Given** `versions.env`, **When** `feiyi` is built, **Then** the build arguments come from that file and no pinned version is read from anywhere else.
+2. **AC-002** **Given** a built image, **When** `smoke.sh` runs with `--network none`, the entrypoint bypassed and no credential, **Then** `claude --version` and `codex --version` print the pinned versions, the `feiyi` binary hashes to the pinned value, and `feiyi --help` exits 0 and prints text (the source handles `--help` before it loads config or starts any listener, checked 2026-12-27).
+3. **AC-003** **Given** a push to `main` that selects `feiyi` and passes, **When** publish ends and `GITHUB_SHA` is still the head of `main`, **Then** `sha-<12>` and every tag of the `tags` file resolve to one digest, and an anonymous inspect of each passes.
+4. **AC-004** **Given** an image folder without `tags` (every image but `feiyi`), **When** publish runs, **Then** it pushes `sha-<12>` only.
+5. **AC-005** **Given** a pin whose binary no longer matches its recorded SHA-256, **When** the image builds, **Then** the build fails.
+6. **AC-006** **Given** a `tags` file with an invalid line (bad characters, `sha-` prefix in any case, reserved name, duplicate, more than 5 lines, no final newline), **When** the image builds, **Then** that image fails. **Given** `GITHUB_SHA` is no longer the head of `main` at publish, **Then** only `sha-<12>` is pushed and the summary says why.
 
 ---
 
 ### User Story 2 - A daily check turns new upstream releases into a published image (Priority: P1)
 
-Each day a workflow resolves the newest stable Claude Code, Codex, feiyi, gh and jadx. If any differs from `versions.env`, it opens one bot pull request that changes that file. CI builds and tests the pull request, it merges on green, and the merge publishes.
+Each day a workflow resolves the newest eligible Claude Code and Codex and the current feiyi. If a pin changes, it opens one bot pull request, runs the checks on it, and enables auto-merge. After the merge it publishes. A second part of the same run notices when `main` has no published image for its pins and publishes it.
 
-**Independent Test**: run the resolver against canned upstream answers; run the guard against canned pull request data.
+**Independent Test**: run the resolver and the proposer against canned upstream answers and a stub `gh` and `git`.
 
 **Acceptance Scenarios**:
 
-1. **AC-006** **Given** upstream matches `versions.env`, **When** the checker runs, **Then** it opens nothing and exits green.
-2. **AC-007** **Given** one upstream version is newer, **When** the checker runs, **Then** exactly one pull request exists from the fixed bot branch, it changes only `docker-images/feiyi/versions.env`, and auto-merge is enabled on it.
-3. **AC-008** **Given** a bot pull request is already open, **When** the checker finds a different answer, **Then** it updates that pull request's branch and opens no second one.
-4. **AC-009** **Given** Codex has a newer prerelease and an older stable release, **When** the checker resolves, **Then** it picks the stable one. A tag that does not match `rust-v<major>.<minor>.<patch>` aborts the run.
-5. **AC-010** **Given** an upstream answer that is empty, malformed, or a checksum that does not match its companion file, **When** the checker runs, **Then** it changes nothing and the run fails.
-6. **AC-011** **Given** a bot pull request open for more than 48 hours, **When** the checker runs, **Then** the run fails with a message naming the pull request, so a stuck bump is not silent.
-7. **AC-012** **Given** the merge of a bot pull request, **When** `main` receives it, **Then** the push run selects `feiyi` and publishes (verified live, R3).
+1. **AC-007** **Given** upstream equals `versions.env`, **When** the checker runs, **Then** it opens nothing and exits green.
+2. **AC-008** **Given** one eligible version is newer, **When** the checker runs, **Then** exactly one pull request exists from `bot/feiyi-versions`, assigned to the repository owner, changing only `versions.env` and `tags`; `test` and `build` were dispatched on its head; auto-merge is enabled when the repository variable `FEIYI_AUTOMERGE` is `true`.
+3. **AC-009** **Given** a bot pull request is open and the answer differs, **When** the checker runs, **Then** it rewrites that branch, dispatches the checks on the new head, and opens no second pull request.
+4. **AC-010** **Given** Claude Code `X` published 20 hours ago and `W` published 100 hours ago, **When** the checker resolves, **Then** it picks `W` (the newest at least 72 hours old and not older than the pin). Codex follows the same rule on `published_at`.
+5. **AC-011** **Given** Codex has a newer prerelease, **Then** the checker picks the newest stable one. A stable tag that does not match `rust-v<x>.<y>.<z>` aborts the run.
+6. **AC-012** **Given** an empty or malformed answer, a manifest signature that fails, a signing key whose fingerprint differs from the pin, a manifest whose `version` differs from the requested one, or a hash that does not match its companion, **When** the checker runs, **Then** it changes nothing and the run fails.
+7. **AC-013** **Given** every eligible version is older than the pin, **Then** the pin stays; the checker never downgrades.
+8. **AC-014** **Given** a tag of `tags` is missing on Docker Hub, **When** the checker runs, **Then** it dispatches `docker-images.yml` with `image=feiyi` on `main`. **Given** it was already missing and a dispatched run from the last 36 hours has completed, **Then** the run also fails red.
+9. **AC-015** **Given** auto-merge is on, **When** the bump pull request merges, **Then** the checker dispatches the publish on `main` within its run; if the merge does not happen within 60 minutes it stops and the daily backstop (AC-014) covers it.
+10. **AC-016** **Given** the checker's working tree after writing, **When** it differs from `main` in any path but `docker-images/feiyi/versions.env` and `docker-images/feiyi/tags`, **Then** the checker aborts before it pushes.
 
 ---
 
-### User Story 3 - A bot pull request can change nothing but the pins (Priority: P1)
+### User Story 3 - Auto-merge is limited to the checker's bump (Priority: P1)
 
-The repository is public and `main` is protected by a ruleset. Auto-merge is on only for the checker's pull requests, and a required check proves such a pull request touches one file with valid contents.
-
-**Independent Test**: run the guard script against canned file lists and file contents.
+The repository is public and `main` is protected by a ruleset. Auto-merge is enabled only by the checker, only on its own pull request, only after `test` and `build` are required checks.
 
 **Acceptance Scenarios**:
 
-1. **AC-013** **Given** a pull request authored by a bot account other than Dependabot, **When** its changed files are anything but exactly `docker-images/feiyi/versions.env`, **Then** the `guard` check fails.
-2. **AC-014** **Given** that pull request touches only that file, **When** a line has an unknown key, a value outside its pattern, a duplicate key or a missing key, **Then** the `guard` check fails.
-3. **AC-015** **Given** a pull request edits the guard workflow or script, **When** the guard runs, **Then** it runs the version from `main`, never the pull request's.
-4. **AC-016** **Given** a pull request from a human or from Dependabot, **When** the guard runs, **Then** it passes without comment and the ruleset still requires `test` and `build`.
-5. **AC-017** **Given** a bot pull request with a red `build`, `test` or `guard`, **When** auto-merge is enabled, **Then** it does not merge.
+1. **AC-017** **Given** the live test of task T001 (a dispatched run on a branch), **Then** `test` and `build` reported by `workflow_dispatch` runs satisfy the required checks of that pull request and `GITHUB_TOKEN` auto-merge merges it. If not, the fallback appendix of the plan replaces the design.
+2. **AC-018** **Given** a bot pull request with a red `build` or `test`, **Then** it does not merge.
+3. **AC-019** **Given** a human or Dependabot pull request, **Then** it follows the normal review and the same required checks; the checker never enables auto-merge on it.
 
 ---
 
 ### User Story 4 - The owner can force a check or a rebuild (Priority: P2)
 
-The owner starts the checker by hand, or starts the 006 workflow by hand for `feiyi`. A manual image run on `main` republishes `feiyi` from the current pins and moves `latest` to it.
-
-**Acceptance Scenarios**:
-
-1. **AC-018** **Given** a manual checker run, **When** it finishes, **Then** it behaves as a scheduled run.
-2. **AC-019** **Given** a manual image run naming `feiyi` on `main`, **When** it finishes, **Then** the three tags point at the new digest.
+1. **AC-020** **Given** a manual checker run, **Then** it behaves as a scheduled run.
+2. **AC-021** **Given** a manual image run naming `feiyi` on `main`, **Then** every tag moves to the new digest.
 
 ---
 
 ### Edge Cases
 
-- **Upstream feiyi rolls between the bot PR build and the merge build**: the pinned hash no longer matches, the build on `main` fails closed, and the next daily run bumps again (AC-005).
-- **Claude Code `latest` is newer than `stable`**: the checker follows `latest`, the channel the installer follows (decision in plan, D4).
-- **A new version breaks the smoke test**: the pull request stays red and open; the next run updates it; after 48 hours the checker run fails (AC-011).
-- **Only gh, jadx or feiyi changed**: the readable tag is unchanged and moves to the new image. `sha-<12>` identifies the exact build.
-- **The repository is idle for 60 days**: GitHub disables scheduled workflows. Daily bumps count as activity; a dormant upstream is the only way to hit this (R5).
-- **Two pushes publish `feiyi` out of order**: `latest` can point at the older build until the next publish (R1).
-- **The bot branch exists with no open pull request** (closed by hand): the next run deletes the stale branch, recreates it from `main` through the API and opens a new pull request.
+- **feiyi rolls between the bot PR build and the merge build**: the pinned hash no longer matches, the build on `main` or in the dispatched publish fails closed, and the next daily run bumps again (AC-005).
+- **Claude Code or Codex release is pulled upstream**: the URL for an old pin is immutable, so old pins keep building. A withdrawn newest version is simply never selected again once the registry drops it; a pin newer than every candidate stays (AC-013).
+- **A new version breaks the smoke test**: the pull request stays red and open; the next run rewrites it. The assignee gets GitHub's notifications; there is no stale alarm.
+- **The merge by `GITHUB_TOKEN` fires no `push` run**: the checker polls for the merge and dispatches the publish itself; the daily check is the backstop.
+- **The repository is idle for 60 days**: GitHub disables scheduled workflows. Merged bumps count as activity. The runbook has a monthly `gh workflow list --all` check for `disabled_inactivity`.
+- **The bot branch exists with no open pull request**: the checker force-pushes it anew from `main` and opens a pull request.
+- **Two publishes finish out of order**: extra tags are pushed only when `GITHUB_SHA` is the head of `main`, so `latest` cannot move backwards.
+- **Alpine 3.23 reaches end of life**: Dependabot bumps the `FROM` line.
 
 ## Requirements *(mandatory)*
 
 ### Functional Requirements
 
-- **FR-001**: `docker-images/feiyi/` MUST hold the Dockerfile, `entrypoint.sh`, `configure-codex-provider.sh`, `README.md`, `versions.env`, `tags`, `smoke.sh` and `.dockerignore`, and no file with a secret or real identifier.
-- **FR-002**: An image folder MAY hold `versions.env` (lines `KEY=value`). The 006 build step MUST pass each valid line as `--build-arg`, and `smoke.sh` MUST read the same file. A key must match `^[A-Z][A-Z0-9_]*$`, a value `^[A-Za-z0-9._-]+$`; anything else fails that image.
-- **FR-003**: The feiyi Dockerfile MUST have no default for any version argument, MUST download each binary from a versioned URL (feiyi: the rolling URL) and verify it against a pinned SHA-256, and MUST NOT pipe a remote script to a shell.
-- **FR-004**: An image folder MAY hold `tags`: one tag template per line, with `${KEY}` replaced from `versions.env`. The `build` job expands it, writes the result into the artifact, and `publish` pushes each tag after validating it against `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`, never beginning with `sha-`. `publish` reads no repository file for this. An image with no `tags` file gets `sha-<12>` only. The feiyi file holds `latest` and `claude-${CLAUDE_CODE_VERSION}-codex-${CODEX_VERSION}`.
-- **FR-005**: `smoke.sh` MUST run every container with `--network none`, a bypassed entrypoint, no credential and no daemon start. It MUST NOT run `feiyi` without `--help`.
-- **FR-006**: A scheduled workflow MUST run once a day and be startable by hand. Its `resolve` job MUST hold no secret and no token and MUST write the candidate `versions.env` as a one-day artifact. Its `propose` job MUST run from `main`, in an environment limited to `main`, and MUST check the artifact against the grammar of FR-002 before using it.
-- **FR-007**: The checker MUST resolve versions as follows: Claude Code from the `latest` file on `downloads.claude.ai/claude-code-releases` plus the `linux-x64-musl` checksum of that version's `manifest.json`; Codex, gh and jadx from the redirect of `/releases/latest` on GitHub (stable releases only), hashing the downloaded asset only when the version changed; feiyi from the published `feiyi-x86_64-linux-musl.sha256` of the rolling release.
-- **FR-008**: The checker MUST open its pull request through a GitHub App installation token (a token from `GITHUB_TOKEN` does not start pull request workflows). The App holds contents and pull-requests write on this repository only. The token lives one hour; the App id and private key live in Bitwarden.
-- **FR-009**: A `pull_request_target` workflow `bot-pr-guard.yml` MUST provide the required check `guard`. It MUST NOT check out pull request code, MUST hold no secret and only `pull-requests: read` and `contents: read`, and MUST run the guard script from `main`.
-- **FR-010**: For a pull request authored by a bot account other than `dependabot[bot]`, `guard` MUST fail unless the changed files are exactly `docker-images/feiyi/versions.env` and its contents at the head commit match the grammar, hold exactly the expected keys once, and no other lines.
-- **FR-011**: The `main` ruleset MUST require the checks `test`, `build` and `guard`. The repository MUST allow auto-merge. Because `build` becomes required, the `pull_request` trigger of `docker-images.yml` MUST drop its `paths:` filter (an empty selection is a seconds-long green run); the `push` filter stays.
-- **FR-012**: The checker MUST enable auto-merge (squash) on the pull request it opened and on no other.
-- **FR-013**: `README.md` and `CLAUDE.md` MUST describe the feiyi image, the checker, the guard and the two new environments in this pull request. The constitution MUST be amended to 1.5.0 as in the plan.
-- **FR-014**: `infrastructure-tools` MUST stay unchanged.
+- **FR-001**: `docker-images/feiyi/` MUST hold `Dockerfile`, `entrypoint.sh`, `configure-codex-provider.sh`, `README.md`, `versions.env`, `tags`, `smoke.sh` and `.dockerignore`, and no secret or real identifier.
+- **FR-002**: `versions.env` MUST hold exactly the keys `CLAUDE_CODE_VERSION`, `CLAUDE_CODE_SHA256`, `CODEX_VERSION`, `CODEX_SHA256`, `FEIYI_SHA256`, in that order, each once, versions `x.y.z`, hashes 64 lowercase hex, `\n` line ends, final newline, nothing else. The checker validates this before writing; the build validates the generic form (key `^[A-Z][A-Z0-9_]*$`, value `^[A-Za-z0-9._-]+$`, no duplicate, final newline) and passes each line as `--build-arg`.
+- **FR-003**: The Dockerfile MUST NOT give a default to a `versions.env` key, MUST fetch each binary from a fixed official host over HTTPS with a SHA-256 check (`ADD --checksum` or `sha256sum -c`), MUST NOT pipe a remote script to a shell, MUST use only the validated build arguments (never source or execute the file), and MUST quote every `${X}` in shell.
+- **FR-004**: `tags` is opt-in per image: at most 5 lines, one tag per line, each `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`, no duplicate, not starting with `sha-` in any case, not `smoke`, final newline, no templating. `build` validates it and copies it into the artifact; `publish` treats it as data, re-validates, and pushes the tags after the verified `sha-<12>` push only while `GITHUB_SHA` is the head of `main`. No `tags` file means `sha-<12>` only. The feiyi file holds `latest`, `claude-<v>-codex-<v>` and `feiyi-<first 12 of FEIYI_SHA256>`.
+- **FR-005**: `smoke.sh` MUST run every container with `--network none` and the entrypoint bypassed, with no credential, and MUST NOT run `feiyi` except with `--help`.
+- **FR-006**: `feiyi-versions.yml` MUST run once a day at a non-round minute and by `workflow_dispatch`, with `permissions` exactly `contents: write`, `pull-requests: write`, `actions: write`, and no secret other than `github.token`. It MUST have no `pull_request*` trigger and no `${{` in a `run:` block.
+- **FR-007**: Resolution MUST follow the plan (D3): Claude Code from the npm `time` map with a signature-verified `manifest.json` from `downloads.claude.ai`; Codex from the GitHub releases API; feiyi from its `.sha256` cross-checked by hashing the download. Cooldown 72 hours for Claude Code and Codex. Never downgrade. Every `curl` uses `--proto '=https' --max-redirs 5 --fail --max-time`, and API calls use `GH_TOKEN=github.token`.
+- **FR-008**: The checker MUST open or update the one pull request from `bot/feiyi-versions` assigned to the repository owner, dispatch `docker-images.yml` (`image=feiyi`) and `ci.yml` on that branch, and enable squash auto-merge on it only when `vars.FEIYI_AUTOMERGE` is `true`.
+- **FR-009**: `ci.yml` MUST gain a `workflow_dispatch` trigger. The `pull_request` trigger of `docker-images.yml` MUST drop its `paths:` filter so `build` reports on every pull request; the `push` filter stays and gains `scripts/ci/image-inputs.sh`.
+- **FR-010**: The checker MUST check the published tags of `main` against Docker Hub and dispatch the publish when one is missing (AC-014).
+- **FR-011**: `build` MUST write a `df -h` line to the step summary.
+- **FR-012**: `README.md` and `CLAUDE.md` MUST describe the image, the checker, the owner steps and the runbook. The constitution MUST be amended to 1.5.0 as in the plan. `infrastructure-tools` MUST stay unchanged.
 
 ### Key Entities
 
-- **Pin**: one line of `versions.env`: a version or a SHA-256, one per dependency.
-- **Bot pull request**: the one open pull request from branch `bot/feiyi-versions`, authored by the App.
-- **Readable tag**: `claude-<v>-codex-<v>`, moves when any other pin changes.
+- **Pin**: one line of `versions.env`.
+- **Bot pull request**: the one open pull request from `bot/feiyi-versions`, written only by the checker from `main`.
+- **Cooldown**: the minimum age, 72 hours, of a Claude Code or Codex release before the checker adopts it.
 
 ## Success Criteria *(mandatory)*
 
-### Measurable Outcomes
-
-- **SC-001**: Within 36 hours of a new stable Claude Code or Codex release, `sudtanj/feiyi:latest` carries it, with no manual step, when CI is green.
-- **SC-002**: From the repository alone, anyone can name the version of every dependency in a given `sha-<12>` image: `versions.env` at that commit.
-- **SC-003**: No bot pull request merges with a changed path outside `docker-images/feiyi/versions.env`.
-- **SC-004**: The App private key, the Bitwarden access tokens and the Docker Hub token appear zero times in the logs and summaries of a checker run and a publish run.
+- **SC-001**: A new stable Claude Code or Codex release reaches `sudtanj/feiyi:latest` within 4 days (72 hours of cooldown plus the next daily run and the build), with no manual step, when checks are green.
+- **SC-002**: From the repository alone, anyone can name every pinned version of a `sha-<12>` image: `versions.env` at that commit.
+- **SC-003**: No bot pull request merges with a changed path outside `docker-images/feiyi/versions.env` and `docker-images/feiyi/tags`.
+- **SC-004**: The checker holds no secret; the Docker Hub token appears zero times in any log.
 - **SC-005**: A day with no upstream change costs one short run and no pull request.
 
 ## Assumptions
 
-- Owner setup is in [quickstart.md](./quickstart.md) and is done before the first checker run. Until the App exists the checker run fails at token creation and nothing else changes.
-- The feiyi, Claude Code, Codex, gh and jadx releases are public and downloadable without a token.
-- Only `linux/amd64` is built (GitHub-hosted runner, the feiyi VM). Arm builds are out of scope.
-- Dependabot keeps watching the Alpine base image and the actions; its pull requests are not auto-merged.
-- Out of scope: a version tag for feiyi itself (upstream has none), tag retention, signing, changing `infrastructure-tools`, deleting the old publisher.
+- Owner setup is in [quickstart.md](./quickstart.md), in that order.
+- Upstream releases are public and downloadable without a token.
+- Only `linux/amd64` is built (noted in the image README). Arm is out of scope.
+- Dependabot keeps watching the Alpine `FROM` line and the actions; its pull requests are not auto-merged.
+- Out of scope: tracking gh and jadx, a feiyi version tag, tag retention, signing, changing `infrastructure-tools`, deleting the old publisher.

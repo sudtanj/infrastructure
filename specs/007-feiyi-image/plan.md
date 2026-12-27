@@ -4,296 +4,227 @@
 
 ## Summary
 
-`docker-images/feiyi/` joins the 006 pipeline. Its Dockerfile takes every dependency version and SHA-256 as a build argument with no default. The arguments come from `docker-images/feiyi/versions.env`. Three changes to the 006 pipeline make that work: the build step reads `versions.env` and an optional `tags` file through one script, the artifact carries the extra tags, and `publish` pushes them as data.
+`docker-images/feiyi/` joins the 006 pipeline. Its pins live in `versions.env`; its extra tags live in `tags`. One new workflow, `feiyi-versions.yml`, runs daily with `GITHUB_TOKEN` only. It (a) publishes when `main` has no image for its tags, (b) resolves the newest Claude Code and Codex that are at least 72 hours old plus the current feiyi, and (c) on a change pushes `bot/feiyi-versions`, opens a pull request assigned to the owner, dispatches `ci.yml` and `docker-images.yml` on the branch so `test` and `build` attach to the head, enables auto-merge, waits for the merge and dispatches the publish on `main`.
 
-Two new workflows run the update loop:
+Assumes 006 is merged first.
 
-1. `feiyi-versions.yml` (daily cron plus manual start). Job `resolve` (no secret) finds the newest upstream versions and hashes, writes a candidate `versions.env`, and fails when a bot pull request is more than 48 hours old. Job `propose` (environment `feiyi-checker`) mints a one-hour GitHub App token from Bitwarden, updates the fixed branch `bot/feiyi-versions` through the API, opens or updates the pull request, and enables auto-merge.
-2. `bot-pr-guard.yml` (`pull_request_target`) provides the required check `guard`. For a pull request authored by any bot other than Dependabot it fails unless the diff is exactly `docker-images/feiyi/versions.env` and every line matches a strict grammar.
+## Architecture decision
 
-The `main` ruleset gains required checks `test`, `build`, `guard`, and the repository allows auto-merge. A green bot pull request merges itself, the push run selects `feiyi`, and 006 publishes.
+**Chosen**: no App, no PAT, no guard. A merge or push by `GITHUB_TOKEN` starts no workflow, so the checker starts every run it needs with `workflow_dispatch` (allowed by `actions: write`). Required checks are matched by name and commit SHA, so dispatched `test` and `build` runs on the branch head satisfy them (to be proven live first, T001).
 
-This plan assumes 006 is merged first. Until PR 15 merges, 007 branches from `006-docker-images`; rebase onto `main` after the merge.
+| Alternative | Why not |
+|---|---|
+| GitHub App token plus `pull_request_target` guard and author exemption | Security review H1/H2: a stolen App key plus the exemption merges arbitrary code. Two more secrets, a second Bitwarden project, an environment and a 40-line JWT script. Kept as the fallback appendix. |
+| Fine-grained PAT | Tied to the owner, expires, bot PR looks human. |
+| Commit straight to `main` | Ruleset requires a pull request, no bypass. |
+| Build and publish inside the checker, no PR | Skips the ruleset and the pre-merge smoke test. |
+| Renovate / Dependabot custom managers | Cannot read a Claude manifest checksum or a feiyi `.sha256`. |
+| Cooldown for feiyi | The owner overwrites old assets of the rolling release; an old pin would stop building. |
+| `latest` for every image | Out-of-order pushes move it backwards. Opt-in per image by `tags`. |
 
-## Technical Context
+## Verified upstream sources (read-only, 2026-12-27)
 
-**Execution environment**: Tests run in dilu-runner (bash builtins only, no coreutils, no `curl`, no `git`, no `base64`). Every new script is a sourceable file whose network and tool calls sit in small functions that tests replace. The three new jobs run on `ubuntu-24.04` without a container because they need `curl`, `gh`, `jq`, `openssl`, `base64`, `sha256sum` and `git` (Complexity Tracking).
+| Dependency | Source | Seen |
+|---|---|---|
+| Claude Code | npm `https://registry.npmjs.org/@anthropic-ai/claude-code`, `time["<v>"]` (publish time) | `2.1.358` at 2026-12-24T03:45Z |
+| | `https://downloads.claude.ai/claude-code-releases/<v>/manifest.json` (+ `.sig`), `platforms["linux-x64-musl"].checksum`; binary at `.../<v>/linux-x64-musl/claude`; key at `https://downloads.claude.ai/keys/claude-code.asc` | manifest has `version`, `manifestSignatureEnforcement: flag` |
+| Codex | `gh api repos/openai/codex/releases`, `tag_name`, `prerelease`, `published_at`, asset `codex-x86_64-unknown-linux-musl.tar.gz` field `digest` | `rust-v0.180.0`, 2026-12-23T01:47Z, `sha256:5e71d014...a008` |
+| feiyi | `https://github.com/sudtanj/feiyi/releases/download/latest/feiyi-x86_64-linux-musl(.sha256)` | rolling release |
 
-**Secrets**: `BWS_ACCESS_TOKEN` of a second machine account, as a secret of the environment `feiyi-checker` only. Bitwarden keys `FEIYI_BOT_APP_ID` and `FEIYI_BOT_APP_KEY`.
+Pinned signing-key fingerprint: `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`. The planning machine has no `gpg`: the fingerprint of the downloaded key and the signature check are unverified until T009 runs on a runner.
 
-**Testing**: new `tests/image-meta.sh`, `tests/feiyi-resolve.sh`, `tests/bot-pr-guard.sh`; changes to `tests/repo.sh`; all run by `ci.yml`. The planning machine has no Docker: nothing that builds an image runs before CI.
+`feiyi --help`: in `src/main.rs`, `main` handles `help`, `--help`, `-h` (prints, returns) before `Config::load`, any listener or any file creation. So smoke runs `feiyi --help`.
 
-## Verified upstream sources (read-only calls, 2026-12-27)
-
-| Dependency | Source | Value seen | Used for |
-|---|---|---|---|
-| Claude Code | `https://downloads.claude.ai/claude-code-releases/latest` (plain text) | `2.1.358` | version |
-| | `.../<ver>/manifest.json`, `platforms["linux-x64-musl"].checksum` | `ef4c574a...c3ac` | SHA-256 of the binary at `.../<ver>/linux-x64-musl/claude` |
-| | npm dist-tags of `@anthropic-ai/claude-code` | `latest 2.1.358`, `stable 2.1.352` | cross-check only: `latest` agrees with the download host |
-| Codex | `https://github.com/openai/codex/releases/latest` redirect to tag `rust-v0.180.0`; the GitHub API's `releases/latest` agrees and skips the `rust-v0.181.0-alpha.*` prereleases | `0.180.0` | version; asset `codex-x86_64-unknown-linux-musl.tar.gz`, SHA-256 `5e71d014...a008` (API digest, equals the hash of the download) |
-| feiyi | `https://github.com/sudtanj/feiyi/releases/download/latest/feiyi-x86_64-linux-musl.sha256` | `001e93fa...c5c2` | SHA-256 of the binary |
-| gh | `https://github.com/cli/cli/releases/latest` redirect | `v2.108.0` (pinned today: 2.63.2), amd64 tarball `09e70fd9...f91e` | version, hash |
-| jadx | `https://github.com/skylot/jadx/releases/latest` redirect | `v1.5.7` (pinned today: 1.5.6), zip `1755e424...bcf3` | version, hash |
-
-`gh release list -R sudtanj/feiyi` shows one release, tag `latest`, published 2026-10-10 with assets re-uploaded 2026-11-21. It has no version tags. The feiyi daemon has no `--version`: `src/main.rs` reads the arguments, handles `help`, `--help` and `-h` before it loads the config, and otherwise starts the daemon. So the smoke test must never run `feiyi` without `--help`. The engineer reads `src/main.rs` lines 90 to 110 of the feiyi repository once to confirm `--help` exits before any listener starts.
-
-The seed values of `versions.env` are those above, re-resolved on the day the engineer implements.
+Alpine 3.23 (the user's pick) carries every package the Dockerfile installs (`openjdk17-jre-headless`, `radare2`, `tshark`, `docker-cli`, `docker-cli-compose`, `su-exec`, `tini`, `ripgrep`, `xxd`, `jq`, `unzip`, `git`, checked in the 3.23 main and community indexes).
 
 ## Constitution Check
 
 | Gate | Result |
 |---|---|
-| I. dilu-runner by digest | Exception, amended: `resolve`, `propose`, `guard` run without a container. |
-| II. One CI secret | Pass. Still one secret name, `BWS_ACCESS_TOKEN`; the new value lives in its own environment with its own read-only machine account. The guard reads the built-in `github.token` with `pull-requests: read`; the amendment names that one use. |
-| III. Nothing private in logs | Pass. App key and token masked on first read; the key never touches a file. |
-| IV. Simplicity | Justified in Complexity Tracking. |
-| V. Tests | Pass. AC table below. |
-| VI. Public repo | Pass. No identifier beyond the public namespace; the App is referenced by Bitwarden key, never by id. |
-| VII. Lean | `build` now starts on every pull request (empty selection costs about 30 seconds); the daily run is one short job and stops after `resolve` when nothing changed. A hash is computed only for a dependency whose version changed. |
+| I. dilu-runner by digest | Exception, amended: job `check` of `feiyi-versions.yml` runs without a container (needs `curl`, `gh`, `git`, `gpg`, `jq`). |
+| II. One CI secret | Pass. No new secret. |
+| III. Nothing private in logs | Pass. Upstream values print only after validation, with `%q`. |
+| IV. Simplicity | One workflow, four scripts. |
+| V. Tests | Pass, see Tests. |
+| VI. Public repo | Pass. Only the public namespace appears. |
+| VII. Lean | `build` runs on every pull request (an empty selection costs about 30 seconds). A no-change day is one short job. |
 
-### Constitution amendment, 1.4.0 to 1.5.0 (MINOR)
+### Constitution amendment, 1.4.0 to 1.5.0 (MINOR), one narrow change
 
-Add to the Principle I exception, in these terms:
+Add to the Principle I exception: job `check` of `.github/workflows/feiyi-versions.yml` runs without a job container; it holds no secret but `github.token` with `contents`, `pull-requests` and `actions` write, runs only from `main` on a schedule or manual start, and has no pull request trigger.
 
-> The job `resolve` and `propose` of `.github/workflows/feiyi-versions.yml` and the job `guard` of `.github/workflows/bot-pr-guard.yml` also run without a job container, because they need `curl`, `gh`, `openssl` and `git`. Every action is pinned by commit SHA, every checkout sets `persist-credentials: false`. `resolve` and `guard` read no secret. `guard` runs on `pull_request_target`, checks out nothing from the pull request, and holds only `pull-requests: read` and `contents: read` through `github.token`. `propose` reads `BWS_ACCESS_TOKEN` only as the `env:` of its token step, from the environment `feiyi-checker`, which deploys only from `main`; the workflow has no `pull_request` trigger. The App token lives one hour and is scoped to this repository.
+Add to Development Workflow: auto-merge stays off, except on the pull request from `bot/feiyi-versions` that the checker opens, which changes only `docker-images/feiyi/versions.env` and `docker-images/feiyi/tags`. An image folder may carry a `tags` file that opts it into extra published tags.
 
-Add to Development Workflow:
+## Design decisions
 
-> Auto-merge stays off, with one exception: a pull request authored by a bot account other than Dependabot, which `guard` limits to `docker-images/feiyi/versions.env` with strictly validated contents, and which must pass `test`, `build` and `guard`. The `main` ruleset requires those three checks.
+**D1. Checker workflow.** `on: schedule: cron '37 3 * * *'`, `workflow_dispatch`. `permissions: contents: write, pull-requests: write, actions: write`. `concurrency: {group: feiyi-versions, cancel-in-progress: false}`. One job `check`, `ubuntu-24.04`, `timeout-minutes: 90`. Steps: checkout of `main` (`persist-credentials: false`, `fetch-depth: 1`), `gh auth setup-git`, then in order `feiyi-backstop.sh`, `feiyi-resolve.sh`, `feiyi-propose.sh`. Steps pass `GH_TOKEN: ${{ github.token }}`, `REPO`, `OWNER`, `AUTOMERGE: ${{ vars.FEIYI_AUTOMERGE }}` through `env:`.
 
-Bump the version line and the amended date. `tests/repo.sh` keeps its ban on `pull_request_target` everywhere except `bot-pr-guard.yml`.
+**D2. Backstop (`feiyi-backstop.sh`).** Read `docker-images/feiyi/tags` from `main`. For each tag but `latest`, `HEAD` the manifest on `registry-1.docker.io` with an anonymous pull token (`auth.docker.io`), accepting the OCI index and Docker manifest-list types. All present: done. One missing: look for `docker-images.yml` runs with `event=workflow_dispatch`, `branch=main`, created in the last 36 hours. A run queued or running: do nothing. A completed one: the earlier dispatch did not fix it, so dispatch again and exit red at the end of the script. None: dispatch (`image=feiyi`, ref `main`). A failed dispatch exits red. The other steps still run (the script records its status and the step is `continue-on-error`, the job fails at its last step). Covers every pin because the `feiyi-<12>` tag encodes the feiyi hash and the readable tag the two CLI versions. Chosen over a registry-label read: three `curl` calls, no pull.
 
-## Architecture decision
+**D3. Resolution (`feiyi-resolve.sh`).**
+- Claude Code: from the npm document take versions matching `^[0-9]+\.[0-9]+\.[0-9]+$` whose `time` is at least 72 hours before now and which are not older than the pin (`sort -V`), newest first, at most 5. For the first one: fetch `manifest.json` and `manifest.json.sig` (404 skips to the next candidate; any other failure aborts). In a fresh `GNUPGHOME` import the key from the URL, require that its primary fingerprint equals the pinned one, run `gpg --verify` with `--status-fd` and require a `VALIDSIG` carrying that fingerprint, require manifest `version` equal to the candidate, take the `linux-x64-musl` checksum (64 hex). The binary hash is the manifest's; the Dockerfile's `ADD --checksum` verifies it at build.
+- Codex: first page (30) of releases; keep `prerelease == false`, `draft == false`; any such tag not matching `^rust-v[0-9]+\.[0-9]+\.[0-9]+$` aborts; `published_at` at least 72 hours old; newest not older than the pin; hash from the asset `digest` (`sha256:` + 64 hex, else abort).
+- feiyi: `.sha256` file must be one line `<64 hex>  feiyi-x86_64-linux-musl`; download the binary and require the same hash (cross-check, no cooldown).
+- Never downgrade: if no candidate is at least as new as the pin, the pin stays (not an error).
+- Output: a candidate `versions.env` and `tags` in `$OUT`, written only after every value passed `feiyi-pins.sh`; `changed=true|false` to `GITHUB_OUTPUT`; a change table in the step summary. Time and network calls sit in small functions (`now`, `fetch_text`, `fetch_json`, `fetch_hash`) that tests replace.
 
-**Chosen**: pins in one env file; a daily checker proposes the bump through a GitHub App token; a `pull_request_target` guard from `main` bounds what a bot pull request may change; auto-merge on the three required checks; 006 publishes on merge.
+**D4. Proposal (`feiyi-propose.sh`).** Runs only when `changed=true`. Branch `bot/feiyi-versions` is rebuilt from `main` each time: `git switch -C`, copy both files, `git diff --name-only main` must list exactly those two paths (AC-016) else abort, commit as `github-actions[bot]`, `git push --force` of that one ref (the checker owns it). Skip the push when the tree equals the remote branch. Then `gh pr list --head` for an open PR: create (`--assignee "$OWNER"`, title `feiyi: bump pins`, body the change table, which holds validated values only) or reuse. If `$AUTOMERGE == true`, `gh pr merge --auto --squash`. Dispatch `ci.yml` and `docker-images.yml -f image=feiyi` on the branch, unless both `test` and `build` check runs already exist on the head SHA. With auto-merge on, poll `gh pr view --json state` every 60 seconds up to 60 minutes; on `MERGED` dispatch `docker-images.yml -f image=feiyi` on `main`; on `CLOSED` or timeout log it and end green (the next daily run's backstop covers it). The owner who set `FEIYI_AUTOMERGE` unset gets bump PRs and merges by hand; the backstop then publishes within a day.
 
-| Alternative | Why not |
-|---|---|
-| Checker commits straight to `main` | The ruleset requires a pull request and allows no bypass. Weakening it is worse than the App. |
-| Pull request opened with `GITHUB_TOKEN` | GitHub does not start `pull_request` workflows for it, so CI never runs. |
-| Fine-grained PAT | Tied to the owner, expires within a year, and the pull request is authored by the owner, so `guard` cannot tell a bot from a person. |
-| Build and publish from the checker run, no pull request | Bypasses the ruleset and the smoke test before merge. |
-| Guard as a plain `pull_request` workflow | The pull request controls that file and could remove the check. Only the version on `main` is trustworthy. |
-| Renovate or Dependabot custom managers | Dependabot cannot read a Claude manifest checksum or a feiyi `.sha256`; Renovate adds an app and a config language for five values. |
-| `schedule:` on the VM (the old repository's workflow-cron) | A daily `schedule:` plus manual start suffices (D7); the VM stays minimal. |
-| `latest` always on, for every image | Two pushes finishing out of order move it backwards; consumers of other images pin digests. Opt-in by a `tags` file keeps 006's rule for the rest. |
+**D5. Tags and inputs (`image-inputs.sh <name>`).** `build` calls it per image. It validates `versions.env` (generic grammar, FR-002) and `tags` (FR-004), prints `arg KEY=VALUE` and `tag <value>` lines, exit 1 on any error. No templating. `build` appends `name=tag` lines to `tags.txt` in the artifact. `publish` reads `tags.txt` as data, re-validates each tag, and after the verified `sha-<12>` push compares `git ls-remote https://github.com/$GITHUB_REPOSITORY refs/heads/main` with `GITHUB_SHA`; equal: tags, pushes and digest-compares each; different: skips them and says so in the summary. Publish text contains no literal `latest`.
 
-## Design decisions (the seven problems)
+**D6. Dockerfile.** `FROM alpine:3.23` inline in each stage (Dependabot bumps it); no `# syntax=` line. Stages: `codex` (`ADD --checksum=sha256:${CODEX_SHA256}` of the tarball, `tar`, `install`), `tools` (gh and jadx, hand-pinned `ARG` with hash defaults, `ADD --checksum`, extract). Final stage layers, least to most volatile: `apk add`; COPY from `tools`; the `lowprio` and claude/codex wrapper scripts; `entrypoint.sh` and `configure-codex-provider.sh`; `ADD --checksum` feiyi binary (`--chmod=755`); COPY codex from its stage; `ADD --checksum` Claude binary last. No `/out`, no `mv`. `ARG` for the five keys without defaults and without `:?` tricks (an unset checksum makes `ADD` fail). Add `DISABLE_UPDATES=1` to `ENV`. amd64 only. Everything else as in the source Dockerfile. If the runner's BuildKit rejects `ADD --checksum`, fall back to a `curl` stage with `sha256sum -c` (R4).
 
-**D1. Bot pull requests that trigger CI.** A GitHub App installed on this repository only. Permissions: contents write, pull requests write, metadata read. No `workflows`, so the App cannot edit `.github/workflows` even with a stolen key. The App id and private key are Bitwarden secrets `FEIYI_BOT_APP_ID` and `FEIYI_BOT_APP_KEY` in a project that holds only those two; a dedicated read-only machine account reads it; its access token is the `BWS_ACCESS_TOKEN` secret of the environment `feiyi-checker` (deployment branch `main`). `scripts/ci/github-app-token.sh` fetches both keys the way `dockerhub-login.sh` does (dilu-runner container, `--cap-drop ALL`, exactly two entries with the expected keys), masks them, builds the JWT with `openssl` from the key passed by process substitution (no key file), looks up the installation of this repository, requests an installation token with `repositories` set to this repository and permissions `contents: write, pull_requests: write`, masks it and appends `GH_TOKEN=<token>` to `GITHUB_ENV`. Every network call has `--max-time 20`. Owner steps are in the quickstart. Rejected: the third-party `actions/create-github-app-token` (it would need the key as an action input; the script is 40 lines).
+**D7. Smoke (`smoke.sh <image>`).** Reads `versions.env`. Each `docker run` has `--rm --network none --read-only --tmpfs /tmp --tmpfs /home/paseo --entrypoint <path>`. Checks: `claude --version` starts with the pin, `codex --version` ends with it, `sha256sum` of `/usr/local/bin/feiyi` equals the pin, `feiyi --help` exits 0 with output, both scripts executable and pass `sh -n`. Never starts the daemon. Each failure prints `smoke: <what>`.
 
-**D2. Auto-merge and the ruleset.** Owner actions: allow auto-merge; add the required status checks `test`, `build`, `guard` to the `main` ruleset; keep no bypass. The checker enables squash auto-merge only on the pull request it opened. `guard` (FR-009, FR-010) fails a bot pull request that touches another path (rename sources included) or whose `versions.env` at the head commit has an unknown, repeated, missing or malformed line. The App has no `workflows` permission, so it cannot change CI files either. The guard runs from `main` through `pull_request_target`: it checks out the default branch (no `ref:`), never executes pull request code, and reads the pull request only through `gh api` with the head SHA in an environment variable. The rule is by author type, not by branch name or by whether auto-merge is on: an attacker cannot dodge it by renaming a branch. A human or Dependabot pull request passes `guard` untouched, so the three required checks apply to everyone. `build` and `test` must always report: `docker-images.yml` drops `paths:` on `pull_request` (the 006 detect script already selects nothing for unrelated changes).
-
-**D3. Pinning feiyi.** By SHA-256 of the release asset, read from the published `.sha256` companion file. The Dockerfile downloads the rolling URL and `sha256sum -c` against `FEIYI_SHA256`. When upstream re-rolls, a build of the old pin fails closed until the next daily bump. The resolver aborts when the `.sha256` file is not one `<64 hex>  feiyi-x86_64-linux-musl` line. The `ADD` cache-busting trick goes away: the build argument changes with every new binary. Recommendation to the owner, not a blocker: cut real tagged releases in the feiyi repository so pins can name a version.
-
-**D4. "Newest" Claude Code and Codex.** Claude Code: the `latest` file of the release host the official installer uses. It is the channel the old Dockerfile asked for (`latest`) and it agrees with npm `latest`. `stable` lags by about a week and is not used. The Dockerfile downloads `.../<ver>/linux-x64-musl/claude` directly and checks the manifest checksum; the pipe-to-bash installer is gone. Codex: the `/releases/latest` redirect of `openai/codex`, which skips prereleases; the tag must match `^rust-v[0-9]+\.[0-9]+\.[0-9]+$` or the run aborts. gh and jadx: the same redirect form, tag `v<x.y.z>`. Hashes are computed from the download only when a version changed. A downgrade (resolved version lower than the pin) is refused with an error: it means upstream withdrew a release and a human decides.
-
-**D5. Smoke test, `docker-images/feiyi/smoke.sh <image>`.** Reads `versions.env`. Every container: `--network none --entrypoint <path>` (the tini entrypoint never runs), no credential, `--read-only` with a tmpfs `/tmp` and `HOME`. Checks, each failing with a `smoke:` line: `claude --version` starts with the pinned version; `codex --version` ends with it; `gh --version` and `jadx --version` contain theirs; `sha256sum /usr/local/bin/feiyi` equals `FEIYI_SHA256`; `feiyi --help` exits 0 and prints text; the image runs as root until the entrypoint drops to `paseo` (`id paseo` exists); `entrypoint.sh` and `configure-codex-provider.sh` are executable and pass `sh -n` inside the image. It never starts the daemon or the relay.
-
-**D6. `latest` and the readable tag without breaking Principle I (M1).** `build` runs `scripts/ci/image-meta.sh <name>` for each image: it prints `arg KEY=VALUE` lines from `versions.env` and `tag <value>` lines expanded from `tags`, validating every key, value and tag, exit 1 on any error. `build` passes the args to `docker buildx build` and records `name=tag` lines for passed images in `tags.txt` inside the existing artifact. `publish` reads `tags.txt` as data, re-validates each tag (`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`, not starting with `sha-`, image name valid and in `ok.txt`), tags and pushes each after `sha-<12>` was pushed and verified, checks the registry digest equals the `sha-<12>` digest, and adds the tags to the summary. `publish` runs no new repository script and its text contains no literal `latest`, so the 006 `repo.sh` rule against `:latest` in publish stays. `tags` for feiyi: `latest` and `claude-${CLAUDE_CODE_VERSION}-codex-${CODEX_VERSION}`.
-
-**D7. Cron reliability.** A plain daily `schedule:` plus `workflow_dispatch` is enough. A late or skipped run delays a CLI bump by a day, and the next daily run covers it, so nothing breaks and nothing needs the VM. Two guards: the run fails when a bot pull request is more than 48 hours old, and the quickstart tells the owner that GitHub emails the failing run. GitHub disables scheduled workflows after 60 days without repository activity; merged bumps are activity. If the owner sees a gap longer than three days, start the workflow by hand and revisit.
+**D8. Build summary.** After the build loop, `df -h /` goes to `$GITHUB_STEP_SUMMARY`.
 
 ## Files
 
 | File | Change |
 |---|---|
-| `docker-images/feiyi/Dockerfile` | From `infrastructure-tools/builder-tools/feiyi/Dockerfile`: version `ARG`s with no default and a `${X:?}` check; direct downloads with `sha256sum -c` for claude, codex, gh, jadx, feiyi; remove the installer pipe, `ADD .sha256`, the `INSTALL_*` switches and the arm64 branch (amd64 only, `uname -m` guard); keep the rest. |
-| `docker-images/feiyi/versions.env` | New. Nine keys: `CLAUDE_CODE_VERSION`, `CLAUDE_CODE_SHA256`, `CODEX_VERSION`, `CODEX_SHA256`, `FEIYI_SHA256`, `GH_VERSION`, `GH_SHA256`, `JADX_VERSION`, `JADX_SHA256`. |
-| `docker-images/feiyi/tags` | New. Two lines (D6). |
-| `docker-images/feiyi/smoke.sh` | New (D5). |
+| `docker-images/feiyi/Dockerfile` | D6, moved from `infrastructure-tools/builder-tools/feiyi/`. |
+| `docker-images/feiyi/versions.env`, `tags` | New; seed values re-resolved on the day, with the 72-hour rule. |
+| `docker-images/feiyi/smoke.sh` | New, D7. |
 | `docker-images/feiyi/entrypoint.sh`, `configure-codex-provider.sh` | Copied unchanged. |
-| `docker-images/feiyi/README.md` | Copied, trimmed: what the image is, env vars, the pin and tag model. Links compose files in `infrastructure-tools` (not copied: consumer files, GCP VM sizing). |
-| `docker-images/feiyi/.dockerignore` | New: `README.md`, `smoke.sh`, `versions.env`, `tags`. |
-| Not moved | `.platforms`, `docker-compose*.yml`, `.env.example`, `scripts/gcp-free-tier-setup.sh`. |
-| `scripts/ci/image-meta.sh` | New, 755 (D6). |
-| `scripts/ci/feiyi-pins.sh` | New. The pin grammar: an associative array of key to regex. Sourced by the resolver, the proposer and the guard. |
-| `scripts/ci/feiyi-resolve.sh` | New, 755. Reads `docker-images/feiyi/versions.env`, resolves upstream (D4), writes the candidate to `$OUT/versions.env`, prints `changed=true\|false` to `GITHUB_OUTPUT` and a change table to the step summary. Network in `fetch_text`, `fetch_redirect`, `fetch_hash` functions. |
-| `scripts/ci/github-app-token.sh` | New, 755 (D1). |
-| `scripts/ci/open-bump-pr.sh` | New, 755. Validates the candidate against `feiyi-pins.sh`, then the branch and pull request steps of D2 through `gh api` and `gh pr`. |
-| `scripts/ci/bot-pr-guard.sh` | New, 755 (D2). Network in one `pr_files` and one `file_at` function. |
-| `.github/workflows/feiyi-versions.yml` | New (below). |
-| `.github/workflows/bot-pr-guard.yml` | New (below). |
-| `.github/workflows/docker-images.yml` | Drop `paths:` from `pull_request` only; `build` calls `image-meta.sh` and writes `tags.txt`; `publish` pushes the extra tags. |
-| `.github/dependabot.yml` | None: `/docker-images/*` already covers `feiyi`. A Dependabot pull request for the Alpine base builds and publishes like any other. |
-| `tests/image-meta.sh`, `tests/feiyi-resolve.sh`, `tests/bot-pr-guard.sh` | New. |
-| `tests/repo.sh` | See Tests. |
+| `docker-images/feiyi/README.md` | Copied, trimmed: what it is, env vars, pins, tags, amd64 only. Drops compose and `.platforms` files; nothing uses them. |
+| `docker-images/feiyi/.dockerignore` | `README.md`, `smoke.sh`, `versions.env`, `tags`. |
+| `scripts/ci/image-inputs.sh` | New, 755, D5. |
+| `scripts/ci/feiyi-pins.sh` | New. Sourced. The strict grammar for `versions.env` and `tags`, `validate_pins` and `validate_tags_file`. |
+| `scripts/ci/feiyi-resolve.sh`, `feiyi-propose.sh`, `feiyi-backstop.sh` | New, 755, D2 to D4. |
+| `scripts/ci/detect-images.sh` | Add `scripts/ci/image-inputs.sh` to the select-all list (next to `detect-images.sh`). |
+| `.github/workflows/feiyi-versions.yml` | New, D1. |
+| `.github/workflows/ci.yml` | Add `workflow_dispatch:` only. |
+| `.github/workflows/docker-images.yml` | `pull_request` loses `paths:`; `push` paths gain `scripts/ci/image-inputs.sh`; `build` calls `image-inputs.sh`, writes `tags.txt` on `main`, adds the `df -h` line; `publish` pushes extra tags (D5) and inspects them anonymously. |
+| `tests/image-inputs.sh`, `tests/feiyi-resolve.sh`, `tests/feiyi-propose.sh` | New. |
+| `tests/repo.sh`, `tests/detect-images.sh` | Rules below; a row for the new select-all entry. |
 | `.specify/memory/constitution.md` | The amendment. |
-| `README.md`, `CLAUDE.md` | Feiyi image, checker, guard, environments, runbook. |
-| `specs/006-docker-images/*` | Unchanged. 007 spec FR-004 overrides its "only `sha-<12>`" for images with a `tags` file. |
+| `README.md`, `CLAUDE.md` | Image, checker, owner steps, runbook. |
 
-Not touched: `infrastructure-tools`, `scripts/vm/`, `docker-images/gh-runner/`.
-
-## Workflow contracts
-
-### `feiyi-versions.yml`
-
-- `on: schedule: - cron: '23 3 * * *'` and `workflow_dispatch:` (no inputs). `permissions: contents: read`. `concurrency: {group: feiyi-versions, cancel-in-progress: false}`.
-- `resolve`: `timeout-minutes: 10`; checkout (`persist-credentials: false`); step runs `scripts/ci/feiyi-resolve.sh` with `OUT=$RUNNER_TEMP/out`, `REPO: ${{ github.repository }}` through `env:`; step "stale bot pull request": unauthenticated `curl` of the pulls list for head `bot/feiyi-versions`, fails the job when `created_at` is older than 48 hours (after the artifact upload, so the proposal still happens); `upload-artifact` (`versions`, one day) only when changed. Outputs `changed`.
-- `propose`: `needs: resolve`, `if: needs.resolve.outputs.changed == 'true'`, `environment: feiyi-checker`, `timeout-minutes: 10`, `DILU_RUNNER` env as in `docker-images.yml`; steps: checkout, download artifact, `github-app-token.sh "$DILU_RUNNER"` (the only step with `BWS_ACCESS_TOKEN`), `open-bump-pr.sh` with `REPO` and the artifact path.
-- No `${{` in any `run:` block.
-
-### `bot-pr-guard.yml`
-
-- `on: pull_request_target: types: [opened, synchronize, reopened, edited]`. `permissions: {contents: read, pull-requests: read}`. Job `guard`, `timeout-minutes: 5`, `runs-on: ubuntu-24.04`.
-- Steps: checkout with no `ref:` and `persist-credentials: false`; run `scripts/ci/bot-pr-guard.sh` with `env:` `GH_TOKEN: ${{ github.token }}`, `REPO`, `PR` (number), `AUTHOR` (login), `AUTHOR_TYPE`, `HEAD_SHA`.
-- The file never names `github.event.pull_request.head.ref`, never uses `ref:` or `repository:` under checkout, and never runs a path under the workspace that a pull request could add other than `scripts/ci/bot-pr-guard.sh` and `scripts/ci/feiyi-pins.sh` from the default branch checkout.
-
-### Changes to `docker-images.yml`
-
-- `pull_request:` loses `paths:`; `push:` keeps it. The `build` job's `if` and steps are unchanged for an empty selection.
-- Per image, the loop calls `scripts/ci/image-meta.sh "$name"` once; on exit 1 the image counts as failed. The build args array is `(--build-arg "GIT_REVISION=$GITHUB_SHA" <meta args>)`. Tags go to `$RUNNER_TEMP/images/tags.txt` on `main` next to `ids.txt`.
-- `publish` step "Push and verify": after the verified `sha-<12>` push, `while IFS== read -r n t` over `tags.txt`: skip names not in `ok.txt` or whose push failed; validate `t`; `docker tag`; `docker push`; compare digests; failure marks the image failed. The anonymous inspect step also inspects `docker.io/sudtanj/$name:$tag` for each extra tag.
+Not touched: `infrastructure-tools`, `scripts/vm/`, `docker-images/gh-runner/`, `.github/dependabot.yml` (`/docker-images/*` already covers `feiyi`).
 
 ## Data contracts
 
-`versions.env` (each key once, in this order, `\n` endings, no comments, no blank lines):
-
-```
-CLAUDE_CODE_VERSION=<x.y.z>      ^[0-9]+\.[0-9]+\.[0-9]+$
-CLAUDE_CODE_SHA256=<64 hex>      ^[0-9a-f]{64}$
-CODEX_VERSION=<x.y.z>
-CODEX_SHA256=<64 hex>
-FEIYI_SHA256=<64 hex>
-GH_VERSION=<x.y.z>
-GH_SHA256=<64 hex>
-JADX_VERSION=<x.y.z>
-JADX_SHA256=<64 hex>
-```
-
-`image-meta.sh` is generic: any key matching `^[A-Z][A-Z0-9_]*$` and value `^[A-Za-z0-9._-]+$`. `feiyi-pins.sh` is the stricter, feiyi-only grammar used by the proposer and the guard.
-
-`tags` (one template per line, `${KEY}` expanded; an unknown key, a leftover `$`, an empty line or an invalid result fails): see FR-004.
-
-`tags.txt` in the artifact: `<image>=<tag>` lines. Parsed with `IFS== read -r`; the tag never contains `=`.
-
-Bot pull request: branch `bot/feiyi-versions`, title `feiyi: bump pins`, body a table of `KEY old new` lines for changed keys (values already validated), commit message `feiyi: bump pins` with the attribution lines from the repository convention.
+`versions.env`: the five lines of FR-002 in order. `tags` for feiyi: three lines, in order `latest`, `claude-<CLAUDE_CODE_VERSION>-codex-<CODEX_VERSION>`, `feiyi-<first 12 hex of FEIYI_SHA256>`. `feiyi-pins.sh` also checks that the readable and `feiyi-` lines agree with `versions.env`. `tags.txt` in the artifact: `<image>=<tag>` lines, parsed with `IFS== read -r`.
 
 ## Tests
 
-### New scripts
-
 | Test | Rows |
 |---|---|
-| `tests/image-meta.sh` | no `versions.env` and no `tags` (no output, exit 0); valid file; bad key; bad value (space, `;`, `$`, newline); duplicate key; expansion; unknown key in a tag; tag starting `sha-`; tag with `/`, `:` or space; empty line; no trailing newline; CRLF; folder with `tags` but no `versions.env` using a literal tag. |
-| `tests/feiyi-resolve.sh` | Replaces the fetch functions. Nothing changed; one version changed (hash computed only then); all changed; prerelease-looking tag aborts; empty answer; garbage `latest` file; downgrade refused; manifest without `linux-x64-musl`; `.sha256` file malformed or naming another file; hash fetch fails; output file order and format exact. |
-| `tests/bot-pr-guard.sh` | Replaces `pr_files` and `file_at`. Human author passes; Dependabot passes; bot with exactly the file passes; bot with an extra file, a rename away from or to the file, a deleted file, no file, 3000 files (pagination); contents with an extra key, missing key, duplicate key, bad value, comment line, CRLF, empty file; guard failure prints no raw value from the pull request (escaped with `%q`). |
-| `tests/repo.sh` | Extended below. |
-
-### `tests/repo.sh`
-
-- Allow `pull_request_target` only in `bot-pr-guard.yml`, and there require: `permissions` exactly `contents: read` and `pull-requests: read`; no `secrets.` reference; no `ref:` or `repository:` under checkout; no `head.ref`; `github.token` only in the guard step's `env:`; no container-less job other than `guard` in that file.
-- Container-less jobs allowed in `feiyi-versions.yml`: `resolve` and `propose`, under rules: one `schedule` cron that is daily (a fixed minute off the hour, a fixed hour, `* * *`), `workflow_dispatch` present, no `pull_request*` trigger; `resolve` has no `secrets.` and no `environment`; `propose` has `environment: feiyi-checker`, `needs: resolve`, and `BWS_ACCESS_TOKEN` exactly once, as the `env:` of the step that runs `scripts/ci/github-app-token.sh`; no `${{` in any `run:` block; each with `timeout-minutes`.
-- The weekly-cron rule for `vm-setup` stays scoped to the workflow that holds `vm-setup`.
-- Image workflow: no `paths:` under `pull_request`; `push` keeps its paths; the build step calls `scripts/ci/image-meta.sh`; `publish` text has no `latest` and reads `tags.txt`; the extra-tag loop comes after the `sha-` push and its verification; `tags.txt` is written only on `main`.
-- Update the `sha-` tag invariant text check to allow the extra tags that come from `tags.txt`; update fixtures that hard-code the `pull_request` paths (006's lines near 956 and 1289).
-- `docker-images/feiyi`: `versions.env` has exactly the nine keys; `smoke.sh` contains `--network none` and `--entrypoint` and does not contain a bare `feiyi --version`; the Dockerfile has no `curl ... | bash`, no `ARG X=` default for a pinned key, and a `sha256sum -c` per downloaded binary.
-- Every file in `docker-images/feiyi` passes `tests/public.sh`.
-
-### AC to test
+| `tests/image-inputs.sh` | no files (no output, 0); valid; bad key; bad value (space, `;`, `$`, backtick, newline); duplicate; no final newline; CRLF; tags: `sha-`, `SHA-`, `smoke`, `/`, `:`, space, empty line, duplicate, 6 lines, 129 characters, no final newline. |
+| `tests/feiyi-resolve.sh` | stubbed `now` and fetch functions: unchanged; one changed; a version 20 hours old skipped for one 100 hours old; all too young keeps the pin; every candidate older than the pin keeps it; Codex prerelease skipped; bad stable tag aborts; empty or garbage answer; first candidate manifest 404 falls to the next; signature failure; wrong key fingerprint; manifest `version` mismatch; missing platform; feiyi `.sha256` malformed or mismatching the download; candidate file order and bytes exact; value escaping in error text. |
+| `tests/feiyi-propose.sh` | stub `gh` and `git`: new branch and PR; existing PR; stale branch with no PR; diff with a third path aborts before push; auto-merge only when `AUTOMERGE=true`; dispatch skipped when checks exist; poll merged, closed, timeout (short interval). Backstop rows: all tags present; one missing, no earlier dispatch; one missing, dispatch queued; one missing, completed dispatch (red); dispatch failure (red). |
+| `tests/repo.sh` | `feiyi-versions.yml`: one daily cron at a non-round minute, `workflow_dispatch`, no `pull_request*`, `permissions` exactly the three, no `secrets.`, no `environment`, `timeout-minutes`, checkout `persist-credentials: false`, no `${{` in `run:`. `ci.yml` has `workflow_dispatch`. `docker-images.yml`: no `paths:` under `pull_request`; `push` keeps it; calls `image-inputs.sh`; publish has no literal `latest`, reads `tags.txt`, extra-tag loop after the `sha-` verification and behind the `ls-remote` check; `tags.txt` written only on `main`; `df -h` present. Feiyi folder: five keys; smoke has `--network none` and `--entrypoint`, no `feiyi` call except `--help`; Dockerfile has no `| bash`, no `FROM alpine:${`, no default on the five keys, a checksum on each download. Update the 006 fixtures that hard-code the `pull_request` paths. |
+| `tests/public.sh` | Covers the new folder. |
 
 | AC | Test |
 |---|---|
-| 001, 005 | `repo.sh` Dockerfile and `versions.env` text rules; `image-meta.sh` rows; the PR build |
-| 002 | `repo.sh` text rules on `smoke.sh`; run live by `build` |
-| 003, 004, 019 | `repo.sh` publish rules; live on the first publish after merge |
-| 006 to 010 | `tests/feiyi-resolve.sh` |
-| 007, 008 | `repo.sh` `feiyi-versions.yml` rules plus `open-bump-pr.sh` rows (stub `gh`); live on the first change |
-| 011 | `repo.sh` stale step text rule; live not exercised |
-| 012, 017 | live (R3); the ruleset is owner setup |
-| 013 to 016 | `tests/bot-pr-guard.sh`; `repo.sh` guard workflow rules |
-| 018 | `repo.sh` `workflow_dispatch` rule |
+| 001, 005, 006 | `image-inputs.sh` rows; `repo.sh` Dockerfile and publish rules; the PR build |
+| 002 | `repo.sh` smoke rules; run live by `build` |
+| 003, 004, 021 | `repo.sh` publish rules; first publish after merge |
+| 007 to 013, 016 | `feiyi-resolve.sh`, `feiyi-propose.sh` |
+| 014, 015 | `feiyi-propose.sh` backstop and poll rows; live on first change |
+| 017 | T001 live |
+| 018, 019 | ruleset (owner); live on the first bump |
+| 020 | `repo.sh` `workflow_dispatch` rule |
 
 ### Invariants qa turns into property tests
 
-1. A string accepted by `image-meta.sh` as a key, value or tag contains none of `$`, backtick, quote, space, `;`, `/`, newline, `=` (in the value of a tag).
-2. A `versions.env` accepted by `feiyi-pins.sh` has exactly nine lines, each key once.
-3. `bot-pr-guard.sh` exits 0 for a bot only when the file list is exactly one entry and equals the target path.
-4. `feiyi-resolve.sh` never writes a candidate with a version lower than the pin.
-5. The tag set pushed for an image with no `tags` file is exactly `{sha-<12>}`.
-6. No workflow with a secret in `env:` has a `run:` block containing `${{`.
-7. One dilu-runner digest across `ci.yml`, `docker-images.yml` and `feiyi-versions.yml`.
+1. A key, value or tag accepted by `image-inputs.sh` contains none of `$`, backtick, quote, space, `;`, `/`, newline.
+2. `feiyi-pins.sh` accepts a `versions.env` only with exactly five lines, each key once, in order.
+3. `feiyi-resolve.sh` never writes a version below the pin and never one younger than 72 hours (Claude Code, Codex), for any clock and any release set.
+4. The tags pushed for an image without `tags` are exactly `{sha-<12>}`.
+5. `feiyi-propose.sh` pushes only when the diff against `main` is exactly the two files.
+6. No tag line accepted starts with `sha-` in any case.
+7. `feiyi-versions.yml` has no secret other than `github.token` and no `${{` inside `run:`.
+8. One dilu-runner digest across `ci.yml` and `docker-images.yml` (unchanged rule).
 
 ## Failure modes
 
 | Step | What can fail | Detection | Behaviour | Test |
 |---|---|---|---|---|
-| resolve: fetch | host down, HTML error page, empty answer | regex on every answer, `--fail`, `--max-time` | run fails, no candidate | `feiyi-resolve.sh` rows |
-| resolve: hash | download fails or truncated | exit code, 64-hex check | run fails | row |
-| resolve: feiyi mid-upload | `.sha256` malformed | regex | run fails | row |
-| propose: token | key wrong, App not installed, token request refused | script exit codes | run fails, nothing changes, nothing printed | text rules |
-| propose: branch | branch exists without a pull request, stale | API lookup | delete and recreate from `main` | `open-bump-pr.sh` rows |
-| propose: auto-merge | repository setting off | `gh` exit | run fails naming the setting | row |
-| guard: wrong paths | bot pull request edits another file | file list | `guard` red, no merge | `bot-pr-guard.sh` |
-| guard: not reported | `pull_request_target` check not attached to the head commit | first live pull request | auto-merge never fires; owner merges by hand (R2) | live |
-| build: bad pin | hash mismatch, version removed upstream | `sha256sum -c`, curl `-f` | build red, pull request stays open | PR CI |
-| build: new version breaks smoke | version mismatch, crash | smoke | red, pull request stays open, 48-hour alarm | PR CI |
-| main push build: feiyi re-rolled since the PR | hash mismatch | build | red run on `main`, next daily bump heals | doc |
-| publish: extra tag | push fails, digest differs | exit and compare | image marked failed, run red; `sha-<12>` already exists | `repo.sh` text |
-| publish: out of order | older run finishes last | none | `latest` points at an older build until the next publish | doc (R1) |
+| backstop: registry | token or HEAD fails (not 404) | exit code | red, rest continues | row |
+| backstop: dispatch | API error or missing `actions: write` | `gh` exit | red | row |
+| resolve: fetch | host down, HTML page, empty | `--fail`, regexes, `--max-time` | run fails, nothing written | rows |
+| resolve: signature | key fingerprint or `VALIDSIG` differs, version mismatch | gpg status | run fails | rows |
+| resolve: feiyi mid-upload | `.sha256` and binary disagree | cross-check | run fails | row |
+| propose: stray path | tree differs from `main` elsewhere | `git diff --name-only` | abort before push | row |
+| propose: auto-merge | setting off | `gh` exit | red naming the setting | row |
+| propose: checks not attached | dispatched runs do not satisfy required checks | T001, first bump | owner merges by hand; fallback appendix | live |
+| build: bad pin | checksum mismatch, URL gone | `ADD --checksum` | build red, PR stays open | PR CI |
+| build: new version breaks smoke | version mismatch, crash | smoke | red, PR stays open | PR CI |
+| publish: head moved | newer push to `main` | `ls-remote` | `sha-<12>` only, summary says so | `repo.sh` text |
+| publish: extra tag | push fails, digest differs | exit and compare | image marked failed | `repo.sh` text |
+| poll: merge never happens | red checks, no approval path | 60-minute timeout | ends green, backstop next day | row |
+| schedule disabled | 60 days idle | monthly `gh workflow list --all` | owner re-enables | doc |
 
 ## Pre-mortem: it shipped and broke
 
-1. **A bot pull request changed something else and merged.** Prevented by: `guard` from `main` by author type; App without `workflows`; required checks in the ruleset; no bypass; `bot-pr-guard.sh` rows including renames; the ruleset change is an owner step listed in the quickstart and checked first.
-2. **CI never ran on the bot pull request.** Prevented by: App token, not `GITHUB_TOKEN`; the first live run is part of the rollout and is checked before the owner trusts the loop.
-3. **The pins published an image that does not run.** Prevented by: `smoke.sh` on every bump pull request, with version and hash assertions, before auto-merge.
-4. **The daily run silently stopped.** Prevented by: failing runs email the owner; the 48-hour stale alarm; one manual start in the runbook; the 60-day rule documented.
-5. **A secret leaked into a public log.** Prevented by: key and token masked before first use; the key goes through process substitution only; `propose` holds the token only in one step and runs main code only (environment restricted to `main`, no pull request trigger); `repo.sh` rules; no `set -x`.
+1. **Auto-merge merged a red or unchecked bump.** Prevented by: the owner step order (required checks first, then the setting, then `FEIYI_AUTOMERGE`); T001 proves the checks bind to the dispatched runs; the checker enables auto-merge only on its own PR.
+2. **A compromised upstream release shipped to `:latest`.** Prevented by: the 72-hour cooldown, the Claude manifest signature, the Codex API digest, the fixed hosts in the Dockerfile. Residual R10.
+3. **Merged but never published (no push run after a `GITHUB_TOKEN` merge).** Prevented by: the in-run poll and dispatch, and the daily backstop with a red run on the second miss.
+4. **`latest` moved backwards.** Prevented by: extra tags only while `GITHUB_SHA` is the head of `main`.
+5. **Garbage in `versions.env` or `tags` reached a shell.** Prevented by: strict grammar in the checker, generic grammar in `build`, `publish` re-validation, `ADD` and build args instead of sourcing, `%q` in errors, every `${X}` quoted.
 
 ## Security assessment
 
-- Trust boundary: pull request code runs only in `build` (no secret). The guard never runs pull request code. `propose` and `resolve` run on a schedule from `main`.
-- App key compromise: the attacker can push branches and open pull requests as the bot but cannot touch `.github/workflows` (no permission), cannot push to `main` (ruleset, no bypass), and cannot merge any change outside the versions file (guard). They can change the pins to hashes of attacker binaries only if they also host a matching URL; the Dockerfile fixes the URLs to the official hosts, so a hash change alone makes the build fail.
-- Supply chain: each binary is verified against a SHA-256 taken from the vendor's own published manifest or checksum file, or computed at first download for GitHub assets (trust on first use, same as the API digest). The Claude installer script is no longer executed.
-- The `tags` file and `versions.env` are read from `main` by the build job only; `publish` takes tags from the artifact and validates them.
-- Residual: someone with write access can enable auto-merge on a pull request they or the owner opened; that needs write access they already have and passes the same required checks.
-- The old repository can still push `latest` (R1).
+- No secret exists in the checker. The token lives one run, scoped to this repository, and cannot write `.github/workflows` (no `workflows` permission), so a hijacked step cannot edit CI. It can push branches and dispatch workflows; the ruleset still protects `main`.
+- A bot pull request is written only by the checker, from `main`, as exactly two files. Human pull requests keep normal review and the same required checks.
+- Pins reach the Dockerfile only as validated build arguments; every URL host is fixed in the Dockerfile.
+- Author is no longer a trust signal (H1, H2 gone with the guard). H3 narrowed by the cooldown. H4 is the owner step order. M5: `curl --proto '=https' --max-redirs 5`, quoting, `GH_TOKEN` from `github.token`. L1: the tag rules. L3: upstream values print only after validation and escaped (my reading of L3; the review text was not in the brief).
+- Residual: anyone with write access can push to `bot/feiyi-versions`; the checker rewrites the branch on its next run, and the same person could open a pull request of their own anyway.
 
 ## Devops assessment
 
-- Hosted runner: the feiyi image is large (openjdk, radare2, tshark, a 300 MB Claude binary); `docker save` doubles the disk use and the one-day artifact is over 1 GB. `ubuntu-24.04` has about 14 GB free, which fits; if the build starts failing on space, remove preinstalled tools in a step first (not planned now).
-- Build time: a cold build is several minutes; no cache by constitution.
-- Cost: the daily run is one short job; a no-change day ends after `resolve`.
-- `build` now starts on every pull request, so an unrelated pull request pays about 30 seconds.
-- No VM or infrastructure change. The consumers (`init-feiyi.sh`, compose files) keep pulling `sudtanj/feiyi:latest`.
+- Hosted runner, `ubuntu-24.04`, about 14 GB free. The image is large (JRE, radare2, tshark, Claude binary); `docker save` doubles it and the one-day artifact is over 1 GB. The `df -h` line shows the margin; if it shrinks, free preinstalled tools first.
+- Alpine 3.23 is supported; Dependabot bumps the `FROM`.
+- Layer order puts Claude last, so a Claude-only bump rebuilds one layer. No registry cache by constitution.
+- Silent publish failure after a `GITHUB_TOKEN` merge: closed by the poll and the backstop.
+- The job is container-less, holds the runner up to 90 minutes only when auto-merge waits for a merge. Public repository, no cost.
+- `gh workflow disable` pauses it. Scheduled workflows stop after 60 idle days.
 
 ## Complexity Tracking
 
 | Added | Why | Simpler option rejected |
 |---|---|---|
-| Container-less `resolve`, `propose`, `guard` | dilu-runner has no `curl`, `gh`, `git`, `openssl` | Adding them to dilu-runner enlarges every job's image |
-| `pull_request_target` guard | A required check the pull request cannot edit | A `pull_request` check is controlled by the attacker |
-| Scripts in `scripts/ci` rather than inline | Testable in dilu-runner without a network | Inline steps cannot be tested by `tests/` |
-| App token script (JWT in bash) | Avoids a third-party action holding the key | `actions/create-github-app-token` |
-| `image-meta.sh` generic, not feiyi-only | One folder file contract for every image; no feiyi code in the workflow | Hard-coded feiyi branches in `docker-images.yml` |
+| Container-less `check` job | dilu-runner has no `curl`, `gh`, `git`, `gpg` | Growing every job's image |
+| Scripts in `scripts/ci` | Testable offline in dilu-runner | Inline steps |
+| Third tag `feiyi-<12>` | One check covers a feiyi-only bump | A label read through the registry |
 
 ## Edge cases (feiyi-edge-cases)
 
-- **Inputs**: empty, malformed, truncated upstream answers: regex on every value, `--fail`; duplicates in `versions.env`: rejected; newline, NUL, Unicode, very long: the ASCII patterns reject them, tags are capped at 128; CRLF: rejected by the line grammar (tests).
-- **State**: first run: the seed pins equal upstream, so `changed=false`. Crash after the branch update and before the pull request: the next run finds the branch with no pull request, recreates it. Partial failure after the pull request is created and before auto-merge: next run enables it (idempotent). Retry: safe; same candidate gives same content, `PUT` of identical content is a no-op commit that the script skips.
-- **Time and concurrency**: two checker runs: the concurrency group queues them; `propose` is idempotent. Timeouts: every job and every network call. Clock: the 48-hour check uses the API timestamp against the runner clock; skew of minutes is harmless. Ordering: upstream releasing twice inside a day collapses into one pull request; a re-roll between pull request and merge is handled in the failure table.
-- **Resources**: disk for the image (above). Bot pull requests do not accumulate (one branch, deleted on merge by the owner's setting). Run logs are public and small.
-- **Permissions**: App scoped to one repository; guard from `main`; trusted-by-mistake values (branch name, author login, file contents, tag templates) are all validated before use, and the guard uses author type, not branch name.
-- **UI**: N/A, no screen. The step summary lists the change table and, on publish, the digests and tags.
+- **Inputs**: empty, truncated, HTML or oversized upstream answers: regex and `--fail` on every value, `--max-filesize` on JSON; duplicate keys, CRLF, Unicode, NUL, over-long tags: rejected by the grammar; first run: seed equals upstream, nothing changes.
+- **State**: crash after the push and before the PR: next run reuses the branch, creates the PR; crash before dispatch: next run finds no `test`/`build` on the head and dispatches; auto-merge enabling is idempotent; the bump is idempotent (same candidate, same tree, no push).
+- **Time and concurrency**: the concurrency group queues runs; every network call has `--max-time`; the 72-hour test uses one `now` per run; a clock skew of minutes is harmless; two upstream releases in a day collapse into one PR; the poll has a ceiling.
+- **Resources**: disk is covered by `df -h`; one bot branch, deleted on merge by the owner's setting; no run-log growth beyond one short run a day.
+- **Permissions**: `GITHUB_TOKEN` scopes only; checker code runs from `main`; PR code runs only in `build` with no secret.
+- **UI**: none. The summary lists the change table, tags and digests.
 
 ## Rollout and rollback
 
-1. Merge 006 (PR 15). Rebase `007-feiyi-image` onto `main`.
-2. Owner completes the part-one quickstart items (Docker Hub, environment, Bitwarden, App). Do not add the required checks yet: `guard` does not exist on `main`.
-3. Merge 007. The push run builds `feiyi` and publishes the three tags. Confirm the anonymous inspect of each.
-4. Owner adds the required checks `test`, `build`, `guard` to the ruleset and turns on auto-merge and branch deletion (quickstart part two).
-5. Start the checker by hand. With the seed pins current it ends with `changed=false`. To prove the loop, edit a pin to an older value in a throwaway pull request and let the checker bump it, watching the first bot pull request for `guard`, CI, auto-merge and the push run.
+Rollout follows the quickstart owner steps in order:
 
-Rollback: revert 007 (the image folder and workflows go; published tags stay). Faster, with no revert: disable the `feiyi-versions` workflow in the Actions tab, or delete the `feiyi-checker` environment secret. Remove the three required checks from the ruleset and turn auto-merge off if the guard is removed.
+1. T001 live test; if it fails, stop and switch to the appendix.
+2. Merge 006, rebase 007, merge 007. The push run publishes the tags. Confirm anonymous inspects.
+3. Owner steps (quickstart): allow Actions to create and approve PRs; confirm the ruleset (0 approvals, no up-to-date requirement, no signed-commit requirement); after `test` and `build` have each reported once, add them as required checks; then enable "Allow auto-merge"; then set `FEIYI_AUTOMERGE=true`.
+4. Dispatch the checker once and watch the first bump end to end.
+
+Until `FEIYI_AUTOMERGE` is set, the checker opens bump PRs, dispatches their checks and publishes through the backstop only after a manual merge.
+
+Rollback: `gh workflow disable feiyi-versions.yml`; or set `FEIYI_AUTOMERGE` to anything else; or revert 007 (published tags stay). A bad image: Claude and Codex URLs are immutable, so reverting the `versions.env` and `tags` change republishes the old one; or run `docker buildx imagetools create -t docker.io/sudtanj/feiyi:latest docker.io/sudtanj/feiyi@<previous digest>` with the owner's login.
 
 ## Open risks
 
-- **R1** `latest` races: the old publisher in `infrastructure-tools` and out-of-order 007 runs can both move `latest`. A manual run for `feiyi` on `main` republishes from the current pins. Retire the old publisher when ready.
-- **R2** `pull_request_target` checks are expected to appear on the pull request head commit and satisfy a required check. Not provable from here. If not, the fix is a `check-runs` post from the guard through the API, or merging bump pull requests by hand.
-- **R3** A merge done by auto-merge under an App identity should fire the `push` workflows. Not provable from here. Fallback: the owner starts the image workflow by hand, or the App gains `actions: write` and `propose` dispatches it.
-- **R4** Running the Claude binary directly (without its `install` step) is expected to work: the install step only places the file. The smoke test decides. Fallback: run `claude install <version>` once in the build stage, still from the checksummed binary.
-- **R5** GitHub's 60-day schedule disabling on an idle repository.
-- **R6** The feiyi daemon has no `--version`; `--help` must exit before any listener starts (engineer reads `src/main.rs` first). Fallback: check the hash only.
-- **R7** Trust on first use for GitHub release assets: the checker hashes what it downloaded.
-- **R8** Claude Code `latest` can be a version that proves unstable; the bump pull request goes red and waits.
-- **R9** Image size and one-day artifact over 1 GB.
+- **R1** `latest` races: the old publisher and out-of-order 007 runs. The head-of-`main` rule covers 007 only. Retire the old publisher.
+- **R2** Dispatched runs on a branch satisfying required checks: proven by T001, otherwise the appendix.
+- **R3** `gh pr merge --auto` by `GITHUB_TOKEN` merging: proven by T001.
+- **R4** `ADD --checksum` unsupported by the runner's BuildKit, or the Claude binary failing when run without its installer: the smoke test decides; fallbacks are a `curl` stage and `claude install` from the checksummed binary.
+- **R5** GitHub disables schedules after 60 idle days: monthly `gh workflow list --all` for `disabled_inactivity`.
+- **R6** The signing key fingerprint and `gpg --verify` flow are unverified on the planning machine.
+- **R7** Codex hashes come from the API digest, same trust as the release.
+- **R8** A new Claude Code version can be unstable; the PR goes red and waits.
+- **R9** Image size and the one-day artifact over 1 GB.
+- **R10** A compromised Claude Code or Codex release that nobody catches within 72 hours still auto-ships to `:latest`. feiyi has no cooldown: a bad push to the owner's own release ships on the next run.
+
+## Appendix: fallback if T001 fails
+
+Use a GitHub App installed on this repository (contents and pull-requests write, no `workflows`), its id and key in a second Bitwarden project read through an environment `feiyi-checker`, minting a one-hour token for the push and pull request so `pull_request` runs start. Do not ship the earlier author-based guard exemption: the security review (H1, H2) showed a stolen key then merges arbitrary code. Re-plan the guard before building it. A fine-grained PAT is the cheaper alternative. Both need a new security review.
