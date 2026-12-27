@@ -1,7 +1,7 @@
 #!/usr/bin/bash
 # Table of cases for scripts/ci/feiyi-propose.sh and scripts/ci/feiyi-backstop.sh (specs/007-feiyi-image, plan D2,
-# D4 and Tests; ACs 008, 009, 014, 015, 019, 021 and the security finding H-1; invariants 5 and 9). TEST-FIRST:
-# neither script exists yet, so this file fails until they do. It sources the real scripts, replaces every io_*
+# D4 and Tests; ACs 008, 009, 014, 015, 019, 021 and the security finding H-1; invariants 5 and 9).
+# It sources the real scripts, replaces every io_*
 # wrapper of scripts/ci/feiyi-io.sh with a stub that prints the pre-filtered lines the real wrapper returns and
 # records its calls, and compares the call log, stdout and the exit code. No network, no git, no gh, no jq:
 # bash builtins only, every run is made with PATH empty. The wrappers themselves are proven by the first live run

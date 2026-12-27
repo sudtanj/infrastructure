@@ -2,8 +2,7 @@
 # Resolves the feiyi pins: the newest Claude Code and Codex release at least 72 hours old, and the current
 # feiyi binary, each on its own. Writes the candidate versions.env and tags to $OUT and "changed=true|false"
 # to $GITHUB_OUTPUT. A dependency that fails keeps its pin, the others still move, and the script exits 1 after
-# writing the files. The feiyi release waits 72 hours too, from the later of its published and asset update times.
-# Reads PINS_FILE, TAGS_FILE (the current files) and OUT. Sourced: defines functions only.
+# writing the files. Reads PINS_FILE, TAGS_FILE (the current files) and OUT. Sourced: defines functions only.
 dir=${BASH_SOURCE[0]%/*}
 # shellcheck source=scripts/ci/feiyi-pins.sh
 source "$dir/feiyi-pins.sh"
@@ -104,17 +103,12 @@ resolve_codex() {
 }
 
 resolve_feiyi() {
-	local listed hash released
+	local listed hash
 	listed=$(io_feiyi_sha) || { rerr "could not read the feiyi checksum"; return 1; }
 	[[ $listed =~ ^([0-9a-f]{64})\ "$feiyi_asset"$ ]] || { rerr "the feiyi checksum file answered" "$listed"; return 1; }
 	listed=${BASH_REMATCH[1]}
 	hash=$(io_hash "$feiyi_url") || { rerr "could not hash the feiyi binary"; return 1; }
 	[[ $hash == "$listed" ]] || { rerr "the feiyi binary does not match its checksum file:" "$hash"; return 1; }
-	if [[ $hash != "$pin_feiyi_h" ]]; then
-		released=$(io_feiyi_release) || { rerr "could not read the feiyi release time"; return 1; }
-		[[ $released =~ ^[0-9]{1,12}$ ]] || { rerr "the feiyi release time is not an epoch:" "$released"; return 1; }
-		((released <= cutoff)) || return 0
-	fi
 	new_feiyi_h=$hash
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/bash
 # Table of cases for scripts/ci/feiyi-pins.sh and scripts/ci/feiyi-resolve.sh (specs/007-feiyi-image, plan D3 and
-# Tests; ACs 007, 010 to 013 and 015 of the resolver half; invariants 2, 3 and 11). TEST-FIRST: none of the scripts
-# exist yet, so this file fails until they do. It sources the real scripts, replaces every io_* wrapper of
+# Tests; ACs 007, 010 to 013 and 015 of the resolver half; invariants 2, 3 and 11).
+# It sources the real scripts, replaces every io_* wrapper of
 # scripts/ci/feiyi-io.sh with a stub that prints canned lines and records its calls, and compares stdout, the
 # files the resolver writes and the exit code. No network, no external tool: bash builtins only (dilu-runner has
 # no coreutils); every run is made with PATH empty.
@@ -9,6 +9,8 @@
 # INTERFACE the engineer must provide (the plan fixes most of it; "decided here" settles what it left open)
 #
 # scripts/ci/feiyi-pins.sh (sourced, defines functions, prints nothing, returns 0; bash builtins only)
+#   sig_status_ok STATUS PIN  0 when the gpg status lines hold GOODSIG, none of EXPKEYSIG EXPSIG REVKEYSIG ERRSIG BADSIG,
+#                        and a VALIDSIG whose last field (primary fingerprint) equals PIN exactly, else 1.
 #   ver_cmp A B          sets REPLY to -1, 0 or 1 comparing two x.y.z versions numerically field by field
 #                        (bash arithmetic, base 10 so 08 is not octal, a 20 digit field must not wrap). Both
 #                        arguments are valid x.y.z. (decided here)
@@ -43,7 +45,7 @@
 #     version not older than the pin. Candidates newest version first, at most 5; a candidate equal to the pin
 #     ends the search with the pin kept (no manifest call). Per candidate io_claude_manifest: exit 4 goes to the
 #     next candidate; any other non-zero exit fails the dependency; output must be "<candidate> <64 lowercase hex>"
-#     exactly, else failure. All five candidates answering 404 keeps the pin and is not an error. (decided here)
+#     exactly, else failure. All five candidates answering 404 keeps the pin, prints one ::warning:: and is not an error. (decided here)
 #   Codex (D3): io_codex_releases lines "<tag> <prerelease 0/1> <epoch> <sha256 hex or ->". prerelease 1 lines are
 #     skipped first. A stable tag that does not start with rust-v is skipped with "::warning::" and no failure. A
 #     stable rust-v tag that does not match ^rust-v[0-9]+\.[0-9]+\.[0-9]+$ fails the dependency. Eligible: epoch
@@ -51,7 +53,8 @@
 #     failure. Zero lines is a failure. The version written is the tag without rust-v.
 #   feiyi (D3): io_feiyi_sha must print "<64 hex> feiyi-x86_64-linux-musl"; io_hash is called with
 #     https://github.com/sudtanj/feiyi/releases/download/latest/feiyi-x86_64-linux-musl and must print the same
-#     hash, else failure. No cooldown.
+#     hash, else failure. No cooldown: the owner overwrites the rolling release asset, so a held-back pin would
+#     stop every build.
 #   Tags: latest, claude-<v>-codex-<v>, feiyi-<first 12 hex of FEIYI_SHA256> built from the candidate pins.
 #
 # Run: bash tests/feiyi-resolve.sh.
@@ -277,7 +280,6 @@ FHASH_RC=0
 declare -A CM_OUT=() CM_RC=()
 CM_DEFAULT=1
 NPM_RC=0 CODEX_RC=0 FSHA_RC=0
-FREL="" FREL_RC=0
 
 log() { printf '%s\n' "$*" >>"$calls"; }
 io_now() {
@@ -315,11 +317,6 @@ io_feiyi_sha() {
 	printf '%s' "$FSHA"
 	return "$FSHA_RC"
 }
-io_feiyi_release() {
-	log "io_feiyi_release"
-	printf '%s\n' "$FREL"
-	return "$FREL_RC"
-}
 io_hash() {
 	log "io_hash $1"
 	printf '%s\n' "$FHASH"
@@ -343,7 +340,6 @@ world() { # a world where upstream equals the pins; tests then change a part
 	FSHA="$F0 $FEIYI_NAME"$'\n'
 	FHASH=$F0
 	FHASH_RC=0 NPM_RC=0 CODEX_RC=0 FSHA_RC=0
-	FREL=$((NOW - 200 * H)) FREL_RC=0
 	CM_OUT=()
 	CM_RC=()
 	CM_DEFAULT=1
@@ -459,7 +455,7 @@ go
 ex 2.1.358 "$C0" 0.181.0 "$D1" "$F0"
 expect "$E_ENV" "$E_TAGS" true 0
 
-t AC-008 "only feiyi is newer and old enough: FEIYI_SHA256 and the feiyi- tag change"
+t AC-008 "only feiyi is newer (no cooldown): FEIYI_SHA256 and the feiyi- tag change"
 world
 FSHA="$F1 $FEIYI_NAME"$'\n'
 FHASH=$F1
@@ -527,55 +523,12 @@ expect "$E_ENV" "$E_TAGS" true 0
 CODEX="rust-v0.181.0 0 $((NOW - 72 * H + 1)) $D1"$'\n'
 go
 unchanged_expect 0
-t AC-010 "feiyi follows the 72 hour rule on its release time: 20 hours old keeps the pin, 100 hours old is adopted"
+t AC-010 "feiyi has no cooldown: a hash that differs is adopted at once (the release asset is rolling, a held-back pin would stop the build)"
 world
 FSHA="$F1 $FEIYI_NAME"$'\n'
 FHASH=$F1
-FREL=$((NOW - 20 * H))
 go
-unchanged_expect 0
-called "io_feiyi_release" || bad "a feiyi hash that differs from the pin must look up the release time"
-FREL=$((NOW - 100 * H))
-go
-ex 2.1.358 "$C0" 0.180.0 "$D0" "$F1"
-expect "$E_ENV" "$E_TAGS" true 0
-t AC-010 "feiyi: exactly 72 hours is eligible, 72 hours minus one second is not, a release time in the future is not"
-FREL=$((NOW - 72 * H))
-go
-ex 2.1.358 "$C0" 0.180.0 "$D0" "$F1"
-expect "$E_ENV" "$E_TAGS" true 0
-FREL=$((NOW - 72 * H + 1))
-go
-unchanged_expect 0
-FREL=$((NOW + 5 * H))
-go
-unchanged_expect 0
-t AC-010 "feiyi: a young release does not hold back Claude Code and Codex"
-world
-NPM="$NEWC $((NOW - 100 * H))"$'\n'
-FSHA="$F1 $FEIYI_NAME"$'\n'
-FHASH=$F1
-FREL=$((NOW - 1 * H))
-go
-ex "$NEWC" "$NEWC_H" 0.180.0 "$D0" "$F0"
-expect "$E_ENV" "$E_TAGS" true 0
-t AC-012 "feiyi: the release time lookup fails, or is not an epoch: feiyi keeps its pin, run red"
-world
-FSHA="$F1 $FEIYI_NAME"$'\n'
-FHASH=$F1
-FREL_RC=1
-go
-unchanged_expect 1
-FREL_RC=0
-for junk in "" soon "1.5" "-4" "$((NOW - 100 * H)) extra"; do
-	FREL=$junk
-	go
-	unchanged_expect 1
-done
-t AC-010 "feiyi: a hash equal to the pin needs no release time lookup"
-world
-go
-called "io_feiyi_release" && bad "io_feiyi_release must not be called when the hash equals the pin"
+[[ $gho == *changed=true* ]] || bad "feiyi must change without any age check"
 
 # --- AC-013: never downgrade ------------------------------------------------------------------------------
 t AC-013 "every Claude Code candidate is older than the pin: the pin stays, no manifest call"

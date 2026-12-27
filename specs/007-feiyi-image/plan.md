@@ -19,7 +19,7 @@ Assumes 006 is merged first.
 | Commit straight to `main` | Ruleset requires a pull request, no bypass. |
 | Build and publish inside the checker, no PR | Skips the ruleset and the pre-merge smoke test. |
 | Renovate / Dependabot custom managers | Cannot read a Claude manifest checksum or a feiyi `.sha256`. |
-| No cooldown for feiyi | Applied after review (security M2): 72 hours from the later of the release `published_at` and the asset `updated_at`. Residual: the owner overwrites old assets of the rolling release, so a held-back pin can stop building until the checker adopts the new hash. |
+| Cooldown for feiyi | Rejected: the release asset is rolling and the owner overwrites it, so a held-back pin would fail the `ADD --checksum` of every build (bot pull requests and the backstop publish too) for the whole cooldown. |
 | `latest` for every image | Out-of-order pushes move it backwards. Opt-in per image by `tags`. |
 | Poll for the merge and dispatch the publish | Holds a runner up to 60 minutes for a case the backstop already covers. |
 
@@ -71,7 +71,6 @@ dilu-runner has bash builtins only: no `jq`, `sort`, `date`, `sha256sum`, `gpg`,
 | `io_codex_releases` | lines `<tag> <prerelease 0/1> <epoch> <sha256 hex or ->` | `gh api repos/openai/codex/releases?per_page=100`; `jq` drops drafts |
 | `io_claude_manifest <v>` | one line `<version> <64 hex>` | fetches manifest, `.sig`, key (each `--max-filesize 1M`); `gpg` in a fresh `GNUPGHOME`; `sig_status_ok` (in `feiyi-pins.sh`) needs a `GOODSIG` line, no `EXPKEYSIG`, `EXPSIG`, `REVKEYSIG`, `ERRSIG` or `BADSIG` line, and the `VALIDSIG` primary-key fingerprint (its last field) equal to the pin; the imported primary fingerprint must equal it too; exit 4 when the manifest answers 404, other failure exit 1 |
 | `io_feiyi_sha` | one line `<64 hex> <name>` | the `.sha256` asset, `--max-filesize 1M` |
-| `io_feiyi_release` | epoch seconds | `gh api repos/sudtanj/feiyi/releases/tags/latest`; `jq` takes the later of `published_at` and the `updated_at` of the feiyi assets |
 | `io_registry_digest <tag>` | `sha256:<64 hex>` | the same anonymous `HEAD` as `io_registry_status`, reading `Docker-Content-Digest`; exit 4 on 404 |
 | `io_hash <url>` | 64 hex | downloads to a temp file, `--max-filesize 64M`, `sha256sum`, removes the file |
 | `io_registry_status <tag>` | HTTP status | anonymous pull token from `auth.docker.io`, `HEAD` with `Accept` of `application/vnd.docker.distribution.manifest.v2+json`, `application/vnd.docker.distribution.manifest.list.v2+json`, `application/vnd.oci.image.manifest.v1+json`, `application/vnd.oci.image.index.v1+json` |
@@ -90,7 +89,7 @@ The wrappers are proven only by the first live run (the manual run on `main`, qu
 **D3. Resolution (`feiyi-resolve.sh`).** Each dependency resolves in its own function. A failure there logs `::error::`, keeps that pin in the candidate files, sets `failed=1` and moves on; the others still propose; the script exits red after writing outputs.
 - Claude Code: `io_npm_versions` lines whose version matches `^[0-9]+\.[0-9]+\.[0-9]+$` (re-checked in bash), epoch at most `now - 72h`, version not older than the pin (compare split fields with `$(( ))`), picked newest first, at most 5. Per candidate: `io_claude_manifest`; exit 4 goes to the next candidate, any other failure fails the dependency. Require manifest `version` equal to the candidate and 64 hex.
 - Codex: `io_codex_releases`. Keep `prerelease == 0`. A tag not starting with `rust-v` is skipped with `::warning::`. A `rust-v` tag not matching `^rust-v[0-9]+\.[0-9]+\.[0-9]+$` fails the dependency. `epoch` at most `now - 72h`; newest not older than the pin; digest 64 hex, else fail.
-- feiyi: `io_feiyi_sha` must be `<64 hex> feiyi-x86_64-linux-musl`; `io_hash` of the binary must equal it. A hash that differs from the pin is adopted only when `io_feiyi_release` is at most `now - 72h`, else the pin stays (not an error).
+- feiyi: `io_feiyi_sha` must be `<64 hex> feiyi-x86_64-linux-musl`; `io_hash` of the binary must equal it. No cooldown: a hash that differs from the pin is adopted at once.
 - When the newest eligible Claude Code versions (up to 5) all answer 404 for their manifest, the pin stays and the run prints a `::warning::`.
 - Never downgrade: no candidate at least as new as the pin keeps the pin (not an error).
 - Output: candidate `versions.env` and `tags` in `$OUT`, written only after every value passed `feiyi-pins.sh`; `changed=true|false` to `GITHUB_OUTPUT`; a change table in the step summary.
@@ -288,7 +287,7 @@ Rollback: `gh workflow disable feiyi-versions.yml`; or set `FEIYI_AUTOMERGE` to 
 - **R8** A new Claude Code version can be unstable; the PR goes red and waits.
 - **R9** Image size and the one-day artifact over 1 GB.
 - **R10** A compromised Claude Code or Codex release that nobody catches within 72 hours still auto-ships to `:latest`.
-- **R11** feiyi has no attestation: a bad push to the owner's own release ships once it is 72 hours old (the same cooldown as the CLIs, counted from the later of the release and asset update times). The hash cross-check only proves the two assets agree.
+- **R11** feiyi has no cooldown and no attestation: a bad push to the owner's own release ships on the next run. Accepted: the owner protects the release pipeline (quickstart step 7). The hash cross-check only proves the two assets agree.
 - **R13** The Codex hash is the digest GitHub reports for the release asset, so it vouches for nothing the release itself does not: the 72-hour cooldown is the only control (security L2).
 - **R12** A commit pushed to `bot/feiyi-versions` after auto-merge is armed (by anyone with write access, possibly also editing `ci.yml` to weaken `scope`) is not stopped by the checker: the identity and two-file checks run once, at enable time, and `--match-head-commit` is not relied on. The control is trust in the people who hold write access. The diff review in the quickstart is an owner rule, not a control. T001 records whether a second commit on an armed PR still merges; if it does, R12 stays as written, if GitHub disarms it, that result is noted here.
 

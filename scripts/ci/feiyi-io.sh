@@ -143,8 +143,3 @@ io_gh_runs() {
 	io_gh api -X GET "repos/$REPO/actions/workflows/docker-images.yml/runs" -f branch=main -f per_page=100 -f "created=>=$since" \
 		--jq '.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "push") | "\(.event) \(.status) \(.created_at | fromdateiso8601) \(.head_sha)"'
 }
-# epoch seconds of the later of the feiyi release's published_at and the updated_at of its feiyi assets
-io_feiyi_release() {
-	io_gh api repos/sudtanj/feiyi/releases/tags/latest \
-		--jq '[.published_at, (.assets[] | select(.name | startswith("feiyi-x86_64-linux-musl")) | .updated_at)] | map(fromdateiso8601) | max'
-}

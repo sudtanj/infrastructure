@@ -63,7 +63,7 @@ move only while the pushed commit is still the head of `main`.
    dispatches the publish when one is missing. A merge made with `GITHUB_TOKEN` starts no push run, so this is
    how a merged bump reaches Docker Hub, within a day.
 2. The resolver (`feiyi-resolve.sh`) picks the newest Claude Code (signed manifest) and Codex (release API
-   digest) that is at least 72 hours old, and the current feiyi binary once its release is 72 hours old, after cross-checking its hash. It never
+   digest) that is at least 72 hours old, and the current feiyi binary (no cooldown: the release asset is rolling) after cross-checking its hash. It never
    downgrades. A failing source keeps its pin and turns the run red; the others still move.
 3. The proposer (`feiyi-propose.sh`) pushes `bot/feiyi-versions`, opens one pull request assigned to the owner,
    dispatches `ci.yml` and `docker-images.yml` on the branch so `test`, `build` and `scope` report on its head,

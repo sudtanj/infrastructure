@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 # Table of cases for scripts/ci/image-inputs.sh (specs/007-feiyi-image, plan D5 and Tests; ACs 001, 004, 006;
-# invariants 1, 4 and 6). TEST-FIRST: the script does not exist yet, so this file fails until it does.
+# invariants 1, 4 and 6).
 #
 # INTERFACE the engineer must provide (mode 755, bash builtins only: the rows run with PATH empty)
 #   image-inputs.sh NAME   reads $IMAGES_DIR/NAME/versions.env and $IMAGES_DIR/NAME/tags; IMAGES_DIR defaults

@@ -17,7 +17,7 @@ Decisions the owner already made, treated as fixed:
 - Folder `docker-images/feiyi/`, repository `docker.io/sudtanj/feiyi`.
 - Pins live in `docker-images/feiyi/versions.env`. The tags live in `docker-images/feiyi/tags`, one literal tag per line. Both are rewritten by the checker. Other images keep `sha-<12>` only.
 - A daily checker, running with `GITHUB_TOKEN` only (no GitHub App, no second Bitwarden project, no guard workflow), opens a bot pull request, starts its checks by `workflow_dispatch`, and enables auto-merge.
-- Cooldown: Claude Code and Codex releases are adopted only when at least 72 hours old. The feiyi release waits 72 hours too, counted from the later of its `published_at` and the `updated_at` of its binary and `.sha256` assets.
+- Cooldown: Claude Code and Codex releases are adopted only when at least 72 hours old. feiyi is the owner's own rolling release and has no cooldown.
 - gh and jadx stay hand-pinned in the Dockerfile.
 - `infrastructure-tools` is not touched. Both repositories may push `sudtanj/feiyi:latest` until the owner retires the old publisher (R1).
 
