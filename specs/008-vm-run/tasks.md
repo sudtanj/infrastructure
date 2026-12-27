@@ -31,7 +31,7 @@ Parallel groups: {T001 then T002} (`tests/repo.sh`), {T003} (workflow), {T004} (
 
   **Build**:
   - A function `check_vm_run NAME TEXT CI_TEXT` in the style of `scan_workflow` (line based, using the existing `add`, `any_line`, `unwrap_expr`). Fail closed on a missing job or step. Parse the `on:` keys, the `inputs:` block (name, `type`, `default`, `description`), the job-level `env:` lines, the job keys, the steps in order and each `run:` block.
-  - Rules and tags: `vmrun-trigger`, `vmrun-input` (including: the description holds no `scripts/` text), `vmrun-block` (input, `RUN_<UPPER>` env line, step-2 term, step-3 `if [[ $RUN_X == true ]]; then` line, in order, both directions), `vmrun-script` (each `scripts/vm/<f>.sh` named is a regular file; `setup.sh` and `boot.sh` never named), `vmrun-if`, `vmrun-env`, `vmrun-perms`, `vmrun-timeout`, `vmrun-checkout`, `vmrun-concurrency` (equals the `vm-setup` group read from `CI_TEXT`), `vmrun-steps`, `vmrun-token`, `vmrun-expr`, `vmrun-github-file`, `vmrun-forbidden` (`set +e`, `trap`, `|| true` in a run block; `tok`, `pat`, `vrc`, `GH_RUNNER_PAT`, `GH_RUNNER_REPO` only on the shared lines; the shared lines are the `vm-setup` run lines named in T002, so read them with the helper T002 adds, or define the helper here and let T002 use it).
+  - Rules and tags: `vmrun-trigger`, `vmrun-input` (boolean, default false, name matches `^[a-z]+$`, the description holds no `scripts/` text), `vmrun-block` (input, `RUN_<UPPER>` env line, step-2 term, step-3 `if [[ $RUN_X == true ]]; then` line, in order, both directions), `vmrun-script` (each `scripts/vm/<f>.sh` named is a regular file; `setup.sh` and `boot.sh` never named; the block for input `<input>` names `scripts/vm/<input>.sh`), `vmrun-if`, `vmrun-env`, `vmrun-perms`, `vmrun-timeout`, `vmrun-checkout`, `vmrun-concurrency` (equals the `vm-setup` group read from `CI_TEXT`), `vmrun-steps`, `vmrun-token`, `vmrun-expr`, `vmrun-github-file`, `vmrun-runblock` (the non-blank lines of step 3's run block are exactly, per block in input order: `if [[ $RUN_<X> == true ]]; then`, the eight shared lines with `scripts/vm/runner.sh` read as `scripts/vm/<input>.sh`, and `fi`; any other line, comment included, fails and is named). The shared lines are the `vm-setup` run lines named in T002; define the helper that reads them here and let T002 use it.
   - Call it on the real file when it exists. When `vm-run.yml` is missing, fail with `[vm-run-workflow]`.
   - About ten fixtures built from `vr=$(<.github/workflows/vm-run.yml)`, one mutation each, with `must_fail` and the tag expected:
     1. a `push` trigger added (`vmrun-trigger`);
@@ -42,7 +42,8 @@ Parallel groups: {T001 then T002} (`tests/repo.sh`), {T003} (workflow), {T004} (
     6. `scripts/vm/setup.sh` named in the run step (`vmrun-script`);
     7. `${{ inputs.runner }}` inside a `run:` block (`vmrun-expr`);
     8. a `scripts/vm/runner.sh` path in the input description (`vmrun-input`; critic B1);
-    9. a `trap` line added, and `$tok` echoed outside the shared lines (`vmrun-forbidden`).
+    9. (the drift fixtures are fixture 9 and belong to T002);
+    10. an extra `echo "$GCP_SA_KEY"` line inside the `if` block (`vmrun-runblock`), and a comment line inside it.
   - Add one passing case: the real file.
   - Keep every existing fixture passing; `vm_jobs` stays 1.
 
@@ -60,7 +61,7 @@ Parallel groups: {T001 then T002} (`tests/repo.sh`), {T003} (workflow), {T004} (
   - one word changed in a shared line of the `vm-run.yml` copy: fails, names that line;
   - one shared line removed: fails, names it;
   - a change to the `ci.yml` copy (a fixed `vm-setup` the copy missed): fails;
-  - a change outside the shared lines (an extra comment line elsewhere in step 3): passes.
+  - an extra blank line in step 3: passes (blank lines are ignored; a comment line fails `vmrun-runblock`, T001).
 
   **Acceptance criteria**: AC-012, 013 (the mask line sits in the shared block before the `printf` line), 015 (the online line is in it), 014 (`DILU_KEYS`). The real files pass.
 
@@ -72,16 +73,16 @@ Parallel groups: {T001 then T002} (`tests/repo.sh`), {T003} (workflow), {T004} (
 
   **Files**: `.github/workflows/vm-run.yml` (new).
 
-  **Build**: copy the contract in plan.md "Interfaces". Take the digest and the checkout SHA from `ci.yml`. Copy the eight shared lines from `ci.yml`'s `vm-setup` run block (do not retype them) into the `if` block. The input is `runner`; the description is `runner.sh (register or repair the self-hosted runner)` with no `scripts/` path (critic B1).
+  **Build**: copy the contract in plan.md "Interfaces". Copy the real dilu-runner digest and the real checkout SHA from `ci.yml`: no placeholder, no `<digest>` text and no shortened value may remain in the file (a placeholder fails the digest rule and the `pin` rule in CI). Copy the eight shared lines from `ci.yml`'s `vm-setup` run block (do not retype them) into the `if` block. The input is `runner`; the description is `runner.sh (register or repair the self-hosted runner)` with no `scripts/` path (critic B1).
 
   **Acceptance criteria**:
   - `bash -n` passes on both step texts when extracted by hand into a scratch file.
   - `tests/repo.sh` passes in CI together with T001 and T002.
   - `git diff <base> -- .github/workflows/ci.yml` is empty.
   - Step 2 contains no `dilu-env`, `dilu-gcp-ssh`, `BWS_ACCESS_TOKEN` or `gh-runner-api`.
-  - `${{` appears only on the `if:` line, the job-level `RUN_RUNNER` line and the token entry.
+  - `${{` appears only on the job-level `RUN_RUNNER` line and the token entry.
 
-  **Constraints**: no free-text input, no `choice`, no other type. No `needs:`. No other trigger, and no comment that spells another trigger name, YAML anchors or aliases. No allowlist file, no `toJSON`, no handoff file, no `trap`, no `|| true`. No real identifiers. `scripts/ci/gh-runner-api.sh` runs by path and keeps its exec bit (it has it); `runner.sh` is mode 644 and is only read with `$(<...)`, so its path must not appear anywhere except inside that read.
+  **Constraints**: no free-text input, no `choice`, no other type. No `needs:`. No other trigger, and no comment that spells another trigger name, YAML anchors or aliases. No allowlist file, no `toJSON`, no handoff file; step 3's run block holds only the `if` line, the eight shared lines and `fi` (no comment lines). No real identifiers. `scripts/ci/gh-runner-api.sh` runs by path and keeps its exec bit (it has it); `runner.sh` is mode 644 and is only read with `$(<...)`, so its path must not appear anywhere except inside that read.
 
 - [ ] T004 [P] [US4] README.
 

@@ -67,7 +67,7 @@ Unchanged on purpose: `ci.yml`, `scripts/vm/*.sh`, `scripts/ci/gh-runner-api.sh`
 - A script's presence in the allowlist is its `if` block. Adding one is an input, an `env:` line, an `if` block and a term in the step-2 check. `tests/repo.sh` keeps the four in step.
 - Inputs enter the shell as `env:` values that the scripts only compare with `== true`. No `toJSON`, no regex built from input names, no handoff file.
 - The run step is `vm-setup`'s own text. The drift test makes that a checked fact, not a promise.
-- Stop-on-fail is the shell flags. The run step bans `set +e`, `trap` and `|| true`, so nothing can turn it off by accident.
+- Stop-on-fail is the shell flags. The run block is an exact allowlist of lines (`vmrun-runblock`), so nothing can turn it off or add a command by accident.
 
 **Rejected**:
 
@@ -147,6 +147,7 @@ jobs:
 
 Notes for the engineer:
 
+- The file carries the real digest and the real checkout SHA from `ci.yml`; the `<...>` text above is only the plan's way of saying "copy". A placeholder left in the file fails CI.
 - The eight lines from `pat=` to `exit "$vrc"` are `vm-setup`'s lines, verbatim apart from indentation. Copy them from `ci.yml`; do not retype them. The `setup.sh` line is the only line of `vm-setup`'s run block left out.
 - **B1**: the input `description:` holds `runner.sh` and no `scripts/` path. `tests/repo.sh`'s exec-bit scan reads every workflow line and `runner.sh` is mode 644, so a path in the description fails the whole test file.
 - Avoid the words `push`, `pull_request`, `schedule`, `workflow_call` as YAML keys or in comments, and `&x`, `*x`, `<<:` forms: `tests/repo.sh` reads line by line and fails closed on them.
@@ -165,9 +166,9 @@ A function `check_vm_run NAME TEXT CI_TEXT`, run on `.github/workflows/vm-run.ym
 | Tag | Rule | AC |
 |-----|------|----|
 | `vmrun-trigger` | the only key under `on:` is `workflow_dispatch` | 001 |
-| `vmrun-input` | every input is `type: boolean` with `default: false`; its description holds no `scripts/` text (B1) | 009, 010 |
+| `vmrun-input` | every input is `type: boolean` with `default: false`; its name matches `^[a-z]+$` (so `RUN_<X>` is the uppercased name); its description holds no `scripts/` text (B1) | 009, 010 |
 | `vmrun-block` | for every input `x` in order: a job-level `RUN_X: ${{ inputs.x }}` line, a `$RUN_X == true` term in step 2, and an `if [[ $RUN_X == true ]]; then` line in step 3; and no `RUN_*` env line, term or `if` block without an input; blocks in input order | 004, 009 |
-| `vmrun-script` | every `scripts/vm/<f>.sh` named in `vm-run.yml` is a regular file; `setup.sh` and `boot.sh` are not named | 009 |
+| `vmrun-script` | every `scripts/vm/<f>.sh` named in `vm-run.yml` is a regular file; `setup.sh` and `boot.sh` are not named; the block for input `<input>` names `scripts/vm/<input>.sh` (so `runner` maps to `scripts/vm/runner.sh`) | 009 |
 | `vmrun-if` | the job `if:` equals `github.ref == 'refs/heads/main'` after the usual quote and comment normalisation | 003 |
 | `vmrun-env` | `environment: vm` | 014 |
 | `vmrun-perms` | job and workflow `permissions` hold `contents: read` and nothing else | 014 |
@@ -178,7 +179,7 @@ A function `check_vm_run NAME TEXT CI_TEXT`, run on `.github/workflows/vm-run.ym
 | `vmrun-token` | `secrets.BWS_ACCESS_TOKEN` appears once, as the `env:` of the step whose shell starts with `dilu-env` | 010 |
 | `vmrun-expr` | no `${{` inside a `run:` block; `${{ inputs.` only on job-level `RUN_*` lines | 010 |
 | `vmrun-github-file` | no `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, `set -x`, `xtrace`, `upload-artifact` | 010 |
-| `vmrun-forbidden` | no `set +e`, `trap` or `\|\| true` in a `run:` block; `tok`, `pat`, `vrc`, `GH_RUNNER_PAT`, `GH_RUNNER_REPO` appear in a run block only on the shared lines (security finding 3) | 007, 012 |
+| `vmrun-runblock` | the non-blank lines of step 3's `run:` block are exactly, per block in input order: `if [[ $RUN_<X> == true ]]; then`, the 8 shared lines (trimmed, in order, with `scripts/vm/runner.sh` read as `scripts/vm/<input>.sh`), and `fi`. Any other line, including a comment, fails and is named (security low-1, finding 3) | 007, 012 |
 | `vmrun-drift` | see below | 012, 013, 015 |
 
 Existing generic rules already cover `vm-run.yml` because `scan_workflow` runs on every workflow: digest pin and cross-file digest equality (AC-014 digest), `secrets.` names, `id-token`, `vars.`, host key checking, YAML anchors and aliases, SHA pins, exec bits. The `vm-setup` rules stay: `vm_jobs` stays 1 (the job is named `vm-run`) and the `dispatch` rule still applies to the file holding `vm-setup`.
@@ -198,7 +199,7 @@ Existing generic rules already cover `vm-run.yml` because `scan_workflow` runs o
 7. `${{ inputs.runner }}` inside a `run:` block (`vmrun-expr`);
 8. a `scripts/vm/runner.sh` path in the input description (`vmrun-input`; B1);
 9. one word changed in a shared line, and, as a second fixture, one shared line removed (`vmrun-drift`);
-10. a `trap` line added, and `$tok` echoed outside the shared lines (`vmrun-forbidden`).
+10. an extra `echo "$GCP_SA_KEY"` line inside the `if` block (`vmrun-runblock`).
 
 Rules without their own fixture (`vmrun-concurrency`, `vmrun-timeout`, DILU_KEYS) use the compare helper or the existing helpers that fixtures 9 and the existing `vm-setup` fixtures already exercise. Keep every existing fixture passing.
 
@@ -233,7 +234,7 @@ Empty. The critic's cuts removed every item the first plan listed.
 | 002 | stub run of the select step | static text rules (`vmrun-steps`); live quickstart 5 |
 | 004 | stub call order | static block order (`vmrun-block`); live when a second script exists |
 | 005, 006 | stub transport | live only |
-| 007 | stub failure on entry 1 and 2 | static flags and bans (`vmrun-steps`, `vmrun-forbidden`); live when a second script exists |
+| 007 | stub failure on entry 1 and 2 | static flags and exact lines (`vmrun-steps`, `vmrun-runblock`); live when a second script exists |
 | 011 | stub helper per exit code | static verbatim lines (`vmrun-drift`); helper codes already tested in `tests/runner-api.sh`; optional live with an expired PAT |
 | 013 | stub mask order | static (the mask line is in the contiguous block, before the `printf`) |
 | 015 | stub online, token-less fixture | online line static (verbatim); live AC-020; second clause dropped with the token flag |
@@ -275,8 +276,8 @@ Assume it shipped and broke. The five likeliest causes:
 - I1: for every input `x` there is exactly one `RUN_X` env line, one step-2 term and one `if` block, and no other `RUN_*` exists.
 - I2: step 2 never mentions a secret, `dilu-env`, `dilu-gcp-ssh` or the helper.
 - I3: every shared line of `vm-setup` appears in order and contiguously in the run step.
-- I4: outside the shared lines, the run step names no `tok`, `pat`, `vrc`, `GH_RUNNER_PAT`, `GH_RUNNER_REPO`.
-- I5: the run step holds no `set +e`, `trap` or `|| true`; both shell lines carry `-euo pipefail`.
+- I4: the run block holds only the `if` lines, the shared lines and `fi`; any extra line fails.
+- I5: both shell lines carry `-euo pipefail`; an input name matches `^[a-z]+$` and its block names `scripts/vm/<input>.sh`.
 - I6: every input is a boolean; no `${{ inputs.` outside job-level `RUN_*` lines.
 - I7: every `scripts/vm/*.sh` named is a file; `setup.sh` and `boot.sh` are never named.
 - I8: the only trigger is `workflow_dispatch`; `ci.yml` is byte-identical to the base branch; `vm_jobs` is 1.
@@ -323,7 +324,7 @@ First pass failed. Second pass:
 | Non-main ref (H1) | The `if:` skips the job. The environment limited to exactly `main` is the real wall, because a branch author can edit the workflow file. H1 adds a live check: dispatch a branch with the `if:` removed and expect GitHub to refuse. Owner settings listed in quickstart 1. | Pass after live check |
 | M2 handoff file | Moot: the smaller design has none. | Closed |
 | M4 concurrency | Gate in quickstart 4: a branch dispatch while a push run is pending. If the skipped job takes the group, move to group `vm-run`. README note kept. | Open, gated |
-| Finding 3 (weakening the copy) | `vmrun-forbidden`: no `set +e`, `trap`, `|| true`; `tok`/`pat` only on shared lines. Drift test catches accidental drift only; review and ruleset are the control. | Folded in |
+| Finding 3 (weakening the copy) | `vmrun-runblock`: step 3's run block may hold only the `if` line, the 8 shared lines and `fi`. Drift test catches accidental drift only; review and ruleset are the control. | Folded in |
 | Least privilege | `GH_RUNNER_PAT` scoped to the runner repository (Administration only); the service account IAP-SSH only. Owner read-back in quickstart 1. | Owner check |
 | Supply chain | No new action or image. | Pass |
 
@@ -337,7 +338,8 @@ First pass failed. Second pass:
 | Security M2 | closed, handoff file removed |
 | Security M4 | quickstart 4 gate, FR-010, README, T004, T006 |
 | Security L6 | T005 read of `runner.sh`, spec Assumptions |
-| Security finding 3 | `vmrun-forbidden`, drift wording |
+| Security finding 3, low-1 | `vmrun-runblock` (exact line allowlist replaced the token list), drift wording |
+| Critic nits 1 to 5 | tasks.md `${{` criterion, fixture numbering, `^[a-z]+$` and `scripts/vm/<input>.sh` mapping, whole-word matching moot, T003 copies the real digest |
 
 ## Rollout and rollback
 
