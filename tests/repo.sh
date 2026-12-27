@@ -136,7 +136,7 @@ image_build_rules() {
 	done
 	for needle in 'scripts/ci/detect-images.sh' 'setup-buildx-action@' 'fetch-depth: 2' 'buildx build --load --provenance=false' \
 		'GIT_REVISION=$GITHUB_SHA' 'GITHUB_OUTPUT' 'docker save' 'ids.txt' \
-		'upload-artifact@' 'retention-days: 1' 'if-no-files-found: error' 'outputs:' 'passed:'; do
+		'upload-artifact@' 'retention-days: 1' 'if-no-files-found: error' 'overwrite: true' 'outputs:' 'passed:'; do
 		[[ $text == *"$needle"* ]] || add "$name" image-build-text "build is missing: $needle"
 	done
 	any_line '(^|[^A-Za-z_])failed=[^(]' "$text" || add "$name" image-build-text "build must write failed=<n> to GITHUB_OUTPUT"
@@ -159,6 +159,8 @@ image_build_rules() {
 		return
 	fi
 	[[ $LOOP == *smoke.sh* ]] || add "$name" image-build-text "the build loop must run smoke.sh when the image has one"
+	local stdin_cut=${LOOP//"</dev/null"/}
+	(((${#LOOP} - ${#stdin_cut}) / 10 >= 3)) || add "$name" image-loop "buildx build, smoke.sh and docker image inspect in the build loop must each read </dev/null, or they can swallow the image names"
 	[[ $LOOP == *"docker image inspect"* ]] || add "$name" image-build-text "the build loop must run docker image inspect when there is no smoke.sh"
 	[[ $LOOP == *'failed+='* ]] || add "$name" image-loop "the build loop must append a failed image to a failed list (failed+=)"
 	any_line '(^|[^A-Za-z0-9_])exit([^A-Za-z0-9_]|$)' "$LOOP" && add "$name" image-loop "the build loop must not exit: record the failure and go on"
@@ -224,7 +226,7 @@ image_publish_rules() {
 		rest=${rest#*"${BASH_REMATCH[0]}"}
 	done
 	for needle in 'actions/download-artifact@' 'ids.txt' 'docker load' '^[a-z0-9]+([_-][a-z0-9]+)*$' "$login_script \"\$DILU_RUNNER\"" \
-		'docker tag' 'docker push' 'sha-${GITHUB_SHA::12}' 'imagetools inspect' 'Manifest.Digest' 'docker logout docker.io' \
+		'docker tag "$id" "$ref"' 'docker push' 'sha-${GITHUB_SHA::12}' 'imagetools inspect' 'Manifest.Digest' 'docker logout docker.io' \
 		'DOCKER_CONFIG' 'GITHUB_STEP_SUMMARY'; do
 		[[ $text == *"$needle"* ]] || add "$name" image-publish-text "publish is missing: $needle"
 	done
@@ -1427,14 +1429,14 @@ jobs:
             for l in "${inputs[@]}"; do
               [[ $l == "arg "* ]] && args+=(--build-arg "${l#arg }")
             done
-            if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t "$name:smoke" "docker-images/$name"; then
+            if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t "$name:smoke" "docker-images/$name" </dev/null; then
               failed+=("$name")
               continue
             fi
             if [[ -f docker-images/$name/smoke.sh ]]; then
-              bash "docker-images/$name/smoke.sh" "$name:smoke" || { failed+=("$name"); continue; }
+              bash "docker-images/$name/smoke.sh" "$name:smoke" </dev/null || { failed+=("$name"); continue; }
             else
-              docker image inspect "$name:smoke" >/dev/null || { failed+=("$name"); continue; }
+              docker image inspect "$name:smoke" </dev/null >/dev/null || { failed+=("$name"); continue; }
             fi
             passed+=("$name")
           done < <(bash scripts/ci/detect-images.sh)
@@ -1462,6 +1464,7 @@ jobs:
           path: ${{ runner.temp }}/images
           retention-days: 1
           if-no-files-found: error
+          overwrite: true
       - name: Fail when an image failed
         if: ${{ steps.loop.outputs.failed != '0' }}
         run: exit 1
@@ -1498,7 +1501,7 @@ jobs:
         run: |
           while IFS== read -r name id; do
             ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
-            docker tag "$name:smoke" "$ref"
+            docker tag "$id" "$ref"
             docker push "$ref"
             docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}'
           done <"$RUNNER_TEMP/images/ids.txt"
@@ -1757,7 +1760,7 @@ imutate "push filter without image-inputs.sh" image-push-paths "'scripts/ci/imag
 imutate "no workflow_dispatch trigger" image-trigger "  workflow_dispatch:" "  workflow_call:"
 
 # rule 4 (FR-013): no ${{ inside a run: block
-imutate "expression in a run block" image-run-expr "            docker tag \"\$name:smoke\" \"\$ref\"" '            docker tag "$name:smoke" "${{ github.sha }}"'
+imutate "expression in a run block" image-run-expr "            docker tag \"\$id\" \"\$ref\"" '            docker tag "$name:smoke" "${{ github.sha }}"'
 imutate "expression in a one-line run" image-run-expr '        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"' '        run: scripts/ci/dockerhub-login.sh "${{ env.X }}"'
 imutate "expression in the build loop" image-run-expr '          failed=()' '          failed=("${{ inputs.image }}")'
 img_pass "an expression in env: and with: is fine" "$img_base"
@@ -1831,8 +1834,8 @@ imutate "build loop exits on a failed build" image-loop "              failed+=(
               exit 1
             fi
             if [[ -f"
-imutate "build loop exits after a failed smoke test" image-loop '              bash "docker-images/$name/smoke.sh" "$name:smoke" || { failed+=("$name"); continue; }' '              bash "docker-images/$name/smoke.sh" "$name:smoke" || exit 1'
-imutate "build loop breaks" image-loop '              docker image inspect "$name:smoke" >/dev/null || { failed+=("$name"); continue; }' '              docker image inspect "$name:smoke" >/dev/null || break'
+imutate "build loop exits after a failed smoke test" image-loop '              bash "docker-images/$name/smoke.sh" "$name:smoke" </dev/null || { failed+=("$name"); continue; }' '              bash "docker-images/$name/smoke.sh" "$name:smoke" || exit 1'
+imutate "build loop breaks" image-loop '              docker image inspect "$name:smoke" </dev/null >/dev/null || { failed+=("$name"); continue; }' '              docker image inspect "$name:smoke" >/dev/null || break'
 iall "build loop never fills the failed list" image-loop 'failed+=' 'seen+='
 imutate "no loop around buildx build" image-loop "          while IFS= read -r name; do
             mapfile -t inputs" "          if true; then
@@ -1840,7 +1843,7 @@ imutate "no loop around buildx build" image-loop "          while IFS= read -r n
 
 # AC-010: smoke.sh if present, else docker image inspect; the artifact is one day, and empty is an error
 iall "no smoke.sh in build" image-build-text "smoke.sh" "check.sh"
-imutate "no docker image inspect fallback" image-build-text '              docker image inspect "$name:smoke" >/dev/null || { failed+=("$name"); continue; }' '              true'
+imutate "no docker image inspect fallback" image-build-text '              docker image inspect "$name:smoke" </dev/null >/dev/null || { failed+=("$name"); continue; }' '              true'
 imutate "artifact kept for 5 days" image-build-text "retention-days: 1" "retention-days: 5"
 imutate "artifact upload may find nothing" image-build-text "          if-no-files-found: error
 " ""
@@ -1851,6 +1854,9 @@ imutate "build has no job outputs" image-build-text "    outputs:
 " ""
 imutate "build does not call the detect script" image-build-text "bash scripts/ci/detect-images.sh" "ls docker-images"
 imutate "build drops the GIT_REVISION argument" image-build-text '--build-arg "GIT_REVISION=$GITHUB_SHA" ' ""
+imutate "artifact upload may conflict on re-run" image-build-text "          overwrite: true
+" ""
+imutate "buildx build may read the name list" image-loop ' "docker-images/$name" </dev/null; then' ' "docker-images/$name"; then'
 
 # step order and live-behaviour text checks in publish (AC-003, 006, 007, 027)
 imutate "no image ID check" image-publish-text "docker load" "docker import"
@@ -1871,14 +1877,14 @@ imutate "login step after the push" image-order '      - name: Log in to Docker 
         run: |
           while IFS== read -r name id; do
             ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
-            docker tag "$name:smoke" "$ref"
+            docker tag "$id" "$ref"
             docker push "$ref"
             docker buildx imagetools inspect "$ref" --format '"'{{.Manifest.Digest}}'"'
           done <"$RUNNER_TEMP/images/ids.txt"' '      - name: Push and verify
         run: |
           while IFS== read -r name id; do
             ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
-            docker tag "$name:smoke" "$ref"
+            docker tag "$id" "$ref"
             docker push "$ref"
             docker buildx imagetools inspect "$ref" --format '"'{{.Manifest.Digest}}'"'
           done <"$RUNNER_TEMP/images/ids.txt"

@@ -7,7 +7,7 @@
 `images/` becomes `docker-images/`. `.github/workflows/docker-images.yml` replaces `runner-image.yml` and has two jobs, no matrix:
 
 1. `build` runs on every event with no secret and no environment. It runs `scripts/ci/detect-images.sh` for the changed image names, builds each image, runs its `smoke.sh` (or `docker image inspect` when there is none), and records failures without stopping. On `main` it saves each passed image to a tarball with its image ID and uploads one one-day artifact.
-2. `publish` runs only on `main`, after `build`, in the environment `docker-hub`. It loads the artifact, checks each image ID, logs in through `scripts/ci/dockerhub-login.sh`, pushes `sha-<12>`, verifies each digest, logs out, and inspects each digest anonymously.
+2. `publish` runs only on `main`, after `build`, in the environment `docker-hub`. It loads the artifact, checks each image ID (corruption detection), tags the push ref from the verified ID, logs in through `scripts/ci/dockerhub-login.sh`, pushes `sha-<12>`, verifies each digest, logs out, and inspects each digest anonymously.
 
 The rule behind the split: repository-controlled code (Dockerfile, `smoke.sh`) runs in `build`, which holds no secret. `publish` holds the token and runs no repository code except the login script. The VM re-pin is a follow-up (PR 2) outside this pull request's acceptance.
 
@@ -212,7 +212,7 @@ Invariants qa checks: the only tag pushed is `sha-<12>`; no push step precedes t
 
 - Trust boundary: PR code runs only in `build` (no secret, no environment). `publish` runs from merged `main` only. Fork PR workflows need owner approval (setting in the quickstart).
 - Token: fetched late, in a container with `--cap-drop ALL` and `no-new-privileges`, masked, sent on stdin, stored in a fresh `DOCKER_CONFIG` under `umask 077`, logged out and deleted under `if: always()`. The machine account reads one project that holds only `DOCKERHUB_TOKEN`, so a leaked `BWS_ACCESS_TOKEN` gives Hub write, not the GCP keys. The Hub token has no Delete scope.
-- The artifact crosses from the code-running job to the secret job, so `publish` treats it as data: names re-validated, image IDs compared. It holds only public content and lives one day.
+- The artifact crosses from the code-running job to the secret job, so `publish` treats it as data: names re-validated, image IDs compared to detect corruption (the trust anchor is that only `main`-branch code produces the artifact, not the ID check). It holds only public content and lives one day.
 - No new third-party code beyond two first-party artifact actions, pinned by SHA.
 - Residual: a malicious `Dockerfile` merged to `main` can push a bad image as `sha-<12>`; the owner reviews each PR, and Dependabot auto-merge is off.
 
