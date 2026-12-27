@@ -18,31 +18,47 @@ main() {
 	{ IFS= read -r -N 1048577 _ <"$log"; } 2>/dev/null && : >"$log"
 	exec 3>&1 >>/var/log/vm-runner.log 2>&1
 	say() { printf 'vm-runner: %s\n' "$*" >&3; }
-	local step=start replacing=0
+	# phase: 0 nothing to undo; 1 the old container was stopped; 2 it was renamed to gh-runner-old.
+	local step=start phase=0
 	set -euo pipefail
 	set -o errtrace
-	# A failed replacement puts the old container back, so the runner is not left stopped.
-	on_err() {
-		local line=$1
-		if ((replacing)); then
-			replacing=0
+	# restore_old puts the old container back, so a failed replacement does not leave the runner down.
+	restore_old() {
+		case $phase in
+		1) docker start gh-runner || true ;;
+		2)
 			docker rm -f gh-runner || true
 			docker rename gh-runner-old gh-runner || true
 			docker start gh-runner || true
-			say "restored previous container"
-		fi
+			;;
+		*) return 0 ;;
+		esac
+		phase=0
+		say "restored previous container"
+	}
+	on_err() {
+		local line=$1
+		restore_old
 		say "failed $step line $line"
 	}
+	on_signal() {
+		restore_old
+		say "interrupted during $step"
+		exit 143
+	}
 	trap 'on_err $LINENO' ERR
+	trap on_signal TERM HUP INT
 	say start
 
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
 	# The digest below is a placeholder: it is replaced by the first published digest (task T012).
 	local image="ghcr.io/sudtanj/gh-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-	local CONFIG_REV=1 BOOT_REV_EXPECTED=1
+	local CONFIG_REV=1 BOOT_REV_EXPECTED=2
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
 	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition
-	local -a chains=(DOCKER-USER DOCKER-USER DOCKER-USER DOCKER-USER DOCKER-USER DOCKER-USER INPUT)
+	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
+	# the order is checked with one line and a repair never leaves a half-applied set in front of traffic.
+	local -a chains=(GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_IN)
 	local -a rules=(
 		"-i docker0 -d 169.254.169.254 -p udp --dport 53 -j ACCEPT"
 		"-i docker0 -d 169.254.169.254 -p tcp --dport 53 -j ACCEPT"
@@ -61,9 +77,13 @@ main() {
 		echo "${avail:-0}"
 	}
 	# wait_idle: waits up to 240 s for the runner to have no job, else exits 75 without touching it.
+	# A container that runs but whose process list cannot be read does not count as idle.
 	wait_idle() {
+		local state top
 		for ((i = 0; i < 48; i++)); do
-			[[ $(timeout 60 docker top "$name" 2>/dev/null) == *Runner.Worker* ]] || return 0
+			state=$(timeout 60 docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) || return 0
+			[[ $state == true ]] || return 0
+			if top=$(timeout 60 docker top "$name" 2>/dev/null) && [[ $top != *Runner.Worker* ]]; then return 0; fi
 			sleep 5 || true
 		done
 		say "busy running a job"
@@ -85,6 +105,13 @@ main() {
 			{ say "bad repository format"; exit 2; }
 	fi
 	say "$step unchanged"
+
+	# A run killed between the rename and the removal leaves only gh-runner-old: put it back first.
+	step=recover
+	if ! timeout 60 docker inspect "$name" >/dev/null 2>&1 && timeout 60 docker inspect gh-runner-old >/dev/null 2>&1; then
+		timeout 60 docker rename gh-runner-old "$name"
+		say "$step changed"
+	fi
 
 	# new_swap HOW: builds, formats and activates the swap file with fallocate or dd.
 	new_swap() {
@@ -117,27 +144,44 @@ main() {
 		say "$step changed"
 	fi
 
+	# fw_complete: every rule is in its chain, and each chain is the first rule of its parent chain.
+	fw_complete() {
+		local j
+		for i in "${!rules[@]}"; do
+			# shellcheck disable=SC2086
+			iptables -w -C "${chains[i]}" ${rules[i]} 2>/dev/null || return 1
+		done
+		for j in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
+			mapfile -t rows < <(iptables -w -S "${j%%:*}" 2>/dev/null)
+			[[ ${rows[1]:-} == "-A ${j%%:*} -j ${j##*:}" ]] || return 1
+		done
+	}
+
 	step=firewall
 	iptables -w -n -L DOCKER-USER >/dev/null 2>&1 || { say "firewall: no DOCKER-USER chain"; exit 1; }
-	local -a present=()
-	changed=0
-	for i in "${!rules[@]}"; do
-		# shellcheck disable=SC2086
-		if iptables -w -C "${chains[i]}" ${rules[i]}; then present[i]=1; else changed=1; fi
-	done
-	if ((changed)); then
-		# A half-applied set could leave rule 3 above rule 1, so the set goes in whole and in order.
-		for i in "${!rules[@]}"; do
-			# shellcheck disable=SC2086
-			[[ -z ${present[i]:-} ]] || iptables -w -D "${chains[i]}" ${rules[i]}
-		done
-		for i in "${!rules[@]}"; do
-			# shellcheck disable=SC2086
-			iptables -w -I "${chains[i]}" $((i < 6 ? i + 1 : 1)) ${rules[i]}
-		done
-		say "$step changed"
-	else
+	if fw_complete; then
 		say "$step unchanged"
+	else
+		# No traffic from the runner while its rules are rebuilt: the container is stopped first and the
+		# container step starts it again once the set is complete.
+		if [[ $(timeout 60 docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
+			wait_idle
+			timeout 45 docker stop "$name" >/dev/null
+		fi
+		for i in GHR_FW GHR_IN; do
+			iptables -w -N "$i" 2>/dev/null || true
+			iptables -w -F "$i"
+		done
+		for i in "${!rules[@]}"; do
+			# shellcheck disable=SC2086
+			iptables -w -A "${chains[i]}" ${rules[i]}
+		done
+		for i in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
+			if iptables -w -C "${i%%:*}" -j "${i##*:}" 2>/dev/null; then iptables -w -D "${i%%:*}" -j "${i##*:}"; fi
+			iptables -w -I "${i%%:*}" 1 -j "${i##*:}"
+		done
+		fw_complete || { say "firewall: the rules are not in place after the repair"; exit 1; }
+		say "$step changed"
 	fi
 
 	step=boot
@@ -155,7 +199,7 @@ main() {
 	fi
 
 	step=journal
-	out=$(journalctl --vacuum-size=64M)
+	out=$(journalctl --vacuum-size=64M 2>&1)
 	if [[ $out == *'freed 0B'* ]]; then say "$step unchanged"; else say "$step changed"; fi
 
 	step=image
@@ -188,11 +232,15 @@ main() {
 			{ say "not registered and no token"; exit 1; }
 		say "$step unchanged"
 	else
-		((exists)) && [[ $running == true ]] && { wait_idle; timeout 45 docker stop "$name" >/dev/null; }
+		if ((exists)) && [[ $running == true ]]; then
+			wait_idle
+			phase=1
+			timeout 45 docker stop "$name" >/dev/null
+		fi
 		printf '%s\n%s\n' "$token" "$repo" |
 			timeout 60 docker run --rm -i --user 0 -e RUNNER_ALLOW_RUNASROOT=1 --cap-drop ALL --cap-add CHOWN \
 				--security-opt no-new-privileges --memory 256m --pids-limit 128 -v "$state_vol:/state" "$image" register >/dev/null 2>&1 ||
-			{ say "registration failed"; exit 1; }
+			{ restore_old; say "registration failed"; exit 1; }
 		say "$step changed"
 	fi
 	token=""
@@ -215,10 +263,11 @@ main() {
 	else
 		if ((exists)); then
 			wait_idle
-			timeout 60 docker inspect gh-runner-old >/dev/null 2>&1 && timeout 60 docker rm -f gh-runner-old >/dev/null
+			if timeout 60 docker inspect gh-runner-old >/dev/null 2>&1; then timeout 60 docker rm -f gh-runner-old >/dev/null; fi
+			phase=1
 			timeout 45 docker stop "$name" >/dev/null
 			timeout 60 docker rename "$name" gh-runner-old
-			replacing=1
+			phase=2
 		fi
 		timeout 60 docker run -d --name "$name" --init --restart on-failure:5 --memory 512m --memory-swap 512m \
 			--cpus 1 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges \
@@ -227,12 +276,13 @@ main() {
 			--stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
 			-v "$state_vol:/state:ro" -v "$work_vol:/home/runner/_work" --label "io.gh-runner.rev=$CONFIG_REV" \
 			"$image" >/dev/null 9>&-
-		if ((replacing)); then
-			timeout 60 docker rm gh-runner-old >/dev/null
-			replacing=0
-		fi
 	fi
 	if ((changed)); then say "$step changed"; else say "$step unchanged"; fi
+
+	# A container that fails a check below is rolled back to the old one, or stopped when there is none.
+	fail_container() {
+		if ((phase == 2)); then restore_old; else timeout 45 docker stop "$name" >/dev/null || true; fi
+	}
 
 	step=isolation
 	# Runs as the container user. Prints the failing check and exits 1.
@@ -250,7 +300,7 @@ main() {
 		timeout 2 bash -c ": </dev/tcp/fd20:ce::254/80" 2>/dev/null && fail "ipv6 metadata address connects"
 		exit 0
 	'
-	out=$(timeout 60 docker exec "$name" bash -c "$checks" 2>&1) || { say "isolation failed: ${out:-no output}"; exit 1; }
+	out=$(timeout 60 docker exec "$name" bash -c "$checks" 2>&1) || { say "isolation failed: ${out:-no output}"; fail_container; exit 1; }
 	say "$step unchanged"
 
 	step=health
@@ -262,12 +312,17 @@ main() {
 		*nauthorized* | *401* | *403*) say "container not running (auth)" ;;
 		*) say "container not running (other)" ;;
 		esac
+		fail_container
 		exit 1
 	fi
 	say "$step unchanged"
 
+	# The old container stays until both checks pass.
+	if ((phase == 2)); then timeout 60 docker rm gh-runner-old >/dev/null; fi
+	phase=0
+
 	step=prune
-	out=$(timeout 60 docker image prune -a -f 2>&1)
+	out=$(timeout 60 docker image prune -a -f --filter label=io.gh-runner.image=true 2>&1)
 	if [[ -z $out || $out == *'reclaimed space: 0B'* ]]; then say "$step unchanged"; else say "$step changed"; fi
 
 	step=df

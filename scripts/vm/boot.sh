@@ -5,11 +5,12 @@
 # an on-failure policy, so this script re-applies both and only then starts the runner container.
 # It makes no network call, never creates the swap file or the container, and always exits 0.
 # Bump BOOT_REV on every change; runner.sh compares it with the rev in the startup-script journal.
-BOOT_REV=1
+BOOT_REV=2
 main() {
 	echo "vm-boot: rev $BOOT_REV"
 	local swapfile=/mnt/stateful_partition/swapfile swappiness=/proc/sys/vm/swappiness wait_tries=60
-	local -a chains=(DOCKER-USER DOCKER-USER DOCKER-USER DOCKER-USER DOCKER-USER DOCKER-USER INPUT)
+	# The same rules as runner.sh, in two dedicated chains reached by one jump each.
+	local -a chains=(GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_IN)
 	local -a rules=(
 		"-i docker0 -d 169.254.169.254 -p udp --dport 53 -j ACCEPT"
 		"-i docker0 -d 169.254.169.254 -p tcp --dport 53 -j ACCEPT"
@@ -19,11 +20,24 @@ main() {
 		"-i docker0 -d 192.168.0.0/16 -j REJECT"
 		"-i docker0 -m conntrack --ctstate NEW -j REJECT"
 	)
-	local i ready=0 missing=0 rules_ok=0 running
-	local -a present=()
+	local i ready=0 rules_ok=0 running
+	local -a rows
+
+	# fw_complete: every rule is in its chain, and each chain is the first rule of its parent chain.
+	fw_complete() {
+		local j
+		for i in "${!rules[@]}"; do
+			# shellcheck disable=SC2086
+			iptables -w -C "${chains[i]}" ${rules[i]} 2>/dev/null || return 1
+		done
+		for j in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
+			mapfile -t rows < <(iptables -w -S "${j%%:*}" 2>/dev/null)
+			[[ ${rows[1]:-} == "-A ${j%%:*} -j ${j##*:}" ]] || return 1
+		done
+	}
 
 	for ((i = 0; i < wait_tries; i++)); do
-		if docker version >/dev/null 2>&1 && iptables -w -n -L DOCKER-USER >/dev/null 2>&1; then
+		if timeout 10 docker version >/dev/null 2>&1 && iptables -w -n -L DOCKER-USER >/dev/null 2>&1; then
 			ready=1
 			break
 		fi
@@ -32,27 +46,29 @@ main() {
 
 	if ((!ready)); then
 		echo "vm-boot: DOCKER-USER chain wait timed out"
+	elif fw_complete; then
+		rules_ok=1
+		echo "vm-boot: rules present"
 	else
+		# A running container is stopped before the set is rebuilt, and started again below.
+		if [[ $(timeout 60 docker inspect --format '{{.State.Running}}' gh-runner 2>/dev/null) == true ]]; then
+			timeout 45 docker stop gh-runner >/dev/null || true
+		fi
+		rules_ok=1
+		for i in GHR_FW GHR_IN; do
+			iptables -w -N "$i" 2>/dev/null || true
+			iptables -w -F "$i" || rules_ok=0
+		done
 		for i in "${!rules[@]}"; do
 			# shellcheck disable=SC2086
-			if iptables -w -C "${chains[i]}" ${rules[i]} 2>/dev/null; then present[i]=1; else missing=1; fi
+			iptables -w -A "${chains[i]}" ${rules[i]} || rules_ok=0
 		done
-		if ((!missing)); then
-			rules_ok=1
-			echo "vm-boot: rules present"
-		else
-			# The set goes in whole and in order, so a half-applied set cannot leave rule 3 above rule 1.
-			rules_ok=1
-			for i in "${!rules[@]}"; do
-				# shellcheck disable=SC2086
-				[[ -z ${present[i]:-} ]] || iptables -w -D "${chains[i]}" ${rules[i]} || rules_ok=0
-			done
-			for i in "${!rules[@]}"; do
-				# shellcheck disable=SC2086
-				iptables -w -I "${chains[i]}" $((i < 6 ? i + 1 : 1)) ${rules[i]} || rules_ok=0
-			done
-			if ((rules_ok)); then echo "vm-boot: rules added"; else echo "vm-boot: rules failed"; fi
-		fi
+		for i in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
+			if iptables -w -C "${i%%:*}" -j "${i##*:}" 2>/dev/null; then iptables -w -D "${i%%:*}" -j "${i##*:}" || rules_ok=0; fi
+			iptables -w -I "${i%%:*}" 1 -j "${i##*:}" || rules_ok=0
+		done
+		fw_complete || rules_ok=0
+		if ((rules_ok)); then echo "vm-boot: rules added"; else echo "vm-boot: rules failed"; fi
 	fi
 
 	if [[ ! -f $swapfile ]]; then
@@ -68,11 +84,11 @@ main() {
 
 	if ((!rules_ok)); then
 		echo "vm-boot: container left stopped, the firewall rules are not confirmed"
-	elif ! running=$(docker inspect --format '{{.State.Running}}' gh-runner 2>/dev/null); then
+	elif ! running=$(timeout 60 docker inspect --format '{{.State.Running}}' gh-runner 2>/dev/null); then
 		echo "vm-boot: container absent"
 	elif [[ $running == true ]]; then
 		echo "vm-boot: container running"
-	elif docker start gh-runner >/dev/null; then
+	elif timeout 60 docker start gh-runner >/dev/null; then
 		echo "vm-boot: container started"
 	else
 		echo "vm-boot: container start failed"

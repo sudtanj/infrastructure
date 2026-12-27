@@ -78,9 +78,11 @@ check_dockerfile() {
 	fi
 }
 
-# check_dependabot NAME TEXT: the file covers github-actions at / and no docker ecosystem (AC-029).
+# check_dependabot NAME TEXT: two update entries, github-actions at / and docker at /images/gh-runner,
+# each with a schedule interval (AC-029). The base digest still moves by hand with the runner version;
+# the docker entry only proposes the base image.
 check_dependabot() {
-	local name=$1 text=$2 line t entry="" n=0 version_ok=0 e d
+	local name=$1 text=$2 line t entry="" version_ok=0 e eco dir n_actions=0 n_docker=0
 	local -a entries=()
 	while IFS= read -r line || [[ -n $line ]]; do
 		line=${line%$'\r'}
@@ -98,20 +100,25 @@ check_dependabot() {
 	done <<<"$text"
 	[[ -n $entry ]] && entries+=("$entry")
 	((version_ok)) || add "$name" version "needs version: 2"
-	((${#entries[@]} == 1)) || add "$name" ecosystems "need exactly one update entry (github-actions only), found ${#entries[@]}"
+	((${#entries[@]} == 2)) || add "$name" ecosystems "need exactly two update entries (github-actions and docker), found ${#entries[@]}"
 	for e in "${entries[@]}"; do
-		if [[ $e =~ package-ecosystem:[[:space:]]*[\"\']?([A-Za-z-]+) ]]; then
-			[[ ${BASH_REMATCH[1]} == github-actions ]] || add "$name" ecosystems "ecosystem ${BASH_REMATCH[1]} is not allowed; the base digest and runner version move by hand"
-		else
-			add "$name" ecosystems "an update entry without package-ecosystem"
-		fi
-		if [[ $e =~ directory:[[:space:]]*[\"\']?(/)[\"\']?[[:space:],\}] || $e =~ directory:[[:space:]]*[\"\']?(/)[\"\']?$ ]]; then
-			:
-		else
-			add "$name" directory "the github-actions entry must name directory: /"
-		fi
+		eco="" dir=""
+		[[ $e =~ package-ecosystem:[[:space:]]*[\"\']?([A-Za-z-]+) ]] && eco=${BASH_REMATCH[1]}
+		[[ $e =~ directory:[[:space:]]*[\"\']?(/[A-Za-z0-9/._-]*) ]] && dir=${BASH_REMATCH[1]}
+		case $eco in
+		github-actions)
+			((n_actions++))
+			[[ $dir == / ]] || add "$name" directory "the github-actions entry must name directory: /"
+			;;
+		docker)
+			((n_docker++))
+			[[ $dir == /images/gh-runner ]] || add "$name" directory "the docker entry must name directory: /images/gh-runner"
+			;;
+		*) add "$name" ecosystems "ecosystem '$eco' is not allowed; only github-actions and docker for the runner image" ;;
+		esac
 		[[ $e == *interval:* ]] || add "$name" schedule "the entry needs a schedule interval"
 	done
+	((n_actions == 1 && n_docker == 1)) || add "$name" ecosystems "need one github-actions and one docker entry, found $n_actions and $n_docker"
 }
 
 # --- run on the real files ------------------------------------------------------------------------
@@ -166,15 +173,18 @@ if [[ -f images/gh-runner/clean.sh ]] && command -v rm >/dev/null && command -v 
 	cl=${TMPDIR:-/tmp}
 	[[ -d $cl && -w $cl ]] || cl=$PWD
 	export cl=$cl/image-clean.$$
-	mkdir -p "$cl/work/job1" "$cl/work/_tool" "$cl/work/_actions" "$cl/work/_home" "$cl/tmp" "$cl/proc/900001" "$cl/proc/900002"
+	mkdir -p "$cl/work/job1" "$cl/work/_tool" "$cl/work/_actions" "$cl/work/_other" "$cl/work/_temp" "$cl/work/_home" "$cl/tmp" "$cl/proc/900001" "$cl/proc/900002"
 	: >"$cl/work/job1/f" && : >"$cl/work/.hidden" && : >"$cl/work/_home/x" && : >"$cl/tmp/t"
 	printf 'Name:\tx\nPPid:\t1\nUid:\t%s\t%s\n' "$UID" "$UID" >"$cl/proc/900001/status"
 	printf 'Name:\tx\nPPid:\t1\nUid:\t%s\t%s\n' "$((UID + 1))" "$((UID + 1))" >"$cl/proc/900002/status"
 	export GH_CLEAN_WORK=$cl/work GH_CLEAN_TMP=$cl/tmp
-	"$BASH" images/gh-runner/clean.sh check-disk || add clean.sh run "clean.sh check-disk failed on a scratch tree"
+	"$BASH" images/gh-runner/clean.sh || add clean.sh run "clean.sh failed on a scratch tree"
 	[[ ! -e $cl/work/job1 && ! -e $cl/work/.hidden && ! -e $cl/tmp/t ]] || add clean.sh wipe "workspace or /tmp entries survived"
-	[[ -d $cl/work/_tool && -d $cl/work/_actions ]] || add clean.sh wipe "_tool or _actions was removed with plenty of disk"
+	[[ -d $cl/work/_tool && -d $cl/work/_actions ]] || add clean.sh wipe "_tool or _actions was removed without check-disk"
 	[[ -d $cl/work/_home && ! -e $cl/work/_home/x ]] || add clean.sh wipe "_home was not emptied and recreated"
+	"$BASH" images/gh-runner/clean.sh check-disk || add clean.sh run "clean.sh check-disk failed on a scratch tree"
+	[[ ! -e $cl/work/_tool && ! -e $cl/work/_actions && ! -e $cl/work/_other ]] || add clean.sh wipe "check-disk left an underscore directory"
+	[[ -d $cl/work/_temp ]] || add clean.sh wipe "check-disk removed _temp"
 	kill() { printf '%s\n' "$*" >>"$cl/kills"; }
 	export -f kill
 	GH_PROC_DIR=$cl/proc "$BASH" images/gh-runner/hooks/job-completed.sh || add job-completed.sh exit "the hook must exit 0"
@@ -296,20 +306,25 @@ for ((i = 0; i < 60; i++)); do
 done
 
 # --- Dependabot fixtures -------------------------------------------------------------------------------
-IFS= read -r -d '' good_db <<'EOF'
+IFS= read -r -d '' good_db <<'EOT'
 version: 2
 updates:
   - {package-ecosystem: github-actions, directory: /, schedule: {interval: weekly}}
-EOF
+  - {package-ecosystem: docker, directory: /images/gh-runner, schedule: {interval: weekly}}
+EOT
 good_db=${good_db%$'\n'}
-IFS= read -r -d '' block_db <<'EOF'
+IFS= read -r -d '' block_db <<'EOT'
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: weekly
-EOF
+  - package-ecosystem: "docker"
+    directory: "/images/gh-runner"
+    schedule:
+      interval: weekly
+EOT
 block_db=${block_db%$'\n'}
 
 db_ok() {
@@ -325,20 +340,20 @@ db_bad() { # name tag text
 # AC-029
 db_ok "good flow-style file" "$good_db"
 db_ok "good block-style file" "$block_db"
-db_ok "good file with comments and CRLF" "${good_db//$'\n'/$'\r\n'}"$'\r\n# bumps action pins only'
+db_ok "good file with comments and CRLF" "${good_db//$'\n'/$'\r\n'}"$'\r\n# bumps action pins and the base image'
 db_bad "empty file" version ""
 db_bad "no version line" version "${good_db#version: 2$'\n'}"
 db_bad "version 1" version "${good_db/version: 2/version: 1}"
-db_bad "docker ecosystem alone" ecosystems "${good_db/github-actions/docker}"
-db_bad "docker ecosystem added" ecosystems "$good_db"$'\n  - {package-ecosystem: docker, directory: /images/gh-runner, schedule: {interval: weekly}}'
-db_bad "docker ecosystem added, block style" ecosystems "$block_db"$'\n  - package-ecosystem: docker\n    directory: "/"\n    schedule:\n      interval: weekly'
+db_bad "github-actions entry missing" ecosystems "${good_db/github-actions/docker}"
+db_bad "docker entry missing" ecosystems "${good_db/'package-ecosystem: docker, directory: /images/gh-runner'/'package-ecosystem: github-actions, directory: /'}"
+db_bad "a third ecosystem" ecosystems "$good_db"$'\n  - {package-ecosystem: pip, directory: /, schedule: {interval: weekly}}'
 db_bad "github-actions twice" ecosystems "$good_db"$'\n'"  - {package-ecosystem: github-actions, directory: /, schedule: {interval: daily}}"
 db_bad "no update entry" ecosystems "version: 2"$'\nupdates:'
 db_bad "pip ecosystem" ecosystems "${good_db/github-actions/pip}"
-db_bad "directory not root" directory "${good_db/directory: \//directory: /.github}"
-db_bad "directory missing" directory "${good_db/ directory: \/,/}"
-db_bad "directory is /images" directory "${block_db/'"/"'/'"/images"'}"
-db_bad "no schedule interval" schedule "${good_db/, schedule: \{interval: weekly\}/}"
+db_bad "github-actions directory not root" directory "${good_db/directory: \/,/directory: /.github,}"
+db_bad "docker directory missing" directory "${good_db/directory: \/images\/gh-runner, /}"
+db_bad "docker directory is /" directory "${block_db/'"/images/gh-runner"'/'"/"'}"
+db_bad "no schedule interval" schedule "${good_db/'/images/gh-runner, schedule: {interval: weekly}'/'/images/gh-runner'}"
 db_bad "unreadable top-level key" yaml "$good_db"$'\nregistries:'
 
 # --- the entrypoint harness catches a script that does not refuse ---------------------------------------

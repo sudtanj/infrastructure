@@ -8,6 +8,7 @@ RUN mkdir /runner && tar -xzf /runner.tgz -C /runner
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG GIT_REVISION=unknown
+LABEL io.gh-runner.image=true
 LABEL org.opencontainers.image.source="https://github.com/sudtanj/sudtanj-infrastructure" \
       org.opencontainers.image.revision="${GIT_REVISION}"
 RUN apt-get update \
@@ -17,13 +18,14 @@ RUN apt-get update \
  && useradd --uid 10001 --home-dir /home/runner --no-create-home --shell /usr/sbin/nologin runner
 # The install tree stays root-owned: a job can write only _work, /tmp and _diag.
 COPY --from=fetch /runner /home/runner
-RUN chmod -R go-w /home/runner \
+RUN chown -R root:root /home/runner \
+ && chmod -R go-w /home/runner \
  && mkdir -p /state /home/runner/_work /home/runner/_diag \
  && chown 10001:10001 /home/runner/_work \
  && ln -s /state/.runner /home/runner/.runner \
  && ln -s /state/.credentials /home/runner/.credentials \
  && ln -s /state/.credentials_rsaparams /home/runner/.credentials_rsaparams
-COPY --chmod=0755 entrypoint.sh probe.sh clean.sh /opt/gh-runner/
+COPY --chmod=0755 entrypoint.sh probe.sh clean.sh reap.sh /opt/gh-runner/
 COPY --chmod=0755 hooks/ /opt/gh-runner/hooks/
 ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 \
     DOTNET_EnableDiagnostics=0 \

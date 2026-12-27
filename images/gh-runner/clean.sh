@@ -1,5 +1,7 @@
 #!/bin/bash
-# Wipes what the last job left behind. Called by both hooks; "check-disk" adds the free-space guard.
+# Wipes what the last job left behind. Called by both hooks. Without an argument it clears the
+# workspace, /tmp and HOME. "check-disk" (the job-started hook) also removes every underscore directory
+# in the work volume except _temp, which the runner manages, then fails when free space is low.
 # The paths are variables only so tests can point them at scratch directories.
 set -uo pipefail
 work=${GH_CLEAN_WORK:-/home/runner/_work}
@@ -23,9 +25,12 @@ done
 rm -rf -- "$work/_home" && mkdir -p -m 700 "$work/_home" || rc=1
 
 if [[ ${1:-} == check-disk ]]; then
-	if (($(free_kb) < 3 * 1024 * 1024)); then
-		rm -rf -- "$work/_tool" "$work/_actions" || rc=1
-	fi
+	for p in "$work"/_*; do
+		case ${p##*/} in
+		_temp | _home) ;;
+		*) rm -rf -- "$p" || rc=1 ;;
+		esac
+	done
 	if (($(free_kb) < 2 * 1024 * 1024)); then
 		echo "disk low" >&2
 		rc=1

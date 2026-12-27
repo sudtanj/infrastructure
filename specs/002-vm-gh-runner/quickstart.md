@@ -90,3 +90,10 @@ Use when the runner shows Offline for good, was deleted, or its credentials are 
 ## Using the runner
 
 In the runner repository, write `runs-on: [self-hosted, e2micro]` and set `timeout-minutes` of 20 or less on every job. Use shell steps and JavaScript actions. A `container:` job, a service container or an action that needs the Docker socket fails on purpose. Keep the repository private. The runner is not a sandbox: it runs the code of one private repository with limits, not hostile code from strangers.
+
+## When `vm-setup` is red
+
+- `vm-runner: busy running a job` (exit 75): a job was running for more than four minutes when the script needed to stop the runner. Nothing was changed. Re-run the job when the runner is idle.
+- `vm-runner: busy` (exit 75): another run holds the lock. Wait for it.
+- `vm-runner: isolation failed: ...` or `container not running`: the new container was rolled back to the old one (`restored previous container`) or, when there was none, stopped. Read the named check, fix it, re-run.
+- `gh-runner: runner version pin is behind, bump it` (exit 27): the runner was healed first; see "Updating the image or the runner version".

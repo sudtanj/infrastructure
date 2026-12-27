@@ -1,32 +1,55 @@
 #!/bin/bash
 # Smoke test of the built runner image, run by the image workflow before anything is published:
 #   smoke.sh <image>
-# Every container runs with --network none. It proves the tree, the read-only layout, the fail-closed
-# run mode, the refusal paths and both hooks against a fake workspace and a stray process.
+# Every container runs with --network none and, where the runner runs, the production layout: read-only
+# root, tmpfs for /tmp and _diag, a work tmpfs for HOME, the state volume mounted read-only. It proves
+# the tree and its permissions, the fail-closed run mode, the refusal paths, registration with the
+# production capability set (twice, with a fake config.sh), and both hooks against a fake workspace
+# and a stray process.
 set -euo pipefail
 img=${1:?usage: smoke.sh <image>}
 max_unpacked=$((700 * 1000 * 1000))
 max_packed=$((260 * 1000 * 1000))
+tmp=$(mktemp -d)
+state_vol=gh-smoke-state-$$
+reg_vol=gh-smoke-reg-$$
+cleanup() {
+	docker volume rm -f "$state_vol" "$reg_vol" >/dev/null 2>&1 || true
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
 run=(docker run --rm --network none)
+layout=(--read-only --tmpfs /tmp --tmpfs /home/runner/_diag:uid=10001 --tmpfs /home/runner/_work:uid=10001
+	-e HOME=/home/runner/_work/_home)
 fail() { echo "smoke: $*" >&2; exit 1; }
 
-"${run[@]}" --entrypoint bash "$img" -c '
+# Setuid files, searched as root so that no directory is unreadable and a find error cannot hide a hit.
+suid=$("${run[@]}" --user 0 --entrypoint find "$img" / -xdev -perm /6000 -type f) || fail "find for setuid files failed"
+[[ -z $suid ]] || fail "setuid files remain: $suid"
+
+# A fake registration in a volume: the listener reads its credential files even for --version.
+docker volume create "$state_vol" >/dev/null
+"${run[@]}" --user 0 -v "$state_vol:/state" --entrypoint bash "$img" -c '
+	printf "{}" >/state/.runner
+	printf "{\"scheme\":\"OAuth\",\"data\":{}}" >/state/.credentials
+	printf "{}" >/state/.credentials_rsaparams
+	for f in .runner .credentials .credentials_rsaparams; do chown 10001:10001 /state/$f; chmod 0400 /state/$f; done
+' || fail "fake state volume"
+
+"${run[@]}" "${layout[@]}" -v "$state_vol:/state:ro" --entrypoint bash "$img" -c '
 	[[ $(id -u) == 10001 ]] || { echo "not uid 10001"; exit 1; }
 	{ ! command -v sudo && ! command -v docker; } >/dev/null || { echo "sudo or docker present"; exit 1; }
-	[[ -z $(find / -xdev -perm /6000 -type f) ]] || { echo "setuid files remain"; exit 1; }
-	[[ ! -w /home/runner/bin ]] || { echo "install tree writable"; exit 1; }
 	[[ ! -e /home/runner/.env && ! -e /home/runner/.path ]] || { echo ".env or .path present"; exit 1; }
 	for f in .runner .credentials .credentials_rsaparams; do
 		[[ -L /home/runner/$f && $(readlink /home/runner/$f) == /state/$f ]] || { echo "symlink $f missing"; exit 1; }
 	done
+	writable=$(find /home/runner /opt/gh-runner -xdev -writable -not -path "/home/runner/_work*" -not -path "/home/runner/_diag*") || { echo "find failed"; exit 1; }
+	[[ -z $writable ]] || { echo "install tree writable: $writable"; exit 1; }
+	[[ ! -w /home/runner && ! -w /home/runner/externals ]] || { echo "/home/runner or externals writable"; exit 1; }
 	/home/runner/bin/Runner.Listener --version
 	/home/runner/config.sh --help >/dev/null
 	git --version
-' || fail "tree and files"
-
-"${run[@]}" --read-only --tmpfs /tmp --tmpfs /home/runner/_diag:uid=10001 --tmpfs /home/runner/_work:uid=10001 \
-	-e HOME=/home/runner/_work/_home --entrypoint /home/runner/bin/Runner.Listener "$img" --version ||
-	fail "listener under the read-only layout"
+' || fail "tree, files and the listener under the read-only layout"
 
 rc=0
 "${run[@]}" "$img" run >/dev/null 2>&1 || rc=$?
@@ -39,22 +62,45 @@ rc=0
 "${run[@]}" "$img" bogus >/dev/null 2>&1 || rc=$?
 ((rc == 2)) || fail "an unknown mode must exit 2, got $rc"
 
-"${run[@]}" --tmpfs /home/runner/_work:uid=10001 --entrypoint bash "$img" -c '
+# Registration as production runs it: root with only CAP_CHOWN, twice into the same volume.
+printf '#!/bin/bash\nfor f in .runner .credentials .credentials_rsaparams; do printf "{}" >"$f"; done\n' >"$tmp/config.sh"
+chmod 755 "$tmp/config.sh"
+docker volume create "$reg_vol" >/dev/null
+for n in 1 2; do
+	printf 'FAKEREGTOKEN0123456789\nexample-owner/example-repo\n' |
+		"${run[@]}" -i --user 0 -e RUNNER_ALLOW_RUNASROOT=1 --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges \
+			-v "$reg_vol:/state" -v "$tmp/config.sh:/home/runner/config.sh:ro" "$img" register >/dev/null ||
+		fail "registration run $n"
+	"${run[@]}" -v "$reg_vol:/state:ro" --entrypoint bash "$img" -c '
+		for f in .runner .credentials .credentials_rsaparams; do
+			[[ $(stat -c "%a %u" /state/$f) == "400 10001" ]] || { echo "$f is not 0400 owned by 10001"; exit 1; }
+		done
+		[[ $(ls -A /state | wc -l) == 3 ]] || { echo "unexpected files in /state"; exit 1; }
+	' || fail "registration run $n left wrong files"
+done
+
+"${run[@]}" --tmpfs /home/runner/_work:uid=10001,size=3g --entrypoint bash "$img" -c '
 	w=/home/runner/_work
-	mkdir -p $w/job1 $w/_tool/x $w/_actions/y $w/_home
+	mkdir -p $w/job1 $w/_tool/x $w/_actions/y $w/_other $w/_temp $w/_home
 	: >$w/job1/file
 	: >$w/_home/cache
 	sleep 300 &
 	pid=$!
 	/opt/gh-runner/clean.sh
 	[[ ! -e $w/job1 ]] || { echo "workspace survived"; exit 1; }
-	[[ -d $w/_tool/x && -d $w/_actions/y ]] || { echo "_tool or _actions removed"; exit 1; }
+	[[ -d $w/_tool/x && -d $w/_actions/y ]] || { echo "_tool or _actions removed without check-disk"; exit 1; }
 	[[ -d $w/_home && -z $(ls -A $w/_home) ]] || { echo "_home not emptied"; exit 1; }
+	/opt/gh-runner/clean.sh check-disk
+	[[ ! -e $w/_tool && ! -e $w/_actions && ! -e $w/_other ]] || { echo "check-disk left an underscore directory"; exit 1; }
+	[[ -d $w/_temp ]] || { echo "check-disk removed _temp"; exit 1; }
 	kill -0 $pid
 	/opt/gh-runner/hooks/job-completed.sh
 	rc=0
 	wait $pid || rc=$?
 	((rc == 137)) || { echo "stray process survived (wait gave $rc)"; exit 1; }
+	rc=0
+	/opt/gh-runner/hooks/job-started.sh 2>/dev/null || rc=$?
+	((rc == 1)) || { echo "job-started must fail closed without egress, got $rc"; exit 1; }
 ' || fail "hooks"
 
 unpacked=$(docker image inspect --format '{{.Size}}' "$img")

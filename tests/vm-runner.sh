@@ -63,8 +63,11 @@ docker() {
 		fi
 		[[ -n ${STUB_FAIL_RUN:-} && " $* " == *" --name gh-runner "* ]] && return 1
 		[[ -n ${STUB_NO_REG:-} && " $* " == *" --entrypoint "* ]] && return 1
+		[[ -n ${STUB_FAIL_REG:-} && " $* " == *" register"* ]] && return 1
+		[[ " $* " == *" -d "* ]] && printf 1 >"$STUB_LOG.new"
 		return 0
 		;;
+	stop) [[ -z ${STUB_STOP_FAIL:-} ]] || return 1 ;;
 	version) [[ -z ${STUB_DOCKER_DOWN:-} ]] && echo 25.0.0 || return 1 ;;
 	pull) [[ -z ${STUB_FAIL_PULL:-} ]] || return 1 ;;
 	image)
@@ -73,9 +76,15 @@ docker() {
 	volume)
 		[[ $2 == inspect ]] && { [[ -n ${STUB_VOLS:-} ]] || return 1; }
 		;;
-	top) printf 'PID CMD\n1 Runner.Listener\n%s\n' "${STUB_BUSY:+2 Runner.Worker}" ;;
+	top)
+		[[ -n ${STUB_TOP_FAIL:-} || (-n ${STUB_HEALTH_FAIL:-} && -s $STUB_LOG.new) ]] && return 1
+		printf 'PID CMD\n1 Runner.Listener\n%s\n' "${STUB_BUSY:+2 Runner.Worker}" ;;
 	inspect)
-		[[ -n ${STUB_CONTAINER:-} ]] || return 1
+		if [[ -n ${STUB_OLD_ONLY:-} ]]; then
+			[[ "$*" == *gh-runner-old* ]] || return 1
+		else
+			[[ -n ${STUB_CONTAINER:-} ]] || return 1
+		fi
 		case "$*" in
 		*RestartPolicy*) echo "${STUB_POLICY:-on-failure 5}" ;;
 		*Labels*) echo "${STUB_LABEL:-$STUB_REV}" ;;
@@ -93,7 +102,28 @@ iptables() {
 	rec "iptables $*"
 	[[ -n ${STUB_NO_IPTABLES:-} ]] && return 127
 	[[ -n ${STUB_NO_CHAIN:-} ]] && return 1
-	[[ " $* " == *" -C "* ]] && { [[ -n ${STUB_RULES:-} ]] || return 1; [[ -n ${STUB_MISSING:-} && "$*" == *"$STUB_MISSING"* ]] && return 1; }
+	local fixed=0 have=0
+	[[ -s $STUB_LOG.fw ]] && fixed=1
+	[[ -n ${STUB_RULES:-} ]] && have=1
+	((fixed)) && have=1
+	[[ " $* " == *" -I "* && "$*" == *"-j GHR_"* ]] && printf 1 >"$STUB_LOG.fw"
+	case " $* " in
+	*" -S "*)
+		((have)) || return 0
+		case "$*" in
+		*DOCKER-USER*)
+			printf '%s\n' "-N DOCKER-USER"
+			[[ -n ${STUB_BAD_ORDER:-} && $fixed == 0 ]] && printf '%s\n' "-A DOCKER-USER -j RETURN"
+			printf '%s\n' "-A DOCKER-USER -j GHR_FW"
+			;;
+		*INPUT*) printf '%s\n' "-P INPUT ACCEPT" "-A INPUT -j GHR_IN" ;;
+		esac
+		;;
+	*" -C "*)
+		((have)) || return 1
+		((fixed)) || [[ -z ${STUB_MISSING:-} || "$*" != *"$STUB_MISSING"* ]] || return 1
+		;;
+	esac
 	return 0
 }
 swapon() { rec "swapon $*"; [[ " $* " == *--show* ]] && { [[ -n ${STUB_SWAP_ON:-} ]] && echo "$STUB_SWAPFILE"; return 0; }; [[ -z ${STUB_SWAPON_FAIL:-} ]]; }
@@ -189,6 +219,8 @@ run_copy() {
 	local text=$1
 	: >"$stublog"
 	: >"$stublog.n"
+	: >"$stublog.fw"
+	: >"$stublog.new"
 	: >"$runlog"
 	printf '%s\n' "$text" >"$copy"
 	out=$(PATH=/nonexistent BASH_ENV=$envf RUNNER_REG_TOKEN=${RT-$tok} RUNNER_REPO=${RR-$repo} "$BASH" "$copy" 2>&1 </dev/null)
@@ -254,6 +286,11 @@ if [[ -f $runner ]]; then
 	runner_text=$(<"$runner")
 	((n_ref >= 1)) || bad "no ghcr.io/sudtanj/gh-runner@sha256:<digest> reference found"
 	[[ $runner_text != *':latest'* ]] || bad "a :latest tag appears"
+
+	t AC-002 "the all-zero placeholder digest is gone once task T012 is marked done"
+	if [[ -f specs/002-vm-gh-runner/tasks.md && $(<specs/002-vm-gh-runner/tasks.md) == *'- [x] T012 '* && $img_ref == *"sha256:$(printf '0%.0s' {1..64})" ]]; then
+		bad "tasks.md marks T012 done but runner.sh still holds the placeholder digest"
+	fi
 
 	t AC-001 "docker is checked and answers before any other step"
 	pre=${runner_text%%'docker version'*}
@@ -366,7 +403,7 @@ fi
 # --- behaviour: converged VM, drift, restore, busy, registration, swap, journal -----------------
 
 if [[ -f $runner ]]; then
-	forbidden_when_converged=('docker stop*' 'docker rm*' 'docker rename*' 'docker pull*' 'docker volume create*' 'docker run -d*' 'docker start*' 'iptables*-I*' 'iptables*-D*' 'swapon [!-]*' 'mkswap*' 'fallocate*' 'dd *')
+	forbidden_when_converged=('docker stop*' 'docker rm*' 'docker rename*' 'docker pull*' 'docker volume create*' 'docker run -d*' 'docker start*' 'iptables*-I*' 'iptables*-D*' 'iptables*-A *' 'iptables* -F *' 'iptables* -N *' 'swapon [!-]*' 'mkswap*' 'fallocate*' 'dd *')
 
 	t AC-003 "converged VM, empty token: every step unchanged, no create or replace call (I5)"
 	present
@@ -434,6 +471,74 @@ if [[ -f $runner ]]; then
 	[[ $(count 'sleep*') -ge 2 ]] || bad "no waiting before giving up"
 	[[ $(idx 'docker stop*') == -1 && $(idx 'docker run -d*') == -1 ]] || bad "a busy runner was stopped or replaced"
 
+	t AC-003 "a failed stop restores the old container without removing it (rollback covers the stop)"
+	STUB_LABEL=0-old STUB_STOP_FAIL=1 RT= RR= run_copy "$text"
+	((rc != 0 && rc != 75)) || bad "exit $rc, want a failure"
+	[[ $(idx 'docker start gh-runner*') != -1 ]] || bad "the old container was not started again"
+	[[ $(idx 'docker rm -f gh-runner') == -1 && $(idx 'docker rename*') == -1 ]] || bad "a failed stop removed or renamed the old container"
+	[[ $out == *'restored previous container'* ]] || bad "no 'restored previous container'"
+
+	t AC-003 "a failed isolation check after a replacement removes the new container and restores the old one"
+	STUB_LABEL=0-old STUB_EXEC_RC=1 RT= RR= run_copy "$text"
+	((rc != 0 && rc != 75)) || bad "exit $rc, want a failure"
+	a=$(idx 'docker rename gh-runner gh-runner-old*')
+	b=$(idx 'docker run -d*--name gh-runner *')
+	c=$(idx 'docker rm -f gh-runner')
+	d=$(idx 'docker rename gh-runner-old gh-runner*')
+	e=$(idx 'docker start gh-runner*')
+	((a >= 0 && b > a && c > b && d > c && e > d)) || bad "rollback order: rename $a run $b rm new $c rename back $d start $e"
+	[[ $(idx 'docker rm gh-runner-old*') == -1 ]] || bad "the old container was removed although isolation failed"
+	[[ $out == *'isolation failed'* && $out == *'restored previous container'* ]] || bad "messages missing: $out"
+
+	t AC-003 "a failed health check after a replacement rolls back the same way"
+	STUB_LABEL=0-old STUB_HEALTH_FAIL=1 RT= RR= run_copy "$text"
+	((rc != 0 && rc != 75)) || bad "exit $rc, want a failure"
+	[[ $(idx 'docker rename gh-runner-old gh-runner*') != -1 && $(idx 'docker rm gh-runner-old*') == -1 ]] || bad "health failure did not restore the old container"
+	[[ $out == *'container not running'* && $out == *'restored previous container'* ]] || bad "messages missing: $out"
+
+	t AC-003 "the old container is removed only after isolation and health passed"
+	STUB_LABEL=0-old RT= RR= run_copy "$text"
+	a=$(idx 'docker exec gh-runner*')
+	b=$(idx 'docker top gh-runner*')
+	c=$(idx 'docker rm gh-runner-old*')
+	((a >= 0 && c > a)) || bad "old container removed before the isolation check (exec $a, rm $c)"
+	l=-1
+	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == 'docker top gh-runner'* ]] && l=$i; done
+	((l >= 0 && c > l)) || bad "old container removed before the health check (last top $l, rm $c)"
+
+	t AC-003 "a failed isolation check on an unchanged container stops it"
+	STUB_EXEC_RC=1 RT= RR= run_copy "$text"
+	((rc != 0)) || bad "exit 0 after a failed isolation check"
+	[[ $(idx 'docker stop gh-runner*') != -1 ]] || bad "an exposed container was left running"
+
+	t AC-003 "a failed registration starts the old container again and fails"
+	STUB_FAIL_REG=1 run_copy "$text"
+	((rc != 0 && rc != 75)) || bad "exit $rc, want a failure"
+	[[ $out == *'registration failed'* && $out == *'restored previous container'* ]] || bad "messages missing: $out"
+	a=$(idx 'docker stop gh-runner*')
+	b=$(idx 'docker start gh-runner*')
+	((a >= 0 && b > a)) || bad "stop $a, start $b: the old container was not started after the failed registration"
+	[[ $(idx 'docker run -d*') == -1 ]] || bad "a replacement ran after a failed registration"
+
+	t AC-003 "only gh-runner-old left behind: it is renamed back first"
+	STUB_OLD_ONLY=1 RT= RR= run_copy "$text"
+	[[ $(idx 'docker rename gh-runner-old gh-runner*') != -1 && $out == *'recover changed'* ]] || bad "gh-runner-old was not recovered: $out"
+
+	t AC-003 "a process list that cannot be read is not idle: delay, then exit 75"
+	STUB_LABEL=0-old STUB_TOP_FAIL=1 RT= RR= run_copy "$text"
+	[[ $rc == 75 && $out == *'busy running a job'* ]] || bad "unreadable docker top counted as idle (rc $rc)"
+	[[ $(idx 'docker stop*') == -1 ]] || bad "the container was stopped"
+	t AC-003 "a stopped container is idle however its process list answers"
+	STUB_LABEL=0-old STUB_RUNNING=false STUB_BUSY=1 RT= RR= run_copy "$text"
+	[[ $rc == 0 ]] || bad "a stopped container delayed the replacement (rc $rc)"
+
+	t AC-003 "prune touches runner images only; the journal vacuum keeps stderr"
+	present
+	RT= RR= run_copy "$text"
+	[[ $(idx 'docker image prune -a -f --filter label=io.gh-runner.image=true*') != -1 ]] || bad "prune is not filtered to runner images"
+	[[ $runner_text == *'journalctl --vacuum-size=64M 2>&1'* ]] || bad "the vacuum output must include stderr"
+	[[ $runner_text == *'trap on_signal TERM HUP INT'* ]] || bad "a TERM, HUP or INT must roll back too"
+
 	t AC-004 "the flock stub answering 1: exit 75, 'vm-runner: busy', no docker call (I15)"
 	STUB_FLOCK_RC=1 run_copy "$text"
 	[[ $rc == 75 ]] || bad "exit $rc, want 75"
@@ -477,29 +582,42 @@ if [[ -f $runner ]]; then
 	run_copy "$text"
 	[[ $out == *'sysctl unchanged'* ]] || bad "no 'sysctl unchanged' the second time"
 
-	t AC-009 "firewall: nothing present, all seven inserted whole, in order, with the exact text"
+	t AC-009 "firewall: nothing present, seven rules appended in order into two chains, then one jump each at the top"
 	absent
 	run_copy "$text"
-	mapfile -t ins < <(joined_calls)
-	n=0
 	want_rules=("$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_g")
 	ins_calls=()
-	for c in "${calls[@]}"; do [[ $c == iptables*-I* ]] && ins_calls+=("$c"); done
-	((${#ins_calls[@]} == 7)) || bad "want 7 iptables -I calls, got ${#ins_calls[@]}"
+	for c in "${calls[@]}"; do [[ $c == iptables*' -A '* ]] && ins_calls+=("$c"); done
+	((${#ins_calls[@]} == 7)) || bad "want 7 iptables -A calls, got ${#ins_calls[@]}"
 	for ((i = 0; i < 7 && i < ${#ins_calls[@]}; i++)); do
 		[[ ${ins_calls[i]} == *"${want_rules[i]}"* ]] || bad "rule $((i + 1)) text is '${ins_calls[i]}', want one holding '${want_rules[i]}'"
 	done
-	[[ ${ins_calls[6]:-} == *INPUT* ]] || bad "rule 7 goes to INPUT"
-	for i in 0 1 2 3 4 5; do [[ ${ins_calls[i]:-} == *DOCKER-USER* ]] || bad "rule $((i + 1)) goes to DOCKER-USER"; done
+	[[ ${ins_calls[6]:-} == *' GHR_IN '* ]] || bad "rule 7 goes to the GHR_IN chain"
+	for i in 0 1 2 3 4 5; do [[ ${ins_calls[i]:-} == *' GHR_FW '* ]] || bad "rule $((i + 1)) goes to the GHR_FW chain"; done
+	a=$(idx 'iptables*-A *')
+	b=$(idx 'iptables* -I DOCKER-USER 1 -j GHR_FW*')
+	c=$(idx 'iptables* -I INPUT 1 -j GHR_IN*')
+	((a >= 0 && b > a && c > a)) || bad "the jumps must come after the rules: first -A $a, jumps $b $c"
+	[[ $out == *'firewall changed'* ]] || bad "no 'firewall changed'"
+	[[ $(idx 'docker stop*') == -1 ]] || bad "a container that does not exist was stopped for the repair"
 
-	t AC-009 "firewall: one rule missing: the present ones are deleted and all seven inserted whole"
+	t AC-009 "firewall: one rule missing: a running container is stopped, both chains rebuilt whole, no run claims unchanged"
 	present
 	STUB_MISSING="$fw_c" RT= RR= run_copy "$text"
+	[[ $rc == 0 ]] || bad "exit $rc: $out"
 	n_ins=0
-	for c in "${calls[@]}"; do [[ $c == iptables*-I* ]] && ((n_ins++)); done
-	((n_ins == 7)) || bad "want all 7 rules inserted again, got $n_ins"
-	[[ $(count 'iptables*-D*') -ge 1 ]] || bad "present rules must be deleted before the whole set is inserted"
+	for c in "${calls[@]}"; do [[ $c == iptables*' -A '* ]] && ((n_ins++)); done
+	((n_ins == 7)) || bad "want all 7 rules appended again, got $n_ins"
+	[[ $(count 'iptables* -F *') == 2 ]] || bad "want both chains flushed once, got $(count 'iptables* -F *')"
+	a=$(idx 'docker stop gh-runner*')
+	b=$(idx 'iptables* -F *')
+	((a >= 0 && b > a)) || bad "the container must be stopped before the rules are rebuilt (stop $a, flush $b)"
 	[[ $out == *'firewall changed'* ]] || bad "no 'firewall changed'"
+
+	t AC-009 "firewall: all rules present but the jump is not the first rule: rebuilt"
+	present
+	STUB_BAD_ORDER=1 RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out == *'firewall changed'* ]] || bad "a jump behind another rule was accepted (rc $rc)"
 
 	t AC-009 "firewall: no DOCKER-USER chain or no iptables fails the run and starts no container"
 	absent
@@ -661,11 +779,11 @@ if [[ -f $boot ]]; then
 	i_ins=-1
 	i_start=$(idx 'docker start gh-runner*')
 	last_ins=-1
-	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == iptables*-I* ]] && last_ins=$i; done
+	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == iptables*' -'[AI]' '* ]] && last_ins=$i; done
 	((last_ins >= 0 && i_start > last_ins)) || bad "every iptables -I must precede docker start (last -I $last_ins, start $i_start)"
 	n_ins=0
-	for c in "${calls[@]}"; do [[ $c == iptables*-I* ]] && ((n_ins++)); done
-	((n_ins == 7)) || bad "want 7 rules inserted, got $n_ins"
+	for c in "${calls[@]}"; do [[ $c == iptables*' -A '* ]] && ((n_ins++)); done
+	((n_ins == 7)) || bad "want 7 rules appended, got $n_ins"
 	for p in "$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_g"; do
 		[[ $(joined_calls) == *"${p#-i docker0 }"* ]] || bad "boot.sh did not insert: $p"
 	done
@@ -673,7 +791,7 @@ if [[ -f $boot ]]; then
 	t AC-021 "rules already present: no insert, container still started"
 	export STUB_RULES=1
 	run_copy "$bcopy"
-	[[ $(idx 'iptables*-I*') == -1 ]] || bad "rules present but inserted again"
+	[[ $(idx 'iptables*-I*') == -1 && $(idx 'iptables*-A *') == -1 ]] || bad "rules present but written again"
 	[[ $(idx 'docker start gh-runner*') != -1 ]] || bad "the stopped container was not started"
 	unset STUB_RULES
 
