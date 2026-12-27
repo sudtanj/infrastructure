@@ -46,7 +46,7 @@ Alpine 3.23 (the user's pick) carries every package the Dockerfile installs (`op
 
 | Gate | Result |
 |---|---|
-| I. dilu-runner by digest | Exception, amended: job `check` of `feiyi-versions.yml` runs without a container (needs `curl`, `gh`, `git`, `gpg`, `jq`). |
+| I. dilu-runner by digest | Exception, amended: job `check` of `feiyi-versions.yml` runs without a container (needs `curl`, `gh`, `git`, `gpg`, `jq`). Job `scope` of `ci.yml` runs on a bare hosted runner (dilu-runner has no `git`). |
 | II. One CI secret | Pass. No new secret. |
 | III. Nothing private in logs | Pass. Upstream values print only after validation, with `%q`. |
 | IV. Simplicity | One workflow, four scripts plus one wrapper file. |
@@ -56,7 +56,7 @@ Alpine 3.23 (the user's pick) carries every package the Dockerfile installs (`op
 
 ### Constitution amendment, 1.4.0 to 1.5.0 (MINOR), one narrow change
 
-Add to the Principle I exception: job `check` of `.github/workflows/feiyi-versions.yml` runs without a job container; it holds no secret but `github.token` with `contents`, `pull-requests` and `actions` write, runs only from `main` on a schedule or manual start, and has no pull request trigger.
+Add to the Principle I exception: job `check` of `.github/workflows/feiyi-versions.yml` runs without a job container; it holds no secret but `github.token` with `contents`, `pull-requests` and `actions` write, runs only from `main` on a schedule or manual start, and has no pull request trigger. Job `scope` of `.github/workflows/ci.yml` runs on a bare `ubuntu-24.04` hosted runner with `permissions: contents: read` and no secret, because it needs `git` and a full history that dilu-runner lacks. The 002 FR-021 rule is amended: `workflow_dispatch` is allowed beside `vm-setup` only when that job's `if:` excludes dispatch (D10).
 
 Add to Development Workflow: auto-merge stays off, except on the pull request from `bot/feiyi-versions` that the checker opens, which changes only `docker-images/feiyi/versions.env` and `docker-images/feiyi/tags`. An image folder may carry a `tags` file that opts it into extra published tags.
 
@@ -92,11 +92,11 @@ The wrappers are proven only by the first live run (the manual run on `main`, qu
 - Never downgrade: no candidate at least as new as the pin keeps the pin (not an error).
 - Output: candidate `versions.env` and `tags` in `$OUT`, written only after every value passed `feiyi-pins.sh`; `changed=true|false` to `GITHUB_OUTPUT`; a change table in the step summary.
 
-**D4. Proposal (`feiyi-propose.sh`).** Runs only when `changed=true`.
-1. Build: `git switch -C bot/feiyi-versions` from `main`, copy both files, `git diff --name-only main` must list exactly those two paths (AC-015) else abort; commit as `github-actions[bot]`; `SHA=$(git rev-parse HEAD)`. Skip the push when the tree equals the remote branch. Push with `--force-with-lease=bot/feiyi-versions:<sha from io_git_remote_sha, or empty if absent>` and the explicit refspec `HEAD:refs/heads/bot/feiyi-versions`.
+**D4. Proposal (`feiyi-propose.sh`).** Runs only when `changed=true`. `io_git_remote_sha` prints the SHA of `refs/heads/bot/feiyi-versions` on the remote, or nothing.
+1. Build: `git switch -C bot/feiyi-versions` from `main`, copy both files, `git diff --name-only main` must list exactly those two paths (AC-015) else abort; commit as `github-actions[bot]`; `SHA=$(git rev-parse HEAD)`. Skip the push when the tree equals the remote branch; then set `SHA` to the remote branch SHA from `io_git_remote_sha`, so the D4.2 `headRefOid` check matches the existing PR on every rerun with an unmerged bump. Push with `--force-with-lease=bot/feiyi-versions:<sha from io_git_remote_sha, or empty if absent>` and the explicit refspec `HEAD:refs/heads/bot/feiyi-versions`.
 2. Find the PR: `io_gh_pr_list` wraps `gh pr list --head bot/feiyi-versions --state open --json number,isCrossRepository,author,headRefOid` and prints `<number> <cross 0/1> <author login> <headRefOid>`. Accept a line only when `number` matches `^[0-9]+$`, `cross` is 0, the author is the Actions bot (`app/github-actions`), and `headRefOid == SHA`. Lines that fail are ignored with a `::warning::` (a cross-repository PR with the same head name never gets auto-merge). If no line is accepted, create the PR (`--assignee "$OWNER"`, title `feiyi: bump pins`, body the change table of validated values) and read the list again, up to 3 times 5 seconds apart; still none: red. More than one accepted line: red.
 3. `io_gh_pr_files <n>` must list exactly the two paths, else red and no auto-merge.
-4. Auto-merge, only when `AUTOMERGE == true`: `io_gh_required_checks` (wraps `gh api repos/$REPO/rules/branches/main`, prints the required status check contexts) must contain `test`, `build` and `scope`; else skip auto-merge, name the missing ones, end red. Then `gh pr merge <n> --auto --squash --match-head-commit "$SHA"`.
+4. Ruleset: `io_gh_required_checks` (wraps `gh api repos/$REPO/rules/branches/main`) prints `<context> <integration_id or ->` per required status check. The script always reads and logs it. Pass means `test`, `build` and `scope` each appear with integration id `15368` (the GitHub Actions app). A name with another id, or with no id, does not count: this is the chosen rule, name-only matching is not accepted. Auto-merge, only when `AUTOMERGE == true`: on pass run `gh pr merge <n> --auto --squash --match-head-commit "$SHA"`; on fail skip auto-merge, name the missing checks, end red. The script does not rely on `--match-head-commit` to stop a later commit (see R12). If the rules API turns out not to return the id, the first live read shows it (quickstart step 11) and this rule changes to name-only matching as a recorded accepted risk before auto-merge is enabled.
 5. Dispatch: `io_gh_check_runs "$SHA"` prints `<name> <status> <conclusion>`. For each of `test`, `build`, `scope`: satisfied when a run is `queued`, `in_progress` or `completed success`. If all three are satisfied, skip. Otherwise dispatch `ci.yml` and `docker-images.yml -f image=feiyi` on the branch. A failed or cancelled run on the same SHA therefore dispatches again; a later success stops it.
 6. End. The owner who left `FEIYI_AUTOMERGE` unset gets bump PRs and merges by hand; the backstop publishes within a day.
 
@@ -108,7 +108,11 @@ The wrappers are proven only by the first live run (the manual run on `main`, qu
 
 **D8. Build summary.** After the build loop, `df -h /` goes to `$GITHUB_STEP_SUMMARY`.
 
-**D9. `scope` job in `ci.yml`.** Inline YAML, no repository script. Checkout with `fetch-depth: 0`, `persist-credentials: false`. One step with `HEAD_REF: ${{ github.head_ref || github.ref_name }}` in `env:`. When `$HEAD_REF` is `bot/feiyi-versions`: `git diff --name-only origin/main...HEAD` must equal exactly `docker-images/feiyi/tags` and `docker-images/feiyi/versions.env` (two lines, sorted by git), else exit 1. Any other ref: exit 0. The job runs on `pull_request` and `workflow_dispatch`. It runs from the pull request's own workflow file, so a malicious change to `ci.yml` could weaken it; the repository rule is that `.github/` and `tests/` changes get a human diff review before any manual merge (quickstart), and auto-merge applies only to a PR whose file list the checker has checked (D4.3).
+**D9. `scope` job in `ci.yml`.** Inline YAML, no repository script. `runs-on: ubuntu-24.04`, no `container:`, `permissions: contents: read`, no secret, no `GH_TOKEN`. dilu-runner has no `git`, so the job cannot use it. Checkout with `fetch-depth: 0`, `persist-credentials: false`. One step with `HEAD_REF: ${{ github.head_ref || github.ref_name }}` in `env:`. When `$HEAD_REF` is `bot/feiyi-versions`: `git diff --name-only origin/main...HEAD` must equal exactly `docker-images/feiyi/tags` and `docker-images/feiyi/versions.env` (two lines, sorted by git), else exit 1. Any other ref: exit 0. The diff command and the allowed-file list stay inline. The job runs on `pull_request` and `workflow_dispatch`. It runs from the pull request's own workflow file, so a change to `ci.yml` can weaken it (R12). The `repo.sh` rules need an exemption for this one job (D10).
+
+**D10. Amendments to `tests/repo.sh` (002 FR-021 and the one-digest rules).** Both are explicit amendments, not silent weakening; T013 edits the rules and their mutation rows, T017 records the first in the constitution text.
+- *FR-021 (rule at `tests/repo.sh:572`, today "a workflow holding `vm-setup` must not have `workflow_dispatch`")* becomes: `workflow_dispatch` is allowed in a workflow holding `vm-setup` only if the `vm-setup` job's `if:` excludes dispatch events. `ci.yml` holds `vm-setup` and gains `workflow_dispatch` (T014); its `if:` is `(github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'`, which excludes dispatch. The guard rules at `tests/repo.sh:828-834` already pin that `if:` text. The mutation row near `:854` ("workflow_dispatch next to vm-setup" must fail) changes: with the guard intact it must pass; add a row where `workflow_dispatch` is present and the guard admits dispatch (the `:834` mutation of the guard to `workflow_dispatch`) and must fail.
+- *One dilu-runner digest* (rules at `tests/repo.sh:455`, `:539`, `:616`: every job pins a digest-pinned dilu-runner image; all digests equal) get an exemption for the job named `scope` in `ci.yml` only: that job may have no `container:` and no dilu-runner image. Any other job without one still fails. Mutation rows: `scope` without a container passes; `build` or another job without a container fails; a second no-container job in `ci.yml` fails; `scope` in another workflow fails.
 
 ## Files
 
@@ -126,10 +130,10 @@ The wrappers are proven only by the first live run (the manual run on `main`, qu
 | `scripts/ci/feiyi-resolve.sh`, `feiyi-propose.sh`, `feiyi-backstop.sh` | New, 755, D2 to D4. |
 | `scripts/ci/detect-images.sh` | Add `scripts/ci/image-inputs.sh` to the select-all list (next to `detect-images.sh`). |
 | `.github/workflows/feiyi-versions.yml` | New, D1. |
-| `.github/workflows/ci.yml` | Add `workflow_dispatch:` and the `scope` job (D9). |
+| `.github/workflows/ci.yml` | Add `workflow_dispatch:` and the `scope` job (D9, bare hosted runner, `contents: read`). |
 | `.github/workflows/docker-images.yml` | `pull_request` loses `paths:`; `push` paths gain `scripts/ci/image-inputs.sh`; `build` calls `image-inputs.sh`, writes `tags.txt` on `main`, adds the `df -h` line; `publish` pushes extra tags (D5) and inspects them anonymously. |
 | `tests/image-inputs.sh`, `tests/feiyi-resolve.sh`, `tests/feiyi-propose.sh` | New. |
-| `tests/repo.sh`, `tests/detect-images.sh` | Rules below; a row for the new select-all entry. |
+| `tests/repo.sh`, `tests/detect-images.sh` | D10 amendments (FR-021 dispatch rule, `scope` digest exemption) with their mutation rows; the new rules below; a row for the new select-all entry. |
 | `.specify/memory/constitution.md` | The amendment. |
 | `README.md`, `CLAUDE.md` | Image, checker, owner steps, runbook. |
 
@@ -147,8 +151,8 @@ Tests replace the wrapper functions with stubs that print canned lines and recor
 |---|---|
 | `tests/image-inputs.sh` | no files (no output, 0); valid; bad key; bad value (space, `;`, `$`, backtick, newline); duplicate; no final newline; CRLF; tags: `sha-`, `SHA-`, `smoke`, `/`, `:`, space, empty line, duplicate, 6 lines, 129 characters, no final newline. |
 | `tests/feiyi-resolve.sh` | stubbed `io_now` and wrappers: unchanged; one changed; a version 20 hours old skipped for one 100 hours old; all too young keeps the pin; every candidate older than the pin keeps it; version compare across `2.1.9` vs `2.1.10` and `1.99.0` vs `2.0.0`; Codex prerelease skipped; stable non-`rust-v` tag skipped with a warning; malformed `rust-v` tag fails Codex only; 100-line Codex answer; empty or garbage wrapper output; first candidate manifest exit 4 falls to the next; manifest wrapper failure; manifest `version` mismatch; missing checksum; feiyi `.sha256` malformed or mismatching the hash; one dependency fails, the others still change, exit red; candidate file order and bytes exact; value escaping in error text. |
-| `tests/feiyi-propose.sh` | stubbed wrappers: new branch and PR; existing accepted PR; stale branch with no PR; diff with a third path aborts before push; push uses lease and the explicit refspec; PR list with a cross-repository PR of the same head name ignored (no merge call); wrong author ignored; `headRefOid` not the pushed SHA ignored; number not `^[0-9]+$` rejected; file list of three paths refused; two accepted lines red; PR not visible after create retries then red; auto-merge only when `AUTOMERGE=true`; merge call carries `--match-head-commit`; ruleset lacks `scope` (or `test`, or `build`): no auto-merge, red; dispatch skipped when all three checks queued, running or green; dispatch for one failed; dispatch for one cancelled; red-then-green same SHA (dispatch, then skip). Backstop rows: all tags present; one missing, no run; one missing, push run queued (no dispatch); one missing, dispatch running (no dispatch); one missing, completed dispatch (dispatch and red); registry 404 vs 500 (500 red, no dispatch of a missing tag); the `Accept` list names the four manifest types (checked on the wrapper text); dispatch failure (red). |
-| `tests/repo.sh` | `feiyi-versions.yml`: one daily cron at a non-round minute, `workflow_dispatch`, no `pull_request*`, `permissions` exactly the three, no `secrets.`, no `environment`, `timeout-minutes`, `if: github.ref == 'refs/heads/main'` on the job, checkout `persist-credentials: false`, no `${{` in `run:`, `GH_TOKEN` absent from any step that does not call `gh`. `ci.yml`: `workflow_dispatch`, a `scope` job. `feiyi-io.sh` and every other script: each `curl` has `--proto '=https'`, `--proto-redir '=https'`, `--max-redirs`, `--fail`, `--max-time`, `--max-filesize`; no `Authorization` header outside `gh`. `docker-images.yml`: no `paths:` under `pull_request`; `push` keeps it; calls `image-inputs.sh`; publish has no literal `latest`, reads `tags.txt`, extra-tag loop after the `sha-` verification and behind the `ls-remote` check; `tags.txt` written only on `main`; `df -h` present. Feiyi folder: five keys; smoke has `--network none` and `--entrypoint`, `test -x` on claude, no `feiyi` call except `--help`; Dockerfile has no `| bash`, no `FROM alpine:${`, no default on the five keys, a checksum on each download, `--chmod=755` on the feiyi and Claude `ADD`, `DISABLE_UPDATES`. Update the 006 fixtures that hard-code the `pull_request` paths. |
+| `tests/feiyi-propose.sh` | stubbed wrappers: new branch and PR; rerun with an unmerged bump (tree equals the remote branch, `SHA` taken from `io_git_remote_sha`, existing PR accepted, no red); existing accepted PR; stale branch with no PR; diff with a third path aborts before push; push uses lease and the explicit refspec; PR list with a cross-repository PR of the same head name ignored (no merge call); wrong author ignored; `headRefOid` not the pushed SHA ignored; number not `^[0-9]+$` rejected; file list of three paths refused; two accepted lines red; PR not visible after create retries then red; auto-merge only when `AUTOMERGE=true`; merge call carries `--match-head-commit`; ruleset lacks `scope` (or `test`, or `build`), or lists one with another integration id or none: no auto-merge, red; ruleset read and logged even with `AUTOMERGE` unset, no merge call; dispatch skipped when all three checks queued, running or green; dispatch for one failed; dispatch for one cancelled; red-then-green same SHA (dispatch, then skip). Backstop rows: all tags present; one missing, no run; one missing, push run queued (no dispatch); one missing, dispatch running (no dispatch); one missing, completed dispatch (dispatch and red); registry 404 vs 500 (500 red, no dispatch of a missing tag); the `Accept` list names the four manifest types (checked on the wrapper text); dispatch failure (red). |
+| `tests/repo.sh` | `feiyi-versions.yml`: one daily cron at a non-round minute, `workflow_dispatch`, no `pull_request*`, `permissions` exactly the three, no `secrets.`, no `environment`, `timeout-minutes`, `if: github.ref == 'refs/heads/main'` on the job, checkout `persist-credentials: false`, no `${{` in `run:`, `GH_TOKEN` absent from any step that does not call `gh`. `ci.yml`: `workflow_dispatch`, a `scope` job. `feiyi-io.sh` and every other script: each `curl` has `--proto '=https'`, `--proto-redir '=https'`, `--max-redirs`, `--fail`, `--max-time`, `--max-filesize`; no `Authorization` header outside `gh`. `docker-images.yml`: no `paths:` under `pull_request`; `push` keeps it; calls `image-inputs.sh`; publish has no literal `latest`, reads `tags.txt`, extra-tag loop after the `sha-` verification and behind the `ls-remote` check; `tags.txt` written only on `main`; `df -h` present. Feiyi folder: five keys; smoke has `--network none` and `--entrypoint`, `test -x` on claude, no `feiyi` call except `--help`; Dockerfile has no `| bash`, no `FROM alpine:${`, no default on the five keys, a checksum on each download, `--chmod=755` on the feiyi and Claude `ADD`, `DISABLE_UPDATES`. Update the 006 fixtures that hard-code the `pull_request` paths.  D10: `workflow_dispatch` in a workflow with `vm-setup` passes only when the job `if:` excludes dispatch; `scope` (and only `scope` in `ci.yml`) may lack a dilu-runner container; `scope` has `runs-on: ubuntu-24.04`, `permissions: contents: read`, no `secrets.`, no `container:`. |
 | `tests/public.sh` | Covers the new folder. |
 
 | AC | Test |
@@ -187,7 +191,7 @@ Tests replace the wrapper functions with stubs that print canned lines and recor
 | resolve: fetch | host down, HTML page, empty, oversized | `--fail`, `--max-filesize`, regexes, `--max-time` | that dependency keeps its pin, run ends red | rows |
 | resolve: signature | key fingerprint or `VALIDSIG` differs, version mismatch | gpg status in `io_claude_manifest` | that dependency keeps its pin, red | rows |
 | resolve: feiyi mid-upload | `.sha256` and binary disagree | cross-check | feiyi keeps its pin, red | row |
-| resolve: wrapper bug | `jq` filter or `gpg` flag wrong on the real runner | first live run | red, nothing changed | live (quickstart 7) |
+| resolve: wrapper bug | `jq` filter or `gpg` flag wrong on the real runner | first live run | red, nothing changed | live (quickstart step 9) |
 | propose: stray path | tree differs from `main` elsewhere | `git diff --name-only` | abort before push | row |
 | propose: lease lost | someone pushed the bot branch meanwhile | push rejected | red, next run retries | row |
 | propose: foreign PR | cross-repo, other author, other head SHA | `io_gh_pr_list` fields | ignored, no merge | rows |
@@ -205,7 +209,7 @@ Tests replace the wrapper functions with stubs that print canned lines and recor
 
 ## Pre-mortem: it shipped and broke
 
-1. **Auto-merge merged a red, unchecked or foreign bump.** Prevented by: the owner step order (required checks first, then the setting, then `FEIYI_AUTOMERGE`); the checker reading the ruleset and refusing without `test`, `build`, `scope` (AC-021); the PR identity checks and `--match-head-commit` (AC-019); `scope` (AC-020); T001 proves the checks bind to dispatched runs.
+1. **Auto-merge merged a red, unchecked or foreign bump.** Prevented by: the owner step order (required checks first, then the setting, then `FEIYI_AUTOMERGE`); the checker reading the ruleset and refusing without `test`, `build`, `scope` from the Actions app (AC-021); the PR identity checks at enable time (AC-019); `scope` (AC-020); T001 proves the checks bind to dispatched runs and records what a later commit does to an armed PR. A push to the bot branch after arming rests on R12.
 2. **A compromised upstream release shipped to `:latest`.** Prevented by: the 72-hour cooldown, the Claude manifest signature, the Codex API digest, the fixed hosts in the Dockerfile. Residual R10, and R11 for feiyi.
 3. **Merged but never published (no push run after a `GITHUB_TOKEN` merge).** Prevented by: the daily backstop, which counts queued and running push and dispatch runs before it dispatches and goes red on a second miss. Residual: up to a day of delay, SC-001 states 5 days.
 4. **`latest` moved backwards.** Prevented by: extra tags only while `GITHUB_SHA` is the head of `main`; a failed `ls-remote` skips them.
@@ -215,7 +219,7 @@ Tests replace the wrapper functions with stubs that print canned lines and recor
 
 Recorded from the lead's re-check, with the plan's answer to each finding.
 
-- **H-1 (high)**: a same-named bot branch from a fork, or another author, could be picked up by `gh pr list`. D4.2 and D4.3: the list is read with `isCrossRepository`, `author`, `headRefOid`; only a same-repository PR by the Actions bot with the exact pushed SHA, a numeric id and exactly two files is eligible; `--match-head-commit` on the merge. AC-019.
+- **H-1 (high)**: a same-named bot branch from a fork, or another author, could be picked up by `gh pr list`. D4.2 and D4.3: the list is read with `isCrossRepository`, `author`, `headRefOid`; only a same-repository PR by the Actions bot with the exact pushed SHA, a numeric id and exactly two files is eligible, at enable time. AC-019. `--match-head-commit` is passed but not relied on.
 - **M-1**: the bump PR touching other paths. D9 `scope`, required check. AC-020.
 - **M-2**: auto-merge before the ruleset binds. D4.4 reads the ruleset first. AC-021.
 - **M-3**: feiyi's rolling release has no attestation (checked read-only, 404). Accepted risk R11 plus the owner step to protect the release pipeline.
@@ -226,7 +230,7 @@ Recorded from the lead's re-check, with the plan's answer to each finding.
 - **L-4**: a failed `ls-remote` counts as different (D5).
 - No secret exists in the checker. The token lives one run, scoped to this repository, and cannot write `.github/workflows` (no `workflows` permission). It can push branches and dispatch workflows; the ruleset still protects `main`.
 - Pins reach the Dockerfile only as validated build arguments; every URL host is fixed in the Dockerfile.
-- Residual: anyone with write access can push to `bot/feiyi-versions`. The lease makes the checker's next push fail red instead of overwriting unseen work; the identity checks stop an unseen commit from being auto-merged; `scope` stops stray paths.
+- Residual: anyone with write access can push to `bot/feiyi-versions`. The lease makes the checker's next push fail red instead of overwriting unseen work. Security re-check passed with R12 as the stated residual.
 
 ## Devops assessment
 
@@ -260,10 +264,10 @@ Recorded from the lead's re-check, with the plan's answer to each finding.
 Rollout follows the quickstart owner steps in order:
 
 1. T001 live test; if it fails, stop and switch to the appendix.
-2. Merge 006, rebase 007. Owner settings: Actions may create PRs; ruleset 0 approvals, no signed-commit or up-to-date requirement; approval for outside collaborators; default token read-only.
+2. Merge 006, rebase 007. Owner settings: Actions may create PRs; ruleset 0 approvals, no signed-commit or up-to-date requirement; approval for outside collaborators; default token read-only; protect the feiyi release pipeline.
 3. Merge 007. The push run publishes the tags. Confirm anonymous inspects.
-4. First manual checker run on `main` with `FEIYI_AUTOMERGE` unset: the live proof of the wrappers (`gpg`, fetches) and the first PR.
-5. After `test`, `build` and `scope` have each reported once, add them as required checks; then enable "Allow auto-merge"; then set `FEIYI_AUTOMERGE=true`.
+4. First manual checker run on `main` with `FEIYI_AUTOMERGE` unset: the live proof of the wrappers (`gpg`, fetches).
+5. Throwaway downgrade bump (still unset): checks report once, then add `test`, `build`, `scope` as required checks, rerun the checker (skip path, ruleset read) and read the log. Only then enable "Allow auto-merge", then set `FEIYI_AUTOMERGE=true`.
 
 Until `FEIYI_AUTOMERGE` is set, the checker opens bump PRs, dispatches their checks and publishes through the backstop after a manual merge.
 
@@ -282,7 +286,7 @@ Rollback: `gh workflow disable feiyi-versions.yml`; or set `FEIYI_AUTOMERGE` to 
 - **R9** Image size and the one-day artifact over 1 GB.
 - **R10** A compromised Claude Code or Codex release that nobody catches within 72 hours still auto-ships to `:latest`.
 - **R11** feiyi has no cooldown and no attestation: a bad push to the owner's own release ships on the next run. The hash cross-check only proves the two assets agree.
-- **R12** `scope` runs from the PR's own `ci.yml`; a PR that weakens it is stopped by the file-list check in D4.3 and the human diff review, not by `scope`.
+- **R12** A commit pushed to `bot/feiyi-versions` after auto-merge is armed (by anyone with write access, possibly also editing `ci.yml` to weaken `scope`) is not stopped by the checker: the identity and two-file checks run once, at enable time, and `--match-head-commit` is not relied on. The control is trust in the people who hold write access. The diff review in the quickstart is an owner rule, not a control. T001 records whether a second commit on an armed PR still merges; if it does, R12 stays as written, if GitHub disarms it, that result is noted here.
 
 ## Appendix: fallback if T001 fails
 
