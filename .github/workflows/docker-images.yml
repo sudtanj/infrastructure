@@ -23,6 +23,8 @@ concurrency:
 jobs:
   # build and publish need a Docker daemon, which dilu-runner has not: the constitution's image-job exception.
   # build runs repository code (Dockerfile, smoke.sh) and holds no secret; publish holds the token and runs none.
+  # The image-ID check in publish detects a corrupt or truncated artifact. It does not stop poisoning:
+  # the trust anchor is that only main-branch code produces the artifact.
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -46,14 +48,14 @@ jobs:
           failed=()
           passed=()
           while IFS= read -r name; do
-            if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" -t "$name:smoke" "docker-images/$name"; then
+            if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" -t "$name:smoke" "docker-images/$name" </dev/null; then
               failed+=("$name")
               continue
             fi
             if [[ -f docker-images/$name/smoke.sh ]]; then
-              bash "docker-images/$name/smoke.sh" "$name:smoke" || { failed+=("$name"); continue; }
+              bash "docker-images/$name/smoke.sh" "$name:smoke" </dev/null || { failed+=("$name"); continue; }
             else
-              docker image inspect "$name:smoke" >/dev/null || { failed+=("$name"); continue; }
+              docker image inspect "$name:smoke" </dev/null >/dev/null || { failed+=("$name"); continue; }
             fi
             passed+=("$name")
           done < <(bash scripts/ci/detect-images.sh)
@@ -77,6 +79,7 @@ jobs:
           path: ${{ runner.temp }}/images
           retention-days: 1
           if-no-files-found: error
+          overwrite: true
       - name: Fail when an image failed
         if: ${{ steps.loop.outputs.failed != '0' }}
         run: exit 1
@@ -107,7 +110,7 @@ jobs:
           while IFS== read -r name id; do
             [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || { echo "::error::rejected an artifact entry with an invalid image name"; echo "?" >>"$RUNNER_TEMP/rejected.txt"; continue; }
             if docker load -i "$dir/$name.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke") == "$id" ]]; then
-              echo "$name" >>"$RUNNER_TEMP/ok.txt"
+              echo "$name=$id" >>"$RUNNER_TEMP/ok.txt"
             else
               echo "::error::image $name did not load with the recorded ID"
               echo "$name" >>"$RUNNER_TEMP/rejected.txt"
@@ -121,14 +124,14 @@ jobs:
         run: |
           : >"$RUNNER_TEMP/pushed.txt"
           failed=0
-          while IFS= read -r name; do
+          while IFS== read -r name id; do
             ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
-            docker tag "$name:smoke" "$ref"
+            docker tag "$id" "$ref"
             out=$(docker push "$ref" 2>&1) || { echo "$out"; echo "::error::push of $name failed"; failed=1; continue; }
             echo "$out"
             if [[ $out =~ digest:\ (sha256:[0-9a-f]{64}) ]] &&
               [[ $(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') == "${BASH_REMATCH[1]}" ]]; then
-              echo "$name=${BASH_REMATCH[1]}=$(docker image inspect --format '{{.Size}}' "$name:smoke")" >>"$RUNNER_TEMP/pushed.txt"
+              echo "$name=${BASH_REMATCH[1]}=$(docker image inspect --format '{{.Size}}' "$id")" >>"$RUNNER_TEMP/pushed.txt"
             else
               echo "::error::the registry digest of $name does not match the push"
               failed=1
