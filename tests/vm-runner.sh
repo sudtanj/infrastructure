@@ -687,8 +687,10 @@ if [[ -f $runner ]]; then
 	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
 	((l > $(idx "swapoff $swapf.new") && $(idx "swapoff $swapf.new") > $(idx "swapon $swapf.new"))) || bad "heavy swap use: the new file was not switched off then removed (swapoff $(idx "swapoff $swapf.new"), last rm $l)"
 	meminfo 500000 2097152 2097152
-	command rm -f "$memf"
-	STUB_SWAP_BYTES=536870912 run_copy "$text"
+	memf_kept=$memf memf=$dir/$id.nomem
+	text_nomem=$(make_copy "$runner")
+	memf=$memf_kept
+	STUB_SWAP_BYTES=536870912 run_copy "$text_nomem"
 	l=-1
 	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
 	[[ $(idx "swapoff $swapf") == -1 && $(idx "mv *") == -1 && $out == *"swap resize skipped"* && $rc == 0 && $out == *"vm-runner: ok" ]] || bad "unreadable meminfo must skip the resize and end ok (exit $rc): $out"
