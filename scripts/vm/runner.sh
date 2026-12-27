@@ -143,38 +143,42 @@ main() {
 		done </proc/meminfo
 		((total - free < avail / 2))
 	}
-	# new_swap HOW FILE: builds, formats and activates FILE with fallocate or dd.
+	# new_swap HOW FILE: builds, formats and activates FILE with fallocate or dd. It runs in a
+	# condition, where set -e is off, so every step must return on failure: a truncated file is never
+	# formatted or activated. FILE must not be an active swap area.
 	new_swap() {
 		rm -f "$2"
 		if [[ $1 == dd ]]; then
-			timeout 300 dd if=/dev/zero of="$2" bs=1M count="$swap_mib"
+			timeout 300 dd if=/dev/zero of="$2" bs=1M count="$swap_mib" || return 1
 		else
-			fallocate -l "${swap_mib}M" "$2"
+			fallocate -l "${swap_mib}M" "$2" || return 1
 		fi
-		chmod 600 "$2"
-		mkswap "$2"
-		swapon "$2"
+		chmod 600 "$2" && mkswap "$2" && swapon "$2"
 	}
 
 	# The new file is built and activated at $swapfile.new first, so the old one is only switched off
 	# once the new one works. After the move the kernel still lists it under the .new name until the
-	# next boot, where boot.sh activates $swapfile. When the old file cannot be switched off, the new
-	# one is switched off and removed and the old one stays.
+	# next boot, where boot.sh activates $swapfile. A listed .new is never unlinked: it is moved into
+	# place when it has the target size, else the resize waits for the next boot. When the old file
+	# cannot be switched off, the new one is switched off and removed if that works, else both stay
+	# active and the next run finishes the move.
 	step=swap
-	local swap_new=$swapfile.new old=0
+	local swap_new=$swapfile.new old=0 newact=0 want=$((swap_mib * 1048576))
 	swap_on "$swapfile" && old=1
+	swap_on "$swap_new" && newact=1
 	have=0
-	if ((old)) || swap_on "$swap_new"; then have=$(stat -c %s "$swapfile" 2>/dev/null) || have=0; fi
-	if ((have == swap_mib * 1048576)); then
+	if ((old || newact)); then have=$(stat -c %s "$swapfile" 2>/dev/null) || have=0; fi
+	if ((have == want)); then
 		say "$step unchanged"
-	elif (($(free_kb) < 6 * 1024 * 1024)); then
+	elif ((newact)) && [[ $(stat -c %s "$swap_new" 2>/dev/null) != "$want" ]]; then
+		say "$step resize skipped"
+	elif ((!newact)) && (($(free_kb) < 6 * 1024 * 1024)); then
 		say "$step skipped (low disk)"
-	elif ! { new_swap fallocate "$swap_new" || new_swap dd "$swap_new"; }; then
+	elif ((!newact)) && ! { new_swap fallocate "$swap_new" || new_swap dd "$swap_new"; }; then
 		rm -f "$swap_new"
 		if ((old)); then say "$step resize skipped"; else say "$step skipped (kernel refused the swap file)"; fi
 	elif ((old)) && ! { swap_idle_enough && timeout 120 swapoff "$swapfile"; }; then
-		swapoff "$swap_new" || true
-		rm -f "$swap_new"
+		if swap_idle_enough && timeout 120 swapoff "$swap_new"; then rm -f "$swap_new"; fi
 		say "$step resize skipped"
 	elif mv "$swap_new" "$swapfile"; then
 		say "$step changed"

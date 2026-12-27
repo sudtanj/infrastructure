@@ -142,12 +142,12 @@ iptables() {
 	return 0
 }
 swapon() { rec "swapon $*"; [[ " $* " == *--show* ]] && { [[ -n ${STUB_SWAP_ON:-} ]] && echo "${STUB_SWAP_NAME:-$STUB_SWAPFILE}"; return 0; }; [[ -z ${STUB_SWAPON_FAIL:-} ]]; }
-mkswap() { rec "mkswap $*"; }
-swapoff() { rec "swapoff $*"; return "${STUB_SWAPOFF_RC:-0}"; }
-stat() { rec "stat $*"; echo "${STUB_SWAP_BYTES:-2147483648}"; }
+mkswap() { rec "mkswap $*"; return "${STUB_MKSWAP_RC:-0}"; }
+swapoff() { rec "swapoff $*"; case "$*" in *.new*) return "${STUB_SWAPOFF_NEW_RC:-0}" ;; esac; return "${STUB_SWAPOFF_RC:-0}"; }
+stat() { rec "stat $*"; case "$*" in *.new*) echo "${STUB_NEW_BYTES:-2147483648}" ;; *) echo "${STUB_SWAP_BYTES:-2147483648}" ;; esac; }
 rm() { rec "rm $*"; }
 fallocate() { rec "fallocate $*"; [[ -z ${STUB_FALLOCATE_FAIL:-} ]]; }
-dd() { rec "dd $*"; }
+dd() { rec "dd $*"; return "${STUB_DD_RC:-0}"; }
 journalctl() { rec "journalctl $*"; case "$*" in *vacuum*) echo "Vacuuming done, freed ${STUB_FREED:-0B} of archived journals" ;; *) [[ -n ${STUB_BOOT_REV:-} ]] && echo "vm-boot: rev $STUB_BOOT_REV" ;; esac; return 0; }
 flock() { rec "flock $*"; return "${STUB_FLOCK_RC:-0}"; }
 timeout() { rec "timeout $*"; [[ $1 == -k ]] && shift 2; shift; "$@"; }
@@ -328,7 +328,7 @@ if [[ -f $runner ]]; then
 	text=$(make_copy "$runner")
 	unset STUB_IMAGE STUB_VOLS STUB_CONTAINER STUB_RULES STUB_SWAP_ON STUB_BUSY STUB_DOCKER_DOWN STUB_NO_IPTABLES STUB_NO_CHAIN
 	unset STUB_FAIL_RUN STUB_FAIL_PULL STUB_NO_REG STUB_POLICY STUB_LABEL STUB_RUNNING STUB_CONTAINER_IMAGE STUB_MISSING
-	unset STUB_SWAPON_FAIL STUB_FALLOCATE_FAIL STUB_FLOCK_RC STUB_EXEC_RC STUB_PEAK STUB_SWAP_PEAK STUB_OOM STUB_MEM_RC STUB_SWAPOFF_RC STUB_SWAP_BYTES STUB_SWAP_NAME STUB_NO_DNS STUB_BOOT_REV STUB_FREED STUB_DF_KB
+	unset STUB_SWAPON_FAIL STUB_FALLOCATE_FAIL STUB_FLOCK_RC STUB_EXEC_RC STUB_PEAK STUB_SWAP_PEAK STUB_OOM STUB_MEM_RC STUB_SWAPOFF_RC STUB_SWAPOFF_NEW_RC STUB_DD_RC STUB_MKSWAP_RC STUB_NEW_BYTES STUB_SWAP_BYTES STUB_SWAP_NAME STUB_NO_DNS STUB_BOOT_REV STUB_FREED STUB_DF_KB
 	printf '20\n' >"$swappf"
 	meminfo() { printf "MemAvailable: %s kB\nSwapTotal: %s kB\nSwapFree: %s kB\n" "$1" "$2" "$3" >"$memf"; }
 	meminfo 500000 2097152 2097152
@@ -680,12 +680,14 @@ if [[ -f $runner ]]; then
 	[[ $(idx "swapoff $swapf") != -1 && $out == *'swap changed'* ]] || bad "just under half must resize: $out"
 	meminfo 500000 2097152 2097152
 
-	t AC-008 "swap: unreadable /proc/meminfo or heavy swap use: the new file is switched off and removed, the old one stays"
+	t AC-008 "swap: unreadable /proc/meminfo or heavy swap use: nothing is switched off or removed, both areas stay"
 	meminfo 500000 2097152 1847152
 	STUB_SWAP_BYTES=536870912 run_copy "$text"
+	[[ $(idx "swapon $swapf.new") != -1 && $(idx "swapoff*") == -1 && $(idx "mv *") == -1 ]] || bad "heavy swap use: nothing may be switched off or moved"
 	l=-1
 	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
-	((l > $(idx "swapoff $swapf.new") && $(idx "swapoff $swapf.new") > $(idx "swapon $swapf.new"))) || bad "heavy swap use: the new file was not switched off then removed (swapoff $(idx "swapoff $swapf.new"), last rm $l)"
+	((l < $(idx "swapon $swapf.new"))) || bad "heavy swap use: rm of the active new file (last rm $l)"
+	[[ $out == *'swap resize skipped'* && $rc == 0 && $out == *'vm-runner: ok' ]] || bad "heavy swap use must skip and end ok (exit $rc): $out"
 	meminfo 500000 2097152 2097152
 	memf_kept=$memf memf=$dir/$id.nomem
 	text_nomem=$(make_copy "$runner")
@@ -693,11 +695,10 @@ if [[ -f $runner ]]; then
 	STUB_SWAP_BYTES=536870912 run_copy "$text_nomem"
 	l=-1
 	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
-	[[ $(idx "swapoff $swapf") == -1 && $(idx "mv *") == -1 && $out == *"swap resize skipped"* && $rc == 0 && $out == *"vm-runner: ok" ]] || bad "unreadable meminfo must skip the resize and end ok (exit $rc): $out"
-	((l > $(idx "swapoff $swapf.new") && $(idx "swapoff $swapf.new") != -1)) || bad "unreadable meminfo: the new file was not switched off then removed (last rm $l)"
-	meminfo 500000 2097152 2097152
+	[[ $(idx "swapoff*") == -1 && $(idx "mv *") == -1 && $out == *"swap resize skipped"* && $rc == 0 && $out == *"vm-runner: ok" ]] || bad "unreadable meminfo must skip the resize and end ok (exit $rc): $out"
+	((l < $(idx "swapon $swapf.new"))) || bad "unreadable meminfo: rm of the active new file (last rm $l)"
 
-	t AC-008 "swap: swapoff of the old file fails or times out: resize skipped, new file removed, run ok"
+	t AC-008 "swap: swapoff of the old file fails or times out: resize skipped, new file switched off and removed, run ok"
 	for rc_off in 1 124; do
 		STUB_SWAP_BYTES=536870912 STUB_SWAPOFF_RC=$rc_off run_copy "$text"
 		[[ $out == *'swap resize skipped'* && $rc == 0 && $out == *'vm-runner: ok' ]] || bad "swapoff rc $rc_off: want 'swap resize skipped' and ok (exit $rc): $out"
@@ -706,8 +707,33 @@ if [[ -f $runner ]]; then
 		for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
 		((l > $(idx "swapoff $swapf.new") && $(idx "swapoff $swapf.new") != -1)) || bad "swapoff rc $rc_off: the new file was not switched off then removed (last rm $l)"
 	done
+	STUB_SWAP_BYTES=536870912 STUB_SWAPOFF_RC=1 STUB_SWAPOFF_NEW_RC=1 run_copy "$text"
+	l=-1
+	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
+	[[ $(idx "swapoff $swapf.new") != -1 && $l -lt $(idx "swapon $swapf.new") && $out == *'swap resize skipped'* && $rc == 0 && $out == *'vm-runner: ok' ]] || bad "both swapoffs fail: the active new file must stay, no rm after swapon (last rm $l, exit $rc): $out"
 	STUB_SWAP_BYTES=536870912 STUB_DF_KB=1000000 run_copy "$text"
 	[[ $(idx 'swapoff*') == -1 && $(idx 'rm *') == -1 && $out == *'swap skipped (low disk)'* ]] || bad "low disk must keep the old swap file: $out"
+
+	t AC-008 "swap: a failed fallocate then a truncated dd (rc 124) is never formatted, activated or moved"
+	for old_on in 1 ""; do
+		if [[ -n $old_on ]]; then present; else absent; fi
+		STUB_SWAP_BYTES=536870912 STUB_FALLOCATE_FAIL=1 STUB_DD_RC=124 run_copy "$text"
+		[[ $(idx 'mkswap*') == -1 && $(idx "swapon $swapf.new") == -1 && $(idx 'mv *') == -1 && $(idx 'swapoff*') == -1 && $rc == 0 && $out == *'vm-runner: ok'* ]] || bad "truncated dd (old active '$old_on'): mkswap/swapon/mv/swapoff ran or the run failed (exit $rc): $out"
+		[[ $out == *'swap resize skipped'* || -z $old_on ]] || bad "truncated dd with an old file: want 'swap resize skipped': $out"
+		[[ -n $old_on || $out == *'swap skipped ('* ]] || bad "truncated dd, no old file: want 'swap skipped (<reason>)': $out"
+	done
+	absent
+	STUB_MKSWAP_RC=1 run_copy "$text"
+	[[ $(idx "swapon $swapf.new") == -1 && $(idx 'mv *') == -1 && $rc == 0 ]] || bad "a failed mkswap must stop before swapon and mv (exit $rc)"
+	present
+
+	t AC-008 "swap: the new file listed active is never unlinked; moved into place when complete, else skipped"
+	STUB_SWAP_NAME=$swapf.new run_copy "$text"
+	[[ $out == *'swap unchanged'* && $(idx 'rm *') == -1 && $(idx 'swapoff*') == -1 && $(idx 'fallocate*') == -1 && $(idx 'mv *') == -1 ]] || bad "a moved new file listed as .new must count as in place: $out"
+	STUB_SWAP_NAME=$swapf.new STUB_SWAP_BYTES=536870912 run_copy "$text"
+	[[ $(idx "mv $swapf.new $swapf") != -1 && $out == *'swap changed'* && $(idx 'rm *') == -1 && $(idx 'fallocate*') == -1 && $(idx 'swapoff*') == -1 ]] || bad "an interrupted resize (.new active, complete, old inactive) must be finished with a mv: $out"
+	STUB_SWAP_NAME=$swapf.new STUB_SWAP_BYTES=536870912 STUB_NEW_BYTES=1048576 run_copy "$text"
+	[[ $(idx 'rm *') == -1 && $(idx 'mv *') == -1 && $(idx 'fallocate*') == -1 && $out == *'swap resize skipped'* && $rc == 0 && $out == *'vm-runner: ok' ]] || bad ".new active with the wrong size must be skipped, not unlinked (exit $rc): $out"
 	absent
 
 	t AC-008 "sysctl: swappiness written 20 when different, left alone when 20"
