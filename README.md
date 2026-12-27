@@ -34,8 +34,9 @@ ever sees the one-hour token, on stdin.
 - The runner yields to the feiyi daemon on the same VM: `--cpu-shares 128` loses CPU contention and
   `--oom-score-adj 1000` makes it the first victim of a host OOM. `runner.sh` prints the container's
   memory peak, swap peak and OOM kill count on every run, to tune the 256 MiB cap. The container gets
-  256 MiB of RAM and up to 768 MiB of swap in a 2 GiB host swap file. Jobs that spill into swap run
+  256 MiB of RAM and up to 256 MiB of swap in a 2 GiB host swap file. Jobs that spill into swap run
   slower on the standard persistent disk, and the runner keeps the lowest OOM and CPU priority.
+  `swap peak` prints `unknown` on kernels older than 6.5, which have no `memory.swap.peak`.
 - The runner is not a sandbox. It serves one private repository and limits what a job reaches
   (no metadata server, no VPC, no host SSH); it does not stop a kernel escape.
 - The image comes from `images/gh-runner/` and is published to ghcr.io by `runner-image.yml` from

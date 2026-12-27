@@ -58,7 +58,7 @@ main() {
 
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
 	local image="ghcr.io/sudtanj/gh-runner@sha256:bd41e87bc94edb93991d1bdf612530c629fbf393d0ce7696272d465f9604dd27"
-	local CONFIG_REV=4 BOOT_REV_EXPECTED=5
+	local CONFIG_REV=5 BOOT_REV_EXPECTED=5
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
 	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition swap_mib=2048
 	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
@@ -124,36 +124,62 @@ main() {
 		fi
 	fi
 
-	# new_swap HOW: builds, formats and activates the swap file with fallocate or dd.
+	# swap_on FILE: true when FILE is one whole line of the active swap areas.
+	swap_on() {
+		local line
+		while IFS= read -r line; do [[ $line == "$1" ]] && return 0; done < <(swapon --show=NAME --noheadings)
+		return 1
+	}
+	# swap_idle_enough: the swap in use is under half of MemAvailable, so turning swap off cannot
+	# push the host into an OOM kill. An unreadable /proc/meminfo counts as not enough.
+	swap_idle_enough() {
+		local key val total=0 free=0 avail=0
+		while read -r key val _; do
+			case $key in
+			SwapTotal:) total=$val ;;
+			SwapFree:) free=$val ;;
+			MemAvailable:) avail=$val ;;
+			esac
+		done </proc/meminfo
+		((total - free < avail / 2))
+	}
+	# new_swap HOW FILE: builds, formats and activates FILE with fallocate or dd.
 	new_swap() {
-		rm -f "$swapfile"
+		rm -f "$2"
 		if [[ $1 == dd ]]; then
-			dd if=/dev/zero of="$swapfile" bs=1M count="$swap_mib"
+			timeout 300 dd if=/dev/zero of="$2" bs=1M count="$swap_mib"
 		else
-			fallocate -l "${swap_mib}M" "$swapfile"
+			fallocate -l "${swap_mib}M" "$2"
 		fi
-		chmod 600 "$swapfile"
-		mkswap "$swapfile"
-		swapon "$swapfile"
+		chmod 600 "$2"
+		mkswap "$2"
+		swapon "$2"
 	}
 
-	# A file of another size is replaced; the 6 GiB floor leaves 4 GiB free after the 2 GiB file.
+	# The new file is built and activated at $swapfile.new first, so the old one is only switched off
+	# once the new one works. After the move the kernel still lists it under the .new name until the
+	# next boot, where boot.sh activates $swapfile. When the old file cannot be switched off, the new
+	# one is switched off and removed and the old one stays.
 	step=swap
+	local swap_new=$swapfile.new old=0
+	swap_on "$swapfile" && old=1
 	have=0
-	if [[ $(swapon --show=NAME --noheadings) == *"$swapfile"* ]]; then
-		have=$(stat -c %s "$swapfile" 2>/dev/null) || have=0
-		[[ $have == $((swap_mib * 1048576)) ]] && have=same || have=other
-	fi
-	if [[ $have == same ]]; then
+	if ((old)) || swap_on "$swap_new"; then have=$(stat -c %s "$swapfile" 2>/dev/null) || have=0; fi
+	if ((have == swap_mib * 1048576)); then
 		say "$step unchanged"
 	elif (($(free_kb) < 6 * 1024 * 1024)); then
 		say "$step skipped (low disk)"
-	elif [[ $have == other ]] && ! swapoff "$swapfile"; then
+	elif ! { new_swap fallocate "$swap_new" || new_swap dd "$swap_new"; }; then
+		rm -f "$swap_new"
+		if ((old)); then say "$step resize skipped"; else say "$step skipped (kernel refused the swap file)"; fi
+	elif ((old)) && ! { swap_idle_enough && timeout 120 swapoff "$swapfile"; }; then
+		swapoff "$swap_new" || true
+		rm -f "$swap_new"
 		say "$step resize skipped"
-	elif new_swap fallocate || new_swap dd; then
+	elif mv "$swap_new" "$swapfile"; then
 		say "$step changed"
 	else
-		say "$step skipped (kernel refused the swap file)"
+		say "$step resize skipped"
 	fi
 
 	step=sysctl
@@ -300,7 +326,7 @@ main() {
 			timeout 60 docker rename "$name" gh-runner-old
 			phase=2
 		fi
-		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 256m --memory-swap 1g \
+		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 256m --memory-swap 512m \
 			--cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges \
 			--ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m \
 			--tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home \
