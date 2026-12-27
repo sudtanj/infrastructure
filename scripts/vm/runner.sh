@@ -58,9 +58,9 @@ main() {
 
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
 	local image="ghcr.io/sudtanj/gh-runner@sha256:bd41e87bc94edb93991d1bdf612530c629fbf393d0ce7696272d465f9604dd27"
-	local CONFIG_REV=3 BOOT_REV_EXPECTED=5
+	local CONFIG_REV=4 BOOT_REV_EXPECTED=5
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
-	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition
+	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition swap_mib=2048
 	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
 	# the order is checked with one line and a repair never leaves a half-applied set in front of traffic.
 	local -a chains=(GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_IN)
@@ -74,7 +74,7 @@ main() {
 		"-i docker0 -d 100.64.0.0/10 -j REJECT"
 		"-i docker0 -m conntrack --ctstate NEW -j REJECT"
 	)
-	local i out avail rows changed peak oom
+	local i out avail rows changed peak swap_peak oom have
 
 	# free_kb: free space of the stateful partition in KiB.
 	free_kb() {
@@ -126,21 +126,30 @@ main() {
 
 	# new_swap HOW: builds, formats and activates the swap file with fallocate or dd.
 	new_swap() {
+		rm -f "$swapfile"
 		if [[ $1 == dd ]]; then
-			dd if=/dev/zero of="$swapfile" bs=1M count=512
+			dd if=/dev/zero of="$swapfile" bs=1M count="$swap_mib"
 		else
-			fallocate -l 512M "$swapfile"
+			fallocate -l "${swap_mib}M" "$swapfile"
 		fi
 		chmod 600 "$swapfile"
 		mkswap "$swapfile"
 		swapon "$swapfile"
 	}
 
+	# A file of another size is replaced; the 6 GiB floor leaves 4 GiB free after the 2 GiB file.
 	step=swap
+	have=0
 	if [[ $(swapon --show=NAME --noheadings) == *"$swapfile"* ]]; then
+		have=$(stat -c %s "$swapfile" 2>/dev/null) || have=0
+		[[ $have == $((swap_mib * 1048576)) ]] && have=same || have=other
+	fi
+	if [[ $have == same ]]; then
 		say "$step unchanged"
-	elif (($(free_kb) < 4 * 1024 * 1024)); then
+	elif (($(free_kb) < 6 * 1024 * 1024)); then
 		say "$step skipped (low disk)"
+	elif [[ $have == other ]] && ! swapoff "$swapfile"; then
+		say "$step resize skipped"
 	elif new_swap fallocate || new_swap dd; then
 		say "$step changed"
 	else
@@ -291,7 +300,7 @@ main() {
 			timeout 60 docker rename "$name" gh-runner-old
 			phase=2
 		fi
-		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 384m --memory-swap 384m \
+		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 256m --memory-swap 1g \
 			--cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges \
 			--ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m \
 			--tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home \
@@ -340,10 +349,12 @@ main() {
 	say "$step unchanged"
 
 	peak=$(timeout 10 docker exec "$name" cat /sys/fs/cgroup/memory.peak 2>/dev/null) || peak=
+	swap_peak=$(timeout 10 docker exec "$name" cat /sys/fs/cgroup/memory.swap.peak 2>/dev/null) || swap_peak=
 	oom=$(timeout 10 docker exec "$name" sed -n 's/^oom_kill //p' /sys/fs/cgroup/memory.events 2>/dev/null) || oom=
 	[[ $peak =~ ^[0-9]+$ ]] && peak="$((peak / 1048576)) MiB" || peak=unknown
+	[[ $swap_peak =~ ^[0-9]+$ ]] && swap_peak="$((swap_peak / 1048576)) MiB" || swap_peak=unknown
 	[[ $oom =~ ^[0-9]+$ ]] || oom=unknown
-	say "mem peak $peak, oom_kill $oom"
+	say "mem peak $peak, swap peak $swap_peak, oom_kill $oom"
 
 	# The old container stays until both checks pass.
 	if ((phase == 2)); then timeout 60 docker rm gh-runner-old >/dev/null; fi
