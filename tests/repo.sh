@@ -2604,6 +2604,510 @@ fsm_bad "a second docker run without --network none" feiyi-smoke-net "$fsm_base"
 fsm_bad "no docker run at all" feiyi-smoke-run "#!/usr/bin/bash"$'\ntest -x claude --version sha256sum --help sh -n\n'
 
 must_fail "checkout without persist-credentials in ci.yml-style job" persist-credentials "${base/$'        with:\n          persist-credentials: false\n      - name: Tests'/$'      - name: Tests'}"
+# --- spec 008: rules for .github/workflows/vm-run.yml (self-contained; marker lines are used by the quick harness) ---
+# vm-run BEGIN
+# These are text checks on one frozen workflow shape (specs/008-vm-run/plan.md "Interfaces"): fixed
+# indents 2/4/6/8, no flow maps, no anchors. They fail closed on anything they cannot read.
+vr_file=.github/workflows/vm-run.yml
+re_vr_script='scripts/vm/([A-Za-z0-9_-]+)\.sh(.*)'
+re_vr_if='^if \[\[ \$RUN_([A-Z]+) == true \]\]; then$'
+re_vr_term='\$RUN_([A-Z]+) == true(.*)'
+
+vr_trim() { REPLY=${1#"${1%%[![:space:]]*}"}; REPLY=${REPLY%"${REPLY##*[![:space:]]}"}; }
+vr_note() { VR_FIND+=("$1|$2|$3"); } # tag line message
+
+# vr_ci_read CI_TEXT: the vm-setup job of ci.yml. CI_RUN holds its trimmed non-blank run lines without
+# the setup.sh line; CI_GROUP, CI_KEYS and CI_SHELL hold its trimmed group, DILU_KEYS and shell lines.
+vr_ci_read() {
+	local l t ind in_job=0 in_run=0
+	CI_RUN=() CI_GROUP="" CI_KEYS="" CI_SHELL=""
+	while IFS= read -r l || [[ -n $l ]]; do
+		l=${l%$'\r'}
+		[[ $l =~ ^[[:space:]]*$ ]] && continue
+		ind=${l%%[! ]*}
+		ind=${#ind}
+		if ((ind <= 2)); then
+			in_job=0
+			in_run=0
+			[[ $l == '  vm-setup:'* ]] && in_job=1
+			continue
+		fi
+		((in_job)) || continue
+		vr_trim "$l"
+		t=$REPLY
+		if ((in_run)); then
+			if ((ind > 8)); then
+				[[ $t == *scripts/vm/setup.sh* ]] || CI_RUN+=("$t")
+				continue
+			fi
+			in_run=0
+		fi
+		case $t in
+		'group: '*) CI_GROUP=$t ;;
+		'DILU_KEYS: '*) CI_KEYS=$t ;;
+		'shell: '*) CI_SHELL=$t ;;
+		'run: |'*) in_run=1 ;;
+		esac
+	done <<<"$1"
+}
+
+# vr_parse TEXT: reads vm-run.yml line by line into VR_* globals and VR_FIND findings.
+vr_parse() {
+	local l t ind n=0 top="" jobk="" cur_on="" cur_in="" in_run=0 is_run kv v k rest f blk="" x
+	VR_FIND=() VR_ON=() VR_INPUTS=() VR_JOBS=() VR_ENVS=() VR_STT=() VR_STR=() VR_STSH=() VR_STNAME=()
+	VR_IFS=() VR_TERMS=() VR_RUNLINES=()
+	unset VR_TYPE VR_DEF VR_DESC VR_BLKNAMED
+	declare -gA VR_TYPE=() VR_DEF=() VR_DESC=() VR_BLKNAMED=()
+	VR_OPTS="" VR_IF="" VR_ENV="" VR_TIMEOUT="" VR_GROUP="" VR_CANCEL="" VR_WPERM="" VR_JPERM="" VR_STEPS=0
+	VR_TOKN=0 VR_TOKSTEP=0 VR_TOKLINE=""
+	while IFS= read -r l || [[ -n $l ]]; do
+		((n++))
+		l=${l%$'\r'}
+		[[ $l =~ ^[[:space:]]*$ ]] && continue
+		ind=${l%%[! ]*}
+		ind=${#ind}
+		vr_trim "$l"
+		t=$REPLY
+		((in_run && ind <= 8)) && in_run=0
+		is_run=$in_run
+
+		# rules that read every line
+		for f in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT xtrace upload-artifact; do
+			[[ $l == *"$f"* ]] && vr_note vmrun-github-file "$n" "names $f"
+		done
+		[[ $l =~ $re_xtrace ]] && vr_note vmrun-github-file "$n" "turns on xtrace"
+		[[ $t == continue-on-error* || $t == '- continue-on-error'* ]] && vr_note vmrun-steps "$n" "continue-on-error is not allowed (it would hide a failed step)"
+		if ((is_run)) && [[ $l == *'${{'* ]]; then vr_note vmrun-expr "$n" 'no ${{ }} inside a run: block'; fi
+		if [[ $l == *'inputs.'* ]] && ! [[ $top == jobs && $jobk == env && $ind == 6 ]]; then
+			vr_note vmrun-expr "$n" 'inputs. may only appear on a job-level RUN_ line'
+		fi
+		if [[ $l == *secrets.BWS_ACCESS_TOKEN* ]]; then
+			((VR_TOKN++))
+			VR_TOKSTEP=$VR_STEPS
+			VR_TOKLINE=$l
+		fi
+		rest=$l
+		while [[ $rest =~ $re_vr_script ]]; do
+			f=${BASH_REMATCH[1]}
+			rest=${BASH_REMATCH[2]}
+			case $f in setup | boot) vr_note vmrun-script "$n" "names scripts/vm/$f.sh, which is never allowed" ;; esac
+			[[ -f scripts/vm/$f.sh ]] || vr_note vmrun-script "$n" "scripts/vm/$f.sh is not a regular file"
+			((is_run)) && [[ -n $blk ]] && VR_BLKNAMED[$blk/$f]=1
+		done
+
+		if ((is_run)); then
+			VR_STR[VR_STEPS]+=$t$'\n'
+			VR_STT[VR_STEPS]+=$l$'\n'
+			if ((VR_STEPS == 3)); then
+				VR_RUNLINES+=("$t")
+				if [[ $t =~ $re_vr_if ]]; then
+					blk=${BASH_REMATCH[1],,}
+					VR_IFS+=("$blk")
+				fi
+				[[ $t == fi ]] && blk=""
+			fi
+			if ((VR_STEPS == 2)); then
+				rest=$t
+				while [[ $rest =~ $re_vr_term ]]; do
+					VR_TERMS+=("${BASH_REMATCH[1],,}")
+					rest=${BASH_REMATCH[2]}
+				done
+			fi
+			continue
+		fi
+		[[ $t == '#'* ]] && continue
+
+		if ((ind == 0)); then
+			top=${t%%:*}
+			jobk="" cur_on="" cur_in=""
+			vr_trim "${t#*:}"
+			[[ $top == on && -n $REPLY ]] && VR_ON+=("inline:$REPLY")
+			continue
+		fi
+		case $top in
+		on)
+			if ((ind == 2)); then
+				cur_on=${t%%:*}
+				cur_in=""
+				VR_ON+=("$cur_on")
+			elif ((ind == 6)) && [[ $cur_on == workflow_dispatch && $t =~ ^([A-Za-z0-9_-]+):$ ]]; then
+				cur_in=${BASH_REMATCH[1]}
+				VR_INPUTS+=("$cur_in")
+			elif ((ind == 8)) && [[ -n $cur_in && $t =~ ^(type|default|description):[[:space:]]*(.*)$ ]]; then
+				k=${BASH_REMATCH[1]}
+				v=${BASH_REMATCH[2]}
+				case $k in
+				type) VR_TYPE[$cur_in]=$v ;;
+				default) VR_DEF[$cur_in]=$v ;;
+				description) VR_DESC[$cur_in]=$v ;;
+				esac
+			fi
+			;;
+		permissions)
+			((ind == 2)) && VR_WPERM+=$t'|'
+			;;
+		jobs)
+			kv=""
+			if ((ind == 2)); then
+				VR_JOBS+=("${t%:}")
+			elif ((ind == 4)); then
+				jobk=${t%%:*}
+				vr_trim "${t#*:}"
+				v=$REPLY
+				case $jobk in
+				if) VR_IF=$v ;;
+				timeout-minutes) VR_TIMEOUT=$v ;;
+				environment) VR_ENV=$v ;;
+				esac
+			elif ((ind == 6)); then
+				case $jobk in
+				env) VR_ENVS+=("$t") ;;
+				permissions) VR_JPERM+=$t'|' ;;
+				container) [[ $t == options:* ]] && VR_OPTS=${t#options: } ;;
+				concurrency)
+					[[ $t == 'group: '* ]] && VR_GROUP=${t#group: }
+					[[ $t == 'cancel-in-progress: '* ]] && VR_CANCEL=${t#cancel-in-progress: }
+					;;
+				steps)
+					if [[ $t == '- '* ]]; then
+						((VR_STEPS++))
+						VR_STT[VR_STEPS]=$l$'\n'
+						kv=${t#- }
+					fi
+					;;
+				esac
+			elif ((ind >= 8)) && [[ $jobk == steps ]] && ((VR_STEPS > 0)); then
+				VR_STT[VR_STEPS]+=$l$'\n'
+				((ind == 8)) && kv=$t
+			fi
+			if [[ -n $kv ]]; then
+				vr_trim "${kv#*:}"
+				v=$REPLY
+				case $kv in
+				name:*) VR_STNAME[VR_STEPS]=${v//[\"\']/} ;;
+				if:*) vr_note vmrun-steps "$n" "a step-level if: is not allowed (it could skip a step)" ;;
+				shell:*) VR_STSH[VR_STEPS]=$v ;;
+				run:*)
+					if [[ $v =~ ^[\|\>][-+0-9]*$ ]]; then
+						in_run=1
+					else
+						VR_STR[VR_STEPS]+=$v$'\n'
+						[[ $v == *'${{'* ]] && vr_note vmrun-expr "$n" 'no ${{ }} inside a run: block'
+					fi
+					;;
+				esac
+			fi
+			;;
+		esac
+	done <<<"$1"
+}
+
+# vr_lists NAME LABEL WANT GOT: the two space-joined input name lists must match one to one.
+vr_lists() {
+	local x bad=0
+	[[ $3 == "$4" ]] && return
+	for x in $3; do [[ " $4 " == *" $x "* ]] || { add "$1" vmrun-block "input $x has no $2"; bad=1; }; done
+	for x in $4; do [[ " $3 " == *" $x "* ]] || { add "$1" vmrun-block "$2 for $x has no input"; bad=1; }; done
+	((bad)) || add "$1" vmrun-block "$2 differ from the inputs in order or count: want [$3] got [$4]"
+}
+
+# check_vm_drift NAME CI_TEXT VR_TEXT: the vm-setup run lines (trimmed, without the setup.sh line) must
+# appear in order and contiguously in the run step of vm-run.yml; so must DILU_KEYS and the dilu-env shell
+# line. This catches accidental drift only (someone fixes vm-setup and forgets the copy). It does not stop
+# a person who edits the copy and this test together: review and the main ruleset are the real control.
+check_vm_drift() {
+	local name=$1 i j=-1 s act step3
+	vr_ci_read "$2"
+	vr_parse "$3"
+	if ((${#CI_RUN[@]} == 0)); then
+		add "$name" vmrun-drift "no vm-setup run block found in ci.yml"
+		return
+	fi
+	for ((i = 0; i < ${#VR_RUNLINES[@]}; i++)); do
+		[[ ${VR_RUNLINES[i]} == "${CI_RUN[0]}" ]] && { j=$i; break; }
+	done
+	if ((j < 0)); then
+		add "$name" vmrun-drift "first shared line is missing from the run step: ${CI_RUN[0]}"
+	else
+		for ((i = 0; i < ${#CI_RUN[@]}; i++)); do
+			act=${VR_RUNLINES[j + i]:-<end of block>}
+			[[ $act == "${CI_RUN[i]}" ]] || {
+				add "$name" vmrun-drift "shared line ${i} differs: want '${CI_RUN[i]}' got '$act'"
+				break
+			}
+		done
+	fi
+	step3=${VR_STT[3]:-}
+	s=""
+	while IFS= read -r act; do
+		vr_trim "$act"
+		[[ $REPLY == 'DILU_KEYS: '* ]] && s=$REPLY
+	done <<<"$step3"
+	[[ $s == "$CI_KEYS" ]] || add "$name" vmrun-drift "DILU_KEYS differs from vm-setup: want '$CI_KEYS' got '$s'"
+	[[ "shell: ${VR_STSH[3]:-}" == "$CI_SHELL" ]] || add "$name" vmrun-drift "dilu-env shell line differs from vm-setup: want '$CI_SHELL' got 'shell: ${VR_STSH[3]:-}'"
+}
+
+# check_vm_run NAME TEXT CI_TEXT: the structural rules for vm-run.yml (tags vmrun-*). CI_TEXT is ci.yml.
+check_vm_run() {
+	local name=$1 text=$2 cit=$3 f rest ln x e v i s unq
+	local ins="" envl="" terms="" ifs="" want_check sep
+	local -a want=()
+	vr_parse "$text"
+	for f in "${VR_FIND[@]}"; do
+		rest=${f#*|}
+		add "$name:${rest%%|*}" "${f%%|*}" "${rest#*|}"
+	done
+	vr_ci_read "$cit"
+
+	# vmrun-trigger (AC-001)
+	if ((${#VR_ON[@]} != 1)) || [[ ${VR_ON[0]:-} != workflow_dispatch ]]; then
+		add "$name" vmrun-trigger "the only trigger must be workflow_dispatch, found: ${VR_ON[*]:-none}"
+	fi
+
+	# vmrun-input (AC-009, AC-010)
+	((${#VR_INPUTS[@]})) || add "$name" vmrun-input "no inputs: one boolean input per script is required"
+	for x in "${VR_INPUTS[@]}"; do
+		ins+="${ins:+ }$x"
+		[[ $x =~ ^[a-z]+$ ]] || add "$name" vmrun-input "input $x: the name must match ^[a-z]+\$"
+		v=${VR_TYPE[$x]:-}
+		[[ ${v//[\"\']/} == boolean ]] || add "$name" vmrun-input "input $x must be type: boolean, found '$v'"
+		v=${VR_DEF[$x]:-}
+		[[ ${v//[\"\']/} == false ]] || add "$name" vmrun-input "input $x must default to false, found '$v'"
+		[[ ${VR_DESC[$x]:-} != *scripts/* ]] || add "$name" vmrun-input "input $x: the description must name the script by file name only, no scripts/ path"
+	done
+
+	# vmrun-block (AC-004, AC-009): input, RUN_ env line, step-2 term and step-3 if line agree, in order
+	for e in "${VR_ENVS[@]}"; do
+		if [[ $e =~ ^RUN_([A-Z]+):[[:space:]]*(.*)$ ]]; then
+			x=${BASH_REMATCH[1],,}
+			unwrap_expr "${BASH_REMATCH[2]}"
+			[[ $REPLY == "inputs.$x" ]] || add "$name" vmrun-block "env line RUN_${x^^} must be \${{ inputs.$x }}"
+			envl+="${envl:+ }$x"
+		else
+			add "$name" vmrun-block "job env may hold only RUN_<INPUT> lines, found: $e"
+		fi
+	done
+	for x in "${VR_TERMS[@]}"; do terms+="${terms:+ }$x"; done
+	for x in "${VR_IFS[@]}"; do ifs+="${ifs:+ }$x"; done
+	vr_lists "$name" "env line" "$ins" "$envl"
+	vr_lists "$name" "step-2 term" "$ins" "$terms"
+	vr_lists "$name" "if block" "$ins" "$ifs"
+
+	# vmrun-script (AC-009): the block for input X names scripts/vm/X.sh (other scripts are checked per line)
+	for x in "${VR_INPUTS[@]}"; do
+		[[ -n ${VR_BLKNAMED[$x/$x]:-} ]] || add "$name" vmrun-script "the block for input $x does not name scripts/vm/$x.sh"
+	done
+
+	# vmrun-if (AC-003)
+	unwrap_expr "$VR_IF"
+	[[ $REPLY == "github.ref == 'refs/heads/main'" ]] || add "$name" vmrun-if "the job if: must be exactly github.ref == 'refs/heads/main', found: '$VR_IF'"
+
+	# vmrun-env, vmrun-perms, vmrun-timeout (AC-014)
+	[[ $VR_ENV == vm ]] || add "$name" vmrun-env "the job must use environment: vm, found '$VR_ENV'"
+	[[ $VR_WPERM == 'contents: read|' ]] || add "$name" vmrun-perms "workflow permissions must be contents: read only, found '$VR_WPERM'"
+	[[ $VR_JPERM == 'contents: read|' ]] || add "$name" vmrun-perms "job permissions must be contents: read only, found '$VR_JPERM'"
+	if [[ $VR_TIMEOUT =~ ^[0-9]+$ ]] && ((10#$VR_TIMEOUT >= 1 && 10#$VR_TIMEOUT <= 20)); then :; else
+		add "$name" vmrun-timeout "timeout-minutes must be an integer from 1 to 20, found '$VR_TIMEOUT'"
+	fi
+
+	# vmrun-steps (AC-002, AC-007): three steps, step 2 holds no secret and no VM access
+	[[ ${VR_JOBS[*]:-} == vm-run ]] || add "$name" vmrun-steps "the only job must be vm-run, found: ${VR_JOBS[*]:-none}"
+	((VR_STEPS == 3)) || add "$name" vmrun-steps "expected 3 steps (checkout, Select scripts, Run the VM scripts), found $VR_STEPS"
+	[[ ${VR_STNAME[2]:-} == 'Select scripts' ]] || add "$name" vmrun-steps "step 2 must be named Select scripts"
+	[[ ${VR_STNAME[3]:-} == 'Run the VM scripts' ]] || add "$name" vmrun-steps "step 3 must be named Run the VM scripts"
+	[[ ${VR_STSH[2]:-} == 'bash --noprofile --norc -euo pipefail {0}' ]] || add "$name" vmrun-steps "step 2 shell must be bash --noprofile --norc -euo pipefail {0}"
+	[[ ${VR_STSH[3]:-} == 'dilu-env bash --noprofile --norc -euo pipefail {0}' ]] || add "$name" vmrun-steps "step 3 shell must be dilu-env bash --noprofile --norc -euo pipefail {0}"
+	for f in BWS_ACCESS_TOKEN dilu-env dilu-gcp-ssh gh-runner-api; do
+		[[ ${VR_STT[2]:-} != *"$f"* ]] || add "$name" vmrun-steps "step 2 must not mention $f"
+	done
+	want_check='[['
+	sep=""
+	for x in "${VR_INPUTS[@]}"; do
+		want_check+="$sep \$RUN_${x^^} == true"
+		sep=" ||"
+	done
+	want_check+=' ]] || { echo "vm-run: tick at least one script"; exit 1; }'
+	[[ ${VR_STR[2]:-} == "$want_check"$'\n' ]] || add "$name" vmrun-steps "step 2 run must be exactly one line: $want_check"
+	[[ $VR_OPTS == '--user 1001' ]] || add "$name" vmrun-container "container options must be exactly --user 1001, found '$VR_OPTS'"
+
+	# vmrun-checkout (AC-014): first step is the SHA-pinned checkout without persisted credentials
+	[[ ${VR_STT[1]:-} =~ ^[[:space:]]*-[[:space:]]+uses:[[:space:]]+actions/checkout@[0-9a-f]{40}([[:space:]]|$) ]] ||
+		add "$name" vmrun-checkout "the first step must be actions/checkout pinned to a 40 character SHA"
+	[[ ${VR_STT[1]:-} == *'persist-credentials: false'* ]] || add "$name" vmrun-checkout "the checkout must set persist-credentials: false"
+
+	# vmrun-concurrency (AC-008): the vm-setup group, never cancelled
+	[[ -n $CI_GROUP && "group: $VR_GROUP" == "$CI_GROUP" ]] || add "$name" vmrun-concurrency "concurrency group must equal vm-setup's ('$CI_GROUP'), found 'group: $VR_GROUP'"
+	[[ $VR_CANCEL == false ]] || add "$name" vmrun-concurrency "cancel-in-progress must be false, found '$VR_CANCEL'"
+
+	# vmrun-token (AC-010): the one secret sits in the env: of the dilu-env step
+	if ((VR_TOKN != 1)) || ((VR_TOKSTEP != 3)) || [[ ! $VR_TOKLINE =~ $re_token_line ]]; then
+		add "$name" vmrun-token "secrets.BWS_ACCESS_TOKEN must appear once, as the env: entry of the dilu-env step (found $VR_TOKN, in step $VR_TOKSTEP)"
+	fi
+
+	# vmrun-runblock (AC-007, AC-012): the run step holds only the if line, the shared lines and fi
+	want=()
+	for x in "${VR_INPUTS[@]}"; do
+		want+=("if [[ \$RUN_${x^^} == true ]]; then")
+		for e in "${CI_RUN[@]}"; do want+=("${e//scripts\/vm\/runner.sh/scripts/vm/$x.sh}"); done
+		want+=(fi)
+	done
+	for ((i = 0; i < ${#want[@]} || i < ${#VR_RUNLINES[@]}; i++)); do
+		if [[ ${want[i]:-<end of block>} != "${VR_RUNLINES[i]:-<end of block>}" ]]; then
+			add "$name" vmrun-runblock "run line $((i + 1)) differs: want '${want[i]:-<end of block>}' got '${VR_RUNLINES[i]:-<end of block>}'"
+			break
+		fi
+	done
+
+	check_vm_drift "$name" "$cit" "$text"
+}
+
+vr_ci_file=.github/workflows/ci.yml
+ci_text=$(<"$vr_ci_file")
+if [[ -f $vr_file ]]; then
+	vr=$(<"$vr_file")
+	clear_state
+	check_vm_run "$vr_file" "$vr" "$ci_text"
+else
+	vr=""
+	msgs=("FAIL $vr_file: [vm-run-workflow] the workflow does not exist yet (spec 008 T003)")
+fi
+if ((${#msgs[@]})); then
+	printf '%s\n' "${msgs[@]}"
+	fail=1
+fi
+
+vr_msgs() { # text ci_text
+	clear_state
+	check_vm_run fixture "$1" "$2"
+	joined
+}
+vr_pass() { # name text [ci_text]
+	local out
+	out=$(vr_msgs "$2" "${3:-$ci_text}")
+	[[ -z ${out//$'\n'/} ]] || { echo "FAIL self-test: $1 should pass but got: $out"; st_fail=1; }
+}
+vr_fail() { # name tag text [ci_text]
+	local out
+	out=$(vr_msgs "$3" "${4:-$ci_text}")
+	[[ $out == *"[$2]"* ]] || { echo "FAIL self-test: $1 should fail with [$2], got: ${out:-nothing}"; st_fail=1; }
+}
+vr_mut() { # name tag old new  (replaces the first match in vr)
+	local t=${vr/"$3"/"$4"}
+	[[ $t != "$vr" ]] || { echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"; st_fail=1; return; }
+	vr_fail "$1" "$2" "$t"
+}
+
+# The fixtures need the real file; until T003 lands the real-file rule above is the failing one.
+if [[ -n $vr ]]; then
+	vr_pass "vm-run.yml, the real file" "$vr"
+	vr_pass "vm-run.yml, CRLF line endings" "${vr//$'\n'/$'\r\n'}"
+	vr_pass "vm-run.yml, blank lines in the run step are ignored (spec 008 T002)" "${vr/"unset GH_RUNNER_PAT"/"unset GH_RUNNER_PAT"$'\n\n          \n'}"
+
+	# 1. trigger (AC-001)
+	for vr_k in push pull_request schedule workflow_call; do
+		vr_mut "$vr_k trigger added" vmrun-trigger $'\non:\n' $'\non:\n'"  $vr_k:"$'\n'
+	done
+	vr_mut "inline on: with a second trigger" vmrun-trigger $'\non:\n' $'\non: [workflow_dispatch, push]\n'
+	# 2. input type, default, name (AC-009)
+	vr_mut "string input" vmrun-input "type: boolean" "type: string"
+	vr_mut "input defaults to true" vmrun-input "default: false" "default: true"
+	for vr_k in Runner run_x a1; do
+		vr_mut "input name $vr_k" vmrun-input $'      runner:\n' "      $vr_k:"$'\n'
+	done
+	# 8. a path in the description (critic B1)
+	vr_mut "scripts/ path in the input description" vmrun-input "description: runner.sh (" "description: scripts/vm/runner.sh ("
+	# 3. input without env line or if block
+	vr_foo=$'\n      foo:\n        description: foo.sh (an extra script)\n        type: boolean\n        default: false'
+	vr_mut "input with no env line, term or if block" vmrun-block "        default: false" "        default: false$vr_foo"
+	vr_mut "env line without an input" vmrun-block "      RUN_RUNNER: \${{ inputs.runner }}" $'      RUN_RUNNER: ${{ inputs.runner }}\n      RUN_FOO: ${{ inputs.runner }}'
+	vr_mut "env line for another input" vmrun-block 'RUN_RUNNER: ${{ inputs.runner }}' 'RUN_RUNNER: ${{ inputs.other }}'
+	vr_mut "if block without a step-2 term" vmrun-block '[[ $RUN_RUNNER == true ]] || {' '[[ $RUN_OTHER == true ]] || {'
+	vr_mut "if block for the wrong input" vmrun-block 'if [[ $RUN_RUNNER == true ]]; then' 'if [[ $RUN_OTHER == true ]]; then'
+	# 4. job guard (AC-003)
+	vr_mut "job if weakened with || true" vmrun-if "if: github.ref == 'refs/heads/main'" "if: github.ref == 'refs/heads/main' || true"
+	vr_mut "job if on another branch" vmrun-if "refs/heads/main'" "refs/heads/dev'"
+	vr_mut "job if removed" vmrun-if $'    if: github.ref == \'refs/heads/main\'\n' ""
+	# 5, perms, timeout, checkout, concurrency (AC-008, AC-014)
+	vr_mut "environment prod" vmrun-env "environment: vm" "environment: prod"
+	vr_mut "workflow permissions write" vmrun-perms "  contents: read" "  contents: write"
+	vr_mut "job permissions with an extra scope" vmrun-perms "      contents: read" $'      contents: read\n      issues: write'
+	vr_mut "timeout above the cap" vmrun-timeout "timeout-minutes: 20" "timeout-minutes: 21"
+	vr_mut "timeout zero" vmrun-timeout "timeout-minutes: 20" "timeout-minutes: 0"
+	vr_mut "timeout not a number" vmrun-timeout "timeout-minutes: 20" "timeout-minutes: soon"
+	vr_mut "checkout persists credentials" vmrun-checkout "persist-credentials: false" "persist-credentials: true"
+	vr_mut "checkout by tag" vmrun-checkout "actions/checkout@" "actions/checkout@v4 #"
+	vr_mut "another concurrency group" vmrun-concurrency "group: vm-setup" "group: vm-other"
+	vr_mut "cancel-in-progress true" vmrun-concurrency "cancel-in-progress: false" "cancel-in-progress: true"
+	# steps (AC-002, AC-007)
+	vr_mut "step 2 calls dilu-gcp-ssh" vmrun-steps 'exit 1; }' $'exit 1; }\n          dilu-gcp-ssh --help'
+	vr_mut "step 2 check no longer exits" vmrun-steps "== true ]] || {" "== true ]] && {"
+	vr_mut "step 2 shell loses -euo pipefail" vmrun-steps "shell: bash --noprofile --norc -euo pipefail {0}" "shell: bash --noprofile --norc {0}"
+	vr_mut "step 3 shell loses -euo pipefail" vmrun-steps "shell: dilu-env bash --noprofile --norc -euo pipefail {0}" "shell: dilu-env bash --noprofile --norc {0}"
+	vr_mut "extra job" vmrun-steps $'\n    steps:\n' $'\n  other:\n    runs-on: ubuntu-24.04\n    steps: []\n\n  vm-run2:\n    steps:\n'
+	vr_mut "step 2 continue-on-error" vmrun-steps $'      - name: Select scripts\n' $'      - name: Select scripts\n        continue-on-error: true\n'
+	vr_mut "step 3 continue-on-error" vmrun-steps $'      - name: Run the VM scripts\n' $'      - name: Run the VM scripts\n        continue-on-error: true\n'
+	vr_mut "step 3 if: false" vmrun-steps $'      - name: Run the VM scripts\n' $'      - name: Run the VM scripts\n        if: false\n'
+	vr_mut "job continue-on-error" vmrun-steps $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    continue-on-error: true\n'
+	vr_mut "step 2 check ORed with true" vmrun-steps '[[ $RUN_RUNNER == true ]] || {' '[[ $RUN_RUNNER == true || true == true ]] || {'
+	vr_mut "step 2 check led by true" vmrun-steps '[[ $RUN_RUNNER == true ]] || {' 'true || [[ $RUN_RUNNER == true ]] || {'
+	vr_mut "container runs as another user" vmrun-container "options: --user 1001" "options: --user 0"
+	# token, expr, github files (AC-010)
+	vr_mut "second BWS_ACCESS_TOKEN use" vmrun-token $'    env:\n      RUN_RUNNER' $'    env:\n      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}\n      RUN_RUNNER'
+	# 7. input expression inside a run block
+	vr_mut "inputs expression inside a run block" vmrun-expr 'exit 1; }' $'exit 1; }\n          echo "${{ inputs.runner }}"'
+	vr_mut "inputs expression on a step env line" vmrun-expr 'BWS_ACCESS_TOKEN: ${{' 'RUN_X: ${{ inputs.runner }}'$'\n          BWS_ACCESS_TOKEN: ${{'
+	vr_mut "GITHUB_ENV write" vmrun-github-file 'exit 1; }' $'exit 1; }\n          echo x >>"$GITHUB_ENV"'
+	vr_mut "set -x" vmrun-github-file 'exit 1; }' $'exit 1; }\n          set -x'
+	vr_mut "artifact upload" vmrun-github-file "      - name: Select scripts" $'      - uses: actions/upload-artifact@v4\n      - name: Select scripts'
+	# 6. scripts (AC-009)
+	vr_mut "setup.sh named in the run step" vmrun-script '$(<scripts/vm/runner.sh)' '$(<scripts/vm/setup.sh)'
+	vr_mut "boot.sh named in the run step" vmrun-script '$(<scripts/vm/runner.sh)' '$(<scripts/vm/boot.sh)'
+	vr_mut "a script that is not a file" vmrun-script '$(<scripts/vm/runner.sh)' '$(<scripts/vm/nothere.sh)'
+	# 10. extra lines in the run block (AC-007, AC-012)
+	vr_mut "extra echo of a secret inside the if block" vmrun-runblock "unset GH_RUNNER_PAT" $'unset GH_RUNNER_PAT\n            echo "$GCP_SA_KEY"'
+	vr_mut "comment line inside the if block" vmrun-runblock "unset GH_RUNNER_PAT" $'unset GH_RUNNER_PAT\n            # harmless'
+	vr_mut "set +e inside the if block" vmrun-runblock "unset GH_RUNNER_PAT" $'unset GH_RUNNER_PAT\n            set +e'
+	vr_mut "|| true on the online line" vmrun-runblock "gh-runner-api.sh online" "gh-runner-api.sh online || true"
+	vr_mut "line after the if block" vmrun-runblock "          fi" $'          fi\n          echo done'
+
+	# vmrun-drift (AC-012, AC-013, AC-015): fixture 9 and the keys, shell and ci.yml-side cases
+	vr_mut "drift: one word changed in a shared line" vmrun-drift "gh-runner-api.sh online" "gh-runner-api.sh offline"
+	vr_mut "drift: mask line changed" vmrun-drift 'echo "::add-mask::$tok"' 'echo "::mask::$tok"'
+	vr_mut "drift: one shared line removed" vmrun-drift 'exit "$vrc"' ""
+	vr_mut "drift: DILU_KEYS differs" vmrun-drift 'GH_RUNNER_REPO"' 'GH_RUNNER_REPO EXTRA_KEY"'
+	vr_fail "drift: ci.yml copy changed, vm-run.yml not" vmrun-drift "$vr" "${ci_text/"gh-runner-api.sh online"/"gh-runner-api.sh status"}"
+	vr_fail "drift: ci.yml holds no vm-setup" vmrun-drift "$vr" "name: ci"
+	vr_fail "concurrency: ci.yml group changed" vmrun-concurrency "$vr" "${ci_text/"group: vm-setup"/"group: vm-moved"}"
+	# the mask must precede the printf that sends the value over SSH (AC-013)
+	vr_mask='[[ -z $tok ]] || echo "::add-mask::$tok"'
+	vr_on='GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh online'
+	vr_swap=${vr/"$vr_mask"/}
+	vr_swap=${vr_swap/"$vr_on"/"$vr_mask"$'\n            '"$vr_on"}
+	vr_fail "drift: mask moved after the printf line" vmrun-drift "$vr_swap"
+	[[ $vr_swap != "$vr" ]] || { echo "FAIL self-test: mask fixture did not change the file (bad test)"; st_fail=1; }
+
+	# Properties: dropping any one shared line fails both the exact-lines and the drift rule (I3, I4).
+	vr_lines=()
+	while IFS= read -r vr_l; do vr_lines+=("$vr_l"); done <<<"$vr"
+	vr_ci_read "$ci_text"
+	for vr_s in "${CI_RUN[@]}"; do
+		vr_cut=""
+		vr_hit=0
+		for vr_l in "${vr_lines[@]}"; do
+			vr_trim "$vr_l"
+			if ((!vr_hit)) && [[ $REPLY == "$vr_s" ]]; then
+				vr_hit=1
+				continue
+			fi
+			vr_cut+=$vr_l$'\n'
+		done
+		((vr_hit)) || { echo "FAIL self-test: shared line not found in vm-run.yml: $vr_s"; st_fail=1; continue; }
+		vr_fail "dropped shared line ($vr_s) fails vmrun-runblock" vmrun-runblock "$vr_cut"
+		vr_fail "dropped shared line ($vr_s) fails vmrun-drift" vmrun-drift "$vr_cut"
+	done
+fi
+# vm-run END
+
 ((st_fail)) && fail=1
 if ((!fail)); then
 	echo "ok repo: $jobs jobs pinned to dilu-runner, only BWS_ACCESS_TOKEN used, fixtures passed"

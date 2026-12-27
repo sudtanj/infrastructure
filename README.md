@@ -115,10 +115,41 @@ is public, so keep real project IDs, VM names, account emails and private IPs ou
 placeholders. A new push to a pull request cancels its stale run. Every commit on `main` gets its own run,
 and a run in progress on `main` is never cancelled.
 
+### Run a VM script by hand (feature `008-vm-run`)
+
+The `vm-run` workflow runs chosen scripts from `scripts/vm/` without a push. It does not run `setup.sh`.
+
+1. Open Actions, pick `vm-run`, click Run workflow.
+2. Keep the ref on `main`. Any other ref shows a skipped job and loads no secret.
+3. Tick the scripts to run. Today that is `runner`. Ticking nothing fails the `Select scripts` step
+   before any secret loads.
+
+Ticked scripts run in the order of the checkboxes and stop at the first failure. Anyone with write
+access can dispatch. The job shares the `vm-setup` concurrency group, and GitHub keeps one pending
+run per group. A dispatch can replace a pending push run, and the reverse. Do not dispatch while
+a deploy is pending. After any dispatch, check that `vm-setup` has run since the last push to `main`.
+
+To add a script, edit four places in `.github/workflows/vm-run.yml`:
+
+- an input, boolean with default false, named in lowercase letters (`foo` runs `scripts/vm/foo.sh`);
+- a job-level `RUN_FOO: ${{ inputs.foo }}` line;
+- a `|| $RUN_FOO == true` term in the `Select scripts` check;
+- an `if [[ $RUN_FOO == true ]]; then ... fi` block in `Run the VM scripts`.
+
+`tests/repo.sh` keeps the four in step. Review each new script: it runs as root on the VM.
+
+The owner sets these in the repository settings; the tests cannot read them:
+
+- Environment `vm`: deployment branches limited to exactly `main`, with `BWS_ACCESS_TOKEN` as its only secret.
+- No repository-level Actions secret.
+- Ruleset on `main`: pull request required, `test` check required, no bypass, no force push or deletion.
+- `GH_RUNNER_PAT` scoped to the runner repository with Administration only. The service account has IAP SSH rights only.
+
 ## Layout
 
 - `.github/workflows/ci.yml`: syntax-checks every `*.sh`, runs `tests/*.sh` inside dilu-runner and,
   on `main`, runs the `vm-setup` job.
+- `.github/workflows/vm-run.yml`: manual dispatch of chosen `scripts/vm/` scripts, `main` only.
 - `tests/repo.sh`: fails if a workflow job is not pinned to the same dilu-runner digest, if a
   workflow reads any secret other than `BWS_ACCESS_TOKEN`, or if `vm-setup` drops its guards
   (environment, `main` only, `needs: test`, read-only permissions, 20 minute limit). These rules
