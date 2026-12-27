@@ -706,6 +706,7 @@ if [[ -f $runner ]]; then
 		l=-1
 		for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
 		((l > $(idx "swapoff $swapf.new") && $(idx "swapoff $swapf.new") != -1)) || bad "swapoff rc $rc_off: the new file was not switched off then removed (last rm $l)"
+		[[ $(idx "timeout 120 swapoff $swapf.new") != -1 ]] || bad "swapoff rc $rc_off: the failure-path swapoff of the new file must run under timeout 120"
 	done
 	STUB_SWAP_BYTES=536870912 STUB_SWAPOFF_RC=1 STUB_SWAPOFF_NEW_RC=1 run_copy "$text"
 	l=-1
@@ -732,6 +733,8 @@ if [[ -f $runner ]]; then
 	[[ $out == *'swap unchanged'* && $(idx 'rm *') == -1 && $(idx 'swapoff*') == -1 && $(idx 'fallocate*') == -1 && $(idx 'mv *') == -1 ]] || bad "a moved new file listed as .new must count as in place: $out"
 	STUB_SWAP_NAME=$swapf.new STUB_SWAP_BYTES=536870912 run_copy "$text"
 	[[ $(idx "mv $swapf.new $swapf") != -1 && $out == *'swap changed'* && $(idx 'rm *') == -1 && $(idx 'fallocate*') == -1 && $(idx 'swapoff*') == -1 ]] || bad "an interrupted resize (.new active, complete, old inactive) must be finished with a mv: $out"
+	STUB_SWAP_NAME=$swapf.new STUB_SWAP_BYTES=536870912 STUB_DF_KB=1000000 run_copy "$text"
+	[[ $(idx "mv $swapf.new $swapf") != -1 && $out == *'swap changed'* && $out != *'low disk'* ]] || bad "an active complete .new must be moved even when disk is low: $out"
 	STUB_SWAP_NAME=$swapf.new STUB_SWAP_BYTES=536870912 STUB_NEW_BYTES=1048576 run_copy "$text"
 	[[ $(idx 'rm *') == -1 && $(idx 'mv *') == -1 && $(idx 'fallocate*') == -1 && $out == *'swap resize skipped'* && $rc == 0 && $out == *'vm-runner: ok' ]] || bad ".new active with the wrong size must be skipped, not unlinked (exit $rc): $out"
 	absent
