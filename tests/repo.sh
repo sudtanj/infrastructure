@@ -431,6 +431,18 @@ done
 cross_check
 [[ -f $image_workflow ]] || msgs+=("FAIL $image_workflow: [image-workflow] the image workflow does not exist yet (spec 002 S3)")
 ((vm_jobs == 1)) || msgs+=("FAIL workflows: [vm-job] expected exactly one job named vm-setup, found $vm_jobs")
+# A workflow that runs a repo script by path (not via bash or <) needs its exec bit, or the step exits 126.
+for f in .github/workflows/*.yml .github/workflows/*.yaml; do
+	while IFS= read -r line; do
+		while [[ $line =~ (^|.)(scripts/[A-Za-z0-9_./-]+\.sh)(.*) ]]; do
+			case ${line%%"${BASH_REMATCH[2]}"*} in
+			*'<' | *'< ' | *'<(' | *'bash ' | *'"$(<') ;;
+			*) [[ -x ${BASH_REMATCH[2]} ]] || msgs+=("FAIL $f: [exec-bit] ${BASH_REMATCH[2]} is run by path but is not executable") ;;
+			esac
+			line=${BASH_REMATCH[3]}
+		done
+	done <"$f"
+done
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
 	fail=1
