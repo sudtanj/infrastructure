@@ -173,24 +173,78 @@ if [[ -f images/gh-runner/clean.sh ]] && command -v rm >/dev/null && command -v 
 	cl=${TMPDIR:-/tmp}
 	[[ -d $cl && -w $cl ]] || cl=$PWD
 	export cl=$cl/image-clean.$$
-	mkdir -p "$cl/work/job1" "$cl/work/_tool" "$cl/work/_actions" "$cl/work/_other" "$cl/work/_temp" "$cl/tmp" "$cl/proc/900001" "$cl/proc/900002"
+	mkdir -p "$cl/work/job1" "$cl/work/_tool" "$cl/work/_actions" "$cl/work/_other" "$cl/work/_temp" "$cl/tmp" "$cl/proc"
 	: >"$cl/work/job1/f" && : >"$cl/work/.hidden" && : >"$cl/tmp/t" && : >"$cl/work/_actions/a"
 	mkdir -p "$cl/work/_home/go/pkg" && : >"$cl/work/_home/go/pkg/mod" && chmod -R a-w "$cl/work/_home/go"
-	printf 'Name:\tx\nPPid:\t1\nUid:\t%s\t%s\n' "$UID" "$UID" >"$cl/proc/900001/status"
-	printf 'Name:\tx\nPPid:\t1\nUid:\t%s\t%s\n' "$((UID + 1))" "$((UID + 1))" >"$cl/proc/900002/status"
 	export GH_CLEAN_WORK=$cl/work GH_CLEAN_TMP=$cl/tmp
 	"$BASH" images/gh-runner/clean.sh start || add clean.sh run "clean.sh start failed on a scratch tree"
-	[[ -d $cl/work/job1 && -d $cl/work/_actions && -e $cl/work/_actions/a && -d $cl/work/_tool && -d $cl/work/_temp && -e $cl/work/.hidden ]] ||
-		add clean.sh start "start mode removed the workspace, _actions, _tool or _temp"
+	[[ -d $cl/work/job1 && -d $cl/work/_actions && -e $cl/work/_actions/a && -d $cl/work/_temp && -e $cl/work/.hidden ]] ||
+		add clean.sh start "start mode removed the workspace, _actions or _temp"
+	[[ ! -e $cl/work/_tool ]] || add clean.sh start "start mode left _tool"
 	[[ ! -e $cl/tmp/t && -d $cl/work/_home && -z $(ls -A "$cl/work/_home") ]] || add clean.sh start "start mode did not empty /tmp and _home (a read-only tree included)"
+	mkdir -p "$cl/work/_tool" "$cl/outside" && chmod 500 "$cl/outside" && ln -s "$cl/outside" "$cl/work/link"
 	"$BASH" images/gh-runner/clean.sh || add clean.sh run "clean.sh failed on a scratch tree"
 	[[ ! -e $cl/work/job1 && ! -e $cl/work/.hidden && ! -e $cl/work/_tool && ! -e $cl/work/_actions && ! -e $cl/work/_other ]] ||
 		add clean.sh wipe "the workspace or an underscore directory survived the completed wipe"
 	[[ -d $cl/work/_temp && -d $cl/work/_home ]] || add clean.sh wipe "_temp was removed or _home was not recreated"
-	kill() { printf '%s\n' "$*" >>"$cl/kills"; }
+	[[ ! -L $cl/work/link && $(stat -c %a "$cl/outside") == 500 ]] || add clean.sh symlink "a symlink was followed by the chmod or left behind"
+	if ((UID != 0)); then
+		mkdir -p "$cl/work/job2" && chmod a-w "$cl/work"
+		rc=0
+		err=$("$BASH" images/gh-runner/clean.sh 2>&1 >/dev/null) || rc=$?
+		chmod u+w "$cl/work"
+		((rc == 2)) && [[ $err == *'clean: cannot remove'* ]] || add clean.sh failure "a removal failure must be logged and exit 2 (rc $rc, stderr: $err)"
+		"$BASH" images/gh-runner/clean.sh >/dev/null 2>&1
+	fi
+
+	# reap.sh and the hooks, against a fake process tree. The stub kill removes a process on -9, unless
+	# STUB_KEEP is set (it survives), and makes a new process appear on every -STOP when STUB_SPAWN is set.
+	fake() { # pid name ppid uid
+		mkdir -p "$cl/proc/$1"
+		printf 'Name:\t%s\nPPid:\t%s\nUid:\t%s\t%s\n' "$2" "$3" "$4" "$4" >"$cl/proc/$1/status"
+	}
+	reset_proc() { rm -rf "$cl/proc" "$cl/kills" && mkdir -p "$cl/proc"; }
+	kill() {
+		printf '%s\n' "$*" >>"$cl/kills"
+		if [[ $1 == -STOP && -n ${STUB_SPAWN:-} ]]; then
+			mkdir -p "$cl/proc/$(($2 + 1))"
+			printf 'Name:\tx\nPPid:\t1\nUid:\t%s\t%s\n' "$UID" "$UID" >"$cl/proc/$(($2 + 1))/status"
+		fi
+		[[ $1 == -9 && -z ${STUB_KEEP:-} ]] && rm -rf "$cl/proc/$2"
+		return 0
+	}
 	export -f kill
-	GH_PROC_DIR=$cl/proc "$BASH" images/gh-runner/hooks/job-completed.sh || add job-completed.sh exit "the hook must exit 0"
+	export GH_PROC_DIR=$cl/proc
+
+	reset_proc
+	fake 900001 x 1 "$UID" && fake 900002 x 1 "$((UID + 1))"
+	"$BASH" images/gh-runner/hooks/job-completed.sh || add job-completed.sh exit "the hook must exit 0"
 	[[ $(<"$cl/kills") == $'-STOP 900001\n-9 900001' ]] || add job-completed.sh kill "want only the stray process of this uid stopped, then killed, got: $(<"$cl/kills")"
+
+	reset_proc
+	fake 800010 hook 800011 "$UID" && fake 800011 Runner.Listener 1 "$UID" && fake 900001 x 1 "$UID"
+	rc=0
+	STUB_KEEP=1 GH_REAP_SELF=800010 "$BASH" images/gh-runner/reap.sh kill-listener 2>/dev/null || rc=$?
+	((rc != 0)) || add reap.sh survivor "a process that survives the kill must make reap.sh fail"
+	[[ $(<"$cl/kills") == *'-9 800011'* ]] || add reap.sh survivor "kill-listener did not kill the listener: $(<"$cl/kills")"
+	[[ $(<"$cl/kills") != *'-9 800010'* ]] || add reap.sh survivor "the hook itself was killed"
+	rm -f "$cl/kills"
+	STUB_KEEP=1 GH_REAP_SELF=800010 "$BASH" images/gh-runner/hooks/job-completed.sh 2>/dev/null || add job-completed.sh exit "the hook must still exit 0 when reap.sh fails"
+	STUB_KEEP=1 GH_REAP_SELF=800010 "$BASH" images/gh-runner/reap.sh 2>/dev/null
+	[[ $? != 0 ]] || add reap.sh survivor "without kill-listener it must still fail"
+
+	reset_proc
+	fake 900001 x 1 "$UID"
+	rc=0
+	err=$(STUB_SPAWN=1 STUB_KEEP=1 "$BASH" images/gh-runner/reap.sh 2>&1 >/dev/null) || rc=$?
+	((rc != 0)) && [[ $err == *'still appearing after 10 passes'* ]] || add reap.sh passes "a process that keeps respawning must fail reap.sh after 10 passes (rc $rc: $err)"
+	[[ $(grep -c -F -- '-STOP' "$cl/kills") -le 12 ]] || add reap.sh passes "reap.sh did not stop after 10 passes"
+
+	reset_proc
+	rc=0
+	"$BASH" images/gh-runner/reap.sh 2>/dev/null || rc=$?
+	((rc != 0)) || add reap.sh scan "an empty process list must fail closed"
+	unset GH_PROC_DIR
 	unset -f kill
 	unset GH_CLEAN_WORK GH_CLEAN_TMP
 	rm -rf "$cl"

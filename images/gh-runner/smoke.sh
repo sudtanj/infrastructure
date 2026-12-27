@@ -14,14 +14,16 @@ max_packed=$((225 * 1000 * 1000))
 tmp=$(mktemp -d)
 state_vol=gh-smoke-state-$$
 reg_vol=gh-smoke-reg-$$
+work_vol=gh-smoke-work-$$
 cleanup() {
-	docker volume rm -f "$state_vol" "$reg_vol" >/dev/null 2>&1 || true
+	docker volume rm -f "$state_vol" "$reg_vol" "$work_vol" >/dev/null 2>&1 || true
 	rm -rf "$tmp"
 }
 trap cleanup EXIT
 run=(docker run --rm --network none)
 layout=(--read-only --tmpfs /tmp --tmpfs /home/runner/_diag:uid=10001 --tmpfs /home/runner/_work:uid=10001
 	-e HOME=/home/runner/_work/_home)
+layout_ro=(--read-only --tmpfs /tmp --tmpfs /home/runner/_diag:uid=10001 -e HOME=/home/runner/_work/_home)
 fail() { echo "smoke: $*" >&2; exit 1; }
 
 # Setuid files, searched as root so that no directory is unreadable and a find error cannot hide a hit.
@@ -63,6 +65,28 @@ rc=0
 "${run[@]}" "$img" bogus >/dev/null 2>&1 || rc=$?
 ((rc == 2)) || fail "an unknown mode must exit 2, got $rc"
 
+# Run mode start-up wipes the work volume: stale actions (with their .completed marker), tools and a
+# workspace planted before a restart are gone, _temp stays and _home is back. The probe and the listener
+# are stubbed; everything else is the entrypoint of the image.
+docker volume create "$work_vol" >/dev/null
+printf 'probe() { return 0; }\n' >"$tmp/probe.sh"
+printf '#!/bin/bash\n[[ $1 == run ]]\n' >"$tmp/listener"
+chmod 755 "$tmp/probe.sh" "$tmp/listener"
+"${run[@]}" -v "$work_vol:/home/runner/_work" --entrypoint bash "$img" -c '
+	w=/home/runner/_work
+	mkdir -p $w/_actions/x/y $w/_tool/x $w/job1 $w/_temp $w/_home
+	: >$w/_actions/x/y/z.completed
+	: >$w/job1/file
+' || fail "planting the stale work volume"
+"${run[@]}" "${layout_ro[@]}" -v "$work_vol:/home/runner/_work" -v "$state_vol:/state:ro" \
+	-v "$tmp/probe.sh:/opt/gh-runner/probe.sh:ro" -v "$tmp/listener:/home/runner/bin/Runner.Listener:ro" "$img" run ||
+	fail "run mode start-up with a stubbed probe and listener"
+"${run[@]}" -v "$work_vol:/home/runner/_work" --entrypoint bash "$img" -c '
+	w=/home/runner/_work
+	[[ ! -e $w/_actions && ! -e $w/_tool && ! -e $w/job1 ]] || { echo "stale actions, tools or workspace survived the start-up wipe"; exit 1; }
+	[[ -d $w/_temp && -d $w/_home ]] || { echo "_temp or _home missing after the start-up wipe"; exit 1; }
+' || fail "start-up wipe"
+
 # Registration as production runs it: root with only CAP_CHOWN, twice into the same volume.
 printf '#!/bin/bash\nfor f in .runner .credentials .credentials_rsaparams; do printf "{}" >"$f"; done\n' >"$tmp/config.sh"
 chmod 755 "$tmp/config.sh"
@@ -88,7 +112,8 @@ done
 	chmod -R a-w $w/_home/go
 	# job-started leaves the job'\''s own workspace and actions alone, empties HOME (read-only tree included)
 	/opt/gh-runner/clean.sh start
-	[[ -d $w/job1 && -d $w/_actions/y && -d $w/_tool/x && -d $w/_temp ]] || { echo "clean start removed the workspace, _actions, _tool or _temp"; exit 1; }
+	[[ -d $w/job1 && -d $w/_actions/y && -d $w/_temp ]] || { echo "clean start removed the workspace, _actions or _temp"; exit 1; }
+	[[ ! -e $w/_tool ]] || { echo "clean start left _tool"; exit 1; }
 	[[ -d $w/_home && -z $(ls -A $w/_home) ]] || { echo "clean start did not empty _home"; exit 1; }
 	# a process that respawns its child, and one stray
 	bash -c "while :; do sleep 300; done" &

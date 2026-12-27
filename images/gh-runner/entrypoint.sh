@@ -57,6 +57,8 @@ run() {
 		echo "vm-runner-image: not registered" >&2
 		exit 78
 	}
+	# A restart after a killed worker or listener starts from a clean work volume (_temp is kept).
+	/opt/gh-runner/clean.sh || true
 	exec "$runner_dir/bin/Runner.Listener" run
 }
 
