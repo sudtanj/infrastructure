@@ -3,9 +3,8 @@ name: docker images
 on:
   push:
     branches: [main]
-    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/dockerhub-login.sh']
+    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/image-inputs.sh', 'scripts/ci/dockerhub-login.sh']
   pull_request:
-    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/dockerhub-login.sh']
   workflow_dispatch:
     inputs:
       image:
@@ -48,7 +47,12 @@ jobs:
           failed=()
           passed=()
           while IFS= read -r name; do
-            if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" -t "$name:smoke" "docker-images/$name" </dev/null; then
+            inputs=$(bash scripts/ci/image-inputs.sh "$name" </dev/null) || { failed+=("$name"); continue; }
+            args=()
+            while IFS= read -r l; do
+              if [[ $l == "arg "* ]]; then args+=(--build-arg "${l#arg }"); fi
+            done <<<"$inputs"
+            if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t "$name:smoke" "docker-images/$name" </dev/null; then
               failed+=("$name")
               continue
             fi
@@ -60,6 +64,7 @@ jobs:
             passed+=("$name")
           done < <(bash scripts/ci/detect-images.sh)
           wait $! || failed+=(detect-images)
+          df -h / >>"$GITHUB_STEP_SUMMARY"
           ((${#passed[@]})) && printf '%s\n' "${passed[@]}" >"$RUNNER_TEMP/passed.txt"
           echo "failed=${#failed[@]}" >>"$GITHUB_OUTPUT"
           echo "passed=${#passed[@]}" >>"$GITHUB_OUTPUT"
@@ -68,9 +73,14 @@ jobs:
         run: |
           dir=$RUNNER_TEMP/images
           mkdir -p "$dir"
+          : >"$dir/tags.txt"
           while IFS= read -r name; do
             docker save -o "$dir/$name.tar" "$name:smoke"
             echo "$name=$(docker image inspect --format '{{.Id}}' "$name:smoke")" >>"$dir/ids.txt"
+            inputs=$(bash scripts/ci/image-inputs.sh "$name")
+            while IFS= read -r l; do
+              if [[ $l == "tag "* ]]; then echo "$name=${l#tag }" >>"$dir/tags.txt"; fi
+            done <<<"$inputs"
           done <"$RUNNER_TEMP/passed.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
@@ -123,6 +133,7 @@ jobs:
       - name: Push and verify
         run: |
           : >"$RUNNER_TEMP/pushed.txt"
+          : >"$RUNNER_TEMP/pushed-tags.txt"
           failed=0
           while IFS== read -r name id; do
             ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
@@ -137,6 +148,33 @@ jobs:
               failed=1
             fi
           done <"$RUNNER_TEMP/ok.txt"
+          exit "$failed"
+      - name: Push the extra tags
+        run: |
+          head=$(timeout 60 git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main) || head=""
+          if [[ ${head%%[[:space:]]*} != "$GITHUB_SHA" ]]; then
+            echo "extra tags skipped: GITHUB_SHA is not the head of main" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          declare -A ids
+          while IFS== read -r name id; do ids[$name]=$id; done <"$RUNNER_TEMP/ok.txt"
+          failed=0
+          while IFS== read -r name tag; do
+            [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || continue
+            [[ $tag =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || continue
+            [[ -n ${ids[$name]:-} ]] || continue
+            ref=docker.io/sudtanj/$name:$tag
+            docker tag "${ids[$name]}" "$ref"
+            out=$(docker push "$ref" 2>&1) || { echo "$out"; echo "::error::push of $name:$tag failed"; failed=1; continue; }
+            if [[ $out =~ digest:\ (sha256:[0-9a-f]{64}) ]] &&
+              [[ $(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') == "${BASH_REMATCH[1]}" ]]; then
+              echo "$name=$tag" >>"$RUNNER_TEMP/pushed-tags.txt"
+              echo "$ref@${BASH_REMATCH[1]}" >>"$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::the registry digest of $name:$tag does not match the push"
+              failed=1
+            fi
+          done <"$RUNNER_TEMP/images/tags.txt"
           exit "$failed"
       - name: Log out and inspect anonymously
         if: always()
@@ -154,5 +192,11 @@ jobs:
               failed=1
             fi
           done <"$RUNNER_TEMP/pushed.txt"
+          while IFS== read -r name tag; do
+            if ! docker buildx imagetools inspect "docker.io/sudtanj/$name:$tag" >/dev/null; then
+              echo "::error::$name:$tag is not readable anonymously"
+              failed=1
+            fi
+          done <"$RUNNER_TEMP/pushed-tags.txt"
           [[ ! -s $RUNNER_TEMP/rejected.txt ]] || failed=1
           exit "$failed"

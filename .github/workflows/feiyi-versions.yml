@@ -1,0 +1,74 @@
+name: feiyi versions
+
+# Daily: publish feiyi when main has no image for its tags, then look for newer pins and propose them in one
+# pull request. The only credential is the workflow token, and a merge or push by that token starts no workflow,
+# so the checks of the pull request are dispatched here on its branch.
+on:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: feiyi-versions
+  cancel-in-progress: false
+
+jobs:
+  # check runs without a container: it needs curl, gh, git, gpg and jq, which dilu-runner has not. It runs only
+  # from main and holds no secret.
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Let git push with the workflow token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh auth setup-git
+
+      - name: Publish what main is missing
+        id: backstop
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: scripts/ci/feiyi-backstop.sh
+
+      - name: Resolve the newest pins
+        id: resolve
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ runner.temp }}/candidate
+        run: |
+          mkdir -p "$OUT"
+          scripts/ci/feiyi-resolve.sh
+
+      - name: Propose the pins
+        id: propose
+        if: ${{ steps.resolve.outputs.changed == 'true' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          AUTOMERGE: ${{ vars.FEIYI_AUTOMERGE }}
+          OUT: ${{ runner.temp }}/candidate
+        run: scripts/ci/feiyi-propose.sh
+
+      - name: Fail the run when a step failed
+        if: ${{ always() }}
+        env:
+          BACKSTOP: ${{ steps.backstop.outcome }}
+          RESOLVE: ${{ steps.resolve.outcome }}
+          PROPOSE: ${{ steps.propose.outcome }}
+        run: '[[ $BACKSTOP != failure && $RESOLVE != failure && $PROPOSE != failure ]]'
