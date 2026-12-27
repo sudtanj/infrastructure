@@ -58,12 +58,12 @@ main() {
 
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
 	local image="ghcr.io/sudtanj/gh-runner@sha256:bd41e87bc94edb93991d1bdf612530c629fbf393d0ce7696272d465f9604dd27"
-	local CONFIG_REV=2 BOOT_REV_EXPECTED=4
+	local CONFIG_REV=3 BOOT_REV_EXPECTED=5
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
 	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition
 	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
 	# the order is checked with one line and a repair never leaves a half-applied set in front of traffic.
-	local -a chains=(GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_IN)
+	local -a chains=(GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_IN)
 	local -a rules=(
 		"-i docker0 -d 169.254.169.254 -p udp --dport 53 -j ACCEPT"
 		"-i docker0 -d 169.254.169.254 -p tcp --dport 53 -j ACCEPT"
@@ -71,9 +71,10 @@ main() {
 		"-i docker0 -d 10.0.0.0/8 -j REJECT"
 		"-i docker0 -d 172.16.0.0/12 -j REJECT"
 		"-i docker0 -d 192.168.0.0/16 -j REJECT"
+		"-i docker0 -d 100.64.0.0/10 -j REJECT"
 		"-i docker0 -m conntrack --ctstate NEW -j REJECT"
 	)
-	local i out avail rows changed
+	local i out avail rows changed peak oom
 
 	# free_kb: free space of the stateful partition in KiB.
 	free_kb() {
@@ -290,9 +291,9 @@ main() {
 			timeout 60 docker rename "$name" gh-runner-old
 			phase=2
 		fi
-		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 512m --memory-swap 512m \
-			--cpus 1 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges \
-			--ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=64m \
+		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 384m --memory-swap 384m \
+			--cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges \
+			--ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m \
 			--tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home \
 			--stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
 			-v "$state_vol:/state:ro" -v "$work_vol:/home/runner/_work" --label "io.gh-runner.rev=$CONFIG_REV" \
@@ -337,6 +338,12 @@ main() {
 		exit 1
 	fi
 	say "$step unchanged"
+
+	peak=$(timeout 10 docker exec "$name" cat /sys/fs/cgroup/memory.peak 2>/dev/null) || peak=
+	oom=$(timeout 10 docker exec "$name" sed -n 's/^oom_kill //p' /sys/fs/cgroup/memory.events 2>/dev/null) || oom=
+	[[ $peak =~ ^[0-9]+$ ]] && peak="$((peak / 1048576)) MiB" || peak=unknown
+	[[ $oom =~ ^[0-9]+$ ]] || oom=unknown
+	say "mem peak $peak, oom_kill $oom"
 
 	# The old container stays until both checks pass.
 	if ((phase == 2)); then timeout 60 docker rm gh-runner-old >/dev/null; fi

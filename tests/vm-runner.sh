@@ -48,6 +48,7 @@ fw_d="-i docker0 -d 10"".0.0.0/8 -j REJECT"
 fw_e="-i docker0 -d 172"".16.0.0/12 -j REJECT"
 fw_f="-i docker0 -d 192"".168.0.0/16 -j REJECT"
 fw_g="-i docker0 -m conntrack --ctstate NEW -j REJECT"
+fw_h="-i docker0 -d 100.64.0.0/10 -j REJECT"
 
 # --- stubs: one file sourced by the child through BASH_ENV --------------------------------------
 IFS= read -r -d '' stubs <<'EOF'
@@ -436,7 +437,7 @@ if [[ -f $runner ]]; then
 	[[ $out == *'journal changed'* ]] || bad "freed 12.0M should print 'journal changed'"
 
 	t AC-009 "converged VM: iptables is only asked with -C, never inserted (I5)"
-	[[ $(count 'iptables*-C*') -ge 7 ]] || bad "want 7 iptables -C checks, got $(count 'iptables*-C*')"
+	[[ $(count 'iptables*-C*') -ge 8 ]] || bad "want 8 iptables -C checks, got $(count 'iptables*-C*')"
 
 	t AC-003 "a matching but stopped container is only started (I20)"
 	STUB_RUNNING=false RT= RR= run_copy "$text"
@@ -513,6 +514,10 @@ if [[ -f $runner ]]; then
 	l=-1
 	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == 'docker top gh-runner'* ]] && l=$i; done
 	((l >= 0 && c > l)) || bad "old container removed before the health check (last top $l, rm $c)"
+
+	t AC-003 "the health step prints one mem line, unknown when the cgroup files cannot be read, and the run still passes"
+	STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out == *'mem peak unknown, oom_kill unknown'* ]] || bad "mem line missing or run failed (exit $rc): $out"
 
 	t AC-003 "a failed isolation check on an unchanged container stops it"
 	STUB_EXEC_RC=1 RT= RR= run_copy "$text"
@@ -619,18 +624,18 @@ if [[ -f $runner ]]; then
 	run_copy "$text"
 	[[ $out == *'sysctl unchanged'* ]] || bad "no 'sysctl unchanged' the second time"
 
-	t AC-009 "firewall: nothing present, seven rules appended in order into two chains, then one jump each at the top"
+	t AC-009 "firewall: nothing present, eight rules appended in order into two chains, then one jump each at the top"
 	absent
 	run_copy "$text"
-	want_rules=("$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_g")
+	want_rules=("$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_h" "$fw_g")
 	ins_calls=()
 	for c in "${calls[@]}"; do [[ $c == iptables*' -A '* ]] && ins_calls+=("$c"); done
-	((${#ins_calls[@]} == 7)) || bad "want 7 iptables -A calls, got ${#ins_calls[@]}"
-	for ((i = 0; i < 7 && i < ${#ins_calls[@]}; i++)); do
+	((${#ins_calls[@]} == 8)) || bad "want 8 iptables -A calls, got ${#ins_calls[@]}"
+	for ((i = 0; i < 8 && i < ${#ins_calls[@]}; i++)); do
 		[[ ${ins_calls[i]} == *"${want_rules[i]}"* ]] || bad "rule $((i + 1)) text is '${ins_calls[i]}', want one holding '${want_rules[i]}'"
 	done
-	[[ ${ins_calls[6]:-} == *' GHR_IN '* ]] || bad "rule 7 goes to the GHR_IN chain"
-	for i in 0 1 2 3 4 5; do [[ ${ins_calls[i]:-} == *' GHR_FW '* ]] || bad "rule $((i + 1)) goes to the GHR_FW chain"; done
+	[[ ${ins_calls[7]:-} == *' GHR_IN '* ]] || bad "rule 8 goes to the GHR_IN chain"
+	for i in 0 1 2 3 4 5 6; do [[ ${ins_calls[i]:-} == *' GHR_FW '* ]] || bad "rule $((i + 1)) goes to the GHR_FW chain"; done
 	a=$(idx 'iptables*-A *')
 	b=$(idx 'iptables* -I DOCKER-USER 1 -j GHR_FW*')
 	c=$(idx 'iptables* -I INPUT 1 -j GHR_IN*')
@@ -644,7 +649,7 @@ if [[ -f $runner ]]; then
 	[[ $rc == 0 ]] || bad "exit $rc: $out"
 	n_ins=0
 	for c in "${calls[@]}"; do [[ $c == iptables*' -A '* ]] && ((n_ins++)); done
-	((n_ins == 7)) || bad "want all 7 rules appended again, got $n_ins"
+	((n_ins == 8)) || bad "want all 8 rules appended again, got $n_ins"
 	[[ $(count 'iptables* -F *') == 2 ]] || bad "want both chains flushed once, got $(count 'iptables* -F *')"
 	a=$(idx 'docker stop gh-runner*')
 	b=$(idx 'iptables* -F *')
@@ -719,8 +724,8 @@ fi
 check_argv() {
 	local name=$1 a=" $2 " p n_v=0 w
 	local -a need=(
-		' docker run -d ' ' --name gh-runner ' ' --init ' ' --restart unless-stopped ' ' --memory 512m ' ' --memory-swap 512m '
-		' --cpus 1 ' ' --pids-limit ' ' --cap-drop ALL ' ' --security-opt no-new-privileges ' ' --read-only '
+		' docker run -d ' ' --name gh-runner ' ' --init ' ' --restart unless-stopped ' ' --memory 384m ' ' --memory-swap 384m '
+		' --cpus 1 ' ' --cpu-shares 128 ' ' --oom-score-adj 1000 ' ' --pids-limit ' ' --cap-drop ALL ' ' --security-opt no-new-privileges ' ' --read-only '
 		' --log-driver local ' ' --log-opt max-size=' ' --log-opt max-file=' ' -v gh-runner-state:/state:ro '
 		' -v gh-runner-work:/home/runner/_work ' ' --tmpfs /tmp:' ' --tmpfs /home/runner/_diag:' ' -e HOME=/home/runner/_work/_home '
 		' --label io.gh-runner.rev=' ' --stop-timeout 30 ' ' --ipc private ' ' --ulimit nofile=8192:8192 '
@@ -741,7 +746,7 @@ check_argv() {
 	((n_v == 2)) || { echo "FAIL $name: [argv] want exactly two -v, found $n_v"; fail=1; }
 }
 
-good_argv="docker run -d --name gh-runner --init --restart unless-stopped --memory 512m --memory-swap 512m --cpus 1 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=64m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
+good_argv="docker run -d --name gh-runner --init --restart unless-stopped --memory 384m --memory-swap 384m --cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
 argv_mut() { # name old new: the mutated argv must produce a message
 	local t=${good_argv/"$2"/"$3"} before=$fail
 	[[ $t == "$good_argv" ]] && { echo "FAIL self-test: $1 did not change the fixture"; fail=1; return; }
@@ -756,9 +761,12 @@ fail=0
 [[ -z $(check_argv fixture "$good_argv") ]] || { fail=1; echo "FAIL self-test: the good argv fails: $(check_argv fixture "$good_argv")"; }
 ((fail)) && before=1
 fail=$before
-argv_mut "memory 1g" "--memory 512m" "--memory 1g"
-argv_mut "container swap" "--memory-swap 512m" "--memory-swap 1g"
+argv_mut "memory 1g" "--memory 384m" "--memory 1g"
+argv_mut "container swap" "--memory-swap 384m" "--memory-swap 1g"
 argv_mut "no cpus" "--cpus 1 " ""
+argv_mut "no oom-score-adj" "--oom-score-adj 1000 " ""
+argv_mut "no cpu-shares" "--cpu-shares 128 " ""
+argv_mut "oom-score-adj 0" "--oom-score-adj 1000" "--oom-score-adj 0"
 argv_mut "restart always" "--restart unless-stopped" "--restart always"
 argv_mut "restart on-failure:3" "--restart unless-stopped" "--restart on-failure:3"
 argv_mut "restart no" "--restart unless-stopped" "--restart no"
@@ -792,8 +800,8 @@ if [[ -f $runner ]]; then
 	if [[ -n $run_call ]]; then check_argv "$runner" "$run_call"; else bad "no docker run -d call for gh-runner"; fi
 	[[ $run_call == *"$img_ref"* ]] || bad "the run container does not use the pinned image reference"
 
-	t AC-026 "the seven rules have the same text in runner.sh and boot.sh"
-	for p in "$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_g"; do
+	t AC-026 "the eight rules have the same text in runner.sh and boot.sh"
+	for p in "$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_h" "$fw_g"; do
 		body=${p#-i docker0 }
 		[[ $runner_text == *"$body"* ]] || bad "runner.sh lacks the rule text: $body"
 		if [[ -f $boot ]]; then
@@ -846,8 +854,8 @@ if [[ -f $boot ]]; then
 	((last_ins >= 0 && i_start > last_ins)) || bad "every iptables -I must precede docker start (last -I $last_ins, start $i_start)"
 	n_ins=0
 	for c in "${calls[@]}"; do [[ $c == iptables*' -A '* ]] && ((n_ins++)); done
-	((n_ins == 7)) || bad "want 7 rules appended, got $n_ins"
-	for p in "$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_g"; do
+	((n_ins == 8)) || bad "want 8 rules appended, got $n_ins"
+	for p in "$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_h" "$fw_g"; do
 		[[ $(joined_calls) == *"${p#-i docker0 }"* ]] || bad "boot.sh did not insert: $p"
 	done
 
