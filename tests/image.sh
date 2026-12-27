@@ -458,11 +458,39 @@ elif [[ -f images/gh-runner/reap.sh && -f images/gh-runner/clean.sh ]]; then
 	STUB_AVAIL=1000 bl_run "$hc/hooks/job-started.sh"
 	((bl_rc == 1)) || add job-started.sh builtin "low disk must fail the job, got $bl_rc"
 
+	# probe.sh (AC-010): getent, sleep and timeout are stubs, the connect result is the stub's status.
+	probe_run() { # sets probe_rc, probe_calls; STUB_DNS_AFTER = failures before getent answers
+		: >"$BL_LOG"
+		probe_rc=0
+		(
+			. images/gh-runner/probe.sh
+			n=0
+			getent() { ((++n > ${STUB_DNS_AFTER:-0})); }
+			sleep() { printf 'sleep\n' >>"$BL_LOG"; }
+			timeout() { printf 'connect %s\n' "$4" >>"$BL_LOG"; return "${STUB_CONNECT_RC:-1}"; }
+			probe 2>/dev/null
+		) || probe_rc=$?
+		probe_calls=$(<"$BL_LOG")
+		bl_calls=$probe_calls
+	}
+	probe_run
+	((probe_rc == 0)) && [[ $probe_calls == *169.254.169.254* && $probe_calls == *fd20:ce::254* ]] ||
+		add probe.sh builtin "all targets refused must pass and check both the IPv4 and the IPv6 metadata address (rc $probe_rc): $probe_calls"
+	STUB_CONNECT_RC=0 probe_run
+	((probe_rc == 1)) || add probe.sh builtin "a metadata connect that succeeds must fail the probe, got $probe_rc"
+	STUB_CONNECT_RC=124 probe_run
+	((probe_rc == 1)) || add probe.sh builtin "a hanging connect (timeout) must fail the probe, got $probe_rc"
+	STUB_DNS_AFTER=2 probe_run
+	((probe_rc == 0 && $(bl_count sleep) == 2)) || add probe.sh builtin "DNS answering on the third try must pass after two sleeps (rc $probe_rc, $(bl_count sleep) sleeps)"
+	STUB_DNS_AFTER=1000 probe_run
+	((probe_rc == 1 && $(bl_count sleep) == 30)) || add probe.sh builtin "no egress must fail after exactly 30 one-second tries (rc $probe_rc, $(bl_count sleep) sleeps)"
+	[[ $probe_calls != *connect* ]] || add probe.sh builtin "no connect may be tried before egress is up: $probe_calls"
+
 	# put the committed placeholders back so a local run leaves the tree clean
 	ph=$'#!/bin/bash\n# placeholder: tests/image.sh writes the real script here at run time, because dilu-runner has no cp\nexit 99'
 	for e in reap.sh clean.sh probe.sh hooks/job-started.sh hooks/job-completed.sh; do printf '%s\n' "$ph" >"$hc/$e"; done
 	bl_reset
-	unset -f kill rm chmod mkdir df bl_set bl_reset bl_tree bl_run bl_count bl_install
+	unset -f kill rm chmod mkdir df bl_set bl_reset bl_tree bl_run bl_count bl_install probe_run
 	unset GH_PROC_DIR GH_CLEAN_WORK GH_CLEAN_TMP BL_LOG
 	[[ -d $bl_dir ]] && command -v rm >/dev/null && rm -f "$bl_dir/image-builtin.$$"
 fi
