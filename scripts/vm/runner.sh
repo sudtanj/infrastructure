@@ -59,7 +59,7 @@ main() {
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
 	# The digest below is a placeholder: it is replaced by the first published digest (task T012).
 	local image="ghcr.io/sudtanj/gh-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-	local CONFIG_REV=1 BOOT_REV_EXPECTED=3
+	local CONFIG_REV=2 BOOT_REV_EXPECTED=4
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
 	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition
 	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
@@ -276,7 +276,7 @@ main() {
 		cur_policy=$(timeout 60 docker inspect --format '{{.HostConfig.RestartPolicy.Name}} {{.HostConfig.RestartPolicy.MaximumRetryCount}}' "$name")
 	fi
 	changed=1
-	if ((exists)) && [[ $cur_image == "$image" && $cur_label == "$CONFIG_REV" && $cur_policy == "on-failure 5" ]]; then
+	if ((exists)) && [[ $cur_image == "$image" && $cur_label == "$CONFIG_REV" && $cur_policy == "unless-stopped 0" ]]; then
 		if [[ $running == true ]]; then
 			changed=0
 		else
@@ -291,7 +291,7 @@ main() {
 			timeout 60 docker rename "$name" gh-runner-old
 			phase=2
 		fi
-		timeout 60 docker run -d --name "$name" --init --restart on-failure:5 --memory 512m --memory-swap 512m \
+		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 512m --memory-swap 512m \
 			--cpus 1 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges \
 			--ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=64m \
 			--tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home \

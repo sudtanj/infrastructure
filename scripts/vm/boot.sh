@@ -1,11 +1,12 @@
 #!/usr/bin/bash
 # Boot hook for the self-hosted runner VM. The owner pastes this text into the startup-script metadata
 # key once; it runs as root on every boot. Plan: specs/002-vm-gh-runner (S5).
-# Firewall rules and swap are kernel state lost at reboot, and Docker does not restart a container with
-# an on-failure policy, so this script re-applies both and only then starts the runner container.
+# Firewall rules and swap are kernel state lost at reboot, and Docker may restart an unless-stopped
+# container before the firewall rules exist (the entrypoint probe fails closed until they do). So this
+# script re-applies both and then starts the runner container itself.
 # It makes no network call, never creates the swap file or the container, and always exits 0.
 # Bump BOOT_REV on every change; runner.sh compares it with the rev in the startup-script journal.
-BOOT_REV=3
+BOOT_REV=4
 main() {
 	echo "vm-boot: rev $BOOT_REV"
 	local swapfile=/mnt/stateful_partition/swapfile swappiness=/proc/sys/vm/swappiness wait_tries=60

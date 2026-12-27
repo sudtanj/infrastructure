@@ -92,11 +92,11 @@ docker() {
 		[[ -n ${STUB_OLD_ONLY:-} || -s $STUB_LOG.ren ]] && { have_new=0; have_old=1; }
 		if [[ "$*" == *gh-runner-old* ]]; then ((have_old)) || return 1; else ((have_new)) || return 1; fi
 		case "$*" in
-		*RestartPolicy*) echo "${STUB_POLICY:-on-failure 5}" ;;
+		*RestartPolicy*) echo "${STUB_POLICY:-unless-stopped 0}" ;;
 		*Labels*) echo "${STUB_LABEL:-$STUB_REV}" ;;
 		*State.Running*) echo "${STUB_RUNNING:-true}" ;;
 		*Image*) echo "${STUB_CONTAINER_IMAGE:-$STUB_IMAGE_REF}" ;;
-		*) echo "${STUB_CONTAINER_IMAGE:-$STUB_IMAGE_REF} ${STUB_LABEL:-$STUB_REV} ${STUB_POLICY:-on-failure 5} ${STUB_RUNNING:-true}" ;;
+		*) echo "${STUB_CONTAINER_IMAGE:-$STUB_IMAGE_REF} ${STUB_LABEL:-$STUB_REV} ${STUB_POLICY:-unless-stopped 0} ${STUB_RUNNING:-true}" ;;
 		esac
 		;;
 	exec) return "${STUB_EXEC_RC:-0}" ;;
@@ -445,7 +445,7 @@ if [[ -f $runner ]]; then
 	[[ $(idx 'docker run -d*') == -1 && $(idx 'docker stop*') == -1 && $(idx 'docker rename*') == -1 ]] || bad "a stopped matching container was replaced"
 
 	t AC-003 "a drifted digest, label or restart policy replaces the container once, stop-rename-run-remove (I20)"
-	for drift in "STUB_CONTAINER_IMAGE=ghcr.io/sudtanj/gh-runner@sha256:$(printf 'c%.0s' {1..64})" "STUB_LABEL=0-old" "STUB_POLICY=always 0" "STUB_POLICY=no 0" "STUB_POLICY=on-failure 3"; do
+	for drift in "STUB_CONTAINER_IMAGE=ghcr.io/sudtanj/gh-runner@sha256:$(printf 'c%.0s' {1..64})" "STUB_LABEL=0-old" "STUB_POLICY=always 0" "STUB_POLICY=no 0" "STUB_POLICY=on-failure 5"; do
 		(
 			export "$drift"
 			RT= RR= run_copy "$text"
@@ -719,7 +719,7 @@ fi
 check_argv() {
 	local name=$1 a=" $2 " p n_v=0 w
 	local -a need=(
-		' docker run -d ' ' --name gh-runner ' ' --init ' ' --restart on-failure:5 ' ' --memory 512m ' ' --memory-swap 512m '
+		' docker run -d ' ' --name gh-runner ' ' --init ' ' --restart unless-stopped ' ' --memory 512m ' ' --memory-swap 512m '
 		' --cpus 1 ' ' --pids-limit ' ' --cap-drop ALL ' ' --security-opt no-new-privileges ' ' --read-only '
 		' --log-driver local ' ' --log-opt max-size=' ' --log-opt max-file=' ' -v gh-runner-state:/state:ro '
 		' -v gh-runner-work:/home/runner/_work ' ' --tmpfs /tmp:' ' --tmpfs /home/runner/_diag:' ' -e HOME=/home/runner/_work/_home '
@@ -728,8 +728,8 @@ check_argv() {
 	for p in "${need[@]}"; do
 		[[ $a == *"$p"* ]] || { echo "FAIL $name: [argv] lacks:$p"; fail=1; }
 	done
-	[[ $a =~ [[:space:]]--restart[[:space:]]+([^[:space:]]+) && ${BASH_REMATCH[1]} != on-failure:5 ]] && { echo "FAIL $name: [argv] restart policy ${BASH_REMATCH[1]}"; fail=1; }
-	for w in '--privileged' '--network' '--net ' '--net=' '--pid host' '--pid=host' '--ipc host' '--ipc=host' '--device' '--cap-add' 'apparmor=unconfined' 'seccomp=unconfined' 'docker.sock' '/mnt/stateful_partition' '--user 0' '--userns' '--uts' 'RUNNER_ALLOW_RUNASROOT' ' -p ' '--publish' '--memory-swap 1' '--restart always' '--restart unless-stopped' '--restart no' '--restart=always'; do
+	[[ $a =~ [[:space:]]--restart[[:space:]]+([^[:space:]]+) && ${BASH_REMATCH[1]} != unless-stopped ]] && { echo "FAIL $name: [argv] restart policy ${BASH_REMATCH[1]}"; fail=1; }
+	for w in '--privileged' '--network' '--net ' '--net=' '--pid host' '--pid=host' '--ipc host' '--ipc=host' '--device' '--cap-add' 'apparmor=unconfined' 'seccomp=unconfined' 'docker.sock' '/mnt/stateful_partition' '--user 0' '--userns' '--uts' 'RUNNER_ALLOW_RUNASROOT' ' -p ' '--publish' '--memory-swap 1' '--restart always' '--restart no' '--restart=always'; do
 		[[ $a != *"$w"* ]] || { echo "FAIL $name: [argv] forbidden: $w"; fail=1; }
 	done
 	[[ $a =~ -v[[:space:]]+[^[:space:]]+:[^[:space:]]+:rw ]] && { echo "FAIL $name: [argv] a :rw mount"; fail=1; }
@@ -741,7 +741,7 @@ check_argv() {
 	((n_v == 2)) || { echo "FAIL $name: [argv] want exactly two -v, found $n_v"; fail=1; }
 }
 
-good_argv="docker run -d --name gh-runner --init --restart on-failure:5 --memory 512m --memory-swap 512m --cpus 1 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=64m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
+good_argv="docker run -d --name gh-runner --init --restart unless-stopped --memory 512m --memory-swap 512m --cpus 1 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=64m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
 argv_mut() { # name old new: the mutated argv must produce a message
 	local t=${good_argv/"$2"/"$3"} before=$fail
 	[[ $t == "$good_argv" ]] && { echo "FAIL self-test: $1 did not change the fixture"; fail=1; return; }
@@ -759,9 +759,9 @@ fail=$before
 argv_mut "memory 1g" "--memory 512m" "--memory 1g"
 argv_mut "container swap" "--memory-swap 512m" "--memory-swap 1g"
 argv_mut "no cpus" "--cpus 1 " ""
-argv_mut "restart always" "--restart on-failure:5" "--restart always"
-argv_mut "restart on-failure:3" "--restart on-failure:5" "--restart on-failure:3"
-argv_mut "restart no" "--restart on-failure:5" "--restart no"
+argv_mut "restart always" "--restart unless-stopped" "--restart always"
+argv_mut "restart on-failure:3" "--restart unless-stopped" "--restart on-failure:3"
+argv_mut "restart no" "--restart unless-stopped" "--restart no"
 argv_mut "no read-only" "--read-only " ""
 argv_mut "no cap-drop" "--cap-drop ALL " ""
 argv_mut "state mount rw" "gh-runner-state:/state:ro" "gh-runner-state:/state:rw"
