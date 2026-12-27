@@ -8,8 +8,8 @@
 # and a stray process.
 set -euo pipefail
 img=${1:?usage: smoke.sh <image>}
-max_unpacked=$((900 * 1000 * 1000))
-max_packed=$((330 * 1000 * 1000))
+max_unpacked=$((651 * 1000 * 1000))
+max_packed=$((225 * 1000 * 1000))
 tmp=$(mktemp -d)
 state_vol=gh-smoke-state-$$
 reg_vol=gh-smoke-reg-$$
