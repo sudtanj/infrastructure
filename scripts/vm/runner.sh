@@ -57,8 +57,7 @@ main() {
 	say start
 
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
-	# The digest below is a placeholder: it is replaced by the first published digest (task T012).
-	local image="ghcr.io/sudtanj/gh-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	local image="ghcr.io/sudtanj/gh-runner@sha256:bd41e87bc94edb93991d1bdf612530c629fbf393d0ce7696272d465f9604dd27"
 	local CONFIG_REV=2 BOOT_REV_EXPECTED=4
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
 	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition
