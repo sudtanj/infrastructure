@@ -13,7 +13,7 @@ Nothing here was run. Steps marked "owner" need the owner's accounts. Run the VM
 3. **VM checks (owner), before the script is written (U1, U2, U3, U4, U15, U-J, U-L).**
    - `command -v docker iptables swapon mkswap fallocate dd flock timeout journalctl` prints every path. Missing `swapon`, `mkswap` or `fallocate` only turns swap off.
    - `sudo iptables -S DOCKER-USER` prints `-N DOCKER-USER` (the chain exists). If it does not, stop: the firewall design needs rework. Add a rule, run `sudo systemctl restart docker`, and check with `sudo iptables -C` that the rule survived (U2b). Note which `iptables` binary Docker uses.
-   - U15, the seven rules and DNS: add the seven rules from plan.md "Firewall rules" (with the three private blocks in dotted form), then run `sudo docker run --rm debian:bookworm-slim getent hosts github.com` (it prints an address), and `sudo docker run --rm debian:bookworm-slim bash -c '(exec 3<>/dev/tcp/169.254.169.254/80) 2>&1'` (it fails at once with "Connection refused"). Delete the test rules afterwards unless you keep them for the real run.
+   - U15, the eight rules and DNS: add the eight rules from plan.md "Firewall rules" (with the three private blocks in dotted form), then run `sudo docker run --rm debian:bookworm-slim getent hosts github.com` (it prints an address), and `sudo docker run --rm debian:bookworm-slim bash -c '(exec 3<>/dev/tcp/169.254.169.254/80) 2>&1'` (it fails at once with "Connection refused"). Delete the test rules afterwards unless you keep them for the real run.
    - U-L, the restart policy: `sudo docker run -d --name t --restart unless-stopped debian:bookworm-slim bash -c 'sleep 15; exit 1'`, wait 60 s and read `sudo docker inspect t --format '{{.RestartCount}}'` (it keeps counting up with no limit), then `sudo docker stop t` and check it stays stopped. `sudo docker rm -f t`.
    - `fallocate -l 64M /mnt/stateful_partition/t && chmod 600 /mnt/stateful_partition/t && mkswap /mnt/stateful_partition/t && swapon /mnt/stateful_partition/t && swapon --show`, then `swapoff` and delete it (U1, U-H).
    - `journalctl --disk-usage` and `df -h /run` tell whether the journal sits in RAM.
@@ -75,7 +75,7 @@ Use when the runner shows Offline for good, was deleted, or its credentials are 
 ## Removal (rollback of the runner)
 
 1. Delete `gce-e2micro` in the repository's runner settings.
-2. On the VM: `sudo docker rm -f gh-runner`; optionally `sudo docker volume rm gh-runner-state gh-runner-work`; `sudo swapoff /mnt/stateful_partition/swapfile && sudo rm /mnt/stateful_partition/swapfile`; delete the seven firewall rules (`sudo iptables -D ...`, each as listed in plan.md "Firewall rules").
+2. On the VM: `sudo docker rm -f gh-runner`; optionally `sudo docker volume rm gh-runner-state gh-runner-work`; `sudo swapoff /mnt/stateful_partition/swapfile && sudo rm /mnt/stateful_partition/swapfile`; delete the eight firewall rules (`sudo iptables -D ...`, each as listed in plan.md "Firewall rules").
 3. `gcloud compute instances remove-metadata <vm> --zone <zone> --project <project> --keys startup-script`.
 4. Remove the Bitwarden secrets and revoke the PAT.
 5. Revert PR2 so CI stops running the second session and the weekly schedule stops; until then they re-create or complain about the runner.
