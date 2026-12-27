@@ -4,7 +4,8 @@
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS fetch
 ARG RUNNER_VERSION=2.339.1
 ADD --checksum=sha256:54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz /runner.tgz
-RUN mkdir /runner && tar -xzf /runner.tgz -C /runner
+# Root ownership and no group or other write are fixed here, before the copy, so the final stage stores the tree once.
+RUN mkdir /runner && tar --no-same-owner -xzf /runner.tgz -C /runner && chown -R root:root /runner && chmod -R go-w /runner
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG GIT_REVISION=unknown
@@ -18,9 +19,7 @@ RUN apt-get update \
  && useradd --uid 10001 --home-dir /home/runner --no-create-home --shell /usr/sbin/nologin runner
 # The install tree stays root-owned: a job can write only _work, /tmp and _diag.
 COPY --from=fetch /runner /home/runner
-RUN chown -R root:root /home/runner \
- && chmod -R go-w /home/runner \
- && mkdir -p /state /home/runner/_work /home/runner/_diag \
+RUN mkdir -p /state /home/runner/_work /home/runner/_diag \
  && chown 10001:10001 /home/runner/_work \
  && ln -s /state/.runner /home/runner/.runner \
  && ln -s /state/.credentials /home/runner/.credentials \
