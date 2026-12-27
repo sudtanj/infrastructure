@@ -118,7 +118,7 @@ set -u
 for fn in propose_main backstop_main; do
 	declare -F "$fn" >/dev/null || bad "the scripts must define the function $fn"
 done
-wrappers="io_now io_sleep io_git_remote_sha io_git_switch_branch io_git_changed_paths io_git_commit io_git_head_sha io_git_tree_of io_git_push io_gh_pr_list io_gh_pr_create io_gh_pr_files io_gh_required_checks io_gh_pr_merge_auto io_gh_check_runs io_gh_dispatch io_registry_status io_gh_runs"
+wrappers="io_now io_sleep io_git_remote_sha io_git_switch_branch io_git_changed_paths io_git_commit io_git_head_sha io_git_tree_of io_git_push io_gh_pr_list io_gh_pr_create io_gh_pr_files io_gh_required_checks io_gh_pr_merge_auto io_gh_check_runs io_gh_dispatch io_registry_status io_gh_runs io_registry_digest"
 for fn in $wrappers; do
 	declare -F "$fn" >/dev/null || bad "scripts/ci/feiyi-io.sh must define the wrapper $fn"
 done
@@ -130,6 +130,7 @@ txt_merge=$(declare -f io_gh_pr_merge_auto)
 txt_reg=$(declare -f io_registry_status)
 txt_dispatch=$(declare -f io_gh_dispatch)
 txt_sleep=$(declare -f io_sleep)
+txt_digest=$(declare -f io_registry_digest)
 
 H=3600
 hx() {
@@ -285,7 +286,7 @@ rc=0 sout="" serr=""
 pworld() {
 	REMOTE="" HEADSHA=$S TREE_HEAD=$TS TREE_REMOTE=$TR PUSH_RC=0 COMMIT_RC=0 SWITCH_RC=0
 	CHANGED=$P_TAGS$'\n'$P_ENV
-	PRL=("" "8 0 $BOT $S")
+	PRL=("" "" "" "" "8 0 $BOT $S")
 	PR_FILES=$GOOD_FILES PRF_RC=0 RULES=$GOOD_RULES RULES_RC=0 CHECKS="" CHECKS_RC=0
 	MERGE_RC=0 CREATE_RC=0 LIST_RC=0
 	DISP_RC=()
@@ -360,8 +361,8 @@ slurp "$tree/tags" got
 t AC-008 "the PR is read again after create until it shows"
 pworld
 pgo
-(($(n_calls io_gh_pr_list) == 2)) || bad "one read before create and one after, got $(n_calls io_gh_pr_list)"
-(($(n_calls io_sleep) <= 1)) || bad "at most one sleep before the first re-read"
+(($(n_calls io_gh_pr_list) == 5)) || bad "four reads before create and one after, got $(n_calls io_gh_pr_list)"
+(($(n_calls io_sleep) == 4)) || bad "three sleeps before create and one after, got $(n_calls io_sleep)"
 
 # --- AC-009: reruns and the answer changing ---------------------------------------------------------------
 t AC-009 "rerun with an unmerged bump: tree equals the remote branch, SHA comes from io_git_remote_sha, existing PR accepted, not red"
@@ -388,7 +389,7 @@ merged 5 "$S"
 t AC-009 "a stale branch with no open PR is pushed anew under a lease and a PR is created"
 pworld
 REMOTE=$R TREE_REMOTE=$TR TREE_HEAD=$TS
-PRL=("" "9 0 $BOT $S")
+PRL=("" "" "" "" "9 0 $BOT $S")
 pgo
 green
 has_call "io_git_push $R" || bad "lease on the stale branch SHA"
@@ -535,21 +536,46 @@ pgo
 green
 merged 6 "$S"
 [[ $sout == *"::warning::"* ]] || bad "warnings expected for the two ignored lines"
-t AC-019 "PR not visible after create: three re-reads five seconds apart, then red"
+t AC-019 "PR never visible: three re-reads before create and three after, five seconds apart, then red"
 pworld
 PRL=("")
 pgo
 red
 no_merge
-(($(n_calls io_sleep) == 3)) || bad "want 3 sleeps, got $(n_calls io_sleep)"
+(($(n_calls io_sleep) == 6)) || bad "want 3 sleeps before create and 3 after, got $(n_calls io_sleep)"
 has_call "io_sleep 5" || bad "each wait is io_sleep 5"
-(($(n_calls io_gh_pr_list) == 4)) || bad "want 1 read and 3 re-reads, got $(n_calls io_gh_pr_list)"
-t AC-019 "PR visible on the second re-read: two sleeps, green"
+(($(n_calls io_gh_pr_list) == 7)) || bad "want 4 reads before create and 3 after, got $(n_calls io_gh_pr_list)"
+t AC-019 "PR visible on the second re-read before create: two sleeps, no create, green"
 pworld
 PRL=("" "" "8 0 $BOT $S")
 pgo
 green
 (($(n_calls io_sleep) == 2)) || bad "want 2 sleeps, got $(n_calls io_sleep)"
+no_call "io_gh_pr_create"
+merged 8 "$S"
+t AC-019 "a lagging gh pr list (PR shows on the first re-read): no create, so no already-exists failure"
+pworld
+PRL=("" "8 0 $BOT $S")
+CREATE_RC=1
+pgo
+green
+no_call "io_gh_pr_create"
+(($(n_calls io_sleep) == 1)) || bad "want 1 sleep, got $(n_calls io_sleep)"
+t AC-019 "create fails (already exists) and the PR shows on the last look: green, merged"
+pworld
+PRL=("" "" "" "" "8 0 $BOT $S")
+CREATE_RC=1
+pgo
+green
+(($(n_calls io_gh_pr_create) == 1)) || bad "one create call"
+(($(n_calls io_sleep) == 3)) || bad "three sleeps before create, none after a failed create, got $(n_calls io_sleep)"
+merged 8 "$S"
+t AC-019 "PR visible after create on the second re-read: five sleeps in all"
+pworld
+PRL=("" "" "" "" "" "8 0 $BOT $S")
+pgo
+green
+(($(n_calls io_sleep) == 5)) || bad "want 3 plus 2 sleeps, got $(n_calls io_sleep)"
 t AC-019 "io_gh_pr_list fails: red, no create, no merge"
 pworld
 LIST_RC=1
@@ -801,6 +827,12 @@ io_registry_status() {
 	[[ -n ${REG[$1]-} ]] && printf '%s\n' "${REG[$1]}"
 	return "${REG_RC[$1]:-0}"
 }
+declare -A DIG=() DIG_RC=()
+io_registry_digest() {
+	log "io_registry_digest $1"
+	[[ -n ${DIG[$1]-} ]] && printf '%s\n' "${DIG[$1]}"
+	return "${DIG_RC[$1]:-0}"
+}
 io_gh_runs() {
 	log "io_gh_runs $1"
 	[[ -z $RUNS ]] || printf '%s\n' "$RUNS"
@@ -812,6 +844,9 @@ BTAGS=$'latest\n'$CT$'\n'$FT$'\n'
 NOW=1798000000
 bworld() {
 	REG=([$CT]=200 [$FT]=200)
+	DIG=([latest]=sha256:$(hx a) [$CT]=sha256:$(hx a))
+	DIG_RC=()
+	HEADSHA=$S
 	REG_RC=()
 	RUNS="" RUNS_RC=0
 	DISP_RC=()
@@ -890,51 +925,51 @@ bgreen
 t AC-014 "one missing, a push run queued: no dispatch, green"
 bworld
 REG[$FT]=404
-RUNS="push queued $((NOW - 2 * H))"
+RUNS="push queued $((NOW - 2 * H)) $S"
 bgo
 bgreen
 no_call "io_gh_dispatch"
 t AC-014 "one missing, a push run in progress: no dispatch, green"
-RUNS="push in_progress $((NOW - 2 * H))"
+RUNS="push in_progress $((NOW - 2 * H)) $S"
 bgo
 bgreen
 no_call "io_gh_dispatch"
 t AC-014 "one missing, a dispatched run queued: no dispatch, green"
-RUNS="workflow_dispatch queued $((NOW - 2 * H))"
+RUNS="workflow_dispatch queued $((NOW - 2 * H)) $S"
 bgo
 bgreen
 no_call "io_gh_dispatch"
 t AC-014 "one missing, a dispatched run in progress: no dispatch, green"
-RUNS="workflow_dispatch in_progress $((NOW - 2 * H))"
+RUNS="workflow_dispatch in_progress $((NOW - 2 * H)) $S"
 bgo
 bgreen
 no_call "io_gh_dispatch"
 t AC-014 "one missing, a completed dispatch in the window: dispatch again and red"
-RUNS="workflow_dispatch completed $((NOW - 5 * H))"
+RUNS="workflow_dispatch completed $((NOW - 5 * H)) $S"
 bgo
 bred
 has_call "$dispatch_line" || bad "the second miss dispatches again"
 t AC-014 "one missing, a completed dispatch and a queued push: the active run wins, no dispatch, green"
-RUNS=$'workflow_dispatch completed '"$((NOW - 5 * H))"$'\npush queued '"$((NOW - 1 * H))"
+RUNS=$'workflow_dispatch completed '"$((NOW - 5 * H)) $S"$'\npush queued '"$((NOW - 1 * H)) $S"
 bgo
 bgreen
 no_call "io_gh_dispatch"
 t AC-014 "one missing, only a completed push run in the window: dispatch, green"
-RUNS="push completed $((NOW - 5 * H))"
+RUNS="push completed $((NOW - 5 * H)) $S"
 bgo
 bgreen
 has_call "$dispatch_line" || bad "dispatch expected"
 t AC-014 "a completed dispatch older than 36 hours that the wrapper returned anyway is ignored: dispatch, green"
-RUNS="workflow_dispatch completed $((NOW - 40 * H))"
+RUNS="workflow_dispatch completed $((NOW - 40 * H)) $S"
 bgo
 bgreen
 has_call "$dispatch_line" || bad "dispatch expected"
 t AC-014 "a completed dispatch exactly 36 hours old still counts (window is inclusive)"
-RUNS="workflow_dispatch completed $((NOW - 36 * H))"
+RUNS="workflow_dispatch completed $((NOW - 36 * H)) $S"
 bgo
 bred
 t AC-014 "an active run older than 36 hours is not in the window: dispatch"
-RUNS="push in_progress $((NOW - 40 * H))"
+RUNS="push in_progress $((NOW - 40 * H)) $S"
 bgo
 has_call "$dispatch_line" || bad "an active run outside the window must not block the dispatch"
 t AC-014 "garbage lines from io_gh_runs are ignored"
@@ -952,6 +987,123 @@ REG[$FT]=404
 DISP_RC[docker-images.yml]=1
 bgo
 bred
+
+# an earlier dispatch counts only on the current head of main
+t AC-014 "a completed dispatch run of an older head of main is not a failed attempt: dispatch, green"
+bworld
+REG[$FT]=404
+RUNS="workflow_dispatch completed $((NOW - 20 * H)) $O"
+bgo
+bgreen
+has_call "$dispatch_line" || bad "a bump on another day must not turn the run red; calls: $(printf '%q' "$cl")"
+has_call "io_git_head_sha" || bad "the head of main must be read to match the runs"
+t AC-014 "a completed dispatch run of the current head: dispatch again and red"
+RUNS="workflow_dispatch completed $((NOW - 20 * H)) $S"
+bgo
+bred
+has_call "$dispatch_line" || bad "dispatch expected"
+t AC-014 "a mix of an old-head and a current-head completed dispatch: red"
+RUNS="workflow_dispatch completed $((NOW - 30 * H)) $O"$'\n'"workflow_dispatch completed $((NOW - 20 * H)) $S"
+bgo
+bred
+t AC-014 "an active run of any head still blocks the dispatch"
+RUNS="workflow_dispatch in_progress $((NOW - 2 * H)) $O"
+bgo
+bgreen
+no_call "io_gh_dispatch"
+t AC-014 "a run line without a head SHA, or with a short one, is ignored"
+RUNS="workflow_dispatch completed $((NOW - 2 * H))"$'\n'"workflow_dispatch completed $((NOW - 2 * H)) ${S:0:39}"
+bgo
+bgreen
+has_call "$dispatch_line" || bad "dispatch expected"
+t AC-014 "the head of main cannot be read: red, no dispatch"
+io_git_head_sha_ok=$(declare -f io_git_head_sha)
+io_git_head_sha() { log "io_git_head_sha"; return 1; }
+bworld
+REG[$FT]=404
+bgo
+bred
+no_call "io_gh_dispatch"
+eval "$io_git_head_sha_ok"
+
+# latest: pushed after the readable tags, so its digest must match the readable tag
+t AC-014 "latest and the readable tag share a digest: nothing to do, green"
+bworld
+bgo
+bgreen
+no_call "io_gh_dispatch"
+has_call "io_registry_digest latest" || bad "the digest of latest must be read"
+has_call "io_registry_digest $CT" || bad "the digest of the readable tag must be read"
+t AC-014 "latest points at another digest than the readable tag: counts as missing, dispatch, green"
+bworld
+DIG[latest]=sha256:$(hx b)
+bgo
+bgreen
+has_call "$dispatch_line" || bad "a stale latest must dispatch the publish; calls: $(printf '%q' "$cl")"
+t AC-014 "latest is not there (404): dispatch, green"
+bworld
+unset 'DIG[latest]'
+DIG_RC[latest]=4
+bgo
+bgreen
+has_call "$dispatch_line" || bad "a missing latest must dispatch the publish"
+t AC-014 "stale latest while a push run is queued: no dispatch, green"
+bworld
+DIG[latest]=sha256:$(hx b)
+RUNS="push queued $((NOW - 1 * H)) $S"
+bgo
+bgreen
+no_call "io_gh_dispatch"
+t AC-014 "stale latest and the last dispatch on this head already ran: dispatch and red"
+bworld
+DIG[latest]=sha256:$(hx b)
+RUNS="workflow_dispatch completed $((NOW - 5 * H)) $S"
+bgo
+bred
+has_call "$dispatch_line" || bad "dispatch expected"
+t AC-014 "the digest of latest cannot be read (not a 404): red, no dispatch"
+bworld
+DIG_RC[latest]=1
+bgo
+bred
+no_call "io_gh_dispatch"
+t AC-014 "the digest of the readable tag cannot be read: red, no dispatch"
+bworld
+DIG_RC[$CT]=1
+bgo
+bred
+no_call "io_gh_dispatch"
+for dg in "" garbage sha256:abc "sha256:$(hx A)" "sha256:$(hx a) x"; do
+	t AC-014 "a digest of latest that is not sha256 plus 64 hex ($(printf '%q' "$dg")): red, no dispatch"
+	bworld
+	DIG[latest]=$dg
+	bgo
+	bred
+	no_call "io_gh_dispatch"
+done
+t AC-014 "the readable tag is missing: latest is not compared"
+bworld
+REG[$CT]=404
+bgo
+no_call "io_registry_digest"
+t AC-014 "the readable tag errored (500): latest is not compared"
+bworld
+REG[$CT]=500
+bgo
+no_call "io_registry_digest"
+t AC-014 "a tags file with no latest line: no digest is read"
+bworld
+BTAGS_TEXT=$CT$'\n'$FT$'\n'
+bgo
+bgreen
+no_call "io_registry_digest"
+t AC-014 "the digest HEAD sends the pull token to the registry only and reads Docker-Content-Digest (wrapper text)"
+[[ $txt_digest == *"docker-content-digest"* && $txt_digest == *"--head"* && $txt_digest == *"registry-1.docker.io"* && $txt_digest == *"auth.docker.io"* ]] ||
+	bad "io_registry_digest must send a HEAD with the anonymous pull token and read the Docker-Content-Digest header"
+for ty in application/vnd.docker.distribution.manifest.v2+json application/vnd.docker.distribution.manifest.list.v2+json \
+	application/vnd.oci.image.manifest.v1+json application/vnd.oci.image.index.v1+json; do
+	[[ $txt_digest == *"$ty"* ]] || bad "io_registry_digest must send Accept: $ty"
+done
 
 # registry 404 versus everything else
 t AC-014 "registry 500: red, no run lookup, no dispatch"
@@ -1027,7 +1179,7 @@ bgo
 # randomised sweep over every registry and run combination
 t AC-014 "sweep: dispatch once iff a tag is 404 and no run is active; red as the plan says"
 rstates=(200 404 500)
-runs_sets=("" "push queued X" "workflow_dispatch in_progress X" "workflow_dispatch completed X" "push completed X")
+runs_sets=("" "push queued X $S" "workflow_dispatch in_progress X $S" "workflow_dispatch completed X $S" "push completed X $S")
 for a in 0 1 2; do for b in 0 1 2; do for r in 0 1 2 3 4; do for dfail in 0 1; do
 	bworld
 	REG[$CT]=${rstates[$a]}

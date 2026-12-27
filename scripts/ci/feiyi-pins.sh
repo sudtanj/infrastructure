@@ -111,3 +111,22 @@ validate_tags_file() {
 	[[ ${TAG_LINES[2]} == "feiyi-${PIN_FEIYI_H:0:12}" ]] ||
 		{ pins_fail feiyi-pins "third tag disagrees with versions.env" "${TAG_LINES[2]}"; return 1; }
 }
+
+# sig_status_ok STATUS PIN: STATUS is the --status-fd output of gpg --verify. It passes when a GOODSIG line is
+# there, no EXPKEYSIG, EXPSIG, REVKEYSIG, ERRSIG or BADSIG line is, and the primary key fingerprint of a VALIDSIG
+# line (its last field) is exactly PIN.
+sig_status_ok() {
+	local LC_ALL=C line good=0 primary=0 tag kind
+	local -a f
+	while IFS= read -r line; do
+		[[ $line == "[GNUPG:] "* ]] || continue
+		read -r -a f <<<"$line"
+		kind=${f[1]:-}
+		case $kind in
+		EXPKEYSIG | EXPSIG | REVKEYSIG | ERRSIG | BADSIG) return 1 ;;
+		GOODSIG) good=1 ;;
+		VALIDSIG) [[ ${#f[@]} -ge 12 && ${f[-1]} == "$2" ]] && primary=1 ;;
+		esac
+	done <<<"$1"
+	((good && primary))
+}

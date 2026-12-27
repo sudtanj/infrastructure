@@ -200,6 +200,43 @@ tags_no "no final newline" "${TAGS0%$'\n'}" "$PINS0"
 tags_no "CRLF" "${TAGS0//$'\n'/$'\r\n'}" "$PINS0"
 tags_no "empty file" "" "$PINS0"
 
+
+# sig_status_ok: the gpg status lines of a manifest signature (fixtures, no gpg here)
+FP=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
+SUB=0123456789ABCDEF0123456789ABCDEF01234567
+OTHER=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+sig_good="[GNUPG:] NEWSIG"$'\n'"[GNUPG:] KEY_CONSIDERED $FP 0"$'\n'"[GNUPG:] GOODSIG BAA929FF1A7ECACE Claude Code Release Signing"$'\n'"[GNUPG:] VALIDSIG $FP 2026-12-20 1797700000 0 4 0 1 10 00 $FP"
+sig_ok() { # name status want(0|1)
+	sig_status_ok "$2" "$FP" 2>/dev/null
+	local r=$?
+	((r == $3)) || bad "sig_status_ok on '$1' returned $r, want $3"
+}
+t AC-012 "sig_status_ok: a good signature by the pinned key passes"
+sig_ok "good" "$sig_good" 0
+sig_ok "good, made by a subkey of the pinned primary key" "${sig_good/VALIDSIG $FP/VALIDSIG $SUB}" 0
+t AC-012 "sig_status_ok: an expired key (EXPKEYSIG next to a VALIDSIG) fails"
+sig_ok "expired key" "${sig_good/GOODSIG/EXPKEYSIG}" 1
+sig_ok "expired key, GOODSIG kept as well" "$sig_good"$'\n[GNUPG:] EXPKEYSIG BAA929FF1A7ECACE x' 1
+sig_ok "expired signature" "$sig_good"$'\n[GNUPG:] EXPSIG BAA929FF1A7ECACE x' 1
+t AC-012 "sig_status_ok: a revoked key fails"
+sig_ok "revoked key" "$sig_good"$'\n[GNUPG:] REVKEYSIG BAA929FF1A7ECACE x' 1
+sig_ok "revoked key without GOODSIG" "${sig_good/GOODSIG/REVKEYSIG}" 1
+t AC-012 "sig_status_ok: a bad or unverifiable signature fails"
+sig_ok "BADSIG" "${sig_good/GOODSIG/BADSIG}" 1
+sig_ok "ERRSIG" $'[GNUPG:] ERRSIG BAA929FF1A7ECACE 1 10 00 1797700000 9 '"$FP" 1
+sig_ok "ERRSIG next to a good one" "$sig_good"$'\n[GNUPG:] ERRSIG BAA929FF1A7ECACE 1 10 00 1797700000 9 x' 1
+t AC-012 "sig_status_ok: the primary fingerprint must be the pin, exactly"
+sig_ok "wrong primary fingerprint" "${sig_good/%$FP/$OTHER}" 1
+sig_ok "pin as a prefix of a longer last field" "${sig_good}00" 1
+sig_ok "pin as a suffix of a longer last field" "${sig_good/%$FP/00$FP}" 1
+sig_ok "lower-case pin" "${sig_good/%$FP/${FP,,}}" 1
+sig_ok "VALIDSIG cut short, last field is the class" "[GNUPG:] GOODSIG BAA929FF1A7ECACE x"$'\n'"[GNUPG:] VALIDSIG $FP 2026-12-20 1797700000 0 4 0 1 10 00" 1
+t AC-012 "sig_status_ok: GOODSIG and VALIDSIG are both needed"
+sig_ok "no GOODSIG" "${sig_good/GOODSIG BAA929FF1A7ECACE Claude Code Release Signing/NOTE x}" 1
+sig_ok "no VALIDSIG" "[GNUPG:] GOODSIG BAA929FF1A7ECACE x" 1
+sig_ok "empty status" "" 1
+sig_ok "text that only mentions the pin" "the key is $FP" 1
+sig_ok "a status line not at the start of the line" "x [GNUPG:] GOODSIG a"$'\n'"x [GNUPG:] VALIDSIG $FP 1 1 0 4 0 1 10 00 $FP" 1
 # ver_cmp
 vc() { # a b want
 	ver_cmp "$1" "$2" 2>"$errf"
@@ -240,6 +277,7 @@ FHASH_RC=0
 declare -A CM_OUT=() CM_RC=()
 CM_DEFAULT=1
 NPM_RC=0 CODEX_RC=0 FSHA_RC=0
+FREL="" FREL_RC=0
 
 log() { printf '%s\n' "$*" >>"$calls"; }
 io_now() {
@@ -277,6 +315,11 @@ io_feiyi_sha() {
 	printf '%s' "$FSHA"
 	return "$FSHA_RC"
 }
+io_feiyi_release() {
+	log "io_feiyi_release"
+	printf '%s\n' "$FREL"
+	return "$FREL_RC"
+}
 io_hash() {
 	log "io_hash $1"
 	printf '%s\n' "$FHASH"
@@ -300,6 +343,7 @@ world() { # a world where upstream equals the pins; tests then change a part
 	FSHA="$F0 $FEIYI_NAME"$'\n'
 	FHASH=$F0
 	FHASH_RC=0 NPM_RC=0 CODEX_RC=0 FSHA_RC=0
+	FREL=$((NOW - 200 * H)) FREL_RC=0
 	CM_OUT=()
 	CM_RC=()
 	CM_DEFAULT=1
@@ -415,7 +459,7 @@ go
 ex 2.1.358 "$C0" 0.181.0 "$D1" "$F0"
 expect "$E_ENV" "$E_TAGS" true 0
 
-t AC-008 "only feiyi is newer (no cooldown): FEIYI_SHA256 and the feiyi- tag change"
+t AC-008 "only feiyi is newer and old enough: FEIYI_SHA256 and the feiyi- tag change"
 world
 FSHA="$F1 $FEIYI_NAME"$'\n'
 FHASH=$F1
@@ -483,12 +527,55 @@ expect "$E_ENV" "$E_TAGS" true 0
 CODEX="rust-v0.181.0 0 $((NOW - 72 * H + 1)) $D1"$'\n'
 go
 unchanged_expect 0
-t AC-010 "feiyi has no cooldown: a hash that differs is adopted at once"
+t AC-010 "feiyi follows the 72 hour rule on its release time: 20 hours old keeps the pin, 100 hours old is adopted"
 world
 FSHA="$F1 $FEIYI_NAME"$'\n'
 FHASH=$F1
+FREL=$((NOW - 20 * H))
 go
-[[ $gho == *changed=true* ]] || bad "feiyi must change without any age check"
+unchanged_expect 0
+called "io_feiyi_release" || bad "a feiyi hash that differs from the pin must look up the release time"
+FREL=$((NOW - 100 * H))
+go
+ex 2.1.358 "$C0" 0.180.0 "$D0" "$F1"
+expect "$E_ENV" "$E_TAGS" true 0
+t AC-010 "feiyi: exactly 72 hours is eligible, 72 hours minus one second is not, a release time in the future is not"
+FREL=$((NOW - 72 * H))
+go
+ex 2.1.358 "$C0" 0.180.0 "$D0" "$F1"
+expect "$E_ENV" "$E_TAGS" true 0
+FREL=$((NOW - 72 * H + 1))
+go
+unchanged_expect 0
+FREL=$((NOW + 5 * H))
+go
+unchanged_expect 0
+t AC-010 "feiyi: a young release does not hold back Claude Code and Codex"
+world
+NPM="$NEWC $((NOW - 100 * H))"$'\n'
+FSHA="$F1 $FEIYI_NAME"$'\n'
+FHASH=$F1
+FREL=$((NOW - 1 * H))
+go
+ex "$NEWC" "$NEWC_H" 0.180.0 "$D0" "$F0"
+expect "$E_ENV" "$E_TAGS" true 0
+t AC-012 "feiyi: the release time lookup fails, or is not an epoch: feiyi keeps its pin, run red"
+world
+FSHA="$F1 $FEIYI_NAME"$'\n'
+FHASH=$F1
+FREL_RC=1
+go
+unchanged_expect 1
+FREL_RC=0
+for junk in "" soon "1.5" "-4" "$((NOW - 100 * H)) extra"; do
+	FREL=$junk
+	go
+	unchanged_expect 1
+done
+t AC-010 "feiyi: a hash equal to the pin needs no release time lookup"
+world
+go
+called "io_feiyi_release" && bad "io_feiyi_release must not be called when the hash equals the pin"
 
 # --- AC-013: never downgrade ------------------------------------------------------------------------------
 t AC-013 "every Claude Code candidate is older than the pin: the pin stays, no manifest call"
@@ -501,6 +588,7 @@ t AC-013 "the pin itself is the newest eligible: no manifest call"
 world
 go
 unchanged_expect 0
+(($(warnings) == 0)) || bad "no warning when the pin is reached"
 ((($(count_calls io_claude_manifest)) == 0)) || bad "no manifest call expected when the pin is the newest eligible"
 t AC-013 "every Codex release is older than the pin: the pin stays"
 world
@@ -572,6 +660,7 @@ NPM="2.1.360 $((NOW - 100 * H))"$'\n'"$NEWC $((NOW - 110 * H))"$'\n'"2.1.358 $((
 CM_DEFAULT=0
 go
 unchanged_expect 0
+(($(warnings) == 1)) || bad "want one ::warning:: when every candidate answered 404, got $(warnings)"
 t AC-012 "at most five candidates are tried, newest first"
 world
 NPM=""
@@ -584,6 +673,7 @@ unchanged_expect 0
 called "io_claude_manifest 2.1.365" || bad "newest candidate must be tried"
 called "io_claude_manifest 2.1.361" || bad "fifth newest must be tried"
 called "io_claude_manifest 2.1.360" && bad "sixth newest must not be tried"
+(($(warnings) == 1)) || bad "want one ::warning:: when all five candidates answered 404, got $(warnings)"
 t AC-012 "manifest wrapper fails with exit 1: Claude keeps its pin, the others still update, run red"
 world
 NPM="$NEWC $((NOW - 100 * H))"$'\n'

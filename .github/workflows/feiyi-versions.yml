@@ -8,10 +8,7 @@ on:
     - cron: '37 3 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
-  actions: write
+permissions: {}
 
 concurrency:
   group: feiyi-versions
@@ -24,6 +21,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +44,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: scripts/ci/feiyi-backstop.sh
 
+      # gh refuses API calls without a token, so this read-only step gets one too.
       - name: Resolve the newest pins
         id: resolve
         continue-on-error: true

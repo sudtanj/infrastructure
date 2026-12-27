@@ -59,6 +59,7 @@ propose_main() {
 	local out=${OUT:?OUT is not set} feiyi_dir=${FEIYI_DIR:-docker-images/feiyi}
 	local red=0 remote="" sha="" tree_head tree_remote paths env tags body i check missing="" rules rc
 	local runs line name status conclusion
+	local pr_number pr_count
 	local -A satisfied=()
 
 	: "${REPO:?REPO is not set}"
@@ -81,14 +82,25 @@ propose_main() {
 	fi
 
 	find_pr "$sha" || return 1
+	# gh pr list can lag behind a fresh push, so look a few times before creating
+	for i in 1 2 3; do
+		((pr_count)) && break
+		io_sleep 5
+		find_pr "$sha" || return 1
+	done
 	if ((pr_count == 0)); then
 		printf -v body 'Pins proposed by the daily checker (versions.env):\n\n```\n%s```\n' "$env"
-		io_gh_pr_create "$owner" "feiyi: bump pins" "$body" || { perr "could not create the pull request"; return 1; }
-		for i in 1 2 3; do
-			io_sleep 5
+		if io_gh_pr_create "$owner" "feiyi: bump pins" "$body"; then
+			for i in 1 2 3; do
+				io_sleep 5
+				find_pr "$sha" || return 1
+				((pr_count)) && break
+			done
+		else
+			# a lagging list can also make create fail with "already exists"
 			find_pr "$sha" || return 1
-			((pr_count)) && break
-		done
+			((pr_count)) || { perr "could not create the pull request"; return 1; }
+		fi
 	fi
 	((pr_count == 1)) || { perr "expected one pull request of ours for $branch, found $pr_count"; return 1; }
 

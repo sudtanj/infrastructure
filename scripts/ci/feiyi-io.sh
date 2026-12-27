@@ -3,6 +3,7 @@
 # function here; the scripts call only these, and the tests replace them with stubs. These wrappers run only on
 # the hosted runner and are proven by the first live run. Each prints the normalised lines the callers parse
 # and exits non-zero on failure. $REPO is the repository (owner/name) and must be set for the io_gh_* calls.
+# io_claude_manifest also needs sig_status_ok from feiyi-pins.sh.
 
 io_now() { printf '%(%s)T\n' -1; }
 io_sleep() { sleep "$1"; }
@@ -51,7 +52,7 @@ io_claude_manifest() (
 	done)
 	[[ $fpr == "$pin" ]] || exit 1
 	status=$(gpg --batch --status-fd 1 --verify "$work/manifest.json.sig" "$work/manifest.json" 2>/dev/null) || exit 1
-	[[ $status == *"[GNUPG:] VALIDSIG "*"$pin"* ]] || exit 1
+	sig_status_ok "$status" "$pin" || exit 1
 	jq -r '"\(.version) \(.platforms["linux-x64-musl"].checksum)"' "$work/manifest.json"
 )
 
@@ -82,6 +83,19 @@ io_registry_status() {
 	code=$(curl --silent --proto '=https' --proto-redir '=https' --max-redirs 5 --fail --max-time 30 --max-filesize 1048576 --head -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json' -- "https://registry-1.docker.io/v2/$repo/manifests/$1")
 	[[ $code =~ ^[0-9]{3}$ && $code != 000 ]] || return 1
 	printf '%s\n' "$code"
+}
+
+# The manifest digest (sha256:...) of sudtanj/feiyi:TAG, from the Docker-Content-Digest header of the same
+# anonymous HEAD. Exit 4 when the tag is not there (404), 1 on any other failure.
+io_registry_digest() {
+	local repo=sudtanj/feiyi token out code digest
+	token=$(io_fetch 30 1048576 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull" | jq -r '.token // empty') || return 1
+	[[ -n $token ]] || return 1
+	out=$(curl --silent --proto '=https' --proto-redir '=https' --max-redirs 5 --fail --max-time 30 --max-filesize 1048576 --head -o /dev/null -w '%{http_code} %header{docker-content-digest}' -H "Authorization: Bearer $token" -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json' -- "https://registry-1.docker.io/v2/$repo/manifests/$1")
+	read -r code digest <<<"$out"
+	[[ $code == 404 ]] && return 4
+	[[ $code == 200 && -n $digest ]] || return 1
+	printf '%s\n' "$digest"
 }
 
 io_git_remote_sha() {
@@ -122,10 +136,15 @@ io_gh_check_runs() {
 }
 # io_gh_dispatch WORKFLOW REF [KEY=VALUE]
 io_gh_dispatch() { io_gh workflow run "$1" --repo "$REPO" --ref "$2" ${3:+-f "$3"}; }
-# lines "<event> <status> <created epoch>" of docker-images.yml runs on main created at or after SINCE (epoch)
+# lines "<event> <status> <created epoch> <head SHA>" of docker-images.yml runs on main created at or after SINCE (epoch)
 io_gh_runs() {
 	local TZ=UTC since
 	printf -v since '%(%Y-%m-%dT%H:%M:%SZ)T' "$1"
 	io_gh api -X GET "repos/$REPO/actions/workflows/docker-images.yml/runs" -f branch=main -f per_page=100 -f "created=>=$since" \
-		--jq '.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "push") | "\(.event) \(.status) \(.created_at | fromdateiso8601)"'
+		--jq '.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "push") | "\(.event) \(.status) \(.created_at | fromdateiso8601) \(.head_sha)"'
+}
+# epoch seconds of the later of the feiyi release's published_at and the updated_at of its feiyi assets
+io_feiyi_release() {
+	io_gh api repos/sudtanj/feiyi/releases/tags/latest \
+		--jq '[.published_at, (.assets[] | select(.name | startswith("feiyi-x86_64-linux-musl")) | .updated_at)] | map(fromdateiso8601) | max'
 }

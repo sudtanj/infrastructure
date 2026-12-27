@@ -2,7 +2,8 @@
 # Resolves the feiyi pins: the newest Claude Code and Codex release at least 72 hours old, and the current
 # feiyi binary, each on its own. Writes the candidate versions.env and tags to $OUT and "changed=true|false"
 # to $GITHUB_OUTPUT. A dependency that fails keeps its pin, the others still move, and the script exits 1 after
-# writing the files. Reads PINS_FILE, TAGS_FILE (the current files) and OUT. Sourced: defines functions only.
+# writing the files. The feiyi release waits 72 hours too, from the later of its published and asset update times.
+# Reads PINS_FILE, TAGS_FILE (the current files) and OUT. Sourced: defines functions only.
 dir=${BASH_SOURCE[0]%/*}
 # shellcheck source=scripts/ci/feiyi-pins.sh
 source "$dir/feiyi-pins.sh"
@@ -27,7 +28,7 @@ rwarn() {
 # The resolve_* functions read main's variables (pin_*, cutoff) and set its new_* ones; return 1 on failure.
 
 resolve_claude() {
-	local npm line v i best cand out rc usable=0 round
+	local npm line v i best cand out rc usable=0 tried=0 round
 	local -a eligible=() used=()
 	npm=$(io_npm_versions) || { rerr "could not read the npm versions of Claude Code"; return 1; }
 	while IFS= read -r line; do
@@ -53,7 +54,8 @@ resolve_claude() {
 		used[best]=1
 		cand=${eligible[best]}
 		ver_cmp "$cand" "$pin_claude_v"
-		((REPLY == 0)) && return 0
+		((REPLY == 0)) && break
+		((tried++))
 		out=$(io_claude_manifest "$cand")
 		rc=$?
 		((rc == 4)) && continue
@@ -63,6 +65,7 @@ resolve_claude() {
 		new_claude_h=${BASH_REMATCH[1]}
 		return 0
 	done
+	((tried)) && rwarn "no manifest found for the newest eligible Claude Code versions, keeping the pin:" "$tried tried"
 	return 0
 }
 
@@ -101,11 +104,17 @@ resolve_codex() {
 }
 
 resolve_feiyi() {
-	local listed hash
+	local listed hash released
 	listed=$(io_feiyi_sha) || { rerr "could not read the feiyi checksum"; return 1; }
 	[[ $listed =~ ^([0-9a-f]{64})\ "$feiyi_asset"$ ]] || { rerr "the feiyi checksum file answered" "$listed"; return 1; }
+	listed=${BASH_REMATCH[1]}
 	hash=$(io_hash "$feiyi_url") || { rerr "could not hash the feiyi binary"; return 1; }
-	[[ $hash == "${BASH_REMATCH[1]}" ]] || { rerr "the feiyi binary does not match its checksum file:" "$hash"; return 1; }
+	[[ $hash == "$listed" ]] || { rerr "the feiyi binary does not match its checksum file:" "$hash"; return 1; }
+	if [[ $hash != "$pin_feiyi_h" ]]; then
+		released=$(io_feiyi_release) || { rerr "could not read the feiyi release time"; return 1; }
+		[[ $released =~ ^[0-9]{1,12}$ ]] || { rerr "the feiyi release time is not an epoch:" "$released"; return 1; }
+		((released <= cutoff)) || return 0
+	fi
 	new_feiyi_h=$hash
 }
 

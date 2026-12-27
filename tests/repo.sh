@@ -332,7 +332,7 @@ cron_is_daily() {
 
 # feiyi_wf_rules NAME TEXT: the checker workflow (FR-006, D1, invariant 7). TEXT is the whole file.
 feiyi_wf_rules() {
-	local name=$1 text=$2 l ind n_cron=0 in_sched=0 in_perm=0 perms="" pre="" in_pre=1 step="" has_step=0 want
+	local name=$1 text=$2 l ind n_cron=0 in_sched=0 in_perm=0 n_top=0 top="" perms="" pre="" in_pre=1 step="" has_step=0 want
 	local -a steps=()
 	local jif="" jto="" pos_b pos_r pos_p
 	while IFS= read -r l; do
@@ -342,12 +342,18 @@ feiyi_wf_rules() {
 		if ((${#ind} == 0)); then
 			in_sched=0
 			in_perm=0
-			[[ $l =~ ^permissions: ]] && in_perm=1
-			if [[ $l =~ ^permissions:[[:space:]]*(.+)$ ]]; then
-				add "$name" fv-perms "permissions must be a block of exactly contents, pull-requests and actions write"
-				in_perm=0
+			if [[ $l =~ ^permissions:[[:space:]]*(.*)$ ]]; then
+				((n_top++))
+				top=${BASH_REMATCH[1]}
+				top=${top%"${top##*[![:space:]]}"}
+				[[ $top == '{}' ]] || add "$name" fv-perms "workflow-level permissions must be exactly: permissions: {} (the write scopes sit on the job)"
 			fi
-		elif ((in_perm)); then
+		elif ((${#ind} == 4)); then
+			in_perm=0
+			if [[ $l =~ ^\ \ \ \ permissions:[[:space:]]*(.*)$ ]]; then
+				if [[ -z ${BASH_REMATCH[1]} ]]; then in_perm=1; else add "$name" fv-perms "job permissions must be a block of exactly contents, pull-requests and actions write"; fi
+			fi
+		elif ((in_perm && ${#ind} == 6)); then
 			l=${l#"$ind"}
 			perms+=$l$'\n'
 		fi
@@ -361,7 +367,7 @@ feiyi_wf_rules() {
 		[[ $l =~ (^|[^A-Za-z0-9_-])pull_request[A-Za-z_]*([^A-Za-z0-9_]|$) ]] && add "$name" fv-trigger "the checker has no pull_request trigger"
 		[[ $l =~ ^[[:space:]]*environment: ]] && add "$name" fv-env "the checker uses no environment:"
 		[[ $l =~ ^[[:space:]]*container: ]] && add "$name" fv-container "job check runs without a container (it needs curl, gh, git, gpg, jq)"
-		[[ $l =~ ^\ \ \ \ \ \ \ \ permissions: || $l =~ ^\ \ \ \ permissions: ]] && add "$name" fv-perms "permissions are set once at the top of the file, not on a job or step"
+		[[ $l =~ ^\ \ \ \ \ \ \ \ permissions: ]] && add "$name" fv-perms "permissions are set on the job, not on a step"
 		if [[ $l =~ ^\ \ \ \ \ \ -\  ]]; then
 			((has_step)) && steps+=("$step")
 			has_step=1
@@ -372,6 +378,7 @@ feiyi_wf_rules() {
 	done <<<"$text"
 	((has_step)) && steps+=("$step")
 	((n_cron == 1)) || add "$name" fv-cron "the workflow needs exactly one cron under schedule:"
+	((n_top == 1)) || add "$name" fv-perms "the workflow needs one top-level permissions: {}"
 	any_line '^[[:space:]]+workflow_dispatch:' "$text" || add "$name" fv-trigger "the checker needs a workflow_dispatch trigger (AC-022)"
 	for l in "contents: write" "pull-requests: write" "actions: write"; do
 		[[ $'\n'${perms%%$'\n'}$'\n' == *$'\n'"$l"$'\n'* ]] || add "$name" fv-perms "permissions must include $l"
@@ -2179,10 +2186,7 @@ on:
     - cron: '37 3 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
-  actions: write
+permissions: {}
 
 concurrency:
   group: feiyi-versions
@@ -2193,6 +2197,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
     steps:
       - uses: actions/checkout@$sha # v7.0.1
         with:
@@ -2283,21 +2291,25 @@ fvm "cron every hour" fv-cron "'37 3 * * *'" "'37 * * * *'"
 fvm "cron weekly" fv-cron "'37 3 * * *'" "'37 3 * * 1'"
 fvm "cron twice a day" fv-cron "'37 3 * * *'" "'37 3,15 * * *'"
 fvm "cron with six fields" fv-cron "'37 3 * * *'" "'37 3 * * * x'"
-# permissions: exactly the three write scopes
-fvm "permissions with an extra scope" fv-perms "  actions: write
-" "  actions: write
-  packages: write
+# permissions: {} on the workflow, exactly the three write scopes on the job
+fvm "job permissions with an extra scope" fv-perms "      actions: write
+" "      actions: write
+      packages: write
 "
-fvdrop "permissions without actions" fv-perms "  actions: write"
-fvdrop "permissions without pull-requests" fv-perms "  pull-requests: write"
-fvm "permissions contents read" fv-perms "  contents: write" "  contents: read"
-fvm "permissions write-all" fv-perms "permissions:
-  contents: write
-  pull-requests: write
-  actions: write" "permissions: write-all"
-fvm "permissions on the job" fv-perms "    timeout-minutes: 20" "    timeout-minutes: 20
-    permissions:
-      contents: write"
+fvdrop "job permissions without actions" fv-perms "      actions: write"
+fvdrop "job permissions without pull-requests" fv-perms "      pull-requests: write"
+fvm "job permissions contents read" fv-perms "      contents: write" "      contents: read"
+fvm "job permissions write-all" fv-perms "    permissions:
+      contents: write
+      pull-requests: write
+      actions: write" "    permissions: write-all"
+fvm "workflow permissions with a write scope" fv-perms "permissions: {}" "permissions:
+  contents: write"
+fvm "workflow permissions write-all" fv-perms "permissions: {}" "permissions: write-all"
+fvdrop "no workflow-level permissions" fv-perms "permissions: {}"
+fvm "permissions on a step" fv-perms "        run: gh auth setup-git" "        permissions:
+          contents: write
+        run: gh auth setup-git"
 fvm "id-token permission" id-token "  actions: write
 " "  actions: write
   id-token: write
