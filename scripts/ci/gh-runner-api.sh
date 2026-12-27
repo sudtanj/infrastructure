@@ -136,7 +136,7 @@ main() {
 	repo=${GH_RUNNER_REPO:-}
 	name=${GH_RUNNER_NAME:-gce-e2micro}
 	curl=${GH_RUNNER_CURL:-/usr/local/libexec/dilu/curl}
-	dockerfile=${GH_RUNNER_DOCKERFILE:-images/gh-runner/Dockerfile}
+	dockerfile=${GH_RUNNER_DOCKERFILE:-docker-images/gh-runner/Dockerfile}
 	[[ $pat =~ $re_pat ]] || die 2 "GH_RUNNER_PAT is missing or malformed"
 	[[ $repo =~ $re_repo && ${repo%%/*} != .. && ${repo##*/} != .. ]] || die 2 "GH_RUNNER_REPO is missing or malformed"
 	[[ $name =~ $re_name ]] || die 2 "GH_RUNNER_NAME is malformed"

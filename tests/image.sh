@@ -10,8 +10,8 @@
 set -uo pipefail
 cd "${0%/*}/.." || exit 1
 
-dockerfile=images/gh-runner/Dockerfile
-entrypoint=images/gh-runner/entrypoint.sh
+dockerfile=docker-images/gh-runner/Dockerfile
+entrypoint=docker-images/gh-runner/entrypoint.sh
 dependabot=.github/dependabot.yml
 
 declare -a msgs=()
@@ -78,12 +78,13 @@ check_dockerfile() {
 	fi
 }
 
-# check_dependabot NAME TEXT: two update entries, github-actions at / and docker at /images/gh-runner,
+# check_dependabot NAME TEXT: two update entries, github-actions at / and docker at /docker-images/gh-runner,
 # each with a schedule interval (AC-029). The base digest still moves by hand with the runner version;
 # the docker entry only proposes the base image.
 check_dependabot() {
 	local name=$1 text=$2 line t entry="" version_ok=0 e eco dir n_actions=0 n_docker=0
 	local -a entries=()
+	local re_dir='director(y|ies):[[:space:]]*(\[[[:space:]]*)?["'\'']?(/[A-Za-z0-9/._*-]*)'
 	while IFS= read -r line || [[ -n $line ]]; do
 		line=${line%$'\r'}
 		t=${line#"${line%%[![:space:]]*}"}
@@ -104,7 +105,7 @@ check_dependabot() {
 	for e in "${entries[@]}"; do
 		eco="" dir=""
 		[[ $e =~ package-ecosystem:[[:space:]]*[\"\']?([A-Za-z-]+) ]] && eco=${BASH_REMATCH[1]}
-		[[ $e =~ directory:[[:space:]]*[\"\']?(/[A-Za-z0-9/._-]*) ]] && dir=${BASH_REMATCH[1]}
+		[[ $e =~ $re_dir ]] && dir=${BASH_REMATCH[3]}
 		case $eco in
 		github-actions)
 			((n_actions++))
@@ -112,7 +113,7 @@ check_dependabot() {
 			;;
 		docker)
 			((n_docker++))
-			[[ $dir == /images/gh-runner ]] || add "$name" directory "the docker entry must name directory: /images/gh-runner"
+			[[ $dir == /docker-images/gh-runner || $dir == "/docker-images/*" ]] || add "$name" directory "the docker entry must name directory: /docker-images/gh-runner or directories: ['/docker-images/*']"
 			;;
 		*) add "$name" ecosystems "ecosystem '$eco' is not allowed; only github-actions and docker for the runner image" ;;
 		esac
@@ -169,7 +170,7 @@ fi
 # clean.sh and job-completed.sh run against scratch paths and a fake process tree. They need rm, df
 # and mkdir, which dilu-runner lacks, so this runs only where those exist; the image smoke step covers
 # the rest (and the kill against a real process).
-if [[ -f images/gh-runner/clean.sh ]] && command -v rm >/dev/null && command -v df >/dev/null && command -v mkdir >/dev/null; then
+if [[ -f docker-images/gh-runner/clean.sh ]] && command -v rm >/dev/null && command -v df >/dev/null && command -v mkdir >/dev/null; then
 	cl=${TMPDIR:-/tmp}
 	[[ -d $cl && -w $cl ]] || cl=$PWD
 	export cl=$cl/image-clean.$$
@@ -177,13 +178,13 @@ if [[ -f images/gh-runner/clean.sh ]] && command -v rm >/dev/null && command -v 
 	: >"$cl/work/job1/f" && : >"$cl/work/.hidden" && : >"$cl/tmp/t" && : >"$cl/work/_actions/a"
 	mkdir -p "$cl/work/_home/go/pkg" && : >"$cl/work/_home/go/pkg/mod" && chmod -R a-w "$cl/work/_home/go"
 	export GH_CLEAN_WORK=$cl/work GH_CLEAN_TMP=$cl/tmp
-	"$BASH" images/gh-runner/clean.sh start || add clean.sh run "clean.sh start failed on a scratch tree"
+	"$BASH" docker-images/gh-runner/clean.sh start || add clean.sh run "clean.sh start failed on a scratch tree"
 	[[ -d $cl/work/job1 && -d $cl/work/_actions && -e $cl/work/_actions/a && -d $cl/work/_temp && -e $cl/work/.hidden ]] ||
 		add clean.sh start "start mode removed the workspace, _actions or _temp"
 	[[ ! -e $cl/work/_tool ]] || add clean.sh start "start mode left _tool"
 	[[ ! -e $cl/tmp/t && -d $cl/work/_home && -z $(ls -A "$cl/work/_home") ]] || add clean.sh start "start mode did not empty /tmp and _home (a read-only tree included)"
 	mkdir -p "$cl/work/_tool" "$cl/outside" && chmod 500 "$cl/outside" && ln -s "$cl/outside" "$cl/work/link"
-	"$BASH" images/gh-runner/clean.sh || add clean.sh run "clean.sh failed on a scratch tree"
+	"$BASH" docker-images/gh-runner/clean.sh || add clean.sh run "clean.sh failed on a scratch tree"
 	[[ ! -e $cl/work/job1 && ! -e $cl/work/.hidden && ! -e $cl/work/_tool && ! -e $cl/work/_actions && ! -e $cl/work/_other ]] ||
 		add clean.sh wipe "the workspace or an underscore directory survived the completed wipe"
 	[[ -d $cl/work/_temp && -d $cl/work/_home ]] || add clean.sh wipe "_temp was removed or _home was not recreated"
@@ -191,10 +192,10 @@ if [[ -f images/gh-runner/clean.sh ]] && command -v rm >/dev/null && command -v 
 	if ((UID != 0)); then
 		mkdir -p "$cl/work/job2" && chmod a-w "$cl/work"
 		rc=0
-		err=$("$BASH" images/gh-runner/clean.sh 2>&1 >/dev/null) || rc=$?
+		err=$("$BASH" docker-images/gh-runner/clean.sh 2>&1 >/dev/null) || rc=$?
 		chmod u+w "$cl/work"
 		((rc == 2)) && [[ $err == *'clean: cannot remove'* ]] || add clean.sh failure "a removal failure must be logged and exit 2 (rc $rc, stderr: $err)"
-		"$BASH" images/gh-runner/clean.sh >/dev/null 2>&1
+		"$BASH" docker-images/gh-runner/clean.sh >/dev/null 2>&1
 	fi
 
 	# reap.sh and the hooks, against a fake process tree. The stub kill removes a process on -9, unless
@@ -218,31 +219,31 @@ if [[ -f images/gh-runner/clean.sh ]] && command -v rm >/dev/null && command -v 
 
 	reset_proc
 	fake 900001 x 1 "$UID" && fake 900002 x 1 "$((UID + 1))"
-	"$BASH" images/gh-runner/hooks/job-completed.sh || add job-completed.sh exit "the hook must exit 0"
+	"$BASH" docker-images/gh-runner/hooks/job-completed.sh || add job-completed.sh exit "the hook must exit 0"
 	[[ $(<"$cl/kills") == $'-STOP 900001\n-9 900001' ]] || add job-completed.sh kill "want only the stray process of this uid stopped, then killed, got: $(<"$cl/kills")"
 
 	reset_proc
 	fake 800010 hook 800011 "$UID" && fake 800011 Runner.Listener 1 "$UID" && fake 900001 x 1 "$UID"
 	rc=0
-	STUB_KEEP=1 GH_REAP_SELF=800010 "$BASH" images/gh-runner/reap.sh kill-listener 2>/dev/null || rc=$?
+	STUB_KEEP=1 GH_REAP_SELF=800010 "$BASH" docker-images/gh-runner/reap.sh kill-listener 2>/dev/null || rc=$?
 	((rc != 0)) || add reap.sh survivor "a process that survives the kill must make reap.sh fail"
 	[[ $(<"$cl/kills") == *'-9 800011'* ]] || add reap.sh survivor "kill-listener did not kill the listener: $(<"$cl/kills")"
 	[[ $(<"$cl/kills") != *'-9 800010'* ]] || add reap.sh survivor "the hook itself was killed"
 	rm -f "$cl/kills"
-	STUB_KEEP=1 GH_REAP_SELF=800010 "$BASH" images/gh-runner/hooks/job-completed.sh 2>/dev/null || add job-completed.sh exit "the hook must still exit 0 when reap.sh fails"
-	STUB_KEEP=1 GH_REAP_SELF=800010 "$BASH" images/gh-runner/reap.sh 2>/dev/null
+	STUB_KEEP=1 GH_REAP_SELF=800010 "$BASH" docker-images/gh-runner/hooks/job-completed.sh 2>/dev/null || add job-completed.sh exit "the hook must still exit 0 when reap.sh fails"
+	STUB_KEEP=1 GH_REAP_SELF=800010 "$BASH" docker-images/gh-runner/reap.sh 2>/dev/null
 	[[ $? != 0 ]] || add reap.sh survivor "without kill-listener it must still fail"
 
 	reset_proc
 	fake 900001 x 1 "$UID"
 	rc=0
-	err=$(STUB_SPAWN=1 STUB_KEEP=1 "$BASH" images/gh-runner/reap.sh 2>&1 >/dev/null) || rc=$?
+	err=$(STUB_SPAWN=1 STUB_KEEP=1 "$BASH" docker-images/gh-runner/reap.sh 2>&1 >/dev/null) || rc=$?
 	((rc != 0)) && [[ $err == *'still appearing after 10 passes'* ]] || add reap.sh passes "a process that keeps respawning must fail reap.sh after 10 passes (rc $rc: $err)"
 	[[ $(grep -c -F -- '-STOP' "$cl/kills") -le 12 ]] || add reap.sh passes "reap.sh did not stop after 10 passes"
 
 	reset_proc
 	rc=0
-	"$BASH" images/gh-runner/reap.sh 2>/dev/null || rc=$?
+	"$BASH" docker-images/gh-runner/reap.sh 2>/dev/null || rc=$?
 	((rc != 0)) || add reap.sh scan "an empty process list must fail closed"
 	unset GH_PROC_DIR
 	unset -f kill
@@ -260,7 +261,7 @@ fi
 fx=$PWD/tests/fixtures/gh-runner
 if [[ ! -d $fx/proc || ! -d $fx/work || ! -d $fx/hooks-copy ]]; then
 	add "$fx" fixtures "the builtin-only fixtures are missing"
-elif [[ -f images/gh-runner/reap.sh && -f images/gh-runner/clean.sh ]]; then
+elif [[ -f docker-images/gh-runner/reap.sh && -f docker-images/gh-runner/clean.sh ]]; then
 	px=$fx/proc
 	wk=$fx/work
 	hc=$fx/hooks-copy
@@ -317,69 +318,69 @@ elif [[ -f images/gh-runner/reap.sh && -f images/gh-runner/clean.sh ]]; then
 	bl_set 900001 x 1 "$UID"
 	bl_set 900002 x 1 "$((UID + 1))"
 	bl_set 900003 x 1 "$UID" "Z (zombie)"
-	bl_run images/gh-runner/reap.sh
+	bl_run docker-images/gh-runner/reap.sh
 	((bl_rc == 0)) || add reap.sh builtin "a stray of this uid must be reaped with exit 0, got $bl_rc: $bl_err"
 	[[ $bl_calls == $'kill -STOP 900001\nkill -9 900001' ]] ||
 		add reap.sh builtin "want only the live stray of this uid stopped then killed (not another uid, not a zombie), got: $bl_calls"
 
 	bl_reset
-	bl_run images/gh-runner/reap.sh
+	bl_run docker-images/gh-runner/reap.sh
 	((bl_rc == 0)) && [[ -z $bl_calls ]] || add reap.sh builtin "no process of this uid: want exit 0 and no kill, got $bl_rc and: $bl_calls"
 
 	bl_reset
 	bl_set 800010 hook 800011 "$UID"
 	bl_set 800011 Runner.Listener 1 "$UID"
 	bl_set 900001 x 1 "$UID"
-	GH_REAP_SELF=800010 bl_run images/gh-runner/reap.sh
+	GH_REAP_SELF=800010 bl_run docker-images/gh-runner/reap.sh
 	((bl_rc == 0)) && [[ $bl_calls == $'kill -STOP 900001\nkill -9 900001' ]] ||
 		add reap.sh builtin "the hook and the listener (its ancestors) must be kept, got $bl_rc and: $bl_calls"
 
 	bl_tree
-	STUB_KEEP=1 GH_REAP_SELF=800010 bl_run images/gh-runner/reap.sh kill-listener
+	STUB_KEEP=1 GH_REAP_SELF=800010 bl_run docker-images/gh-runner/reap.sh kill-listener
 	((bl_rc == 1)) && [[ $bl_err == *'processes survived the kill: 900001'* ]] ||
 		add reap.sh builtin "a survivor must fail with exit 1 naming it, got $bl_rc: $bl_err"
 	[[ $bl_calls == *'kill -9 800011'* && $bl_calls != *'kill -9 800010'* ]] ||
 		add reap.sh builtin "kill-listener must kill the listener and never the hook: $bl_calls"
 	bl_tree
-	STUB_KEEP=1 GH_REAP_SELF=800010 bl_run images/gh-runner/reap.sh
+	STUB_KEEP=1 GH_REAP_SELF=800010 bl_run docker-images/gh-runner/reap.sh
 	((bl_rc == 1)) && [[ $bl_calls != *'kill -9 800011'* ]] ||
 		add reap.sh builtin "without kill-listener a survivor must fail and leave the listener alone, got $bl_rc: $bl_calls"
 	bl_tree
-	STUB_KEEP=1 GH_REAP_SELF=800010 bl_run images/gh-runner/reap.sh bogus-arg
+	STUB_KEEP=1 GH_REAP_SELF=800010 bl_run docker-images/gh-runner/reap.sh bogus-arg
 	((bl_rc == 1)) && [[ $bl_calls != *'kill -9 800011'* ]] || add reap.sh builtin "an unknown argument must not kill the listener"
 
 	bl_reset
 	bl_set 900101 x 1 "$UID"
-	STUB_SPAWN=1 STUB_KEEP=1 bl_run images/gh-runner/reap.sh
+	STUB_SPAWN=1 STUB_KEEP=1 bl_run docker-images/gh-runner/reap.sh
 	((bl_rc == 1)) && [[ $bl_err == *'still appearing after 10 passes'* ]] ||
 		add reap.sh builtin "a process that respawns forever must fail reap.sh after 10 passes, got $bl_rc: $bl_err"
 	(($(bl_count 'kill -STOP') <= 11)) && [[ $bl_calls != *'kill -9'* ]] ||
 		add reap.sh builtin "reap.sh must stop freezing after 10 passes and kill nothing when it gives up: $bl_calls"
 	bl_reset
 	bl_set 900101 x 1 "$UID"
-	STUB_SPAWN=1 bl_run images/gh-runner/reap.sh
+	STUB_SPAWN=1 bl_run docker-images/gh-runner/reap.sh
 	((bl_rc == 1)) || add reap.sh builtin "respawn: a chain longer than 10 passes must fail even when the kill works, got $bl_rc"
 
-	GH_PROC_DIR=$fx/proc-empty bl_run images/gh-runner/reap.sh
+	GH_PROC_DIR=$fx/proc-empty bl_run docker-images/gh-runner/reap.sh
 	((bl_rc == 1)) && [[ $bl_err == *'cannot list'* ]] || add reap.sh builtin "a process list with no pid must fail closed, got $bl_rc: $bl_err"
-	GH_PROC_DIR=$fx/no-such-dir bl_run images/gh-runner/reap.sh
+	GH_PROC_DIR=$fx/no-such-dir bl_run docker-images/gh-runner/reap.sh
 	((bl_rc == 1)) || add reap.sh builtin "a missing process directory must fail closed, got $bl_rc"
 
 	# clean.sh (AC-019: which paths each mode wipes, the exit codes, the logged failures)
 	w=$wk
-	bl_run images/gh-runner/clean.sh start
+	bl_run docker-images/gh-runner/clean.sh start
 	want="chmod -R u+rwX -- $w/_tool"$'\n'"rm -rf -- $w/_tool"$'\n'"chmod -R u+rwX -- $fx/tmpd/t"$'\n'"rm -rf -- $fx/tmpd/t"
 	want+=$'\n'"chmod -R u+rwX -- $w/_home"$'\n'"rm -rf -- $w/_home"$'\n'"mkdir -p -m 700 $w/_home"$'\n'"df -Pk $w"
 	((bl_rc == 0)) && [[ $bl_calls == "$want" ]] ||
 		add clean.sh builtin "start mode must wipe only _tool, /tmp contents and _home, then check space (rc $bl_rc), got: $bl_calls"
-	STUB_AVAIL=1000 bl_run images/gh-runner/clean.sh start
+	STUB_AVAIL=1000 bl_run docker-images/gh-runner/clean.sh start
 	((bl_rc == 1)) && [[ $bl_err == *'disk low'* ]] || add clean.sh builtin "start mode under 2 GiB free must exit 1 with 'disk low', got $bl_rc: $bl_err"
-	STUB_AVAIL=2097151 bl_run images/gh-runner/clean.sh start
+	STUB_AVAIL=2097151 bl_run docker-images/gh-runner/clean.sh start
 	((bl_rc == 1)) || add clean.sh builtin "start mode one KiB under 2 GiB must fail, got $bl_rc"
-	STUB_AVAIL=2097152 bl_run images/gh-runner/clean.sh start
+	STUB_AVAIL=2097152 bl_run docker-images/gh-runner/clean.sh start
 	((bl_rc == 0)) || add clean.sh builtin "start mode with exactly 2 GiB free must pass, got $bl_rc"
 
-	bl_run images/gh-runner/clean.sh
+	bl_run docker-images/gh-runner/clean.sh
 	((bl_rc == 0)) || add clean.sh builtin "the full wipe must exit 0 when every removal works, got $bl_rc: $bl_err"
 	for e in job1 _tool _actions _other .hidden link; do
 		[[ $bl_calls == *"rm -rf -- $w/$e"* ]] || add clean.sh builtin "the full wipe did not remove $w/$e: $bl_calls"
@@ -391,19 +392,19 @@ elif [[ -f images/gh-runner/reap.sh && -f images/gh-runner/clean.sh ]]; then
 		add clean.sh builtin "chmod must skip a symlink (never follow it) and cover a real directory"
 	[[ $bl_calls != *'df '* ]] || add clean.sh builtin "the full wipe must not check disk space"
 
-	STUB_RM_FAIL=1 bl_run images/gh-runner/clean.sh
+	STUB_RM_FAIL=1 bl_run docker-images/gh-runner/clean.sh
 	((bl_rc == 2)) && [[ $bl_err == *"clean: cannot remove $w/job1"* ]] || add clean.sh builtin "a failed removal must be logged and exit 2, got $bl_rc: $bl_err"
 	[[ $bl_calls == *"mkdir -p -m 700 $w/_home"* ]] || add clean.sh builtin "a failed removal must not stop the rest of the wipe"
-	STUB_CHMOD_FAIL=1 bl_run images/gh-runner/clean.sh
+	STUB_CHMOD_FAIL=1 bl_run docker-images/gh-runner/clean.sh
 	((bl_rc == 2)) && [[ $bl_err == *"clean: chmod failed under $w/job1"* && $bl_calls == *"rm -rf -- $w/job1"* ]] ||
 		add clean.sh builtin "a failed chmod must be logged, exit 2 and still try the removal, got $bl_rc: $bl_err"
-	STUB_MKDIR_FAIL=1 bl_run images/gh-runner/clean.sh
+	STUB_MKDIR_FAIL=1 bl_run docker-images/gh-runner/clean.sh
 	((bl_rc == 2)) || add clean.sh builtin "a failed _home mkdir must exit 2, got $bl_rc"
-	STUB_RM_FAIL=1 STUB_AVAIL=1000 bl_run images/gh-runner/clean.sh start
+	STUB_RM_FAIL=1 STUB_AVAIL=1000 bl_run docker-images/gh-runner/clean.sh start
 	((bl_rc == 1)) || add clean.sh builtin "start mode with a removal failure and low disk reports the disk (exit 1), got $bl_rc"
-	GH_CLEAN_WORK=relative/path bl_run images/gh-runner/clean.sh
+	GH_CLEAN_WORK=relative/path bl_run docker-images/gh-runner/clean.sh
 	((bl_rc == 1)) && [[ -z $bl_calls ]] || add clean.sh builtin "a relative work path must exit 1 before any removal, got $bl_rc: $bl_calls"
-	GH_CLEAN_TMP=tmp bl_run images/gh-runner/clean.sh
+	GH_CLEAN_TMP=tmp bl_run docker-images/gh-runner/clean.sh
 	((bl_rc == 1)) && [[ -z $bl_calls ]] || add clean.sh builtin "a relative tmp path must exit 1 before any removal, got $bl_rc: $bl_calls"
 
 	# the hooks, run from copies whose shebangs name this bash (a copy needs the exec bit, which the
@@ -413,10 +414,10 @@ elif [[ -f images/gh-runner/reap.sh && -f images/gh-runner/clean.sh ]]; then
 		s=$(<"$1")
 		printf '#!%s\n%s\n' "$BASH" "${s#*$'\n'}" >"$2"
 	}
-	bl_install images/gh-runner/reap.sh "$hc/reap.sh"
-	bl_install images/gh-runner/clean.sh "$hc/clean.sh"
-	bl_install images/gh-runner/hooks/job-started.sh "$hc/hooks/job-started.sh"
-	bl_install images/gh-runner/hooks/job-completed.sh "$hc/hooks/job-completed.sh"
+	bl_install docker-images/gh-runner/reap.sh "$hc/reap.sh"
+	bl_install docker-images/gh-runner/clean.sh "$hc/clean.sh"
+	bl_install docker-images/gh-runner/hooks/job-started.sh "$hc/hooks/job-started.sh"
+	bl_install docker-images/gh-runner/hooks/job-completed.sh "$hc/hooks/job-completed.sh"
 	printf '#!%s\nprobe() { return "${STUB_PROBE_RC:-0}"; }\n' "$BASH" >"$hc/probe.sh"
 
 	bl_reset
@@ -463,7 +464,7 @@ elif [[ -f images/gh-runner/reap.sh && -f images/gh-runner/clean.sh ]]; then
 		: >"$BL_LOG"
 		probe_rc=0
 		(
-			. images/gh-runner/probe.sh
+			. docker-images/gh-runner/probe.sh
 			n=0
 			getent() { ((++n > ${STUB_DNS_AFTER:-0})); }
 			sleep() { printf 'sleep\n' >>"$BL_LOG"; }
@@ -611,7 +612,7 @@ IFS= read -r -d '' good_db <<'EOT'
 version: 2
 updates:
   - {package-ecosystem: github-actions, directory: /, schedule: {interval: weekly}}
-  - {package-ecosystem: docker, directory: /images/gh-runner, schedule: {interval: weekly}}
+  - {package-ecosystem: docker, directory: /docker-images/gh-runner, schedule: {interval: weekly}}
 EOT
 good_db=${good_db%$'\n'}
 IFS= read -r -d '' block_db <<'EOT'
@@ -622,7 +623,7 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: "docker"
-    directory: "/images/gh-runner"
+    directory: "/docker-images/gh-runner"
     schedule:
       interval: weekly
 EOT
@@ -646,15 +647,15 @@ db_bad "empty file" version ""
 db_bad "no version line" version "${good_db#version: 2$'\n'}"
 db_bad "version 1" version "${good_db/version: 2/version: 1}"
 db_bad "github-actions entry missing" ecosystems "${good_db/github-actions/docker}"
-db_bad "docker entry missing" ecosystems "${good_db/'package-ecosystem: docker, directory: /images/gh-runner'/'package-ecosystem: github-actions, directory: /'}"
+db_bad "docker entry missing" ecosystems "${good_db/'package-ecosystem: docker, directory: /docker-images/gh-runner'/'package-ecosystem: github-actions, directory: /'}"
 db_bad "a third ecosystem" ecosystems "$good_db"$'\n  - {package-ecosystem: pip, directory: /, schedule: {interval: weekly}}'
 db_bad "github-actions twice" ecosystems "$good_db"$'\n'"  - {package-ecosystem: github-actions, directory: /, schedule: {interval: daily}}"
 db_bad "no update entry" ecosystems "version: 2"$'\nupdates:'
 db_bad "pip ecosystem" ecosystems "${good_db/github-actions/pip}"
 db_bad "github-actions directory not root" directory "${good_db/directory: \/,/directory: /.github,}"
-db_bad "docker directory missing" directory "${good_db/directory: \/images\/gh-runner, /}"
-db_bad "docker directory is /" directory "${block_db/'"/images/gh-runner"'/'"/"'}"
-db_bad "no schedule interval" schedule "${good_db/'/images/gh-runner, schedule: {interval: weekly}'/'/images/gh-runner'}"
+db_bad "docker directory missing" directory "${good_db/directory: \/docker-images\/gh-runner, /}"
+db_bad "docker directory is /" directory "${block_db/'"/docker-images/gh-runner"'/'"/"'}"
+db_bad "no schedule interval" schedule "${good_db/'/docker-images/gh-runner, schedule: {interval: weekly}'/'/docker-images/gh-runner'}"
 db_bad "unreadable top-level key" yaml "$good_db"$'\nregistries:'
 
 # --- the entrypoint harness catches a script that does not refuse ---------------------------------------

@@ -9,7 +9,7 @@ defaults, names and limits chosen for one owner, and no promise of support or st
 
 Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.com/r/sudtanj/dilu-runner)
 ([source](https://github.com/sudtanj/dilu)), pinned by digest. The two jobs in
-`runner-image.yml` are the exception: they build a Docker image and need a Docker daemon. The image has static bash 5.3,
+`docker-images.yml` are the exception: they build Docker images and need a Docker daemon. The image has static bash 5.3,
 the Bitwarden Secrets Manager CLI `bws`, `dilu-env` and `dilu-gcp-ssh`, and nothing else: no
 coreutils, no package manager, no `curl` or `git`. Scripts here use bash builtins. The `vm-setup`
 job (feature `001-ci-vm-iap`) runs `scripts/vm/setup.sh` on a GCP VM with `dilu-gcp-ssh`, which
@@ -39,7 +39,7 @@ ever sees the one-hour token, on stdin.
   `swap peak` prints `unknown` on kernels older than 6.5, which have no `memory.swap.peak`.
 - The runner is not a sandbox. It serves one private repository and limits what a job reaches
   (no metadata server, no VPC, no host SSH); it does not stop a kernel escape.
-- The image comes from `images/gh-runner/` and is published to ghcr.io by `runner-image.yml` from
+- The image comes from `docker-images/gh-runner/` and is published to Docker Hub by `docker-images.yml` from
   `main`. `runner.sh` pins it by digest. To bump it, merge the image change, read the digest from
   the `publish` summary, then change the one image line in `runner.sh` in a second pull request.
 - The weekly run restarts a stopped runner and re-registers a deleted one. It then fails when a
@@ -89,7 +89,7 @@ and a run in progress on `main` is never cancelled.
   runner container, each step checking state first. `scripts/vm/boot.sh`: the owner pastes it into the
   VM's `startup-script` metadata; it restores firewall rules and swap at boot, then starts the container.
 - `scripts/ci/gh-runner-api.sh`: the CI helper (`token` and `online` modes, the version check).
-- `images/gh-runner/`: the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`).
+- `docker-images/<name>/`: one folder per image. `gh-runner/` is the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`).
 - `.github/workflows/runner-image.yml`: builds and smoke-tests the image on pull requests, publishes
   from `main`. `.github/dependabot.yml` bumps the action SHA pins.
 - `tests/vm-runner.sh`, `tests/runner-api.sh`, `tests/image.sh`: check the scripts above against stubs.

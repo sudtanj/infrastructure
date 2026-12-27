@@ -28,14 +28,21 @@ re_merge='^[[:space:]]*(-[[:space:]]+)?[<][<]:'
 re_anchor='(^|[[:space:]])&[A-Za-z0-9_]'
 re_alias='(^|[[:space:]:,[-])\*[A-Za-z0-9_]'
 re_unquoted_gcp='(^|[[:space:]=])\$\{?(GCP_|GH_RUNNER_REPO)'
-image_workflow=.github/workflows/runner-image.yml
-re_gh_password='^[[:space:]]*password:[[:space:]]+\$\{\{[[:space:]]*github\.token[[:space:]]*\}\}[[:space:]]*(#.*)?$'
+image_workflow=.github/workflows/docker-images.yml
+login_script=scripts/ci/dockerhub-login.sh
+api_script=scripts/ci/gh-runner-api.sh
+re_dr='^[[:space:]]*DILU_RUNNER:[[:space:]]+(.*)$'
+re_loop_open='^[[:space:]]*(for|while|until)[[:space:]].*;[[:space:]]*do([[:space:]]|$)'
+re_loop_done='^[[:space:]]*done([[:space:]]|$)'
+re_errexit='(^|[[:space:];&|])set[[:space:]]+(-[A-Za-z]*e|-o[[:space:]]+errexit)'
+re_xtrace='(^|[[:space:];&|])set[[:space:]]+(-[A-Za-z]*x|-o[[:space:]]+xtrace)'
 re_on_pr='(^|[^A-Za-z0-9_])pull_request([^A-Za-z0-9_]|$)'
 re_on_dispatch='(^|[^A-Za-z0-9_])workflow_dispatch([^A-Za-z0-9_]|$)'
 re_cron='cron:[[:space:]]*["'\'']?([^"'\''#]*[^"'\''#[:space:]])'
 re_cron_dow='^([0-7]|sun|mon|tue|wed|thu|fri|sat)$'
 want_vm_if="(github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'"
-want_publish_if="github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"
+want_publish_if="!cancelled() && github.ref == 'refs/heads/main' && needs.build.outputs.passed != '' && needs.build.outputs.passed != '0'"
+want_cancel="github.event_name == 'pull_request'"
 
 add() { msgs+=("FAIL $1: [$2] $3"); }
 
@@ -52,6 +59,181 @@ cron_is_weekly() {
 	return $rc
 }
 
+# pos_of PATTERN TEXT: REPLY is the offset of the first PATTERN in TEXT, or -1. pos_last: the last one.
+pos_of() {
+	local p=${2%%"$1"*}
+	if [[ $p == "$2" ]]; then REPLY=-1; else REPLY=${#p}; fi
+}
+pos_last() {
+	local p=${2%"$1"*}
+	if [[ $p == "$2" ]]; then REPLY=-1; else REPLY=${#p}; fi
+}
+# any_line REGEX TEXT: succeeds when one line of TEXT matches REGEX.
+any_line() {
+	local l
+	while IFS= read -r l; do [[ $l =~ $1 ]] && return 0; done <<<"$2"
+	return 1
+}
+# build_loop TEXT: LOOP is the text of the first for/while loop that holds "buildx build" (the per-image
+# loop; spec 006 AC-005). The loop must open with "for ...; do" or "while ...; do" on one line.
+build_loop() {
+	local l depth=0 cur=""
+	LOOP=""
+	while IFS= read -r l; do
+		if ((depth == 0)); then
+			[[ $l =~ $re_loop_open ]] && { depth=1; cur=$l$'\n'; }
+			continue
+		fi
+		cur+=$l$'\n'
+		[[ $l =~ $re_loop_open ]] && ((depth++))
+		[[ $l =~ $re_loop_done ]] && ((depth--))
+		if ((depth == 0)); then
+			[[ -z $LOOP && $cur == *"buildx build"* ]] && LOOP=$cur
+			cur=""
+		fi
+	done <<<"$1"
+}
+# unwrap_expr VALUE: drops a trailing comment, quotes and a ${{ }} wrapper, so both spellings compare equal.
+unwrap_expr() {
+	local v=$1
+	v=${v//\"/\'}
+	v=${v%%[[:space:]]#*}
+	v=${v%"${v##*[![:space:]]}"}
+	if [[ $v == '${{ '*' }}' ]]; then
+		v=${v#'${{ '}
+		v=${v%' }}'}
+	fi
+	REPLY=$v
+}
+
+# image_build_rules NAME TEXT ENVIRONMENT IF: the build job holds no secret and no registry access (AC-009,
+# FR-008), runs on every event, and its loop records failures without stopping (AC-005, AC-010).
+image_build_rules() {
+	local name=$1 text=$2 needle l
+	[[ -z $3 ]] || add "$name" image-build-env "build must use no environment:"
+	[[ -z $4 ]] || add "$name" image-build-if "build runs on every event; it takes no job-level if:"
+	[[ $text == *secrets.* ]] && add "$name" image-build-secrets "build must read no secrets. context"
+	for needle in 'docker login' 'docker push' 'login-action' 'dockerhub-login' 'BWS_ACCESS_TOKEN'; do
+		[[ $text == *"$needle"* ]] && add "$name" image-build-publish "build must not log in or push ($needle)"
+	done
+	for needle in 'scripts/ci/detect-images.sh' 'setup-buildx-action@' 'fetch-depth: 2' 'buildx build --load --provenance=false' \
+		'GIT_REVISION=$GITHUB_SHA' 'GITHUB_OUTPUT' 'docker save' 'ids.txt' \
+		'upload-artifact@' 'retention-days: 1' 'if-no-files-found: error' 'overwrite: true' 'outputs:' 'passed:'; do
+		[[ $text == *"$needle"* ]] || add "$name" image-build-text "build is missing: $needle"
+	done
+	any_line '(^|[^A-Za-z_])failed=[^(]' "$text" || add "$name" image-build-text "build must write failed=<n> to GITHUB_OUTPUT"
+	any_line '(^|[^A-Za-z_])passed=[^(]' "$text" || add "$name" image-build-text "build must write passed=<n> to GITHUB_OUTPUT"
+	if any_line "$re_errexit" "$text"; then add "$name" image-loop "build must not use set -e: one failing image would stop the others"; fi
+	build_loop "$text"
+	if [[ -z $LOOP ]]; then
+		add "$name" image-loop "build needs a for/while loop around buildx build"
+		return
+	fi
+	[[ $LOOP == *smoke.sh* ]] || add "$name" image-build-text "the build loop must run smoke.sh when the image has one"
+	local stdin_cut=${LOOP//"</dev/null"/}
+	(((${#LOOP} - ${#stdin_cut}) / 10 >= 3)) || add "$name" image-loop "buildx build, smoke.sh and docker image inspect in the build loop must each read </dev/null, or they can swallow the image names"
+	[[ $LOOP == *"docker image inspect"* ]] || add "$name" image-build-text "the build loop must run docker image inspect when there is no smoke.sh"
+	[[ $LOOP == *'failed+='* ]] || add "$name" image-loop "the build loop must append a failed image to a failed list (failed+=)"
+	any_line '(^|[^A-Za-z0-9_])exit([^A-Za-z0-9_]|$)' "$LOOP" && add "$name" image-loop "the build loop must not exit: record the failure and go on"
+	any_line '(^|[^A-Za-z0-9_])return([^A-Za-z0-9_]|$)' "$LOOP" && add "$name" image-loop "the build loop must not return"
+	any_line '(^|[^A-Za-z0-9_])break([^A-Za-z0-9_]|$)' "$LOOP" && add "$name" image-loop "the build loop must not break"
+}
+
+# image_publish_rules NAME ENVIRONMENT NEEDS IF DILU_RUNNER_COUNT TOKEN_COUNT; the steps are in PUB_STEPS.
+# Publish runs from main only, holds the token in one step, and runs no repository code but the login script
+# (AC-003, 006, 007, 009, 011, 027, 028; FR-009 to FR-012).
+image_publish_rules() {
+	local name=$1 text="" s l needle rest ind env_ind in_env n_tok=0 login_ok=0 lo=-1 lg
+	for s in "${PUB_STEPS[@]}"; do text+=$s; done
+	[[ $2 == docker-hub ]] || add "$name" image-publish-env "publish needs environment: docker-hub"
+	[[ $3 == build || $3 == "[build]" ]] || add "$name" image-publish-needs "publish needs: build"
+	unwrap_expr "$4"
+	[[ $REPLY == "$want_publish_if" ]] || add "$name" publish-guard "publish needs exactly: if: $want_publish_if"
+	[[ $REPLY == *"github.ref == 'refs/heads/main'"* ]] || add "$name" publish-guard "publish must run only from refs/heads/main"
+	(($5 == 1)) || add "$name" dilu-runner-pin "publish needs one DILU_RUNNER value in its job env"
+	(($6 == 1)) || add "$name" image-token "BWS_ACCESS_TOKEN must appear once in publish, in the env: of the login step"
+	for s in "${PUB_STEPS[@]}"; do
+		in_env=0 env_ind=-1
+		while IFS= read -r l; do
+			[[ $l =~ ^[[:space:]]*$ ]] && continue
+			ind=${l%%[! ]*}
+			if [[ $l =~ ^([[:space:]]*)env:[[:space:]]*$ ]]; then
+				in_env=1
+				env_ind=${#BASH_REMATCH[1]}
+				continue
+			fi
+			((${#ind} <= env_ind)) && in_env=0
+			if [[ $l == *BWS_ACCESS_TOKEN* ]]; then
+				((n_tok++))
+				[[ $l =~ $re_token_line && $in_env == 1 && $s == *"$login_script"* ]] && login_ok=1
+			fi
+		done <<<"$s"
+	done
+	((n_tok == 1 && login_ok)) || add "$name" image-token "BWS_ACCESS_TOKEN may appear only as the env: entry of the step that runs $login_script"
+	for needle in 'smoke.sh' ':latest'; do
+		[[ $text == *"$needle"* ]] && add "$name" image-publish-code "publish must not contain: $needle"
+	done
+	any_line '(^|[^A-Za-z0-9_-])docker[[:space:]]+build([[:space:]]|$)' "$text" && add "$name" image-publish-code "publish must not run docker build"
+	any_line '(^|[^A-Za-z0-9_-])buildx[[:space:]]+build([[:space:]]|$)' "$text" && add "$name" image-publish-code "publish must not run buildx build"
+	rest=$text
+	while [[ $rest =~ scripts/[A-Za-z0-9_./-]+ ]]; do
+		[[ ${BASH_REMATCH[0]} == "$login_script" ]] || add "$name" image-publish-code "publish may run no repository script but $login_script, found ${BASH_REMATCH[0]}"
+		rest=${rest#*"${BASH_REMATCH[0]}"}
+	done
+	for needle in 'actions/download-artifact@' 'ids.txt' 'docker load' '^[a-z0-9]+([_-][a-z0-9]+)*$' "$login_script \"\$DILU_RUNNER\"" \
+		'docker tag "$id" "$ref"' 'docker push' 'sha-${GITHUB_SHA::12}' 'imagetools inspect' 'Manifest.Digest' 'docker logout docker.io' \
+		'DOCKER_CONFIG' 'GITHUB_STEP_SUMMARY'; do
+		[[ $text == *"$needle"* ]] || add "$name" image-publish-text "publish is missing: $needle"
+	done
+	# order: the ID check, then the login, then the push; logout after the push; the anonymous inspect last
+	local p_load p_login p_push p_first p_out p_last
+	pos_of 'docker load' "$text" && p_load=$REPLY
+	pos_of "$login_script" "$text" && p_login=$REPLY
+	pos_of 'docker push' "$text" && p_push=$REPLY
+	pos_of 'imagetools inspect' "$text" && p_first=$REPLY
+	pos_of 'docker logout' "$text" && p_out=$REPLY
+	pos_last 'imagetools inspect' "$text" && p_last=$REPLY
+	((p_load >= 0 && p_login > p_load)) || add "$name" image-order "the login step must come after the image ID check (docker load)"
+	((p_push > p_login && p_login >= 0)) || add "$name" image-order "the login step must come before the first docker push"
+	((p_first > p_push && p_push >= 0)) || add "$name" image-order "the digest check (imagetools inspect) must come after the push"
+	((p_out > p_push && p_push >= 0)) || add "$name" image-order "docker logout must come after the push"
+	((p_last > p_out && p_out >= 0)) || add "$name" image-order "the anonymous inspect must come after docker logout"
+	for s in "${PUB_STEPS[@]}"; do
+		[[ $s == *'docker logout'* ]] || continue
+		lo=1
+		any_line '^[[:space:]]*if:[[:space:]]+(\$\{\{[[:space:]]*)?always\(\)([[:space:]]*\}\})?[[:space:]]*(#.*)?$' "$s" && lo=0
+		((lo == 0)) || add "$name" image-logout "the docker logout step needs if: always()"
+	done
+}
+
+# check_login_script NAME TEXT: the text rules that guard the Docker Hub login (AC-003, 006, 007, 027, 028).
+check_login_script() {
+	local name=$1 text=$2 needle
+	for needle in '--password-stdin' '::add-mask::' '--cap-drop ALL' 'no-new-privileges' '/usr/local/bin/bws' 'umask 077' \
+		'DOCKERHUB_TOKEN' 'DOCKER_CONFIG' 'GITHUB_ENV' 'BWS_ACCESS_TOKEN' 'docker login docker.io -u sudtanj'; do
+		[[ $text == *"$needle"* ]] || add "$name" login-text "the login script must contain: $needle"
+	done
+	any_line "$re_xtrace" "$text" && add "$name" login-text "the login script must not turn on set -x"
+	local p_mask p_login
+	pos_of '::add-mask::' "$text" && p_mask=$REPLY
+	pos_of 'docker login' "$text" && p_login=$REPLY
+	((p_mask >= 0 && p_login > p_mask)) || add "$name" login-order "the token must be masked before docker login"
+	pos_of 'umask 077' "$text" && p_mask=$REPLY
+	pos_of 'DOCKER_CONFIG=' "$text" && p_login=$REPLY
+	((p_mask >= 0 && p_login > p_mask)) || add "$name" login-order "umask 077 must come before the Docker config is created"
+}
+
+# check_api_default NAME TEXT: the default GH_RUNNER_DOCKERFILE path names an existing file (AC-019).
+check_api_default() {
+	local name=$1 text=$2
+	local re='GH_RUNNER_DOCKERFILE:-([^}]+)\}'
+	if [[ $text =~ $re ]]; then
+		[[ -f ${BASH_REMATCH[1]} ]] || add "$name" api-default "the default GH_RUNNER_DOCKERFILE path ${BASH_REMATCH[1]} is not a file"
+	else
+		add "$name" api-default "no GH_RUNNER_DOCKERFILE default found"
+	fi
+}
+
 # scan_workflow NAME: reads a workflow on stdin and appends findings to msgs and dilu digests to
 # dilu_digests.
 scan_workflow() {
@@ -63,10 +245,11 @@ scan_workflow() {
 	local -A f_env=() f_if=() f_needs=() f_timeout=() f_conc=() f_cancel_false=() f_cancel_true=()
 	local -A f_tokens=() f_group=() f_line=() f_perm_read=() f_perm_other=()
 	local -A f_steps=() f_step1_checkout=() f_dilu_step=()
-	local -A f_self=() f_ckbad=() f_perm_pkg=()
+	local -A f_self=() f_ckbad=() f_stext=() f_dr=()
+	local top_key="" conc_group="" conc_cancel=""
 	local is_img=0 in_on=0 on_ind=-1 on_key="" in_branches=0 wf_pr=0 wf_dispatch=0
 	local push_main=0 push_other=0 n_cron=0 cron_bad=0 in_ck=0 ck_ok=0 in_runs_on=0
-	local step_uses="" gh_token_n=0 cron
+	local step_uses="" cron
 	[[ $name == "$image_workflow" ]] && is_img=1
 	# ck_flush: closes the checkout step being read; one without persist-credentials: false is bad.
 	ck_flush() {
@@ -101,16 +284,10 @@ scan_workflow() {
 			rest=${rest#*"${BASH_REMATCH[0]}"}
 		done
 		if ((is_img)); then
-			[[ $line == *secrets.* ]] && add "$name:$n" image-secrets "image jobs read no secrets. context"
 			[[ $line == *cache-from* || $line == *cache-to* || $line == *type=gha* ]] &&
 				add "$name:$n" cache "image jobs use no build cache"
-			[[ $line == *dilu-env* || $line == *DILU_KEYS* || $line == *BWS_ACCESS_TOKEN* ]] &&
-				add "$name:$n" image-bitwarden "image jobs use no Bitwarden value"
-		fi
-		if [[ $line =~ (^|[^A-Za-z0-9_.])github\.token ]]; then
-			if ((!is_img)) || [[ $job != publish || ! $line =~ $re_gh_password || $step_uses != docker/login-action@* ]] || ((++gh_token_n > 1)); then
-				add "$name:$n" github-token "github.token may appear once, on the password: line of docker/login-action in the publish job of runner-image.yml"
-			fi
+			[[ $line == *dilu-env* || $line == *DILU_KEYS* ]] &&
+				add "$name:$n" image-bitwarden "image jobs load no Bitwarden value through dilu-env; only the login script reads one"
 		fi
 		if [[ $line == *secrets.BWS_ACCESS_TOKEN* && -n $job ]]; then
 			f_tokens[$job]=$((${f_tokens[$job]:-0} + 1))
@@ -130,7 +307,13 @@ scan_workflow() {
 			fi
 		fi
 
-		((in_blk)) && continue
+		if ((is_img)) && { ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; }; then
+			[[ $line == *'${{'* ]] && add "$name:$n" image-run-expr "no \${{ }} inside a run: block of the image workflow (FR-013)"
+		fi
+		if ((in_blk)); then
+			[[ -n $job ]] && f_stext[$job:$steps_n]+=$line$'\n'
+			continue
+		fi
 
 		# YAML forms the parser cannot read: fail closed
 		[[ $line =~ $re_merge ]] && add "$name:$n" yaml "merge key <<: is not readable by this check"
@@ -203,6 +386,7 @@ scan_workflow() {
 
 		# top-level keys
 		if ((indent == 0)); then
+			[[ $line =~ ^([A-Za-z_-]+): ]] && top_key=${BASH_REMATCH[1]}
 			job=""
 			in_jobs=0
 			if [[ $line =~ ^jobs:[[:space:]]*(#.*)?$ ]]; then
@@ -212,6 +396,10 @@ scan_workflow() {
 				add "$name:$n" yaml "jobs must be a block map; flow style is not readable by this check"
 			fi
 			continue
+		fi
+		if ((is_img)) && [[ $top_key == concurrency ]]; then
+			[[ $line =~ ^[[:space:]]+group:[[:space:]]+(.*)$ ]] && conc_group=${BASH_REMATCH[1]}
+			[[ $line =~ ^[[:space:]]+cancel-in-progress:[[:space:]]+(.*)$ ]] && conc_cancel=${BASH_REMATCH[1]}
 		fi
 		((in_jobs)) || continue
 
@@ -259,6 +447,15 @@ scan_workflow() {
 			fi
 		fi
 		((cur_shell)) && f_dilu_step[$job]=$steps_n
+		f_stext[$job:$steps_n]+=$line$'\n'
+		if ((is_img)) && [[ $line =~ $re_dr ]]; then
+			v=${BASH_REMATCH[1]}
+			v=${v%%[[:space:]]#*}
+			v=${v%"${v##*[![:space:]]}"}
+			v=${v//[\"\']/}
+			f_dr[$job]=$((${f_dr[$job]:-0} + 1))
+			if [[ $v =~ $re_dilu ]]; then dilu_digests+=("${v##*@}"); else add "$name:$n" dilu-runner-pin "DILU_RUNNER must be a digest-pinned dilu-runner"; fi
+		fi
 		if [[ $line =~ ^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+([^[:space:]]+) ]]; then
 			step_uses=${BASH_REMATCH[2]}
 			[[ $step_uses == actions/checkout@* ]] && { in_ck=1; ck_ok=0; }
@@ -275,9 +472,6 @@ scan_workflow() {
 			if ((indent > jkey)); then
 				if [[ $line =~ ^[[:space:]]*contents:[[:space:]]+read[[:space:]]*(#.*)?$ ]]; then
 					f_perm_read[$job]=1
-				elif [[ $line =~ ^[[:space:]]*packages:[[:space:]]+write[[:space:]]*(#.*)?$ ]]; then
-					f_perm_pkg[$job]=1
-					((is_img)) && [[ $job == publish ]] || f_perm_other[$job]=1
 				else
 					f_perm_other[$job]=1
 				fi
@@ -329,7 +523,7 @@ scan_workflow() {
 	done
 
 	ck_flush
-	local j img_job
+	local j img_job jt k want_to
 	for j in "${!seen[@]}"; do
 		v=${image[$j]:-}
 		img_job=0
@@ -358,18 +552,19 @@ scan_workflow() {
 		fi
 		if ((img_job)); then
 			if [[ -z ${f_perm_read[$j]:-} || -n ${f_perm_other[$j]:-} ]]; then
-				add "$name" image-perms "image job $j needs permissions: contents: read (and for publish only, packages: write)"
+				add "$name" image-perms "image job $j needs permissions: contents: read and nothing else"
 			fi
-			if [[ $j == build && -n ${f_perm_pkg[$j]:-} ]]; then
-				add "$name" image-perms "build must not have packages: write"
-			fi
-			if [[ $j == publish ]]; then
-				[[ -n ${f_perm_pkg[$j]:-} ]] || add "$name" image-perms "publish needs packages: write"
-				v=${f_if[$j]:-}
-				v=${v//\"/\'}
-				v=${v%%[[:space:]]#*}
-				v=${v%"${v##*[![:space:]]}"}
-				[[ $v == "$want_publish_if" ]] || add "$name" publish-guard "publish needs exactly: if: $want_publish_if"
+			want_to=30
+			[[ $j == publish ]] && want_to=15
+			[[ ${f_timeout[$j]:-} == "$want_to" ]] || add "$name" image-timeout "image job $j needs timeout-minutes: $want_to"
+			jt=""
+			for ((k = 0; k <= ${f_steps[$j]:-0}; k++)); do jt+=${f_stext[$j:$k]:-}; done
+			if [[ $j == build ]]; then
+				image_build_rules "$name" "$jt" "${f_env[$j]:-}" "${f_if[$j]:-}"
+			else
+				PUB_STEPS=()
+				for ((k = 1; k <= ${f_steps[$j]:-0}; k++)); do PUB_STEPS+=("${f_stext[$j:$k]:-}"); done
+				image_publish_rules "$name" "${f_env[$j]:-}" "${f_needs[$j]:-}" "${f_if[$j]:-}" "${f_dr[$j]:-0}" "${f_tokens[$j]:-0}"
 				((push_main && !push_other)) || add "$name" publish-push "publish needs the workflow trigger push: branches: [main] and no other push branch"
 			fi
 		fi
@@ -405,6 +600,16 @@ scan_workflow() {
 			add "$name" vm-token "BWS_ACCESS_TOKEN must appear exactly once in vm-setup, in the env: of the dilu-env step"
 		fi
 	done
+	if ((is_img)); then
+		# AC-026: a dispatch and a push on one commit never replace each other; only pull requests cancel
+		unwrap_expr "$conc_group"
+		if [[ $REPLY != *"github.run_id"* || $REPLY != *"github.event_name == 'pull_request'"* || $REPLY != *github.ref* ]]; then
+			add "$name" image-concurrency "the concurrency group must use github.run_id for every event but pull_request"
+		fi
+		unwrap_expr "$conc_cancel"
+		[[ $REPLY == "$want_cancel" ]] || add "$name" image-concurrency "cancel-in-progress must be \${{ $want_cancel }}, found: ${conc_cancel:-nothing}"
+		((wf_pr && wf_dispatch && push_main)) || add "$name" image-trigger "the image workflow needs push on main, pull_request and workflow_dispatch"
+	fi
 }
 
 # cross_check: rules that span files.
@@ -429,7 +634,21 @@ for f in .github/workflows/*.yml .github/workflows/*.yaml; do
 	scan_workflow "$f" <"$f"
 done
 cross_check
-[[ -f $image_workflow ]] || msgs+=("FAIL $image_workflow: [image-workflow] the image workflow does not exist yet (spec 002 S3)")
+[[ -f $image_workflow ]] || msgs+=("FAIL $image_workflow: [image-workflow] the image workflow does not exist yet (spec 006 T008)")
+if [[ -f $login_script ]]; then
+	check_login_script "$login_script" "$(<"$login_script")"
+else
+	msgs+=("FAIL $login_script: [login-script] the login script does not exist yet (spec 006 T007)")
+fi
+for f in $login_script scripts/ci/detect-images.sh; do
+	[[ ! -f $f || -x $f ]] || msgs+=("FAIL $f: [exec-bit] the script must have mode 755")
+done
+[[ -f scripts/ci/detect-images.sh ]] || msgs+=("FAIL scripts/ci/detect-images.sh: [detect-script] the selection script does not exist yet (spec 006 T006)")
+if [[ -f $api_script ]]; then
+	check_api_default "$api_script" "$(<"$api_script")"
+else
+	msgs+=("FAIL $api_script: [api-default] the helper does not exist")
+fi
 ((vm_jobs == 1)) || msgs+=("FAIL workflows: [vm-job] expected exactly one job named vm-setup, found $vm_jobs")
 # A workflow that runs a repo script by path (not via bash or <) needs its exec bit, or the step exits 126.
 for f in .github/workflows/*.yml .github/workflows/*.yaml; do
@@ -727,58 +946,138 @@ must_pass "token in the test job is fine" "${base/'run: |
           for t'}"
 
 
-# 002 S1: the image workflow. Jobs build and publish may lack a container, in this file only, under strict rules.
-read -r -d '' img_base <<EOF
-name: runner image
+# 006: the image workflow. Jobs build and publish may lack a container, in this file only, under strict rules.
+# The fixture is the plan's workflow shape in miniature. build holds no secret; publish holds the token in the
+# env: of the login step only.
+read -r -d '' img_base <<'EOF'
+name: docker images
 
 on:
   push:
     branches: [main]
-    paths: ['images/gh-runner/**']
+    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/dockerhub-login.sh']
   pull_request:
-    paths: ['images/gh-runner/**']
+    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/dockerhub-login.sh']
   workflow_dispatch:
+    inputs:
+      image:
+        description: image folder name, empty for all
+        required: false
+        type: string
 
 permissions:
   contents: read
 
+concurrency:
+  group: docker-images-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      passed: ${{ steps.loop.outputs.passed }}
     steps:
-      - uses: actions/checkout@$sha # v7.0.1
+      - uses: actions/checkout@@SHA@ # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
+          fetch-depth: 2
+      - uses: docker/setup-buildx-action@@SHA@ # v4
+      - name: Build and test the selected images
+        id: loop
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.before }}
+          INPUT_IMAGE: ${{ inputs.image }}
+        run: |
+          failed=()
+          passed=()
+          while IFS= read -r name; do
+            if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" -t "$name:smoke" "docker-images/$name" </dev/null; then
+              failed+=("$name")
+              continue
+            fi
+            if [[ -f docker-images/$name/smoke.sh ]]; then
+              bash "docker-images/$name/smoke.sh" "$name:smoke" </dev/null || { failed+=("$name"); continue; }
+            else
+              docker image inspect "$name:smoke" </dev/null >/dev/null || { failed+=("$name"); continue; }
+            fi
+            passed+=("$name")
+          done < <(bash scripts/ci/detect-images.sh)
+          printf '%s\n' "${passed[@]}" >"$RUNNER_TEMP/passed.txt"
+          echo "failed=${#failed[@]}" >>"$GITHUB_OUTPUT"
+          echo "passed=${#passed[@]}" >>"$GITHUB_OUTPUT"
+      - name: Save the passed images
+        if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
+        run: |
+          dir=$RUNNER_TEMP/images
+          mkdir -p "$dir"
+          while IFS= read -r name; do
+            docker save -o "$dir/$name.tar" "$name:smoke"
+            echo "$name=$(docker image inspect --format '{{.Id}}' "$name:smoke")" >>"$dir/ids.txt"
+          done <"$RUNNER_TEMP/passed.txt"
+      - uses: actions/upload-artifact@@SHA@ # v4
+        if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+      - name: Fail when an image failed
+        if: ${{ steps.loop.outputs.failed != '0' }}
+        run: exit 1
 
   publish:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    environment: docker-hub
     permissions:
       contents: read
-      packages: write
+    env:
+      DILU_RUNNER: docker.io/sudtanj/dilu-runner@sha256:@D1@
     steps:
-      - uses: actions/checkout@$sha # v7.0.1
+      - uses: actions/checkout@@SHA@ # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
-      - uses: docker/login-action@$sha # v3
+      - uses: actions/download-artifact@@SHA@ # v4
         with:
-          registry: ghcr.io
-          username: \${{ github.actor }}
-          password: \${{ github.token }}
-      - name: Push
-        run: docker push ghcr.io/example/gh-runner:test
+          name: images
+          path: ${{ runner.temp }}/images
+      - name: Load the images and check their IDs
+        run: |
+          while IFS== read -r name id; do
+            [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || continue
+            docker load -i "$RUNNER_TEMP/images/$name.tar"
+          done <"$RUNNER_TEMP/images/ids.txt"
+      - name: Log in to Docker Hub
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"
+      - name: Push and verify
+        run: |
+          while IFS== read -r name id; do
+            ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
+            docker tag "$id" "$ref"
+            docker push "$ref"
+            docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}'
+          done <"$RUNNER_TEMP/images/ids.txt"
+      - name: Log out and inspect anonymously
+        if: always()
+        run: |
+          docker logout docker.io
+          rm -rf "$DOCKER_CONFIG"
+          unset DOCKER_CONFIG
+          docker buildx imagetools inspect "docker.io/sudtanj/gh-runner@sha256:0"
+          echo done >>"$GITHUB_STEP_SUMMARY"
 EOF
+img_base=${img_base//@SHA@/$sha}
+img_base=${img_base//@D1@/$d1}
 img_base+=$'\n'
 
 img_run() { # text
@@ -810,6 +1109,15 @@ imutate() { # name tag old new
 	fi
 	img_fail "$1" "$2" "$t"
 }
+iall() { # name tag old new: replaces every match
+	local t=${img_base//"$3"/"$4"}
+	if [[ $t == "$img_base" ]]; then
+		echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"
+		st_fail=1
+		return
+	fi
+	img_fail "$1" "$2" "$t"
+}
 idrop() { # name tag line
 	local t=${img_base/"$3"$'\n'/}
 	if [[ $t == "$img_base" ]]; then
@@ -819,12 +1127,15 @@ idrop() { # name tag line
 	fi
 	img_fail "$1" "$2" "$t"
 }
+build_part=${img_base%%$'\n'"  publish:"*}
+publish_part=${img_base#*$'\n'"  publish:"}
 
 img_pass "good image workflow" "$img_base"
 img_pass "good image workflow, CRLF" "${img_base//$'\n'/$'\r\n'}"
-img_pass "publish if guard in double quotes with a comment" "${img_base/"if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"/'if: github.event_name != "pull_request" && github.ref == "refs/heads/main" # main only'}"
+img_pass "publish if guard without the expression wrapper, in double quotes, with a comment" "${img_base/'if: ${{ !cancelled() && github.ref == '"'refs/heads/main'"' && needs.build.outputs.passed != '"''"' && needs.build.outputs.passed != '"'0'"' }}'/'if: !cancelled() && github.ref == "refs/heads/main" && needs.build.outputs.passed != "" && needs.build.outputs.passed != "0" # main only'}"
 img_pass "push branches as a block list" "${img_base/'    branches: [main]'/$'    branches:\n      - main'}"
-# AC-014 and AC-025, invariant I1: the jobs may lack a container only in this file, under these names
+
+# AC-014 and AC-025 of spec 002, invariant I1: the jobs may lack a container only in this file, under these names
 must_fail "image workflow text under another file name" image-job-file "$img_base"
 must_fail "build job in ci.yml-style file without a container" image-job-file "$no_vm"$'\n  build:\n    runs-on: ubuntu-24.04\n    steps: []\n'
 must_fail "publish job in another file without a container" image-job-file "$no_vm"$'\n  publish:\n    runs-on: ubuntu-24.04\n    steps: []\n'
@@ -834,137 +1145,364 @@ imutate "extra job without a container" image-job-name "  publish:" "  extra:
     steps: []
 
   publish:"
+
+# permissions, checkout, pins (FR-013)
 imutate "build with packages: write" image-perms "    permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@$sha # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
-
-  publish:" "    permissions:
+    outputs:" "    permissions:
       contents: read
       packages: write
-    steps:
-      - uses: actions/checkout@$sha # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
-
-  publish:"
-imutate "publish without packages: write" image-perms "      packages: write" ""
-imutate "publish with contents: write" image-perms "      contents: read
-      packages: write" "      contents: write
+    outputs:"
+imutate "publish with packages: write" image-perms "    environment: docker-hub
+    permissions:
+      contents: read" "    environment: docker-hub
+    permissions:
+      contents: read
       packages: write"
-imutate "publish with an extra scope" image-perms "      packages: write" "      packages: write
-      id-tok: write"
+imutate "publish with contents: write" image-perms "    permissions:
+      contents: read
+    env:" "    permissions:
+      contents: write
+    env:"
+imutate "publish with an extra scope" image-perms "    permissions:
+      contents: read
+    env:" "    permissions:
+      contents: read
+      id-tok: write
+    env:"
 imutate "build without a permissions block" image-perms "    permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@$sha # v7.0.1
+    outputs:" "    outputs:"
+imutate "publish without a permissions block" image-perms "    permissions:
+      contents: read
+    env:" "    env:"
+imutate "id-token in an image job" id-token "      contents: read
+    env:" "      contents: read
+      id-token: write
+    env:"
+imutate "build timeout 15" image-timeout "timeout-minutes: 30" "timeout-minutes: 15"
+imutate "publish timeout 30" image-timeout "timeout-minutes: 15" "timeout-minutes: 30"
+idrop "publish without a timeout" image-timeout "    timeout-minutes: 15"
+imutate "action pinned to a tag" sha-pin "actions/download-artifact@$sha # v4" "actions/download-artifact@v4"
+imutate "buildx pinned to a branch" sha-pin "docker/setup-buildx-action@$sha # v4" "docker/setup-buildx-action@main"
+imutate "upload-artifact pinned to a tag" sha-pin "actions/upload-artifact@$sha # v4" "actions/upload-artifact@v4"
+imutate "build checkout without persist-credentials false" persist-credentials "          persist-credentials: false
+          fetch-depth: 2" "          fetch-depth: 2"
+imutate "publish checkout with persist-credentials true" persist-credentials "      - uses: actions/checkout@$sha # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke" "    steps:
-      - uses: actions/checkout@$sha # v7.0.1
+      - uses: actions/download-artifact" "      - uses: actions/checkout@$sha # v7.0.1
         with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke"
-imutate "any secrets. reference" image-secrets "registry: ghcr.io" 'registry: ${{ secrets.REGISTRY }}'
-imutate "secrets.BWS_ACCESS_TOKEN in an image job" image-secrets "registry: ghcr.io" 'registry: ${{ secrets.BWS_ACCESS_TOKEN }}'
-imutate "secrets.GITHUB_TOKEN as the password" secrets 'password: ${{ github.token }}' 'password: ${{ secrets.GITHUB_TOKEN }}'
-imutate "dilu-env in an image job" image-bitwarden "      - name: Push" "      - name: Push
+          persist-credentials: true
+      - uses: actions/download-artifact"
+imutate "build checkout without fetch-depth 2" image-build-text "          fetch-depth: 2
+" ""
+imutate "cache-from" cache "      - uses: docker/setup-buildx-action@$sha # v4" "      - uses: docker/setup-buildx-action@$sha # v4
+        with:
+          cache-from: x"
+imutate "type=gha" cache "          failed=()" "          docker buildx build --cache type=gha .
+          failed=()"
+imutate "dilu-env shell in an image job" image-bitwarden "      - name: Save the passed images" "      - name: Save the passed images
         shell: dilu-env bash {0}"
-imutate "DILU_KEYS in an image job" image-bitwarden "      - name: Push" "      - name: Push
+imutate "DILU_KEYS in an image job" image-bitwarden "      - name: Save the passed images" "      - name: Save the passed images
         env:
           DILU_KEYS: X"
-imutate "action pinned to a tag" sha-pin "docker/login-action@$sha # v3" "docker/login-action@v3"
-imutate "buildx pinned to a branch" sha-pin "docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
-      - uses: docker/login-action" "docker/setup-buildx-action@main
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
-      - uses: docker/login-action"
-imutate "build checkout without persist-credentials false" persist-credentials "      - uses: actions/checkout@$sha # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
+imutate "pull_request_target in the image workflow" pull-request-target "  pull_request:" "  pull_request_target:"
+imutate "vars context in the image workflow" vars "          path: \${{ runner.temp }}/images
+          retention-days: 1" "          path: \${{ vars.DIR }}
+          retention-days: 1"
 
-  publish:" "      - uses: actions/checkout@$sha # v7.0.1
-      - uses: docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
+# rule 1 (AC-009, AC-011): BWS_ACCESS_TOKEN once, in publish, as the env: of the login step
+imutate "token passed through with:" image-token '          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}' '          token: ${{ secrets.BWS_ACCESS_TOKEN }}'
+imutate "token on the push step instead of the login step" image-token '      - name: Log in to Docker Hub
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"
+      - name: Push and verify' '      - name: Log in to Docker Hub
+        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"
+      - name: Push and verify
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}'
+imutate "token in a second publish step" image-token '      - name: Load the images and check their IDs' '      - name: Load the images and check their IDs
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}'
+imutate "token at job level of publish" image-token "    env:
+      DILU_RUNNER:" '    env:
+      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+      DILU_RUNNER:'
+imutate "token named in a run line" image-token '        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"' '        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER" "$BWS_ACCESS_TOKEN"'
+imutate "no token at all" image-token '          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}' '          X: 1'
+imutate "another secret in publish" secrets '          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}' '          BWS_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}'
+imutate "GITHUB_TOKEN secret in publish" secrets "      - name: Push and verify" '      - name: Push and verify
+        env:
+          T: ${{ secrets.GITHUB_TOKEN }}'
+imutate "token in the login step but a different script" image-token '        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"' '        run: echo login'
 
-  publish:"
-imutate "publish checkout with persist-credentials true" persist-credentials "          persist-credentials: false
-      - uses: docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
-      - uses: docker/login-action" "          persist-credentials: true
-      - uses: docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
-      - uses: docker/login-action"
-imutate "persist-credentials false on the wrong step" persist-credentials "      - uses: actions/checkout@$sha # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@$sha # v3
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
-      - uses: docker/login-action" "      - uses: actions/checkout@$sha # v7.0.1
-      - uses: docker/setup-buildx-action@$sha # v3
-        with:
-          persist-credentials: false
-      - name: Build and smoke
-        run: docker build --load -t gh-runner:test images/gh-runner
-      - uses: docker/login-action"
-idrop "publish without the if guard" publish-guard "    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"
-imutate "publish guard on another branch" publish-guard "github.ref == 'refs/heads/main'" "github.ref == 'refs/heads/dev'"
+# rule 2 (AC-009): build has no environment and no secrets; no login, no push
+imutate "build with an environment" image-build-env "    runs-on: ubuntu-24.04
+    timeout-minutes: 30" "    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: docker-hub"
+imutate "build reads the token" image-build-secrets "          INPUT_IMAGE: \${{ inputs.image }}" '          INPUT_IMAGE: ${{ inputs.image }}
+          T: ${{ secrets.BWS_ACCESS_TOKEN }}'
+imutate "build reads another secret" image-build-secrets "          INPUT_IMAGE: \${{ inputs.image }}" '          INPUT_IMAGE: ${{ inputs.image }}
+          T: ${{ secrets.OTHER }}'
+imutate "build runs the login script" image-build-publish "      - name: Save the passed images" '      - name: Save the passed images
+        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"'
+imutate "build runs docker login" image-build-publish "      - name: Save the passed images" "      - name: Save the passed images
+        run: docker login docker.io -u x"
+imutate "build pushes" image-build-publish "      - name: Save the passed images" "      - name: Save the passed images
+        run: docker push x"
+imutate "build with a job-level if" image-build-if "    runs-on: ubuntu-24.04
+    timeout-minutes: 30" "    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30"
+
+# rule 3 (AC-011): publish runs from main, in docker-hub, after build, and runs no repository code but the login
+imutate "publish without needs" image-publish-needs "    needs: build
+" ""
+imutate "publish needs another job" image-publish-needs "needs: build" "needs: lint"
+idrop "publish without environment" image-publish-env "    environment: docker-hub"
+imutate "publish in the vm environment" image-publish-env "environment: docker-hub" "environment: vm"
+idrop "publish without the if guard" publish-guard "    if: \${{ !cancelled() && github.ref == 'refs/heads/main' && needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}"
+imutate "publish guard on another branch" publish-guard "github.ref == 'refs/heads/main' && needs" "github.ref == 'refs/heads/dev' && needs"
 imutate "publish guard without the ref test" publish-guard " && github.ref == 'refs/heads/main'" ""
-imutate "publish guard weakened with || true" publish-guard "github.ref == 'refs/heads/main'
-    runs-on" "github.ref == 'refs/heads/main' || true
-    runs-on"
-imutate "publish guard allows pull_request_target" publish-guard "github.event_name != 'pull_request' &&" "github.event_name != 'x' &&"
+imutate "publish guard weakened with || true" publish-guard "needs.build.outputs.passed != '0' }}" "needs.build.outputs.passed != '0' || true }}"
+imutate "publish guard without the passed test" publish-guard " && needs.build.outputs.passed != '' && needs.build.outputs.passed != '0'" ""
+imutate "publish guard without !cancelled()" publish-guard "!cancelled() && " ""
+imutate "publish runs smoke.sh" image-publish-code "      - name: Log in to Docker Hub" '      - name: Log in to Docker Hub
+        run: bash docker-images/x/smoke.sh x'
+imutate "publish runs docker build" image-publish-code "      - name: Log in to Docker Hub" '      - name: Log in to Docker Hub
+        run: docker build -t x .'
+imutate "publish runs buildx build" image-publish-code "      - name: Log in to Docker Hub" '      - name: Log in to Docker Hub
+        run: docker buildx build -t x .'
+imutate "publish runs another repository script" image-publish-code "      - name: Log in to Docker Hub" '      - name: Log in to Docker Hub
+        run: bash scripts/ci/detect-images.sh'
+imutate "publish runs a script from scripts/vm" image-publish-code "      - name: Log in to Docker Hub" '      - name: Log in to Docker Hub
+        run: bash scripts/vm/runner.sh'
+imutate "publish pushes latest" image-publish-code "            docker push \"\$ref\"" "            docker push \"\$ref\"
+            docker push docker.io/sudtanj/\$name:latest"
 imutate "push trigger without branches" publish-push "    branches: [main]
 " ""
 imutate "push trigger on two branches" publish-push "branches: [main]" "branches: [main, dev]"
 imutate "push trigger on every branch" publish-push "branches: [main]" "branches: ['**']"
 imutate "push trigger with branches-ignore" publish-push "    branches: [main]" "    branches-ignore: [dev]"
 imutate "push trigger as a block list with another branch" publish-push "    branches: [main]" $'    branches:\n      - main\n      - dev'
-imutate "github.token outside the password line" github-token 'username: ${{ github.actor }}' 'username: ${{ github.token }}'
-imutate "github.token in a run block" github-token "run: docker push ghcr.io/example/gh-runner:test" 'run: echo ${{ github.token }}'
-imutate "github.token twice" github-token 'password: ${{ github.token }}' 'password: ${{ github.token }}
-          other: ${{ github.token }}'
-imutate "github.token passed to the build step" github-token '        run: docker build --load -t gh-runner:test images/gh-runner
+imutate "no pull_request trigger" image-trigger "  pull_request:
+    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/dockerhub-login.sh']
+" ""
+imutate "no workflow_dispatch trigger" image-trigger "  workflow_dispatch:" "  workflow_call:"
 
-  publish:' '        env:
-          T: ${{ github.token }}
-        run: docker build --load -t gh-runner:test images/gh-runner
+# rule 4 (FR-013): no ${{ inside a run: block
+imutate "expression in a run block" image-run-expr "            docker tag \"\$id\" \"\$ref\"" '            docker tag "$name:smoke" "${{ github.sha }}"'
+imutate "expression in a one-line run" image-run-expr '        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"' '        run: scripts/ci/dockerhub-login.sh "${{ env.X }}"'
+imutate "expression in the build loop" image-run-expr '          failed=()' '          failed=("${{ inputs.image }}")'
+img_pass "an expression in env: and with: is fine" "$img_base"
 
-  publish:'
-imutate "github.token on a password line of another action" github-token "      - uses: docker/login-action@$sha # v3" "      - uses: other/login-action@$sha # v3"
-imutate "cache-from" cache "run: docker build --load -t gh-runner:test images/gh-runner
-      - uses: docker/login-action" "run: docker build --cache-from type=registry,ref=x images/gh-runner
-      - uses: docker/login-action"
-imutate "cache-to" cache "      - name: Push" "      - name: Push
-        with:
-          cache-to: x"
-imutate "type=gha" cache "      - name: Push" "      - name: Push
-        run: docker buildx build --cache type=gha ."
-imutate "id-token in an image job" id-token "      packages: write" "      packages: write
-      id-token: write"
-imutate "pull_request_target in the image workflow" pull-request-target "  pull_request:" "  pull_request_target:"
-github_token_elsewhere="${base/'persist-credentials: false'/'token: ${{ github.token }}'}"
-must_fail "github.token in ci.yml" github-token "$github_token_elsewhere"
-must_fail "github.token in an image-named job of ci.yml" github-token "${base/'persist-credentials: false'/'password: ${{ github.token }}'}"
+# rule 5: DILU_RUNNER is one digest-pinned dilu-runner and joins the one-digest check
+imutate "DILU_RUNNER by tag" dilu-runner-pin "dilu-runner@sha256:$d1" "dilu-runner:latest"
+imutate "DILU_RUNNER digest too short" dilu-runner-pin "sha256:$d1" "sha256:${d1:0:63}"
+imutate "DILU_RUNNER another image" dilu-runner-pin "docker.io/sudtanj/dilu-runner@" "docker.io/library/ubuntu@"
+imutate "DILU_RUNNER missing" dilu-runner-pin "      DILU_RUNNER: docker.io/sudtanj/dilu-runner@sha256:$d1
+" ""
+imutate "DILU_RUNNER twice in publish" dilu-runner-pin "      DILU_RUNNER:" "      DILU_RUNNER: docker.io/sudtanj/dilu-runner@sha256:$d1
+      DILU_RUNNER:"
+imutate "login step does not pass DILU_RUNNER" image-publish-text "scripts/ci/dockerhub-login.sh \"\$DILU_RUNNER\"" "scripts/ci/dockerhub-login.sh"
+clear_state
+scan_workflow fixture <<<"$no_vm"
+scan_workflow "$image_workflow" <<<"${img_base//"$d1"/"$d2"}"
+cross_check
+if [[ "$(joined)" != *"[digest]"* ]]; then
+	echo "FAIL self-test: DILU_RUNNER on another digest than ci.yml should fail with [digest], got: ${msgs[*]:-nothing}"
+	st_fail=1
+fi
+clear_state
+scan_workflow fixture <<<"$no_vm"
+scan_workflow "$image_workflow" <<<"$img_base"
+cross_check
+if ((${#msgs[@]})); then
+	echo "FAIL self-test: DILU_RUNNER on the same digest as ci.yml should pass, got: ${msgs[*]}"
+	st_fail=1
+fi
+
+# rule 6 (AC-019): the default GH_RUNNER_DOCKERFILE path is a file
+api_good='dockerfile=${GH_RUNNER_DOCKERFILE:-tests/repo.sh}'
+api_msgs() { # text
+	clear_state
+	check_api_default fixture "$1"
+	joined
+}
+[[ -z $(api_msgs "$api_good") ]] || { echo "FAIL self-test: an existing default path should pass"; st_fail=1; }
+[[ $(api_msgs 'dockerfile=${GH_RUNNER_DOCKERFILE:-images/gh-runner/Dockerfile}') == *"[api-default]"* ]] ||
+	{ echo "FAIL self-test: the old images/ default must fail"; st_fail=1; }
+[[ $(api_msgs 'dockerfile=${GH_RUNNER_DOCKERFILE:-docker-images/no-such/Dockerfile}') == *"[api-default]"* ]] ||
+	{ echo "FAIL self-test: a missing default path must fail"; st_fail=1; }
+[[ $(api_msgs 'dockerfile=x') == *"[api-default]"* ]] || { echo "FAIL self-test: no default must fail"; st_fail=1; }
+
+# rule 7 (AC-026): the concurrency group uses run_id outside pull requests; only pull requests cancel
+imutate "group without run_id" image-concurrency "|| github.run_id }}" "|| github.ref }}"
+imutate "group by ref only" image-concurrency "group: docker-images-\${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || github.run_id }}" 'group: docker-images-${{ github.ref }}'
+imutate "group ignores the event name" image-concurrency "github.event_name == 'pull_request' && format('pr-{0}', github.ref) || github.run_id" "github.run_id"
+imutate "cancel-in-progress always" image-concurrency 'cancel-in-progress: ${{ github.event_name == '"'pull_request'"' }}' "cancel-in-progress: true"
+imutate "cancel-in-progress never" image-concurrency 'cancel-in-progress: ${{ github.event_name == '"'pull_request'"' }}' "cancel-in-progress: false"
+imutate "cancel-in-progress on push" image-concurrency "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "cancel-in-progress: \${{ github.event_name == 'push' }}"
+imutate "no concurrency block" image-concurrency "concurrency:" "x-concurrency:"
+
+# rule 8 (AC-005): the build loop records a failure and goes on; no set -e, exit, break or return in it
+imutate "build loop with set -e" image-loop "          failed=()
+          passed=()" "          set -e
+          failed=()
+          passed=()"
+imutate "build with set -eu" image-loop "          failed=()
+          passed=()" "          set -eu
+          failed=()
+          passed=()"
+imutate "build with set -o errexit" image-loop "          failed=()
+          passed=()" "          set -o errexit
+          failed=()
+          passed=()"
+imutate "build loop exits on a failed build" image-loop "              failed+=(\"\$name\")
+              continue
+            fi
+            if [[ -f" "              failed+=(\"\$name\")
+              exit 1
+            fi
+            if [[ -f"
+imutate "build loop exits after a failed smoke test" image-loop '              bash "docker-images/$name/smoke.sh" "$name:smoke" </dev/null || { failed+=("$name"); continue; }' '              bash "docker-images/$name/smoke.sh" "$name:smoke" || exit 1'
+imutate "build loop breaks" image-loop '              docker image inspect "$name:smoke" </dev/null >/dev/null || { failed+=("$name"); continue; }' '              docker image inspect "$name:smoke" >/dev/null || break'
+iall "build loop never fills the failed list" image-loop 'failed+=' 'seen+='
+imutate "no loop around buildx build" image-loop "          while IFS= read -r name; do
+            if ! docker buildx build" "          if true; then
+            if ! docker buildx build"
+
+# AC-010: smoke.sh if present, else docker image inspect; the artifact is one day, and empty is an error
+iall "no smoke.sh in build" image-build-text "smoke.sh" "check.sh"
+imutate "no docker image inspect fallback" image-build-text '              docker image inspect "$name:smoke" </dev/null >/dev/null || { failed+=("$name"); continue; }' '              true'
+imutate "artifact kept for 5 days" image-build-text "retention-days: 1" "retention-days: 5"
+imutate "artifact upload may find nothing" image-build-text "          if-no-files-found: error
+" ""
+imutate "build does not write passed" image-build-text '          echo "passed=${#passed[@]}" >>"$GITHUB_OUTPUT"
+' ""
+imutate "build has no job outputs" image-build-text "    outputs:
+      passed: \${{ steps.loop.outputs.passed }}
+" ""
+imutate "build does not call the detect script" image-build-text "bash scripts/ci/detect-images.sh" "ls docker-images"
+imutate "build drops the GIT_REVISION argument" image-build-text '--build-arg "GIT_REVISION=$GITHUB_SHA" ' ""
+imutate "artifact upload may conflict on re-run" image-build-text "          overwrite: true
+" ""
+imutate "buildx build may read the name list" image-loop ' "docker-images/$name" </dev/null; then' ' "docker-images/$name"; then'
+
+# step order and live-behaviour text checks in publish (AC-003, 006, 007, 027)
+imutate "no image ID check" image-publish-text "docker load" "docker import"
+imutate "publish does not re-validate names" image-publish-text '[[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || continue' 'true'
+imutate "publish pushes with a wrong tag" image-publish-text 'sha-${GITHUB_SHA::12}' 'sha-${GITHUB_SHA}'
+imutate "publish does not read the digest back" image-publish-text "Manifest.Digest" "Manifest.Size"
+imutate "publish writes no summary" image-publish-text 'echo done >>"$GITHUB_STEP_SUMMARY"' "echo done"
+imutate "publish never logs out" image-publish-text "          docker logout docker.io
+" ""
+imutate "publish keeps the Docker config" image-publish-text '          rm -rf "$DOCKER_CONFIG"
+          unset DOCKER_CONFIG
+' ""
+imutate "login step after the push" image-order '      - name: Log in to Docker Hub
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"
+      - name: Push and verify
+        run: |
+          while IFS== read -r name id; do
+            ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
+            docker tag "$id" "$ref"
+            docker push "$ref"
+            docker buildx imagetools inspect "$ref" --format '"'{{.Manifest.Digest}}'"'
+          done <"$RUNNER_TEMP/images/ids.txt"' '      - name: Push and verify
+        run: |
+          while IFS== read -r name id; do
+            ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
+            docker tag "$id" "$ref"
+            docker push "$ref"
+            docker buildx imagetools inspect "$ref" --format '"'{{.Manifest.Digest}}'"'
+          done <"$RUNNER_TEMP/images/ids.txt"
+      - name: Log in to Docker Hub
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"'
+imutate "ID check moved after the login" image-order '      - name: Load the images and check their IDs
+        run: |
+          while IFS== read -r name id; do
+            [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || continue
+            docker load -i "$RUNNER_TEMP/images/$name.tar"
+          done <"$RUNNER_TEMP/images/ids.txt"
+      - name: Log in to Docker Hub
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"' '      - name: Log in to Docker Hub
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"
+      - name: Load the images and check their IDs
+        run: |
+          while IFS== read -r name id; do
+            [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || continue
+            docker load -i "$RUNNER_TEMP/images/$name.tar"
+          done <"$RUNNER_TEMP/images/ids.txt"'
+imutate "logout step without if: always()" image-logout "        if: always()
+" ""
+imutate "logout step only on success" image-logout "        if: always()" "        if: success()"
+img_pass "logout step with always() in an expression is fine" "${img_base/"        if: always()"/'        if: ${{ always() }}'}"
+imutate "logout removed" image-order '          docker logout docker.io
+          rm -rf "$DOCKER_CONFIG"' '          rm -rf "$DOCKER_CONFIG"'
+imutate "no anonymous inspect after logout" image-order '          docker buildx imagetools inspect "docker.io/sudtanj/gh-runner@sha256:0"
+' ""
+imutate "anonymous inspect before logout" image-order '          docker logout docker.io
+          rm -rf "$DOCKER_CONFIG"
+          unset DOCKER_CONFIG
+          docker buildx imagetools inspect "docker.io/sudtanj/gh-runner@sha256:0"' '          docker buildx imagetools inspect "docker.io/sudtanj/gh-runner@sha256:0"
+          docker logout docker.io
+          rm -rf "$DOCKER_CONFIG"
+          unset DOCKER_CONFIG'
+imutate "digest check before the push" image-order '            docker push "$ref"
+            docker buildx imagetools inspect "$ref" --format '"'{{.Manifest.Digest}}'" '            docker buildx imagetools inspect "$ref" --format '"'{{.Manifest.Digest}}'"'
+            docker push "$ref"'
+
+# the login script's text (AC-003, 006, 007, 027, 028)
+read -r -d '' login_base <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+umask 077
+out=$(docker run --rm --cap-drop ALL --security-opt no-new-privileges -e BWS_ACCESS_TOKEN --entrypoint /usr/local/bin/bws "$1" secret list -o json)
+token=$(printf '%s' "$out" | jq -r '.[0].value')
+echo "::add-mask::$token"
+[[ $(printf '%s' "$out" | jq -r '.[0].key') == DOCKERHUB_TOKEN ]] || exit 1
+cfg=$RUNNER_TEMP/docker-cfg
+DOCKER_CONFIG=$cfg
+echo "DOCKER_CONFIG=$cfg" >>"$GITHUB_ENV"
+printf '%s' "$token" | docker login docker.io -u sudtanj --password-stdin
+EOF
+login_msgs() { # text
+	clear_state
+	check_login_script fixture "$1"
+	joined
+}
+login_bad() { # name tag text
+	[[ $(login_msgs "$3") == *"[$2]"* ]] || { echo "FAIL self-test: $1 should fail with [$2]"; st_fail=1; }
+}
+[[ -z $(login_msgs "$login_base") ]] || { echo "FAIL self-test: the good login script should pass: $(login_msgs "$login_base")"; st_fail=1; }
+login_bad "no --password-stdin" login-text "${login_base/--password-stdin/-p x}"
+login_bad "no ::add-mask::" login-text "${login_base/::add-mask::/mask }"
+login_bad "no --cap-drop ALL" login-text "${login_base/--cap-drop ALL/}"
+login_bad "no-new-privileges missing" login-text "${login_base/--security-opt no-new-privileges/}"
+login_bad "bws path missing" login-text "${login_base//\/usr\/local\/bin\/bws/bws}"
+login_bad "no umask 077" login-text "${login_base/umask 077/umask 022}"
+login_bad "no DOCKERHUB_TOKEN key check" login-text "${login_base//DOCKERHUB_TOKEN/OTHER}"
+login_bad "no DOCKER_CONFIG" login-text "${login_base//DOCKER_CONFIG/CFG}"
+login_bad "no GITHUB_ENV" login-text "${login_base/GITHUB_ENV/GITHUB_OUT}"
+login_bad "wrong user" login-text "${login_base/-u sudtanj/-u root}"
+login_bad "set -x" login-text "${login_base/set -euo pipefail/set -euxo pipefail}"
+login_bad "set -x on its own line" login-text "${login_base/umask 077/umask 077$'\n'set -x}"
+login_bad "set -o xtrace" login-text "${login_base/umask 077/umask 077$'\n'set -o xtrace}"
+login_bad "mask after the login" login-order "${login_base/echo \"::add-mask::\$token\"/}"$'\n''echo "::add-mask::$token"'
+login_bad "umask after the Docker config" login-order "${login_base/umask 077$'\n'/}"$'\numask 077'
+
 must_fail "checkout without persist-credentials in ci.yml-style job" persist-credentials "${base/$'        with:\n          persist-credentials: false\n      - name: Tests'/$'      - name: Tests'}"
 ((st_fail)) && fail=1
 if ((!fail)); then
