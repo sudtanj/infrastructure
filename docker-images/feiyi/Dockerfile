@@ -1,5 +1,5 @@
 # feiyi: Rust Paseo daemon + native Claude Code CLI + native Codex CLI on Alpine, amd64 only.
-# Every download is pinned by a SHA-256. The five pins arrive as build arguments from versions.env
+# Every download is pinned by a SHA-256. The five pins arrive as build arguments from the pins file
 # (see scripts/ci/image-inputs.sh); there are no defaults, so an unset pin fails the build.
 
 FROM alpine:3.23 AS codex
