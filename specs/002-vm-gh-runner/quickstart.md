@@ -75,7 +75,7 @@ Use when the runner shows Offline for good, was deleted, or its credentials are 
 ## Removal (rollback of the runner)
 
 1. Delete `gce-e2micro` in the repository's runner settings.
-2. On the VM: `sudo docker rm -f gh-runner`; optionally `sudo docker volume rm gh-runner-state gh-runner-work`; `sudo swapoff /mnt/stateful_partition/swapfile && sudo rm /mnt/stateful_partition/swapfile`; delete the seven firewall rules (`sudo iptables -D ...`, each as listed in plan.md "Firewall rules").
+2. On the VM: `sudo docker rm -f gh-runner`; optionally `sudo docker volume rm gh-runner-state gh-runner-work`; `sudo swapoff /mnt/stateful_partition/swapfile && sudo rm /mnt/stateful_partition/swapfile`; delete the eight firewall rules (`sudo iptables -D ...`, each as listed in plan.md "Firewall rules").
 3. `gcloud compute instances remove-metadata <vm> --zone <zone> --project <project> --keys startup-script`.
 4. Remove the Bitwarden secrets and revoke the PAT.
 5. Revert PR2 so CI stops running the second session and the weekly schedule stops; until then they re-create or complain about the runner.
