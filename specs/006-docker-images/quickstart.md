@@ -34,7 +34,7 @@ Run the workflow from `main` with `workflow_dispatch`, leaving `image` empty to 
 
 ## Add an image
 
-Create `docker-images/<name>/Dockerfile` and, optionally, `smoke.sh` (it receives the built image tag as `$1`). The name must match `^[a-z0-9]+([._-][a-z0-9]+)*$`. Create `sudtanj/<name>` as a public repository on Docker Hub, then open a pull request.
+Create `docker-images/<name>/Dockerfile` and, optionally, `smoke.sh` (it receives the built image tag as `$1`). The name must match `^[a-z0-9]+([_-][a-z0-9]+)*$`. Create `sudtanj/<name>` as a public repository on Docker Hub, then open a pull request.
 
 ## PR 2 (follow-up, not part of PR 1's acceptance)
 

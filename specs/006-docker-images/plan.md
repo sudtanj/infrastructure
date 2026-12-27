@@ -74,7 +74,7 @@ Prints one name per line on stdout, writes nothing to `GITHUB_OUTPUT`, and exits
 Rules applied after the candidates exist:
 
 - Diff output is read with `read -r -d ''` (NUL separated, so a newline in a path is safe). The first path component after `docker-images/` is the candidate; a path with no second `/`, or outside `docker-images/`, gives none.
-- A candidate with no `Dockerfile` (deleted, shared files) is skipped. A candidate with a `Dockerfile` whose name fails `^[a-z0-9]+([._-][a-z0-9]+)*$` fails the run. The name is validated before it is printed to stdout or used anywhere.
+- A candidate with no `Dockerfile` (deleted, shared files) is skipped. A candidate with a `Dockerfile` whose name fails `^[a-z0-9]+([_-][a-z0-9]+)*$` fails the run. The name is validated before it is printed to stdout or used anywhere.
 - Bad names are reported with `printf %q` on stderr, behind the fixed prefix `detect-images: invalid image folder name: `. The prefix means a hostile name beginning with `::` is not at the start of a line, so it cannot become a workflow command.
 - Output is sorted and unique. The functions `has_dockerfile`, `all_images` (glob of `docker-images/*/`) and the `git` calls are separate so tests can replace them. The `main` body runs only when the file is executed, not sourced.
 

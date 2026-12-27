@@ -130,7 +130,7 @@ The owner creates `docker-images/<name>/Dockerfile` (and optionally `smoke.sh`).
 - **FR-002**: The workflow MUST select only images whose folder changed between the base and head commits: the parent of the pull request's merge commit, or the push's previous commit.
 - **FR-003**: A base that is all zeros, empty, not 40 hex characters or unfetchable MUST select all images.
 - **FR-004**: A change to the workflow file or the selection script MUST select all images on `pull_request` and `workflow_dispatch`, and MUST NOT on `push`.
-- **FR-005**: A folder with no `Dockerfile` MUST be skipped. A folder with a `Dockerfile` and a name that does not match `^[a-z0-9]+([._-][a-z0-9]+)*$` MUST fail the run. Names are printed only escaped.
+- **FR-005**: A folder with no `Dockerfile` MUST be skipped. A folder with a `Dockerfile` and a name that does not match `^[a-z0-9]+([_-][a-z0-9]+)*$` MUST fail the run. Names are printed only escaped.
 - **FR-006**: A manual run MUST accept an optional image name: empty selects all, a name selects that one, an invalid or unknown name fails before anything is written.
 - **FR-007**: Each selected image MUST be built; if `smoke.sh` exists it MUST run against the built image; if not, `docker image inspect` on the built image is the check. One image failing MUST NOT stop the others, and the run MUST end failed.
 - **FR-008**: The `build` job MUST run on every event, read no secret, use no environment, and exit green on an empty selection.
