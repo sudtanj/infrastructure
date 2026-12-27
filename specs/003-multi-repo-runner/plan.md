@@ -250,7 +250,7 @@ All `say` lines name repositories by position. A failure message never contains 
 
 ```text
 GHR_FW: metadata udp 53 accept, metadata tcp 53 accept, metadata reject,
-        10.0.0.0/8 reject, 172.16.0.0/12 reject, 192.168.0.0/16 reject,
+        the three RFC 1918 blocks reject (as 002),
         100.64.0.0/10 reject                                   (new: tailscale CGNAT)
 GHR_IN: docker0 NEW conntrack reject                           (as 002)
 GHR_FW6 (only where ip6tables has DOCKER-USER): -i docker0 -d fd7a:115c:a1e0::/48 -j REJECT   (new)
