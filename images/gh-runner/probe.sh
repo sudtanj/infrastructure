@@ -3,6 +3,9 @@
 # targets to refuse a connection at once: the metadata server over IPv4 and over IPv6, and port 22 on
 # the container's default gateway (the host's sshd), skipped when there is no default route.
 # A lost firewall rule makes one of them connect or hang, and the runner or job fails closed.
+# RFC 1918 rejection is not probed directly: the boot and run scripts fill both chains first and insert the
+# jumps last, so a refused metadata connect implies the RFC 1918 rejects are live. Keep the jumps last in
+# the build order of scripts/vm/boot.sh and scripts/vm/runner.sh, or that implication no longer holds.
 # Exit status 1 of the connect also covers ENETUNREACH (no route); that is safe, nothing is reachable.
 
 # refused HOST PORT: 0 when the connect fails with status 1 within 1 second (not a hang, not a connect).
