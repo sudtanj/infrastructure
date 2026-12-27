@@ -68,6 +68,12 @@ docker() {
 		return 0
 		;;
 	stop) [[ -z ${STUB_STOP_FAIL:-} ]] || return 1 ;;
+	rename)
+		[[ "$2 $3" == "gh-runner gh-runner-old" ]] && printf 1 >"$STUB_LOG.ren"
+		[[ "$2 $3" == "gh-runner-old gh-runner" ]] && : >"$STUB_LOG.ren"
+		[[ -n ${STUB_RENAME_RACE:-} && "$2" == gh-runner ]] && return 1
+		return 0
+		;;
 	version) [[ -z ${STUB_DOCKER_DOWN:-} ]] && echo 25.0.0 || return 1 ;;
 	pull) [[ -z ${STUB_FAIL_PULL:-} ]] || return 1 ;;
 	image)
@@ -80,11 +86,11 @@ docker() {
 		[[ -n ${STUB_TOP_FAIL:-} || (-n ${STUB_HEALTH_FAIL:-} && -s $STUB_LOG.new) ]] && return 1
 		printf 'PID CMD\n1 Runner.Listener\n%s\n' "${STUB_BUSY:+2 Runner.Worker}" ;;
 	inspect)
-		if [[ -n ${STUB_OLD_ONLY:-} ]]; then
-			[[ "$*" == *gh-runner-old* ]] || return 1
-		else
-			[[ -n ${STUB_CONTAINER:-} ]] || return 1
-		fi
+		local have_new=0 have_old=0
+		[[ -n ${STUB_CONTAINER:-} ]] && have_new=1
+		[[ -n ${STUB_OLD:-} ]] && have_old=1
+		[[ -n ${STUB_OLD_ONLY:-} || -s $STUB_LOG.ren ]] && { have_new=0; have_old=1; }
+		if [[ "$*" == *gh-runner-old* ]]; then ((have_old)) || return 1; else ((have_new)) || return 1; fi
 		case "$*" in
 		*RestartPolicy*) echo "${STUB_POLICY:-on-failure 5}" ;;
 		*Labels*) echo "${STUB_LABEL:-$STUB_REV}" ;;
@@ -210,6 +216,7 @@ make_copy() {
 	s=${s//"/mnt/stateful_partition/swapfile"/$swapf}
 	s=${s//"/proc/sys/vm/swappiness"/$swappf}
 	s=${s//"/var/lib/vm-runner/docker"/$statef}
+	s=${s//"/run/ghr-fw.lock"/$dir/$id.fwlock}
 	printf '%s' "$s"
 }
 
@@ -220,6 +227,7 @@ run_copy() {
 	: >"$stublog"
 	: >"$stublog.n"
 	: >"$stublog.fw"
+	: >"$stublog.ren"
 	: >"$stublog.new"
 	: >"$runlog"
 	printf '%s\n' "$text" >"$copy"
@@ -539,6 +547,35 @@ if [[ -f $runner ]]; then
 	[[ $runner_text == *'journalctl --vacuum-size=64M 2>&1'* ]] || bad "the vacuum output must include stderr"
 	[[ $runner_text == *'trap on_signal TERM HUP INT'* ]] || bad "a TERM, HUP or INT must roll back too"
 
+	t AC-003 "a stop followed by a rename the trap saw only half of: the old container is renamed back before it is started"
+	STUB_LABEL=0-old STUB_RENAME_RACE=1 RT= RR= run_copy "$text"
+	((rc != 0 && rc != 75)) || bad "exit $rc, want a failure"
+	a=$(idx 'docker rename gh-runner gh-runner-old*')
+	b=$(idx 'docker rename gh-runner-old gh-runner*')
+	c=$(idx 'docker start gh-runner*')
+	((a >= 0 && b > a && c > b)) || bad "rename away $a, rename back $b, start $c"
+	[[ $(idx 'docker rm -f gh-runner') == -1 ]] || bad "the old container was removed"
+
+	t AC-003 "both containers present and gh-runner running: the stale gh-runner-old is removed"
+	STUB_OLD=1 RT= RR= run_copy "$text"
+	[[ $(idx 'docker rm -f gh-runner-old*') != -1 && $out == *'recover changed'* ]] || bad "the stale gh-runner-old stayed: $out"
+	[[ $(idx 'docker run -d*') == -1 ]] || bad "a stale old container caused a replacement"
+
+	t AC-009 "a missing DOCKER-USER chain stops a running container before the run fails"
+	STUB_NO_CHAIN=1 RT= RR= run_copy "$text"
+	((rc != 0)) || bad "a missing chain did not fail the run"
+	[[ $(idx 'docker stop gh-runner*') != -1 ]] || bad "the container was left running without a firewall chain"
+	[[ $(idx 'docker start*') == -1 ]] || bad "a container was started"
+
+	t AC-009 "the firewall rebuild runs under the lock file; a converged run never takes it"
+	RT= RR= run_copy "$text"
+	[[ $(idx 'flock -w*') == -1 ]] || bad "a converged run took the firewall lock"
+	STUB_MISSING="$fw_c" RT= RR= run_copy "$text"
+	[[ $(idx 'flock -w 120 8') != -1 ]] || bad "the rebuild did not take the firewall lock"
+	a=$(idx 'flock -w 120 8')
+	b=$(idx 'iptables* -F *')
+	((b > a)) || bad "the rules were flushed before the lock was held (lock $a, flush $b)"
+
 	t AC-004 "the flock stub answering 1: exit 75, 'vm-runner: busy', no docker call (I15)"
 	STUB_FLOCK_RC=1 run_copy "$text"
 	[[ $rc == 75 ]] || bad "exit $rc, want 75"
@@ -810,6 +847,23 @@ if [[ -f $boot ]]; then
 	[[ ${out%%$'\n'*} == "vm-boot: rev $barg" ]] || bad "the first line must still be the rev"
 	[[ $out == *'vm-boot: '*chain* ]] || bad "no line about the chain: $out"
 	unset STUB_NO_CHAIN
+
+	t AC-021 "the chain never appears and the container runs: it is stopped, not left unprotected"
+	STUB_RUNNING=true STUB_NO_CHAIN=1 run_copy "$bcopy"
+	[[ $rc == 0 && $(idx 'docker stop gh-runner*') != -1 && $(idx 'docker start*') == -1 ]] || bad "a running container was left running without the chain (rc $rc)"
+	unset STUB_NO_CHAIN
+
+	t AC-021 "a rebuild takes the firewall lock first"
+	absent
+	boot_present
+	run_copy "$bcopy"
+	a=$(idx 'flock -w 120 8')
+	b=$(idx 'iptables* -F *')
+	((a >= 0 && b > a)) || bad "boot.sh flushed before taking the lock (lock $a, flush $b)"
+	export STUB_RULES=1
+	run_copy "$bcopy"
+	[[ $(idx 'flock -w*') == -1 ]] || bad "boot.sh took the lock with the rules present"
+	unset STUB_RULES
 
 	t AC-021 "swap activated when the file exists and is not on; swappiness written 20; no network call"
 	printf 'x' >"$swapf"

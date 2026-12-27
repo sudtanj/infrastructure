@@ -5,7 +5,7 @@
 # an on-failure policy, so this script re-applies both and only then starts the runner container.
 # It makes no network call, never creates the swap file or the container, and always exits 0.
 # Bump BOOT_REV on every change; runner.sh compares it with the rev in the startup-script journal.
-BOOT_REV=2
+BOOT_REV=3
 main() {
 	echo "vm-boot: rev $BOOT_REV"
 	local swapfile=/mnt/stateful_partition/swapfile swappiness=/proc/sys/vm/swappiness wait_tries=60
@@ -45,6 +45,8 @@ main() {
 	done
 
 	if ((!ready)); then
+		# Without the chain nothing confines the runner: it is stopped, not left running.
+		timeout 45 docker stop gh-runner >/dev/null 2>&1 || true
 		echo "vm-boot: DOCKER-USER chain wait timed out"
 	elif fw_complete; then
 		rules_ok=1
@@ -54,20 +56,28 @@ main() {
 		if [[ $(timeout 60 docker inspect --format '{{.State.Running}}' gh-runner 2>/dev/null) == true ]]; then
 			timeout 45 docker stop gh-runner >/dev/null || true
 		fi
+		# One rebuild at a time with runner.sh; whoever gets the lock second finds the set complete.
 		rules_ok=1
-		for i in GHR_FW GHR_IN; do
-			iptables -w -N "$i" 2>/dev/null || true
-			iptables -w -F "$i" || rules_ok=0
-		done
-		for i in "${!rules[@]}"; do
-			# shellcheck disable=SC2086
-			iptables -w -A "${chains[i]}" ${rules[i]} || rules_ok=0
-		done
-		for i in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
-			if iptables -w -C "${i%%:*}" -j "${i##*:}" 2>/dev/null; then iptables -w -D "${i%%:*}" -j "${i##*:}" || rules_ok=0; fi
-			iptables -w -I "${i%%:*}" 1 -j "${i##*:}" || rules_ok=0
-		done
-		fw_complete || rules_ok=0
+		if exec 8>/run/ghr-fw.lock && flock -w 120 8; then
+			if ! fw_complete; then
+				for i in GHR_FW GHR_IN; do
+					iptables -w -N "$i" 2>/dev/null || true
+					iptables -w -F "$i" || rules_ok=0
+				done
+				for i in "${!rules[@]}"; do
+					# shellcheck disable=SC2086
+					iptables -w -A "${chains[i]}" ${rules[i]} || rules_ok=0
+				done
+				for i in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
+					if iptables -w -C "${i%%:*}" -j "${i##*:}" 2>/dev/null; then iptables -w -D "${i%%:*}" -j "${i##*:}" || rules_ok=0; fi
+					iptables -w -I "${i%%:*}" 1 -j "${i##*:}" || rules_ok=0
+				done
+			fi
+			exec 8>&-
+			fw_complete || rules_ok=0
+		else
+			rules_ok=0
+		fi
 		if ((rules_ok)); then echo "vm-boot: rules added"; else echo "vm-boot: rules failed"; fi
 	fi
 

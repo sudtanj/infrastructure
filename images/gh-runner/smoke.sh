@@ -8,6 +8,7 @@
 # and a stray process.
 set -euo pipefail
 img=${1:?usage: smoke.sh <image>}
+# A Dependabot base-image bump may need these ceilings raised.
 max_unpacked=$((651 * 1000 * 1000))
 max_packed=$((225 * 1000 * 1000))
 tmp=$(mktemp -d)
@@ -81,26 +82,34 @@ done
 
 "${run[@]}" --tmpfs /home/runner/_work:uid=10001,size=3g --entrypoint bash "$img" -c '
 	w=/home/runner/_work
-	mkdir -p $w/job1 $w/_tool/x $w/_actions/y $w/_other $w/_temp $w/_home
+	mkdir -p $w/job1 $w/_tool/x $w/_actions/y $w/_other $w/_temp $w/_home/go/pkg
 	: >$w/job1/file
-	: >$w/_home/cache
+	: >$w/_home/go/pkg/mod
+	chmod -R a-w $w/_home/go
+	# job-started leaves the job'\''s own workspace and actions alone, empties HOME (read-only tree included)
+	/opt/gh-runner/clean.sh start
+	[[ -d $w/job1 && -d $w/_actions/y && -d $w/_tool/x && -d $w/_temp ]] || { echo "clean start removed the workspace, _actions, _tool or _temp"; exit 1; }
+	[[ -d $w/_home && -z $(ls -A $w/_home) ]] || { echo "clean start did not empty _home"; exit 1; }
+	# a process that respawns its child, and one stray
+	bash -c "while :; do sleep 300; done" &
+	loop=$!
 	sleep 300 &
 	pid=$!
-	/opt/gh-runner/clean.sh
-	[[ ! -e $w/job1 ]] || { echo "workspace survived"; exit 1; }
-	[[ -d $w/_tool/x && -d $w/_actions/y ]] || { echo "_tool or _actions removed without check-disk"; exit 1; }
-	[[ -d $w/_home && -z $(ls -A $w/_home) ]] || { echo "_home not emptied"; exit 1; }
-	/opt/gh-runner/clean.sh check-disk
-	[[ ! -e $w/_tool && ! -e $w/_actions && ! -e $w/_other ]] || { echo "check-disk left an underscore directory"; exit 1; }
-	[[ -d $w/_temp ]] || { echo "check-disk removed _temp"; exit 1; }
-	kill -0 $pid
 	/opt/gh-runner/hooks/job-completed.sh
 	rc=0
 	wait $pid || rc=$?
 	((rc == 137)) || { echo "stray process survived (wait gave $rc)"; exit 1; }
 	rc=0
+	wait $loop || rc=$?
+	((rc == 137)) || { echo "respawning process survived (wait gave $rc)"; exit 1; }
+	[[ ! -e $w/job1 && ! -e $w/_actions && ! -e $w/_tool && ! -e $w/_other ]] || { echo "job-completed left the workspace or an underscore directory"; exit 1; }
+	[[ -d $w/_temp ]] || { echo "job-completed removed _temp"; exit 1; }
+	# job-started fails closed without egress, before it touches anything
+	mkdir -p $w/_actions/y $w/job2
+	rc=0
 	/opt/gh-runner/hooks/job-started.sh 2>/dev/null || rc=$?
 	((rc == 1)) || { echo "job-started must fail closed without egress, got $rc"; exit 1; }
+	[[ -d $w/_actions/y && -d $w/job2 ]] || { echo "job-started removed the job'\''s actions or workspace"; exit 1; }
 ' || fail "hooks"
 
 unpacked=$(docker image inspect --format '{{.Size}}' "$img")

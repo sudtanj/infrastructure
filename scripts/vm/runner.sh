@@ -25,7 +25,13 @@ main() {
 	# restore_old puts the old container back, so a failed replacement does not leave the runner down.
 	restore_old() {
 		case $phase in
-		1) docker start gh-runner || true ;;
+		1)
+			# The stop may have been followed by a rename the trap saw only half of.
+			if ! docker inspect gh-runner >/dev/null 2>&1 && docker inspect gh-runner-old >/dev/null 2>&1; then
+				docker rename gh-runner-old gh-runner || true
+			fi
+			docker start gh-runner || true
+			;;
 		2)
 			docker rm -f gh-runner || true
 			docker rename gh-runner-old gh-runner || true
@@ -53,7 +59,7 @@ main() {
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
 	# The digest below is a placeholder: it is replaced by the first published digest (task T012).
 	local image="ghcr.io/sudtanj/gh-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-	local CONFIG_REV=1 BOOT_REV_EXPECTED=2
+	local CONFIG_REV=1 BOOT_REV_EXPECTED=3
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
 	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition
 	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
@@ -108,9 +114,14 @@ main() {
 
 	# A run killed between the rename and the removal leaves only gh-runner-old: put it back first.
 	step=recover
-	if ! timeout 60 docker inspect "$name" >/dev/null 2>&1 && timeout 60 docker inspect gh-runner-old >/dev/null 2>&1; then
-		timeout 60 docker rename gh-runner-old "$name"
-		say "$step changed"
+	if timeout 60 docker inspect gh-runner-old >/dev/null 2>&1; then
+		if ! timeout 60 docker inspect "$name" >/dev/null 2>&1; then
+			timeout 60 docker rename gh-runner-old "$name"
+			say "$step changed"
+		elif [[ $(timeout 60 docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
+			timeout 60 docker rm -f gh-runner-old >/dev/null
+			say "$step changed"
+		fi
 	fi
 
 	# new_swap HOW: builds, formats and activates the swap file with fallocate or dd.
@@ -158,7 +169,12 @@ main() {
 	}
 
 	step=firewall
-	iptables -w -n -L DOCKER-USER >/dev/null 2>&1 || { say "firewall: no DOCKER-USER chain"; exit 1; }
+	if ! iptables -w -n -L DOCKER-USER >/dev/null 2>&1; then
+		# Without the chain nothing confines the runner: stop it rather than leave it running.
+		timeout 45 docker stop "$name" >/dev/null 2>&1 || true
+		say "firewall: no DOCKER-USER chain"
+		exit 1
+	fi
 	if fw_complete; then
 		say "$step unchanged"
 	else
@@ -168,18 +184,24 @@ main() {
 			wait_idle
 			timeout 45 docker stop "$name" >/dev/null
 		fi
-		for i in GHR_FW GHR_IN; do
-			iptables -w -N "$i" 2>/dev/null || true
-			iptables -w -F "$i"
-		done
-		for i in "${!rules[@]}"; do
-			# shellcheck disable=SC2086
-			iptables -w -A "${chains[i]}" ${rules[i]}
-		done
-		for i in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
-			if iptables -w -C "${i%%:*}" -j "${i##*:}" 2>/dev/null; then iptables -w -D "${i%%:*}" -j "${i##*:}"; fi
-			iptables -w -I "${i%%:*}" 1 -j "${i##*:}"
-		done
+		# One rebuild at a time with boot.sh; whoever gets the lock second finds the set complete.
+		exec 8>/run/ghr-fw.lock
+		flock -w 120 8 || { say "firewall: lock busy"; exit 1; }
+		if ! fw_complete; then
+			for i in GHR_FW GHR_IN; do
+				iptables -w -N "$i" 2>/dev/null || true
+				iptables -w -F "$i"
+			done
+			for i in "${!rules[@]}"; do
+				# shellcheck disable=SC2086
+				iptables -w -A "${chains[i]}" ${rules[i]}
+			done
+			for i in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
+				if iptables -w -C "${i%%:*}" -j "${i##*:}" 2>/dev/null; then iptables -w -D "${i%%:*}" -j "${i##*:}"; fi
+				iptables -w -I "${i%%:*}" 1 -j "${i##*:}"
+			done
+		fi
+		exec 8>&-
 		fw_complete || { say "firewall: the rules are not in place after the repair"; exit 1; }
 		say "$step changed"
 	fi

@@ -29,15 +29,21 @@ register() {
 		echo "vm-runner-image: registration failed" >&2
 		exit 1
 	}
-	# Root holds only CAP_CHOWN here: it can neither overwrite a 0400 file owned by uid 10001 nor chmod
-	# a file after giving it away. So each file is removed, written under a temp name, set to 0400, handed
-	# over, then renamed into place; old and new credentials never mix.
+	# Root holds only CAP_CHOWN here: it cannot chmod a file after giving it away, and it cannot overwrite a
+	# 0400 file owned by uid 10001. So all three files are staged under temp names (0400, handed over), and
+	# only when every one is staged are they renamed into place. A failed staging leaves the old set whole.
 	for f in .runner .credentials .credentials_rsaparams; do
-		rm -f "/state/$f" "/state/$f.new"
-		cp "$f" "/state/$f.new"
-		chmod 0400 "/state/$f.new"
-		chown 10001:10001 "/state/$f.new"
-		mv "/state/$f.new" "/state/$f"
+		rm -f "/state/$f.new"
+	done
+	for f in .runner .credentials .credentials_rsaparams; do
+		{ cp "$f" "/state/$f.new" && chmod 0400 "/state/$f.new" && chown 10001:10001 "/state/$f.new"; } || {
+			rm -f /state/.runner.new /state/.credentials.new /state/.credentials_rsaparams.new
+			echo "vm-runner-image: staging the credentials failed" >&2
+			exit 1
+		}
+	done
+	for f in .runner .credentials .credentials_rsaparams; do
+		mv -f "/state/$f.new" "/state/$f"
 	done
 	echo registered
 }

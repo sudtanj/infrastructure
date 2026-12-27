@@ -1,6 +1,6 @@
 #!/bin/bash
-# Runner job-completed hook: wipes the workspace and kills what the job left running. Never fails the job.
+# Runner job-completed hook: kills what the job left running, then wipes the workspace. Never fails the job.
 here=${BASH_SOURCE[0]%/*}/..
-"$here/clean.sh" || true
 "$here/reap.sh" || true
+"$here/clean.sh" || true
 exit 0
