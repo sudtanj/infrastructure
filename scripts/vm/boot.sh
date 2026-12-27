@@ -1,0 +1,82 @@
+#!/usr/bin/bash
+# Boot hook for the self-hosted runner VM. The owner pastes this text into the startup-script metadata
+# key once; it runs as root on every boot. Plan: specs/002-vm-gh-runner (S5).
+# Firewall rules and swap are kernel state lost at reboot, and Docker does not restart a container with
+# an on-failure policy, so this script re-applies both and only then starts the runner container.
+# It makes no network call, never creates the swap file or the container, and always exits 0.
+# Bump BOOT_REV on every change; runner.sh compares it with the rev in the startup-script journal.
+BOOT_REV=1
+main() {
+	echo "vm-boot: rev $BOOT_REV"
+	local swapfile=/mnt/stateful_partition/swapfile swappiness=/proc/sys/vm/swappiness wait_tries=60
+	local -a chains=(DOCKER-USER DOCKER-USER DOCKER-USER DOCKER-USER DOCKER-USER DOCKER-USER INPUT)
+	local -a rules=(
+		"-i docker0 -d 169.254.169.254 -p udp --dport 53 -j ACCEPT"
+		"-i docker0 -d 169.254.169.254 -p tcp --dport 53 -j ACCEPT"
+		"-i docker0 -d 169.254.169.254 -j REJECT"
+		"-i docker0 -d 10.0.0.0/8 -j REJECT"
+		"-i docker0 -d 172.16.0.0/12 -j REJECT"
+		"-i docker0 -d 192.168.0.0/16 -j REJECT"
+		"-i docker0 -m conntrack --ctstate NEW -j REJECT"
+	)
+	local i ready=0 missing=0 rules_ok=0 running
+	local -a present=()
+
+	for ((i = 0; i < wait_tries; i++)); do
+		if docker version >/dev/null 2>&1 && iptables -w -n -L DOCKER-USER >/dev/null 2>&1; then
+			ready=1
+			break
+		fi
+		sleep 2 || true
+	done
+
+	if ((!ready)); then
+		echo "vm-boot: DOCKER-USER chain wait timed out"
+	else
+		for i in "${!rules[@]}"; do
+			# shellcheck disable=SC2086
+			if iptables -w -C "${chains[i]}" ${rules[i]} 2>/dev/null; then present[i]=1; else missing=1; fi
+		done
+		if ((!missing)); then
+			rules_ok=1
+			echo "vm-boot: rules present"
+		else
+			# The set goes in whole and in order, so a half-applied set cannot leave rule 3 above rule 1.
+			rules_ok=1
+			for i in "${!rules[@]}"; do
+				# shellcheck disable=SC2086
+				[[ -z ${present[i]:-} ]] || iptables -w -D "${chains[i]}" ${rules[i]} || rules_ok=0
+			done
+			for i in "${!rules[@]}"; do
+				# shellcheck disable=SC2086
+				iptables -w -I "${chains[i]}" $((i < 6 ? i + 1 : 1)) ${rules[i]} || rules_ok=0
+			done
+			if ((rules_ok)); then echo "vm-boot: rules added"; else echo "vm-boot: rules failed"; fi
+		fi
+	fi
+
+	if [[ ! -f $swapfile ]]; then
+		echo "vm-boot: swap absent"
+	elif [[ $(swapon --show=NAME --noheadings) == *"$swapfile"* ]]; then
+		echo "vm-boot: swap already on"
+	elif swapon "$swapfile"; then
+		echo "vm-boot: swap on"
+	else
+		echo "vm-boot: swap failed"
+	fi
+	printf '20\n' >"$swappiness" || true
+
+	if ((!rules_ok)); then
+		echo "vm-boot: container left stopped, the firewall rules are not confirmed"
+	elif ! running=$(docker inspect --format '{{.State.Running}}' gh-runner 2>/dev/null); then
+		echo "vm-boot: container absent"
+	elif [[ $running == true ]]; then
+		echo "vm-boot: container running"
+	elif docker start gh-runner >/dev/null; then
+		echo "vm-boot: container started"
+	else
+		echo "vm-boot: container start failed"
+	fi
+	exit 0
+}
+main "$@"
