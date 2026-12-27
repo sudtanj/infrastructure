@@ -1,0 +1,155 @@
+name: docker images
+
+on:
+  push:
+    branches: [main]
+    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/dockerhub-login.sh']
+  pull_request:
+    paths: ['docker-images/**', '.github/workflows/docker-images.yml', 'scripts/ci/detect-images.sh', 'scripts/ci/dockerhub-login.sh']
+  workflow_dispatch:
+    inputs:
+      image:
+        description: image folder name, empty for all
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-images-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # build and publish need a Docker daemon, which dilu-runner has not: the constitution's image-job exception.
+  # build runs repository code (Dockerfile, smoke.sh) and holds no secret; publish holds the token and runs none.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      passed: ${{ steps.loop.outputs.passed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build and test the selected images
+        id: loop
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.before }}
+          INPUT_IMAGE: ${{ inputs.image }}
+        run: |
+          failed=()
+          passed=()
+          while IFS= read -r name; do
+            if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" -t "$name:smoke" "docker-images/$name"; then
+              failed+=("$name")
+              continue
+            fi
+            if [[ -f docker-images/$name/smoke.sh ]]; then
+              bash "docker-images/$name/smoke.sh" "$name:smoke" || { failed+=("$name"); continue; }
+            else
+              docker image inspect "$name:smoke" >/dev/null || { failed+=("$name"); continue; }
+            fi
+            passed+=("$name")
+          done < <(bash scripts/ci/detect-images.sh)
+          wait $! || failed+=(detect-images)
+          ((${#passed[@]})) && printf '%s\n' "${passed[@]}" >"$RUNNER_TEMP/passed.txt"
+          echo "failed=${#failed[@]}" >>"$GITHUB_OUTPUT"
+          echo "passed=${#passed[@]}" >>"$GITHUB_OUTPUT"
+      - name: Save the passed images
+        if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
+        run: |
+          dir=$RUNNER_TEMP/images
+          mkdir -p "$dir"
+          while IFS= read -r name; do
+            docker save -o "$dir/$name.tar" "$name:smoke"
+            echo "$name=$(docker image inspect --format '{{.Id}}' "$name:smoke")" >>"$dir/ids.txt"
+          done <"$RUNNER_TEMP/passed.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+          retention-days: 1
+          if-no-files-found: error
+      - name: Fail when an image failed
+        if: ${{ steps.loop.outputs.failed != '0' }}
+        run: exit 1
+
+  publish:
+    needs: build
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: docker-hub
+    permissions:
+      contents: read
+    env:
+      DILU_RUNNER: docker.io/sudtanj/dilu-runner@sha256:a4cb0ccbda5de17336bda986caa9cf18615404608c9de047e3b151a9a9cab16c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+      - name: Load the images and check their IDs
+        run: |
+          dir=$RUNNER_TEMP/images
+          : >"$RUNNER_TEMP/ok.txt"
+          : >"$RUNNER_TEMP/rejected.txt"
+          while IFS== read -r name id; do
+            [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || { echo "::error::rejected an artifact entry with an invalid image name"; echo "?" >>"$RUNNER_TEMP/rejected.txt"; continue; }
+            if docker load -i "$dir/$name.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke") == "$id" ]]; then
+              echo "$name" >>"$RUNNER_TEMP/ok.txt"
+            else
+              echo "::error::image $name did not load with the recorded ID"
+              echo "$name" >>"$RUNNER_TEMP/rejected.txt"
+            fi
+          done <"$dir/ids.txt"
+      - name: Log in to Docker Hub
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+        run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"
+      - name: Push and verify
+        run: |
+          : >"$RUNNER_TEMP/pushed.txt"
+          failed=0
+          while IFS= read -r name; do
+            ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
+            docker tag "$name:smoke" "$ref"
+            out=$(docker push "$ref" 2>&1) || { echo "$out"; echo "::error::push of $name failed"; failed=1; continue; }
+            echo "$out"
+            if [[ $out =~ digest:\ (sha256:[0-9a-f]{64}) ]] &&
+              [[ $(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') == "${BASH_REMATCH[1]}" ]]; then
+              echo "$name=${BASH_REMATCH[1]}=$(docker image inspect --format '{{.Size}}' "$name:smoke")" >>"$RUNNER_TEMP/pushed.txt"
+            else
+              echo "::error::the registry digest of $name does not match the push"
+              failed=1
+            fi
+          done <"$RUNNER_TEMP/ok.txt"
+          exit "$failed"
+      - name: Log out and inspect anonymously
+        if: always()
+        run: |
+          docker logout docker.io
+          rm -rf "$DOCKER_CONFIG"
+          unset DOCKER_CONFIG
+          failed=0
+          while IFS== read -r name digest size; do
+            if docker buildx imagetools inspect "docker.io/sudtanj/$name@$digest" >/dev/null; then
+              echo "docker.io/sudtanj/$name@$digest (unpacked bytes: $size)" >>"$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::$name is not readable anonymously: make the Docker Hub repository public"
+              echo "$name: not readable anonymously, the Docker Hub repository may be private" >>"$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          done <"$RUNNER_TEMP/pushed.txt"
+          [[ ! -s $RUNNER_TEMP/rejected.txt ]] || failed=1
+          exit "$failed"

@@ -20,27 +20,27 @@ Every task: the repo is public (no secret, real GCP identifier, VM name or email
 
 ## Phase 3: Foundational
 
-- [ ] T005 Amend `.specify/memory/constitution.md` to 1.4.0 with the one paragraph from the plan across Principles I and II. Drop the `packages: write` and `github.token` text. Leave Principle VII. Update the version line and the amended date.
-- [ ] T006 [US1] Create `scripts/ci/detect-images.sh` (mode 755), about 30 lines, to the plan's detection section, until `bash tests/detect-images.sh` passes.
+- [x] T005 Amend `.specify/memory/constitution.md` to 1.4.0 with the one paragraph from the plan across Principles I and II. Drop the `packages: write` and `github.token` text. Leave Principle VII. Update the version line and the amended date.
+- [x] T006 [US1] Create `scripts/ci/detect-images.sh` (mode 755), about 30 lines, to the plan's detection section, until `bash tests/detect-images.sh` passes.
 
 ## Phase 4: User Story 1 and 2 - publish changed images; pull requests hold no secret (P1)
 
 **Goal**: a push to `main` publishes only changed images; PR runs build and test them with no credential.
 **Independent test**: `bash tests/repo.sh` and `bash tests/detect-images.sh` pass.
 
-- [ ] T007 [P] [US1] Create `scripts/ci/dockerhub-login.sh` (mode 755) to the plan's login section: `bws` at `/usr/local/bin/bws` in the pinned dilu-runner with `--cap-drop ALL --security-opt no-new-privileges`, mask every value, exactly one secret keyed `DOCKERHUB_TOKEN`, `umask 077`, `DOCKER_CONFIG=$RUNNER_TEMP/docker-cfg` appended to `GITHUB_ENV`, `docker login ... --password-stdin` as `sudtanj`.
-- [ ] T008 [US1] Create `.github/workflows/docker-images.yml` with the `build` and `publish` jobs exactly as in the plan's workflow section. Reuse the checkout and buildx SHAs from `runner-image.yml`; look up and pin `actions/upload-artifact` and `actions/download-artifact` by SHA with a version comment; use the dilu-runner digest from `ci.yml` for `DILU_RUNNER`. Delete `.github/workflows/runner-image.yml`. Until `bash tests/repo.sh` passes.
-- [ ] T009 [US2] Confirm by `bash tests/repo.sh` mutations that `build` fails the check when it gains `environment:`, any `secrets.`, a login or a push, and that `publish` fails when it gains a `docker build`, `smoke.sh` or another `scripts/` call. Fix the workflow or the rules until both directions hold.
+- [x] T007 [P] [US1] Create `scripts/ci/dockerhub-login.sh` (mode 755) to the plan's login section: `bws` at `/usr/local/bin/bws` in the pinned dilu-runner with `--cap-drop ALL --security-opt no-new-privileges`, mask every value, exactly one secret keyed `DOCKERHUB_TOKEN`, `umask 077`, `DOCKER_CONFIG=$RUNNER_TEMP/docker-cfg` appended to `GITHUB_ENV`, `docker login ... --password-stdin` as `sudtanj`.
+- [x] T008 [US1] Create `.github/workflows/docker-images.yml` with the `build` and `publish` jobs exactly as in the plan's workflow section. Reuse the checkout and buildx SHAs from `runner-image.yml`; look up and pin `actions/upload-artifact` and `actions/download-artifact` by SHA with a version comment; use the dilu-runner digest from `ci.yml` for `DILU_RUNNER`. Delete `.github/workflows/runner-image.yml`. Until `bash tests/repo.sh` passes.
+- [x] T009 [US2] Confirm by `bash tests/repo.sh` mutations that `build` fails the check when it gains `environment:`, any `secrets.`, a login or a push, and that `publish` fails when it gains a `docker build`, `smoke.sh` or another `scripts/` call. Fix the workflow or the rules until both directions hold.
 
 ## Phase 5: User Stories 3 and 4 - dispatch and adding an image (P2)
 
-- [ ] T010 [US3] Check the dispatch rows pass and that the workflow's `image` input reaches the script only through `env:`.
-- [ ] T011 [P] [US4] Change the docker entry of `.github/dependabot.yml` to `directories: ['/docker-images/*']` (FR-015). `bash tests/image.sh` passes.
+- [x] T010 [US3] Check the dispatch rows pass and that the workflow's `image` input reaches the script only through `env:`.
+- [x] T011 [P] [US4] Change the docker entry of `.github/dependabot.yml` to `directories: ['/docker-images/*']` (FR-015). `bash tests/image.sh` passes.
 
 ## Phase 6: User Story 5 - gh-runner on Docker Hub (P1)
 
-- [ ] T012 [US5] Update `README.md` (layout, workflow name, `docker-hub` environment, publish flow, runbook) and `CLAUDE.md` (the image jobs are in `docker-images.yml`). Touch no other doc.
-- [ ] T013 [US5] Verify: `bash -n` on `scripts/ci/*.sh` and `tests/*.sh`; run `bash tests/public.sh`, `bash tests/repo.sh`, `bash tests/image.sh`, `bash tests/detect-images.sh`, `bash tests/vm-runner.sh`; confirm mode 100755 for both new scripts; confirm `git diff main` touches no `scripts/vm/` file. Report each result.
+- [x] T012 [US5] Update `README.md` (layout, workflow name, `docker-hub` environment, publish flow, runbook) and `CLAUDE.md` (the image jobs are in `docker-images.yml`). Touch no other doc.
+- [x] T013 [US5] Verify: `bash -n` on `scripts/ci/*.sh` and `tests/*.sh`; run `bash tests/public.sh`, `bash tests/repo.sh`, `bash tests/image.sh`, `bash tests/detect-images.sh`, `bash tests/vm-runner.sh`; confirm mode 100755 for both new scripts; confirm `git diff main` touches no `scripts/vm/` file. Report each result.
 - [ ] T014 [US5] Owner step, not engineer work: complete every item in [quickstart.md](./quickstart.md), merge PR 1, and confirm the first `gh-runner` publish, including the anonymous inspect (AC-017). PR 1 is done at this point.
 
 ## Follow-up (outside PR 1's acceptance)
