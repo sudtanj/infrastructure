@@ -680,12 +680,29 @@ if [[ -f $runner ]]; then
 	[[ $(idx "swapoff $swapf") != -1 && $out == *'swap changed'* ]] || bad "just under half must resize: $out"
 	meminfo 500000 2097152 2097152
 
+	t AC-008 "swap: unreadable /proc/meminfo or heavy swap use: the new file is switched off and removed, the old one stays"
+	meminfo 500000 2097152 1847152
+	STUB_SWAP_BYTES=536870912 run_copy "$text"
+	l=-1
+	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
+	((l > $(idx "swapoff $swapf.new") && $(idx "swapoff $swapf.new") > $(idx "swapon $swapf.new"))) || bad "heavy swap use: the new file was not switched off then removed (swapoff $(idx "swapoff $swapf.new"), last rm $l)"
+	meminfo 500000 2097152 2097152
+	command rm -f "$memf"
+	STUB_SWAP_BYTES=536870912 run_copy "$text"
+	l=-1
+	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
+	[[ $(idx "swapoff $swapf") == -1 && $(idx "mv *") == -1 && $out == *"swap resize skipped"* && $rc == 0 && $out == *"vm-runner: ok" ]] || bad "unreadable meminfo must skip the resize and end ok (exit $rc): $out"
+	((l > $(idx "swapoff $swapf.new") && $(idx "swapoff $swapf.new") != -1)) || bad "unreadable meminfo: the new file was not switched off then removed (last rm $l)"
+	meminfo 500000 2097152 2097152
+
 	t AC-008 "swap: swapoff of the old file fails or times out: resize skipped, new file removed, run ok"
 	for rc_off in 1 124; do
 		STUB_SWAP_BYTES=536870912 STUB_SWAPOFF_RC=$rc_off run_copy "$text"
 		[[ $out == *'swap resize skipped'* && $rc == 0 && $out == *'vm-runner: ok' ]] || bad "swapoff rc $rc_off: want 'swap resize skipped' and ok (exit $rc): $out"
 		[[ $(idx "mv *") == -1 ]] || bad "swapoff rc $rc_off: the new file was moved over the old one"
-		[[ $(idx "swapoff $swapf.new") != -1 && $(idx "rm -f $swapf.new") != -1 ]] || bad "swapoff rc $rc_off: the new file was not switched off and removed"
+		l=-1
+		for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == "rm -f $swapf.new" ]] && l=$i; done
+		((l > $(idx "swapoff $swapf.new") && $(idx "swapoff $swapf.new") != -1)) || bad "swapoff rc $rc_off: the new file was not switched off then removed (last rm $l)"
 	done
 	STUB_SWAP_BYTES=536870912 STUB_DF_KB=1000000 run_copy "$text"
 	[[ $(idx 'swapoff*') == -1 && $(idx 'rm *') == -1 && $out == *'swap skipped (low disk)'* ]] || bad "low disk must keep the old swap file: $out"
