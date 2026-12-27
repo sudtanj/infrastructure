@@ -1,0 +1,335 @@
+#!/usr/bin/bash
+# Checks the runner image's Dockerfile and .github/dependabot.yml (specs/002-vm-gh-runner, ACs 015 and
+# 029, invariant I12). Three text rules on the Dockerfile (both FROM lines pinned by digest, the runner
+# tarball ADD pinned by --checksum, the final USER numeric and not 0), the one line the CI helper reads
+# (ARG RUNNER_VERSION), and the Dependabot file. Everything else about the image (tree, files, hooks,
+# read-only layout, sizes) is proven by the image workflow's smoke step, not by text. The entrypoint's
+# refusal paths (unknown mode, invalid token or repository on stdin) are run here because they exit
+# before any change.
+# ponytail: line-based reading with continuation lines joined; a form it cannot read fails closed.
+set -uo pipefail
+cd "${0%/*}/.." || exit 1
+
+dockerfile=images/gh-runner/Dockerfile
+entrypoint=images/gh-runner/entrypoint.sh
+dependabot=.github/dependabot.yml
+
+declare -a msgs=()
+add() { msgs+=("FAIL $1: [$2] $3"); }
+
+hex64='[0-9a-f]{64}'
+re_from_pin="@sha256:$hex64([[:space:]]|\$)"
+re_checksum="--checksum=sha256:$hex64([[:space:]]|\$)"
+re_user_ok='^[1-9][0-9]*(:[0-9]+)?$'
+re_version='^ARG[[:space:]]+RUNNER_VERSION=([0-9]+(\.[0-9]+)+)[[:space:]]*$'
+
+# logical_lines TEXT: prints the instructions of a Dockerfile, one per line, continuation lines joined
+# and comments dropped.
+logical_lines() {
+	local line cur="" t
+	while IFS= read -r line || [[ -n $line ]]; do
+		line=${line%$'\r'}
+		t=${line#"${line%%[![:space:]]*}"}
+		[[ $t == '#'* && -z $cur ]] && continue
+		[[ $t == '#'* ]] && continue
+		if [[ $line == *'\' ]]; then
+			cur+="${line%\\} "
+			continue
+		fi
+		cur+=$line
+		[[ -n ${cur//[[:space:]]/} ]] && printf '%s\n' "$cur"
+		cur=""
+	done <<<"$1"
+	[[ -n ${cur//[[:space:]]/} ]] && printf '%s\n' "$cur"
+	return 0
+}
+
+# check_dockerfile NAME TEXT: appends one message per broken rule (AC-015, I12).
+check_dockerfile() {
+	local name=$1 text=$2 line n_from=0 n_add=0 last_user="" has_user=0 versions=0 u
+	while IFS= read -r line; do
+		if [[ $line =~ ^[Ff][Rr][Oo][Mm][[:space:]] ]]; then
+			((n_from++))
+			[[ $line =~ $re_from_pin ]] || add "$name" from "FROM line $n_from is not pinned by @sha256: and 64 lowercase hex digits"
+		fi
+		if [[ $line =~ ^[Aa][Dd][Dd][[:space:]] && $line == *http* ]]; then
+			((n_add++))
+			[[ $line =~ $re_checksum ]] || add "$name" add "the tarball ADD needs --checksum=sha256:<64 hex>"
+		fi
+		if [[ $line =~ ^[Uu][Ss][Ee][Rr][[:space:]]+(.*)$ ]]; then
+			has_user=1
+			last_user=${BASH_REMATCH[1]}
+			last_user=${last_user%"${last_user##*[![:space:]]}"}
+		fi
+		if [[ $line =~ ^[Aa][Rr][Gg][[:space:]]+RUNNER_VERSION= ]]; then
+			((versions++))
+			[[ $line =~ $re_version ]] || add "$name" runner-version "ARG RUNNER_VERSION must be digits and dots only; the CI helper reads it"
+		fi
+	done < <(logical_lines "$text")
+	((n_from == 2)) || add "$name" from-count "the Dockerfile needs exactly two FROM lines (fetch stage and final stage), found $n_from"
+	((n_add >= 1)) || add "$name" add "no ADD of the runner tarball found"
+	((n_add <= 1)) || add "$name" add "more than one downloading ADD; pin each one and keep a single tarball"
+	((versions == 1)) || add "$name" runner-version "need exactly one ARG RUNNER_VERSION= line, found $versions"
+	if ((!has_user)); then
+		add "$name" user "no USER line"
+	else
+		u=$last_user
+		[[ $u =~ $re_user_ok ]] || add "$name" user "the final USER must be numeric and not 0, got '$u'"
+	fi
+}
+
+# check_dependabot NAME TEXT: the file covers github-actions at / and no docker ecosystem (AC-029).
+check_dependabot() {
+	local name=$1 text=$2 line t entry="" n=0 version_ok=0 e d
+	local -a entries=()
+	while IFS= read -r line || [[ -n $line ]]; do
+		line=${line%$'\r'}
+		t=${line#"${line%%[![:space:]]*}"}
+		[[ -z $t || $t == '#'* ]] && continue
+		[[ $t =~ ^version:[[:space:]]*2[[:space:]]*(#.*)?$ ]] && version_ok=1
+		if [[ $t == '- '* ]]; then
+			[[ -n $entry ]] && entries+=("$entry")
+			entry=$t
+		elif [[ -n $entry && $line == [[:space:]]* ]]; then
+			entry+=" $t"
+		elif [[ $t != version:* && $t != updates:* ]]; then
+			add "$name" yaml "a line this check cannot read: $t"
+		fi
+	done <<<"$text"
+	[[ -n $entry ]] && entries+=("$entry")
+	((version_ok)) || add "$name" version "needs version: 2"
+	((${#entries[@]} == 1)) || add "$name" ecosystems "need exactly one update entry (github-actions only), found ${#entries[@]}"
+	for e in "${entries[@]}"; do
+		if [[ $e =~ package-ecosystem:[[:space:]]*[\"\']?([A-Za-z-]+) ]]; then
+			[[ ${BASH_REMATCH[1]} == github-actions ]] || add "$name" ecosystems "ecosystem ${BASH_REMATCH[1]} is not allowed; the base digest and runner version move by hand"
+		else
+			add "$name" ecosystems "an update entry without package-ecosystem"
+		fi
+		if [[ $e =~ directory:[[:space:]]*[\"\']?(/)[\"\']?[[:space:],\}] || $e =~ directory:[[:space:]]*[\"\']?(/)[\"\']?$ ]]; then
+			:
+		else
+			add "$name" directory "the github-actions entry must name directory: /"
+		fi
+		[[ $e == *interval:* ]] || add "$name" schedule "the entry needs a schedule interval"
+	done
+}
+
+# --- run on the real files ------------------------------------------------------------------------
+
+if [[ -f $dockerfile ]]; then
+	check_dockerfile "$dockerfile" "$(<"$dockerfile")"
+else
+	add "$dockerfile" missing "the Dockerfile does not exist yet (plan S2, task T009)"
+fi
+if [[ -f $dependabot ]]; then
+	check_dependabot "$dependabot" "$(<"$dependabot")"
+else
+	add "$dependabot" missing "the Dependabot file does not exist yet (plan S3, task T011)"
+fi
+
+# The entrypoint exits 2 before any change on an unknown mode and on a value that fails its class.
+# The test never passes a value that could be a real token and checks that the invalid value is not echoed.
+run_entry() { # args...; stdin from the variable entry_in
+	entry_out=$(PATH=/nonexistent "$BASH" "$entrypoint" "$@" 2>&1 <<<"$entry_in")
+	entry_rc=$?
+}
+if [[ -f $entrypoint ]]; then
+	"$BASH" -n "$entrypoint" 2>/dev/null || add "$entrypoint" syntax "bash -n rejects the entrypoint"
+	entry_in=""
+	run_entry bogus
+	((entry_rc == 2)) || add "$entrypoint" mode "an unknown mode must exit 2, got $entry_rc"
+	run_entry register-extra
+	((entry_rc == 2)) || add "$entrypoint" mode "a mode that only starts like register must exit 2, got $entry_rc"
+	entry_in=$'NOT A TOKEN QQQ\nexample-owner/example-runner-repo'
+	run_entry register
+	((entry_rc == 2)) || add "$entrypoint" register "register with an invalid token must exit 2, got $entry_rc"
+	[[ $entry_out != *QQQ* && $entry_out != *'NOT A TOKEN'* ]] || add "$entrypoint" register "the invalid token was echoed"
+	entry_in=$'FAKEREGTOKEN0123456789\nexample-owner/QQQ bad name'
+	run_entry register
+	((entry_rc == 2)) || add "$entrypoint" register "register with an invalid repository must exit 2, got $entry_rc"
+	[[ $entry_out != *QQQ* ]] || add "$entrypoint" register "the invalid repository was echoed"
+	entry_in=$'FAKEREGTOKEN0123456789\nexample-owner/../QQQ'
+	run_entry register
+	((entry_rc == 2)) || add "$entrypoint" register "register with a .. repository segment must exit 2, got $entry_rc"
+	entry_in=""
+	run_entry register
+	((entry_rc == 2)) || add "$entrypoint" register "register with an empty stdin must exit 2, got $entry_rc"
+else
+	add "$entrypoint" missing "the entrypoint does not exist yet (plan S2, task T009)"
+fi
+
+if ((${#msgs[@]})); then
+	printf '%s\n' "${msgs[@]}"
+	real_fail=1
+else
+	real_fail=0
+fi
+
+# --- self-test: fixtures for every rule ---------------------------------------------------------------
+
+st_fail=0
+st() {
+	echo "FAIL self-test: $1"
+	st_fail=1
+}
+d1=$(printf 'a%.0s' {1..64})
+d2=$(printf 'b%.0s' {1..64})
+d3=$(printf '3%.0s' {1..64})
+
+IFS= read -r -d '' good_df <<EOF
+# syntax=docker/dockerfile:1
+FROM debian:bookworm-slim@sha256:$d1 AS fetch
+ARG RUNNER_VERSION=2.339.1
+ADD --checksum=sha256:$d3 https://example.test/runner-linux-x64-\${RUNNER_VERSION}.tar.gz /runner.tgz
+RUN tar -xzf /runner.tgz -C /runner
+
+FROM debian:bookworm-slim@sha256:$d1
+RUN apt-get install -y --no-install-recommends ca-certificates git
+COPY --from=fetch /runner /home/runner
+USER 10001
+WORKDIR /home/runner
+ENTRYPOINT ["/opt/gh-runner/entrypoint.sh"]
+EOF
+good_df=${good_df%$'\n'}
+
+df_ok() {
+	msgs=()
+	check_dockerfile fixture "$2"
+	((${#msgs[@]})) && st "$1 should pass but got: ${msgs[*]}"
+}
+df_bad() { # name tag old new
+	local t=${good_df/"$3"/"$4"}
+	if [[ $t == "$good_df" ]]; then
+		st "$1: mutation did not change the fixture (bad test)"
+		return
+	fi
+	msgs=()
+	check_dockerfile fixture "$t"
+	[[ "${msgs[*]:-}" == *"[$2]"* ]] || st "$1 should fail with [$2], got: ${msgs[*]:-nothing}"
+}
+
+# AC-015, I12
+df_ok "good Dockerfile" "$good_df"
+df_ok "good Dockerfile, CRLF" "${good_df//$'\n'/$'\r\n'}"
+df_ok "good Dockerfile, lowercase from" "${good_df//FROM/from}"
+df_ok "FROM with a platform flag" "${good_df/'FROM debian:bookworm-slim@sha256:'$d1' AS fetch'/'FROM --platform=linux/amd64 debian:bookworm-slim@sha256:'$d1' AS fetch'}"
+df_ok "ADD on several lines" "${good_df/'ADD --checksum=sha256:'$d3' https://example.test/runner-linux-x64-${RUNNER_VERSION}.tar.gz /runner.tgz'/$'ADD \\\n  --checksum=sha256:'$d3$' \\\n  https://example.test/runner-linux-x64-${RUNNER_VERSION}.tar.gz /runner.tgz'}"
+df_ok "USER with a group" "${good_df/'USER 10001'/'USER 10001:10001'}"
+df_ok "a comment that says USER 0 is ignored" "${good_df/'WORKDIR /home/runner'/$'# USER 0 would be wrong\nWORKDIR /home/runner'}"
+df_ok "a USER 0 in the fetch stage before the final USER" "${good_df/'RUN tar -xzf'/$'USER 0\nRUN tar -xzf'}"
+
+df_bad "first FROM by tag" from "FROM debian:bookworm-slim@sha256:$d1 AS fetch" "FROM debian:bookworm-slim AS fetch"
+df_bad "final FROM by tag" from "FROM debian:bookworm-slim@sha256:$d1
+RUN apt-get" "FROM debian:bookworm-slim
+RUN apt-get"
+df_bad "FROM latest" from "debian:bookworm-slim@sha256:$d1 AS fetch" "debian:latest AS fetch"
+df_bad "digest 63 hex digits" from "@sha256:$d1 AS fetch" "@sha256:${d1:0:63} AS fetch"
+df_bad "digest 65 hex digits" from "@sha256:$d1 AS fetch" "@sha256:${d1}a AS fetch"
+df_bad "digest with uppercase" from "@sha256:$d1 AS fetch" "@sha256:${d1^^} AS fetch"
+df_bad "digest not hex" from "@sha256:$d1 AS fetch" "@sha256:${d1:0:63}g AS fetch"
+df_bad "digest placeholder" from "@sha256:$d1 AS fetch" "@sha256:PENDING AS fetch"
+df_bad "sha1 instead of sha256" from "@sha256:$d1 AS fetch" "@sha1:${d1:0:40} AS fetch"
+df_bad "third FROM" from-count "USER 10001" "FROM scratch
+USER 10001"
+df_bad "single FROM" from-count "FROM debian:bookworm-slim@sha256:$d1 AS fetch" "# no fetch stage"
+df_bad "ADD without checksum" add "--checksum=sha256:$d3 " ""
+df_bad "ADD checksum md5" add "--checksum=sha256:$d3" "--checksum=md5:${d3:0:32}"
+df_bad "ADD checksum 63 hex digits" add "--checksum=sha256:$d3" "--checksum=sha256:${d3:0:63}"
+df_bad "ADD checksum uppercase" add "--checksum=sha256:$d3" "--checksum=sha256:${d3//3/A}"
+df_bad "ADD checksum flag spelled differently" add "--checksum=sha256:$d3" "--chksum=sha256:$d3"
+df_bad "tarball fetched by RUN curl instead of ADD" add "ADD --checksum=sha256:$d3 https://example.test/runner-linux-x64-\${RUNNER_VERSION}.tar.gz /runner.tgz" "RUN curl -o /runner.tgz https://example.test/runner.tgz"
+df_bad "second downloading ADD without a pin" add "RUN tar -xzf /runner.tgz -C /runner" "ADD https://example.test/x.tgz /x.tgz
+RUN tar -xzf /runner.tgz -C /runner"
+df_bad "no USER" user "USER 10001
+" ""
+df_bad "USER 0" user "USER 10001" "USER 0"
+df_bad "USER 00" user "USER 10001" "USER 00"
+df_bad "USER root" user "USER 10001" "USER root"
+df_bad "USER runner by name" user "USER 10001" "USER runner"
+df_bad "USER 0:0" user "USER 10001" "USER 0:0"
+df_bad "USER from a variable" user "USER 10001" 'USER $UID'
+df_bad "last USER is root after a numeric one" user "WORKDIR /home/runner" "USER root
+WORKDIR /home/runner"
+df_bad "version with a suffix" runner-version "RUNNER_VERSION=2.339.1" "RUNNER_VERSION=2.339.1-rc1"
+df_bad "version as latest" runner-version "RUNNER_VERSION=2.339.1" "RUNNER_VERSION=latest"
+df_bad "version with a command" runner-version "RUNNER_VERSION=2.339.1" 'RUNNER_VERSION=$(x)'
+df_bad "version missing" runner-version "ARG RUNNER_VERSION=2.339.1
+" ""
+df_bad "version twice" runner-version "ARG RUNNER_VERSION=2.339.1" "ARG RUNNER_VERSION=2.339.1
+ARG RUNNER_VERSION=2.340.0"
+
+# Property: a digest corrupted at any position with a non-lowercase-hex character is caught.
+RANDOM=13
+breakers=(Z g A F - _ .)
+for ((i = 0; i < 60; i++)); do
+	pos=$((RANDOM % 64))
+	broken=${d1:0:pos}${breakers[RANDOM % ${#breakers[@]}]}${d1:pos+1}
+	t=${good_df/"@sha256:$d1 AS fetch"/"@sha256:$broken AS fetch"}
+	msgs=()
+	check_dockerfile fixture "$t"
+	[[ "${msgs[*]:-}" == *"[from]"* ]] || st "corrupted digest at position $pos passed"
+done
+
+# --- Dependabot fixtures -------------------------------------------------------------------------------
+IFS= read -r -d '' good_db <<'EOF'
+version: 2
+updates:
+  - {package-ecosystem: github-actions, directory: /, schedule: {interval: weekly}}
+EOF
+good_db=${good_db%$'\n'}
+IFS= read -r -d '' block_db <<'EOF'
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: weekly
+EOF
+block_db=${block_db%$'\n'}
+
+db_ok() {
+	msgs=()
+	check_dependabot fixture "$2"
+	((${#msgs[@]})) && st "$1 should pass but got: ${msgs[*]}"
+}
+db_bad() { # name tag text
+	msgs=()
+	check_dependabot fixture "$3"
+	[[ "${msgs[*]:-}" == *"[$2]"* ]] || st "$1 should fail with [$2], got: ${msgs[*]:-nothing}"
+}
+# AC-029
+db_ok "good flow-style file" "$good_db"
+db_ok "good block-style file" "$block_db"
+db_ok "good file with comments and CRLF" "${good_db//$'\n'/$'\r\n'}"$'\r\n# bumps action pins only'
+db_bad "empty file" version ""
+db_bad "no version line" version "${good_db#version: 2$'\n'}"
+db_bad "version 1" version "${good_db/version: 2/version: 1}"
+db_bad "docker ecosystem alone" ecosystems "${good_db/github-actions/docker}"
+db_bad "docker ecosystem added" ecosystems "$good_db"$'\n  - {package-ecosystem: docker, directory: /images/gh-runner, schedule: {interval: weekly}}'
+db_bad "docker ecosystem added, block style" ecosystems "$block_db"$'\n  - package-ecosystem: docker\n    directory: "/"\n    schedule:\n      interval: weekly'
+db_bad "github-actions twice" ecosystems "$good_db"$'\n'"  - {package-ecosystem: github-actions, directory: /, schedule: {interval: daily}}"
+db_bad "no update entry" ecosystems "version: 2"$'\nupdates:'
+db_bad "pip ecosystem" ecosystems "${good_db/github-actions/pip}"
+db_bad "directory not root" directory "${good_db/directory: \//directory: /.github}"
+db_bad "directory missing" directory "${good_db/ directory: \/,/}"
+db_bad "directory is /images" directory "${block_db/'"/"'/'"/images"'}"
+db_bad "no schedule interval" schedule "${good_db/, schedule: \{interval: weekly\}/}"
+db_bad "unreadable top-level key" yaml "$good_db"$'\nregistries:'
+
+# --- the entrypoint harness catches a script that does not refuse ---------------------------------------
+tmp_ep=${TMPDIR:-/tmp}
+[[ -d $tmp_ep && -w $tmp_ep ]] || tmp_ep=$PWD
+ep_copy=$tmp_ep/image-test.$$.sh
+printf '%s\n' '#!/bin/bash' 'echo "registered $1"' 'exit 0' >"$ep_copy"
+entrypoint_saved=$entrypoint
+entrypoint=$ep_copy
+entry_in=""
+run_entry bogus
+((entry_rc == 0)) || st "the harness cannot see a script that accepts bogus"
+entrypoint=$entrypoint_saved
+command -v rm >/dev/null && rm -f "$ep_copy"
+
+fail=$real_fail
+((st_fail)) && fail=1
+((fail)) || echo "ok image: Dockerfile pins, Dependabot file and entrypoint refusals passed"
+exit "$fail"

@@ -1,0 +1,709 @@
+#!/usr/bin/bash
+# Checks scripts/vm/runner.sh and scripts/vm/boot.sh (specs/002-vm-gh-runner S5). ACs 001 to 009, 021,
+# 026, 027 (argv half); invariants I3 to I9, I15, I18, I20. Both scripts run from copies whose lock,
+# log, swap, state and swappiness paths point at scratch files, in a child bash with exported stubs for
+# docker, iptables, swapon, mkswap, fallocate, dd, journalctl, flock, timeout, sleep, df, chmod, mkdir,
+# mv and getent. Each stub logs its argv (docker also its stdin) to $STUB_LOG. Real kernel locking is
+# proven live (Q2), not here.
+# Seams the plan leaves open, assumed here (see the report): the wait clock is reached through the
+# stubbed `sleep` (it returns at once and counts), docker inspect answers are matched by the template
+# text of --format, and boot.sh keeps its paths and wait limit in plain variables at the top of main.
+# ponytail: text and stub checks. They prove the script says and calls the right things, not that COS
+# accepts them.
+set -uo pipefail
+cd "${0%/*}/.." || exit 1
+
+runner=scripts/vm/runner.sh
+boot=scripts/vm/boot.sh
+max_bytes=65536
+dir=${TMPDIR:-/tmp}
+[[ -d $dir && -w $dir ]] || dir=$PWD
+id=vr.$$
+stublog=$dir/$id.stub
+runlog=$dir/$id.log
+lockf=$dir/$id.lock
+swapf=$dir/$id.swap
+swappf=$dir/$id.swappiness
+statef=$dir/$id.state
+copy=$dir/$id.sh
+envf=$dir/$id.env
+trap 'command -v rm >/dev/null && rm -f "$dir/$id".*' EXIT
+
+fail=0
+cur=""
+t() { cur="$1 $2"; }
+bad() {
+	echo "FAIL $cur: $*"
+	fail=1
+}
+
+# fake values; none is a real token, repository or digest
+tok=FAKEREGTOKEN0123456789
+repo=example-owner/example-runner-repo
+dig=$(printf 'a%.0s' {1..64})
+fw_a="-i docker0 -d 169.254.169.254 -p udp --dport 53 -j ACCEPT"
+fw_b="-i docker0 -d 169.254.169.254 -p tcp --dport 53 -j ACCEPT"
+fw_c="-i docker0 -d 169.254.169.254 -j REJECT"
+fw_d="-i docker0 -d 10"".0.0.0/8 -j REJECT"
+fw_e="-i docker0 -d 172"".16.0.0/12 -j REJECT"
+fw_f="-i docker0 -d 192"".168.0.0/16 -j REJECT"
+fw_g="-i docker0 -m conntrack --ctstate NEW -j REJECT"
+
+# --- stubs: one file sourced by the child through BASH_ENV --------------------------------------
+IFS= read -r -d '' stubs <<'EOF'
+rec() { [[ $1 != flock* && -n ${RUNNER_REG_TOKEN:-}${RUNNER_REPO:-} ]] && printf "ENVLEAK\n" >>"$STUB_LOG"; printf "%s\n" "$*" >>"$STUB_LOG"; }
+docker() {
+	rec "docker $*"
+	case "$1" in
+	run)
+		if [[ " $* " == *" -i "* ]]; then
+			local in
+			IFS= read -r -d '' in || :
+			rec "stdin ${in//$'\n'/ // }"
+		fi
+		[[ -n ${STUB_FAIL_RUN:-} && " $* " == *" --name gh-runner "* ]] && return 1
+		[[ -n ${STUB_NO_REG:-} && " $* " == *" --entrypoint "* ]] && return 1
+		return 0
+		;;
+	version) [[ -z ${STUB_DOCKER_DOWN:-} ]] && echo 25.0.0 || return 1 ;;
+	pull) [[ -z ${STUB_FAIL_PULL:-} ]] || return 1 ;;
+	image)
+		[[ $2 == inspect ]] && { [[ -n ${STUB_IMAGE:-} ]] || return 1; }
+		;;
+	volume)
+		[[ $2 == inspect ]] && { [[ -n ${STUB_VOLS:-} ]] || return 1; }
+		;;
+	top) printf 'PID CMD\n1 Runner.Listener\n%s\n' "${STUB_BUSY:+2 Runner.Worker}" ;;
+	inspect)
+		[[ -n ${STUB_CONTAINER:-} ]] || return 1
+		case "$*" in
+		*RestartPolicy*) echo "${STUB_POLICY:-on-failure 5}" ;;
+		*Labels*) echo "${STUB_LABEL:-$STUB_REV}" ;;
+		*State.Running*) echo "${STUB_RUNNING:-true}" ;;
+		*Image*) echo "${STUB_CONTAINER_IMAGE:-$STUB_IMAGE_REF}" ;;
+		*) echo "${STUB_CONTAINER_IMAGE:-$STUB_IMAGE_REF} ${STUB_LABEL:-$STUB_REV} ${STUB_POLICY:-on-failure 5} ${STUB_RUNNING:-true}" ;;
+		esac
+		;;
+	exec) return "${STUB_EXEC_RC:-0}" ;;
+	logs) echo "stub log line" ;;
+	esac
+	return 0
+}
+iptables() {
+	rec "iptables $*"
+	[[ -n ${STUB_NO_IPTABLES:-} ]] && return 127
+	[[ -n ${STUB_NO_CHAIN:-} ]] && return 1
+	[[ " $* " == *" -C "* ]] && { [[ -n ${STUB_RULES:-} ]] || return 1; [[ -n ${STUB_MISSING:-} && "$*" == *"$STUB_MISSING"* ]] && return 1; }
+	return 0
+}
+swapon() { rec "swapon $*"; [[ " $* " == *--show* ]] && { [[ -n ${STUB_SWAP_ON:-} ]] && echo "$STUB_SWAPFILE"; return 0; }; [[ -z ${STUB_SWAPON_FAIL:-} ]]; }
+mkswap() { rec "mkswap $*"; }
+fallocate() { rec "fallocate $*"; [[ -z ${STUB_FALLOCATE_FAIL:-} ]]; }
+dd() { rec "dd $*"; }
+journalctl() { rec "journalctl $*"; case "$*" in *vacuum*) echo "Vacuuming done, freed ${STUB_FREED:-0B} of archived journals" ;; *) [[ -n ${STUB_BOOT_REV:-} ]] && echo "vm-boot: rev $STUB_BOOT_REV" ;; esac; return 0; }
+flock() { rec "flock $*"; return "${STUB_FLOCK_RC:-0}"; }
+timeout() { rec "timeout $*"; [[ $1 == -k ]] && shift 2; shift; "$@"; }
+sleep() { rec "sleep $*"; local n=0; [[ -f $STUB_LOG.n ]] && n=$(<"$STUB_LOG.n"); ((n++)); printf '%s' "$n" >"$STUB_LOG.n"; ((n > 600)) && kill -9 $$; return 0; }
+df() { rec "df $*"; printf 'Filesystem 1K-blocks Used Available Use%% Mounted\nx 1 1 %s 1%% /\n' "${STUB_DF_KB:-20000000}"; }
+chmod() { rec "chmod $*"; }
+mkdir() { rec "mkdir $*"; }
+mv() { rec "mv $*"; }
+getent() { rec "getent $*"; [[ -z ${STUB_NO_DNS:-} ]] && echo "140.82.0.1 github.com"; }
+EOF
+printf '%s\n' "$stubs" >"$envf"
+
+# --- structure rules (AC-001, AC-002, AC-004, I7, I9) --------------------------------------------
+
+re_xtrace='(^|[[:space:];&|(])set[[:space:]]+-[A-Za-z]*x'
+re_env='(^|[[:space:];&|(]|\$\()(printenv|env)([[:space:];|&)]|$)'
+re_net='(^|[[:space:];&|(]|\$\()(curl|wget)([[:space:];|&)]|$)|https?://'
+parses_clean() { printf '%s' "$1" | "$BASH" -n >/dev/null 2>&1; }
+
+# structure NAME TEXT PREFIX: PREFIX is vm-runner or vm-boot (the line prefix the script prints).
+structure() {
+	local name=$1 text=$2 pfx=$3 line first="" last="" nmain=0 top=0 in=0 t
+	local -a L
+	mapfile -t L <<<"$text"
+	for line in "${L[@]}"; do
+		t=${line#"${line%%[![:space:]]*}"}
+		if [[ $line == 'main() {' ]]; then
+			((nmain++))
+			in=1
+			continue
+		fi
+		if ((in)); then
+			[[ $line == '}' ]] && in=0
+			continue
+		fi
+		[[ -z $t || $t == '#'* ]] && continue
+		[[ $t =~ ^BOOT_REV=[0-9]+$ ]] && continue
+		last=$t
+		[[ $t == 'main "$@"' ]] || { ((top++)); echo "FAIL $name: [top-level] statement outside main: ${t:0:40}"; fail=1; }
+	done
+	((nmain == 1)) || { echo "FAIL $name: [wrapper] need exactly one main() {, found $nmain"; fail=1; }
+	[[ $last == 'main "$@"' ]] || { echo "FAIL $name: [wrapper] the last line must be: main \"\$@\""; fail=1; }
+	((${#text} < max_bytes)) || { echo "FAIL $name: [size] script is not under $max_bytes bytes"; fail=1; }
+	parses_clean "$text" || { echo "FAIL $name: [syntax] bash -n rejects the script"; fail=1; }
+	[[ $text =~ $re_xtrace ]] && { echo "FAIL $name: [xtrace] no set -x"; fail=1; }
+	[[ $text =~ $re_env ]] && { echo "FAIL $name: [env] no env or printenv"; fail=1; }
+	[[ $text =~ $re_net ]] && { echo "FAIL $name: [network] no curl, wget or URL"; fail=1; }
+	[[ $text == *"$pfx:"* ]] || { echo "FAIL $name: [prefix] lines start with '$pfx:'"; fail=1; }
+}
+
+# truncated copies: every cut inside main must fail bash -n (AC-004, I7)
+trunc_check() { # name text
+	local name=$1 text=$2 n=${#2} off k lo hi
+	local pre=${text%%$'\nmain() {\n'*}
+	[[ $pre == "$text" ]] && { echo "FAIL $name: [trunc] no main() { found"; fail=1; return; }
+	lo=$((${#pre} + 11))
+	hi=$((n - 12))
+	((hi > lo)) || return
+	RANDOM=17
+	for ((k = 0; k < 40; k++)); do
+		off=$((lo + (RANDOM * 32768 + RANDOM) % (hi - lo)))
+		if parses_clean "${text:0:off}"; then
+			echo "FAIL $name: [trunc] a copy cut at byte $off (inside main) parses"
+			fail=1
+			return
+		fi
+	done
+}
+
+# --- running a copy -------------------------------------------------------------------------------
+
+# make_copy FILE: prints the text with its paths moved to scratch files.
+make_copy() {
+	local s
+	s=$(<"$1")
+	s=${s//"/run/vm-runner.lock"/$lockf}
+	s=${s//"/var/log/vm-runner.log"/$runlog}
+	s=${s//"/mnt/stateful_partition/swapfile"/$swapf}
+	s=${s//"/proc/sys/vm/swappiness"/$swappf}
+	s=${s//"/var/lib/vm-runner/docker"/$statef}
+	printf '%s' "$s"
+}
+
+# run_copy TEXT [stdin]: sets out (fd 3), logtxt, rc, calls[]; token and repository come on stdin lines 1
+# and 2 as the wrapper exports them, so the copy gets them as RUNNER_REG_TOKEN and RUNNER_REPO.
+run_copy() {
+	local text=$1
+	: >"$stublog"
+	: >"$stublog.n"
+	: >"$runlog"
+	printf '%s\n' "$text" >"$copy"
+	out=$(PATH=/nonexistent BASH_ENV=$envf RUNNER_REG_TOKEN=${RT-$tok} RUNNER_REPO=${RR-$repo} "$BASH" "$copy" 2>&1 </dev/null)
+	rc=$?
+	logtxt=$(<"$runlog")
+	mapfile -t calls <"$stublog"
+}
+joined_calls() { printf '%s\n' "${calls[@]}"; }
+# idx GLOB: index of the first call matching GLOB, or -1
+idx() {
+	local i
+	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == $1 ]] && { echo "$i"; return; }; done
+	echo -1
+}
+count() { local n=0 c; for c in "${calls[@]}"; do [[ $c == $1 ]] && ((n++)); done; echo "$n"; }
+has_line() { [[ $out == *"$1"* ]]; }
+
+present() { export STUB_IMAGE=1 STUB_VOLS=1 STUB_CONTAINER=1 STUB_RULES=1 STUB_SWAP_ON=1; }
+absent() { unset STUB_IMAGE STUB_VOLS STUB_CONTAINER STUB_RULES STUB_SWAP_ON STUB_POLICY STUB_LABEL STUB_RUNNING STUB_CONTAINER_IMAGE STUB_MISSING; }
+
+# --- the files ------------------------------------------------------------------------------------
+
+if [[ ! -f $runner ]]; then
+	t AC-004 "runner.sh exists"
+	bad "$runner does not exist yet (plan S5, task T019)"
+fi
+if [[ ! -f $boot ]]; then
+	t AC-009 "boot.sh exists"
+	bad "$boot does not exist yet (plan S5, task T020)"
+fi
+
+export STUB_LOG=$stublog STUB_SWAPFILE=$swapf
+img_ref="ghcr.io/sudtanj/gh-runner@sha256:$dig"
+rev=1
+boot_rev_expected=1
+runner_text=""
+if [[ -f $runner ]]; then
+	runner_text=$(<"$runner")
+	[[ $runner_text =~ ghcr\.io/sudtanj/gh-runner@sha256:([0-9a-f]{64}) ]] && img_ref=${BASH_REMATCH[0]}
+	[[ $runner_text =~ CONFIG_REV=[\"\']?([0-9A-Za-z._-]+) ]] && rev=${BASH_REMATCH[1]}
+	[[ $runner_text =~ BOOT_REV_EXPECTED=[\"\']?([0-9]+) ]] && boot_rev_expected=${BASH_REMATCH[1]}
+fi
+export STUB_IMAGE_REF=$img_ref STUB_REV=$rev
+
+if [[ -f $runner ]]; then
+	t AC-004 "runner.sh structure"
+	structure "$runner" "$runner_text" vm-runner
+	trunc_check "$runner" "$runner_text"
+	for p in 'umask 077' 'exec 9>' 'flock -n 9' 'exit 75' 'vm-runner: busy' 'exec 3>&1 >>/var/log/vm-runner.log 2>&1' 'set -euo pipefail' 'trap ' 'say start' 'say ok'; do
+		[[ $runner_text == *"$p"* ]] || bad "runner.sh lacks: $p"
+	done
+	[[ $runner_text == *ERR* && $runner_text == *LINENO* && $runner_text == *failed* ]] || bad "the ERR trap must print: vm-runner: failed <step> line <n>"
+	[[ ${runner_text%%'flock -n 9'*} == *'umask 077'* ]] || bad "umask 077 must come before the lock"
+
+	t AC-002 "image reference form (I9): digest only, no tag, no latest"
+	n_ref=0
+	while [[ $runner_text =~ ghcr\.io/sudtanj/gh-runner([^[:space:]\"\'\)]*) ]]; do
+		((n_ref++))
+		[[ ${BASH_REMATCH[1]} =~ ^@sha256:[0-9a-f]{64}$ ]] || bad "image reference ghcr.io/sudtanj/gh-runner${BASH_REMATCH[1]:0:30} is not @sha256:<64 lowercase hex>"
+		runner_text_rest=${runner_text#*"${BASH_REMATCH[0]}"}
+		runner_text=$runner_text_rest
+	done
+	runner_text=$(<"$runner")
+	((n_ref >= 1)) || bad "no ghcr.io/sudtanj/gh-runner@sha256:<digest> reference found"
+	[[ $runner_text != *':latest'* ]] || bad "a :latest tag appears"
+
+	t AC-001 "docker is checked and answers before any other step"
+	pre=${runner_text%%'docker version'*}
+	[[ $pre != "$runner_text" ]] || bad "runner.sh never calls docker version"
+	for w in iptables swapon fallocate 'docker pull' 'docker run' 'docker volume'; do
+		[[ $pre != *"$w"* ]] || bad "'$w' appears before docker version"
+	done
+	[[ $runner_text == *'vm-runner: docker missing'* && $runner_text == *'vm-runner: docker not answering'* ]] || bad "missing the messages: docker missing, docker not answering"
+fi
+
+# --- behaviour: the first run, the order, the token only on stdin ----------------------------------
+
+if [[ -f $runner ]]; then
+	text=$(make_copy "$runner")
+	unset STUB_IMAGE STUB_VOLS STUB_CONTAINER STUB_RULES STUB_SWAP_ON STUB_BUSY STUB_DOCKER_DOWN STUB_NO_IPTABLES STUB_NO_CHAIN
+	unset STUB_FAIL_RUN STUB_FAIL_PULL STUB_NO_REG STUB_POLICY STUB_LABEL STUB_RUNNING STUB_CONTAINER_IMAGE STUB_MISSING
+	unset STUB_SWAPON_FAIL STUB_FALLOCATE_FAIL STUB_FLOCK_RC STUB_EXEC_RC STUB_NO_DNS STUB_BOOT_REV STUB_FREED STUB_DF_KB
+	printf '20\n' >"$swappf"
+
+	t AC-001 "docker not answering: stops before any other call, exit 1"
+	STUB_DOCKER_DOWN=1 run_copy "$text"
+	((rc != 0 && rc != 75 && rc != 2)) || bad "exit $rc, want a failure"
+	has_line "vm-runner: docker not answering" || bad "no 'vm-runner: docker not answering' in: $out"
+	for w in 'iptables*' 'swapon*' 'fallocate*' 'docker pull*' 'docker run*' 'docker volume*' 'mkswap*'; do
+		[[ $(idx "$w") == -1 ]] || bad "a '$w' call after docker failed"
+	done
+
+	t AC-006 "bad token and repository values exit 2 with no call after docker version (I4)"
+	long101=$(printf 'a%.0s' {1..101})
+	for v in 'short' 'has space in it' $'new\nline' 'quo"te12345' "quo'te12345" 'semi;colon123' 'dollar$VAR123' "$(printf 'A%.0s' {1..201})" 'é0123456789'; do
+		RT=$v run_copy "$text"
+		[[ $rc == 2 ]] || bad "token '${v:0:12}' exit $rc, want 2"
+		has_line "vm-runner: bad token format" || bad "no 'vm-runner: bad token format' for '${v:0:12}'"
+		[[ $out != *"$v"* || -z $v ]] || bad "the bad token value was printed"
+		for ((i = 0; i < ${#calls[@]}; i++)); do
+			[[ ${calls[i]} == 'docker version'* || ${calls[i]} == 'flock'* ]] || bad "token '${v:0:12}': call after docker version: ${calls[i]}"
+		done
+	done
+	for v in '' ' ' 'owner/re po' $'owner/re\npo' 'owner/..' '../repo' 'owner' 'owner/repo/x' 'owner/"x' "$long101/r" "r/$long101" 'owner/répo'; do
+		RR=$v run_copy "$text"
+		[[ $rc == 2 ]] || bad "repository '${v:0:20}' exit $rc, want 2"
+		has_line "vm-runner: bad repository format" || bad "no 'vm-runner: bad repository format' for '${v:0:20}'"
+		for ((i = 0; i < ${#calls[@]}; i++)); do
+			[[ ${calls[i]} == 'docker version'* || ${calls[i]} == 'flock'* ]] || bad "repository '${v:0:20}': call after docker version: ${calls[i]}"
+		done
+	done
+	t AC-006 "an empty token needs no repository, a valid token needs one"
+	RT= RR= STUB_IMAGE=1 STUB_VOLS=1 STUB_CONTAINER=1 STUB_RULES=1 STUB_SWAP_ON=1 run_copy "$text"
+	[[ $rc == 0 ]] || bad "empty token and empty repository exit $rc: $out"
+
+	t AC-003 "first run: each create once, in order, ends ok"
+	run_copy "$text"
+	[[ $rc == 0 ]] || bad "first run exit $rc: $out"
+	[[ $out == *'vm-runner: ok' ]] || bad "first run should end with 'vm-runner: ok': $out"
+	has_line "vm-runner: start" || bad "no 'vm-runner: start' line"
+	i_ver=$(idx 'docker version*')
+	i_swap=$(idx 'fallocate*')
+	i_fw=$(idx 'iptables*-I*')
+	i_pull=$(idx 'timeout*docker pull*')
+	i_vol1=$(idx 'docker volume create gh-runner-state*')
+	i_vol2=$(idx 'docker volume create gh-runner-work*')
+	i_reg=$(idx 'docker run*register*')
+	i_run=$(idx 'docker run -d*--name gh-runner *')
+	i_iso=$(idx 'docker exec gh-runner*')
+	first_call=""
+	for c in "${calls[@]}"; do
+		[[ $c == flock* ]] && continue
+		first_call=$c
+		break
+	done
+	[[ $first_call == 'docker version'* ]] || bad "docker version is not the first call after the lock, got: $first_call"
+	for pair in "swap:$i_swap" "firewall:$i_fw" "pull:$i_pull" "volume state:$i_vol1" "volume work:$i_vol2" "register:$i_reg" "run:$i_run" "isolation:$i_iso"; do
+		((${pair#*:} > 0)) || bad "first run made no ${pair%%:*} call"
+	done
+	((i_swap < i_fw && i_fw < i_pull && i_pull < i_vol1 && i_vol1 < i_vol2 && i_vol2 < i_reg && i_reg < i_run && i_run < i_iso)) || bad "step order wrong: swap $i_swap fw $i_fw pull $i_pull vols $i_vol1 $i_vol2 register $i_reg run $i_run isolation $i_iso"
+	[[ $(count 'docker volume create*') == 2 ]] || bad "want 2 volume creates, got $(count 'docker volume create*')"
+	[[ $(count 'docker run -d*') == 1 ]] || bad "want one run -d, got $(count 'docker run -d*')"
+	[[ $(count 'docker pull*') == 1 ]] || bad "want one pull"
+	[[ $(count 'timeout 420 docker pull'*) == 1 ]] || [[ $(count 'timeout*420*docker pull*') == 1 ]] || bad "the pull must run under timeout 420"
+	[[ $(count 'docker rm*') == 0 || $(count 'docker rm gh-runner-old*') == 0 ]] || bad "first run removed a container that was never there"
+
+	t AC-005 "the token is only on stdin of the registration container (I3)"
+	all=$(joined_calls)
+	i=0
+	for ((i = 0; i < ${#calls[@]}; i++)); do
+		c=${calls[i]}
+		if [[ $c == stdin* ]]; then
+			[[ $c == "stdin $tok // $repo"* ]] || bad "stdin is not 'token, repository': ${c:0:20}"
+		else
+			[[ $c != *"$tok"* ]] || bad "the token is in a stub call: ${c:0:60}"
+			[[ $c != *"$repo"* ]] || bad "the repository is in a stub call: ${c:0:60}"
+		fi
+	done
+	[[ $(count 'stdin*') == 1 ]] || bad "want one stdin record (the registration), got $(count 'stdin*')"
+	[[ $all != *ENVLEAK* ]] || bad "RUNNER_REG_TOKEN or RUNNER_REPO was still in the environment at a stub call"
+	[[ $out != *"$tok"* && $logtxt != *"$tok"* ]] || bad "the token reached fd 3 or the log"
+	[[ $out != *"$repo"* ]] || bad "the repository reached fd 3"
+	[[ $all != *RUNNER_REG_TOKEN* ]] || bad "the token is passed as an -e variable"
+	[[ $(idx 'docker run*register*') != -1 ]] || bad "no registration run"
+	reg_call=${calls[$(idx 'docker run*register*')]:-}
+	for p in '--rm' ' -i ' '--user 0' 'RUNNER_ALLOW_RUNASROOT=1' '--cap-drop ALL' '--cap-add CHOWN' '--security-opt no-new-privileges' '--memory 256m' '--pids-limit 128' 'gh-runner-state:/state' "$img_ref register"; do
+		[[ " $reg_call " == *"$p"* ]] || bad "registration argv lacks: $p"
+	done
+	t AC-027 "the run container has no root user and no RUNNER_ALLOW_RUNASROOT"
+	run_call=${calls[$(idx 'docker run -d*')]:-}
+	[[ $run_call != *'--user 0'* && $run_call != *RUNNER_ALLOW_RUNASROOT* ]] || bad "root settings leaked into the run container"
+	[[ $run_call == *'gh-runner-state:/state:ro'* ]] || bad "the state mount must be :ro"
+fi
+
+# --- behaviour: converged VM, drift, restore, busy, registration, swap, journal -----------------
+
+if [[ -f $runner ]]; then
+	forbidden_when_converged=('docker stop*' 'docker rm*' 'docker rename*' 'docker pull*' 'docker volume create*' 'docker run -d*' 'docker start*' 'iptables*-I*' 'iptables*-D*' 'swapon [!-]*' 'mkswap*' 'fallocate*' 'dd *')
+
+	t AC-003 "converged VM, empty token: every step unchanged, no create or replace call (I5)"
+	present
+	RT= RR= run_copy "$text"
+	[[ $rc == 0 ]] || bad "exit $rc: $out"
+	for p in "${forbidden_when_converged[@]}"; do
+		[[ $(idx "$p") == -1 ]] || bad "converged run made a '$p' call: ${calls[$(idx "$p")]}"
+	done
+	[[ $(count 'docker run*') -le 1 ]] || bad "more than the one throwaway registration check ran"
+	[[ $out != *' changed'* ]] || bad "a step printed changed on a converged VM: $out"
+	[[ $out == *unchanged* ]] || bad "no 'unchanged' line"
+	[[ $out == *'vm-runner: ok' ]] || bad "run did not end ok"
+	[[ $(idx 'journalctl*vacuum*') != -1 ]] || bad "the journal vacuum must run every time"
+	[[ $out == *'journal unchanged'* ]] || bad "freed 0B must print 'journal unchanged'"
+	t AC-003 "running it twice gives the same calls (I6)"
+	first=$(joined_calls)
+	RT= RR= run_copy "$text"
+	[[ $(joined_calls) == "$first" ]] || bad "a second converged run made different calls"
+
+	t AC-003 "journal vacuum that freed space prints changed"
+	STUB_FREED=12.0M RT= RR= run_copy "$text"
+	[[ $out == *'journal changed'* ]] || bad "freed 12.0M should print 'journal changed'"
+
+	t AC-009 "converged VM: iptables is only asked with -C, never inserted (I5)"
+	[[ $(count 'iptables*-C*') -ge 7 ]] || bad "want 7 iptables -C checks, got $(count 'iptables*-C*')"
+
+	t AC-003 "a matching but stopped container is only started (I20)"
+	STUB_RUNNING=false RT= RR= run_copy "$text"
+	[[ $rc == 0 ]] || bad "exit $rc: $out"
+	[[ $(count 'docker start gh-runner*') == 1 ]] || bad "want one docker start gh-runner"
+	[[ $(idx 'docker run -d*') == -1 && $(idx 'docker stop*') == -1 && $(idx 'docker rename*') == -1 ]] || bad "a stopped matching container was replaced"
+
+	t AC-003 "a drifted digest, label or restart policy replaces the container once, stop-rename-run-remove (I20)"
+	for drift in "STUB_CONTAINER_IMAGE=ghcr.io/sudtanj/gh-runner@sha256:$(printf 'c%.0s' {1..64})" "STUB_LABEL=0-old" "STUB_POLICY=always 0" "STUB_POLICY=no 0" "STUB_POLICY=on-failure 3"; do
+		(
+			export "$drift"
+			RT= RR= run_copy "$text"
+			[[ $rc == 0 ]] || bad "drift $drift: exit $rc: $out"
+			[[ $(count 'docker run -d*--name gh-runner *') == 1 ]] || bad "drift $drift: want one run -d, got $(count 'docker run -d*--name gh-runner *')"
+			a=$(idx 'docker stop gh-runner*')
+			b=$(idx 'docker rename gh-runner gh-runner-old*')
+			c=$(idx 'docker run -d*--name gh-runner *')
+			d=$(idx 'docker rm gh-runner-old*')
+			((a >= 0 && a < b && b < c && c < d)) || bad "drift $drift: order stop $a rename $b run $c rm $d"
+			[[ $out == *'container changed'* ]] || bad "drift $drift: no 'container changed'"
+			exit "$fail"
+		) || fail=1
+	done
+
+	t AC-003 "a replacement that fails after the old container stopped restores it"
+	STUB_LABEL=0-old STUB_FAIL_RUN=1 RT= RR= run_copy "$text"
+	((rc != 0 && rc != 75)) || bad "exit $rc, want a failure"
+	a=$(idx 'docker rename gh-runner gh-runner-old*')
+	b=$(idx 'docker rename gh-runner-old gh-runner*')
+	c=$(idx 'docker start gh-runner*')
+	((a >= 0 && b > a && c > b)) || bad "restore order wrong: rename away $a, rename back $b, start $c"
+	[[ $out == *'restored previous container'* ]] || bad "no 'restored previous container'"
+	[[ $out == *'vm-runner: failed '* ]] || bad "the failure line 'vm-runner: failed <step> line <n>' is missing"
+	[[ $(idx 'docker rm gh-runner-old*') == -1 ]] || bad "the old container was removed although the new one failed"
+
+	t AC-003 "a running job delays replacement, then exit 75; the container is not stopped"
+	STUB_LABEL=0-old STUB_BUSY=1 RT= RR= run_copy "$text"
+	[[ $rc == 75 ]] || bad "exit $rc, want 75"
+	[[ $out == *'vm-runner: busy running a job'* ]] || bad "no 'vm-runner: busy running a job'"
+	[[ $(count 'sleep*') -ge 2 ]] || bad "no waiting before giving up"
+	[[ $(idx 'docker stop*') == -1 && $(idx 'docker run -d*') == -1 ]] || bad "a busy runner was stopped or replaced"
+
+	t AC-004 "the flock stub answering 1: exit 75, 'vm-runner: busy', no docker call (I15)"
+	STUB_FLOCK_RC=1 run_copy "$text"
+	[[ $rc == 75 ]] || bad "exit $rc, want 75"
+	[[ $out == *'vm-runner: busy'* ]] || bad "no 'vm-runner: busy'"
+	[[ $(idx 'docker*') == -1 ]] || bad "docker was called without the lock"
+	unset STUB_FLOCK_RC
+
+	t AC-005 "an empty token with no registration fails and names the cause"
+	absent
+	export STUB_IMAGE=1 STUB_VOLS=1 STUB_RULES=1 STUB_SWAP_ON=1
+	STUB_NO_REG=1 RT= RR= run_copy "$text"
+	((rc != 0)) || bad "exit 0 without a registration and without a token"
+	[[ $out == *'vm-runner: not registered and no token'* ]] || bad "message missing: $out"
+	[[ $(idx 'docker run -d*') == -1 ]] || bad "the container was started without a registration"
+
+	t AC-008 "swap: fallocate, chmod 600, mkswap, swapon; one dd retry when swapon rejects the file"
+	absent
+	run_copy "$text"
+	a=$(idx 'fallocate -l 512M*')
+	b=$(idx 'chmod 600*')
+	c=$(idx 'mkswap*')
+	d=$(idx "swapon*$swapf*")
+	((a >= 0 && b > a && c > b && d > c)) || bad "swap order: fallocate $a chmod $b mkswap $c swapon $d"
+	[[ $out == *'swap changed'* ]] || bad "no 'swap changed'"
+	STUB_SWAPON_FAIL=1 run_copy "$text"
+	[[ $rc == 0 ]] || bad "a failing swapon must not fail the run, exit $rc"
+	[[ $(count 'dd *') == 1 ]] || bad "want exactly one dd retry, got $(count 'dd *')"
+	[[ $out == *'vm-runner: swap skipped ('* ]] || bad "no 'swap skipped (<reason>)': $out"
+	[[ $out == *'vm-runner: ok' ]] || bad "the run did not end ok after swap skipped"
+	unset STUB_SWAPON_FAIL
+	STUB_DF_KB=1000000 run_copy "$text"
+	[[ $(idx 'fallocate*') == -1 && $(idx 'dd *') == -1 ]] || bad "low disk must skip swap"
+	[[ $out == *'swap skipped'* && $rc == 0 ]] || bad "low disk: want 'swap skipped' and exit 0"
+	unset STUB_DF_KB
+
+	t AC-008 "sysctl: swappiness written 20 when different, left alone when 20"
+	printf '60\n' >"$swappf"
+	run_copy "$text"
+	[[ $(<"$swappf") == 20 ]] || bad "swappiness is '$(<"$swappf")', want 20"
+	[[ $out == *'sysctl changed'* ]] || bad "no 'sysctl changed'"
+	run_copy "$text"
+	[[ $out == *'sysctl unchanged'* ]] || bad "no 'sysctl unchanged' the second time"
+
+	t AC-009 "firewall: nothing present, all seven inserted whole, in order, with the exact text"
+	absent
+	run_copy "$text"
+	mapfile -t ins < <(joined_calls)
+	n=0
+	want_rules=("$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_g")
+	ins_calls=()
+	for c in "${calls[@]}"; do [[ $c == iptables*-I* ]] && ins_calls+=("$c"); done
+	((${#ins_calls[@]} == 7)) || bad "want 7 iptables -I calls, got ${#ins_calls[@]}"
+	for ((i = 0; i < 7 && i < ${#ins_calls[@]}; i++)); do
+		[[ ${ins_calls[i]} == *"${want_rules[i]}"* ]] || bad "rule $((i + 1)) text is '${ins_calls[i]}', want one holding '${want_rules[i]}'"
+	done
+	[[ ${ins_calls[6]:-} == *INPUT* ]] || bad "rule 7 goes to INPUT"
+	for i in 0 1 2 3 4 5; do [[ ${ins_calls[i]:-} == *DOCKER-USER* ]] || bad "rule $((i + 1)) goes to DOCKER-USER"; done
+
+	t AC-009 "firewall: one rule missing: the present ones are deleted and all seven inserted whole"
+	present
+	STUB_MISSING="$fw_c" RT= RR= run_copy "$text"
+	n_ins=0
+	for c in "${calls[@]}"; do [[ $c == iptables*-I* ]] && ((n_ins++)); done
+	((n_ins == 7)) || bad "want all 7 rules inserted again, got $n_ins"
+	[[ $(count 'iptables*-D*') -ge 1 ]] || bad "present rules must be deleted before the whole set is inserted"
+	[[ $out == *'firewall changed'* ]] || bad "no 'firewall changed'"
+
+	t AC-009 "firewall: no DOCKER-USER chain or no iptables fails the run and starts no container"
+	absent
+	STUB_NO_CHAIN=1 run_copy "$text"
+	((rc != 0)) || bad "a missing chain did not fail the run"
+	[[ $(idx 'docker run -d*') == -1 && $(idx 'docker start*') == -1 ]] || bad "a container was started without the firewall"
+	unset STUB_NO_CHAIN
+	STUB_NO_IPTABLES=1 run_copy "$text"
+	((rc != 0)) || bad "a missing iptables did not fail the run"
+	[[ $(idx 'docker run -d*') == -1 ]] || bad "a container was started without iptables"
+	unset STUB_NO_IPTABLES
+
+	t AC-009 "the boot step warns on a rev mismatch or unknown, never fails"
+	present
+	STUB_BOOT_REV=$((boot_rev_expected + 1)) RT= RR= run_copy "$text"
+	[[ $rc == 0 ]] || bad "a boot rev mismatch failed the run: $rc"
+	[[ $out == *"vm-runner: boot rev $((boot_rev_expected + 1)) expected $boot_rev_expected"* ]] || bad "no boot rev warning: $out"
+	STUB_BOOT_REV=$boot_rev_expected RT= RR= run_copy "$text"
+	[[ $out != *'boot rev '*expected* ]] || bad "a matching boot rev warned"
+	RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out == *'boot rev unknown'* ]] || bad "no 'boot rev unknown' without a journal line (rc $rc)"
+
+	t AC-004 "vm-runner.log over 1 MiB is truncated at the start of a run"
+	big=$(printf 'x%.0s' {1..1200})
+	: >"$runlog"
+	for ((i = 0; i < 900; i++)); do printf '%s\n' "$big" >>"$runlog"; done
+	out=$(PATH=/nonexistent BASH_ENV=$envf RUNNER_REG_TOKEN= RUNNER_REPO= "$BASH" "$copy" 2>&1 </dev/null)
+	logtxt=$(<"$runlog")
+	((${#logtxt} < 1048576)) || bad "the log was not truncated (${#logtxt} bytes)"
+	[[ $logtxt != "$big"* ]] || bad "the old log content is still at the top"
+fi
+
+# --- the run container's argv (AC-007, I8) ----------------------------------------------------------
+
+# check_argv NAME ARGV: every plan flag with its value, none of the forbidden ones.
+check_argv() {
+	local name=$1 a=" $2 " p n_v=0 w
+	local -a need=(
+		' docker run -d ' ' --name gh-runner ' ' --init ' ' --restart on-failure:5 ' ' --memory 512m ' ' --memory-swap 512m '
+		' --cpus 1 ' ' --pids-limit ' ' --cap-drop ALL ' ' --security-opt no-new-privileges ' ' --read-only '
+		' --log-driver local ' ' --log-opt max-size=' ' --log-opt max-file=' ' -v gh-runner-state:/state:ro '
+		' -v gh-runner-work:/home/runner/_work ' ' --tmpfs /tmp:' ' --tmpfs /home/runner/_diag:' ' -e HOME=/home/runner/_work/_home '
+		' --label io.gh-runner.rev=' ' --stop-timeout 30 ' ' --ipc private ' ' --ulimit nofile=8192:8192 '
+	)
+	for p in "${need[@]}"; do
+		[[ $a == *"$p"* ]] || { echo "FAIL $name: [argv] lacks:$p"; fail=1; }
+	done
+	[[ $a =~ [[:space:]]--restart[[:space:]]+([^[:space:]]+) && ${BASH_REMATCH[1]} != on-failure:5 ]] && { echo "FAIL $name: [argv] restart policy ${BASH_REMATCH[1]}"; fail=1; }
+	for w in '--privileged' '--network' '--net ' '--net=' '--pid host' '--pid=host' '--ipc host' '--ipc=host' '--device' '--cap-add' 'apparmor=unconfined' 'seccomp=unconfined' 'docker.sock' '/mnt/stateful_partition' '--user 0' '--userns' '--uts' 'RUNNER_ALLOW_RUNASROOT' ' -p ' '--publish' '--memory-swap 1' '--restart always' '--restart unless-stopped' '--restart no' '--restart=always'; do
+		[[ $a != *"$w"* ]] || { echo "FAIL $name: [argv] forbidden: $w"; fail=1; }
+	done
+	[[ $a =~ -v[[:space:]]+[^[:space:]]+:[^[:space:]]+:rw ]] && { echo "FAIL $name: [argv] a :rw mount"; fail=1; }
+	local rest=$a
+	while [[ $rest =~ [[:space:]]-v[[:space:]] ]]; do
+		((n_v++))
+		rest=${rest#*" -v "}
+	done
+	((n_v == 2)) || { echo "FAIL $name: [argv] want exactly two -v, found $n_v"; fail=1; }
+}
+
+good_argv="docker run -d --name gh-runner --init --restart on-failure:5 --memory 512m --memory-swap 512m --cpus 1 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=64m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
+argv_mut() { # name old new: the mutated argv must produce a message
+	local t=${good_argv/"$2"/"$3"} before=$fail
+	[[ $t == "$good_argv" ]] && { echo "FAIL self-test: $1 did not change the fixture"; fail=1; return; }
+	fail=0
+	check_argv fixture "$t" >/dev/null
+	((fail)) || { fail=$before; echo "FAIL self-test: argv mutation '$1' was not caught"; fail=1; return; }
+	fail=$before
+}
+t AC-007 "argv checker self-test"
+before=$fail
+fail=0
+[[ -z $(check_argv fixture "$good_argv") ]] || { fail=1; echo "FAIL self-test: the good argv fails: $(check_argv fixture "$good_argv")"; }
+((fail)) && before=1
+fail=$before
+argv_mut "memory 1g" "--memory 512m" "--memory 1g"
+argv_mut "container swap" "--memory-swap 512m" "--memory-swap 1g"
+argv_mut "no cpus" "--cpus 1 " ""
+argv_mut "restart always" "--restart on-failure:5" "--restart always"
+argv_mut "restart on-failure:3" "--restart on-failure:5" "--restart on-failure:3"
+argv_mut "restart no" "--restart on-failure:5" "--restart no"
+argv_mut "no read-only" "--read-only " ""
+argv_mut "no cap-drop" "--cap-drop ALL " ""
+argv_mut "state mount rw" "gh-runner-state:/state:ro" "gh-runner-state:/state:rw"
+argv_mut "state mount without :ro" "gh-runner-state:/state:ro" "gh-runner-state:/state"
+argv_mut "privileged" "--init" "--init --privileged"
+argv_mut "network host" "--init" "--init --network host"
+argv_mut "net flag" "--init" "--init --net=bridge"
+argv_mut "pid host" "--init" "--init --pid host"
+argv_mut "ipc host" "--ipc private" "--ipc host"
+argv_mut "device" "--init" "--init --device /dev/kvm"
+argv_mut "cap-add" "--init" "--init --cap-add NET_ADMIN"
+argv_mut "seccomp unconfined" "--init" "--init --security-opt seccomp=unconfined"
+argv_mut "apparmor unconfined" "--init" "--init --security-opt apparmor=unconfined"
+argv_mut "docker socket" "-v gh-runner-work" "-v /var/run/docker.sock:/var/run/docker.sock -v gh-runner-work"
+argv_mut "host stateful mount" "-v gh-runner-work:/home/runner/_work" "-v gh-runner-work:/home/runner/_work -v /mnt/stateful_partition:/x"
+argv_mut "no log driver" "--log-driver local " ""
+argv_mut "no log cap" "--log-opt max-size=10m " ""
+argv_mut "no no-new-privileges" "--security-opt no-new-privileges " ""
+argv_mut "no pids limit" "--pids-limit 512 " ""
+argv_mut "run as root" "--init" "--init --user 0"
+argv_mut "published port" "--init" "--init -p 80:80"
+
+if [[ -f $runner ]]; then
+	t AC-007 "the real run container argv passes the checker (I8)"
+	absent
+	run_copy "$text"
+	run_call=${calls[$(idx 'docker run -d*--name gh-runner *')]:-}
+	if [[ -n $run_call ]]; then check_argv "$runner" "$run_call"; else bad "no docker run -d call for gh-runner"; fi
+	[[ $run_call == *"$img_ref"* ]] || bad "the run container does not use the pinned image reference"
+
+	t AC-026 "the seven rules have the same text in runner.sh and boot.sh"
+	for p in "$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_g"; do
+		body=${p#-i docker0 }
+		[[ $runner_text == *"$body"* ]] || bad "runner.sh lacks the rule text: $body"
+		if [[ -f $boot ]]; then
+			[[ $(<"$boot") == *"$body"* ]] || bad "boot.sh lacks the rule text: $body"
+		fi
+	done
+	[[ $runner_text != *'--dport 80'* ]] || bad "the first draft's port 80 rule is still there"
+
+	t AC-026 "isolation: the exec command holds the six checks and a failure fails the run naming the step"
+	for p in 'id -u' '/var/run/docker.sock' '/dev/tcp/169.254.169.254/80' 'getent hosts github.com' '/proc/net/if_inet6' '/dev/tcp/fd20:ce::254/80'; do
+		[[ $runner_text == *"$p"* ]] || bad "the isolation check lacks: $p"
+	done
+	STUB_EXEC_RC=1 run_copy "$text"
+	((rc != 0 && rc != 75)) || bad "a failing isolation check exit $rc, want a failure"
+	[[ $out == *'vm-runner: failed isolation'* || $out == *'vm-runner: isolation failed'* ]] || bad "the failure does not name the isolation step: $out"
+	unset STUB_EXEC_RC
+
+	t AC-007 "a failing pull stops before volumes and container, hint without the daemon text"
+	absent
+	STUB_FAIL_PULL=1 run_copy "$text"
+	((rc != 0)) || bad "a failing pull did not fail the run"
+	[[ $(idx 'docker run -d*') == -1 ]] || bad "a container was started after a failed pull"
+	unset STUB_FAIL_PULL
+fi
+
+# --- boot.sh (AC-021, AC-026, I18) ---------------------------------------------------------------------
+
+if [[ -f $boot ]]; then
+	btext=$(<"$boot")
+	t AC-021 "boot.sh structure and truncation"
+	structure "$boot" "$btext" vm-boot
+	trunc_check "$boot" "$btext"
+	barg=1
+	[[ $btext =~ BOOT_REV=([0-9]+) ]] && barg=${BASH_REMATCH[1]} || bad "boot.sh has no BOOT_REV=<n>"
+	[[ $barg == "$boot_rev_expected" ]] || bad "BOOT_REV $barg differs from BOOT_REV_EXPECTED $boot_rev_expected in runner.sh"
+	bcopy=$(make_copy "$boot")
+	boot_present() { export STUB_CONTAINER=1 STUB_RUNNING=false; }
+
+	t AC-021 "chain present: first line is vm-boot: rev N, rules inserted before docker start, container started, exit 0 (I18)"
+	absent
+	boot_present
+	run_copy "$bcopy"
+	[[ $rc == 0 ]] || bad "exit $rc: $out"
+	first=${out%%$'\n'*}
+	[[ $first == "vm-boot: rev $barg" ]] || bad "first line is '$first', want 'vm-boot: rev $barg'"
+	i_ins=-1
+	i_start=$(idx 'docker start gh-runner*')
+	last_ins=-1
+	for ((i = 0; i < ${#calls[@]}; i++)); do [[ ${calls[i]} == iptables*-I* ]] && last_ins=$i; done
+	((last_ins >= 0 && i_start > last_ins)) || bad "every iptables -I must precede docker start (last -I $last_ins, start $i_start)"
+	n_ins=0
+	for c in "${calls[@]}"; do [[ $c == iptables*-I* ]] && ((n_ins++)); done
+	((n_ins == 7)) || bad "want 7 rules inserted, got $n_ins"
+	for p in "$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_g"; do
+		[[ $(joined_calls) == *"${p#-i docker0 }"* ]] || bad "boot.sh did not insert: $p"
+	done
+
+	t AC-021 "rules already present: no insert, container still started"
+	export STUB_RULES=1
+	run_copy "$bcopy"
+	[[ $(idx 'iptables*-I*') == -1 ]] || bad "rules present but inserted again"
+	[[ $(idx 'docker start gh-runner*') != -1 ]] || bad "the stopped container was not started"
+	unset STUB_RULES
+
+	t AC-021 "container running or absent: no docker start, exit 0"
+	STUB_RUNNING=true run_copy "$bcopy"
+	[[ $rc == 0 && $(idx 'docker start*') == -1 ]] || bad "a running container was started (rc $rc)"
+	unset STUB_CONTAINER
+	run_copy "$bcopy"
+	[[ $rc == 0 && $(idx 'docker start*') == -1 ]] || bad "an absent container was started (rc $rc)"
+
+	t AC-021 "the chain never appears: no docker start, no rules claimed, exit 0, output says so"
+	boot_present
+	STUB_NO_CHAIN=1 run_copy "$bcopy"
+	[[ $rc == 0 ]] || bad "exit $rc, want 0"
+	[[ $(idx 'docker start*') == -1 ]] || bad "docker start without the firewall rules"
+	[[ ${out%%$'\n'*} == "vm-boot: rev $barg" ]] || bad "the first line must still be the rev"
+	[[ $out == *'vm-boot: '*chain* ]] || bad "no line about the chain: $out"
+	unset STUB_NO_CHAIN
+
+	t AC-021 "swap activated when the file exists and is not on; swappiness written 20; no network call"
+	printf 'x' >"$swapf"
+	printf '60\n' >"$swappf"
+	run_copy "$bcopy"
+	[[ $(idx "swapon*$swapf*") != -1 || $(idx "swapon $swapf") != -1 ]] || bad "the swap file was not activated"
+	[[ $(<"$swappf") == 20 ]] || bad "swappiness not written"
+	[[ $(idx 'docker pull*') == -1 && $(idx 'docker run*') == -1 ]] || bad "boot.sh pulled or created a container"
+	[[ $btext != *'docker pull'* && $btext != *'docker run'* ]] || bad "boot.sh must not create or pull"
+fi
+
+if ((!fail)); then
+	echo "ok vm-runner: runner.sh and boot.sh structure, stubbed runs, flags, firewall and boot order passed"
+fi
+exit "$fail"

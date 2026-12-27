@@ -132,3 +132,22 @@
 ## Implementation strategy
 
 MVP is Phase 2 to Phase 5 plus the first live run (T024): the rules, the published image, the CI helper, then the script, the boot hook and the job with one working run. Everything a live run needs, including the limits, the firewall rules, the isolation check and the restart policy, is built in T019 and tested before the first live run; Phase 6 only proves it. Tests come before code in every phase. The owner moves `BWS_ACCESS_TOKEN` (T005) before the first live run. Merge each PR only on green CI. Keep the pull requests small: PR1a (T006, T007), PR1b (T008 to T011), PR2 (T013 to T023), PR3 (T029).
+
+## Test-first map (written before any code; each test names its AC in the case title)
+
+Tests fail now because the code is missing or lacks the behaviour. The engineer makes them pass task by task; none is skipped or marked, so a red `test` job is the to-do list.
+
+| AC | File | Case titles carry the tag | Needs live or CI smoke |
+|----|------|---------------------------|------------------------|
+| AC-001, AC-002, AC-004 | `tests/vm-runner.sh` | structure, truncation, image form, docker first, flock 75, log truncation | no |
+| AC-003, AC-009 | `tests/vm-runner.sh` | first run order, converged run, drift, restore, busy, firewall, boot step | Q2 for the kernel lock |
+| AC-005, AC-006 | `tests/vm-runner.sh` | token on stdin only, bad input | no |
+| AC-007, AC-008, AC-026, AC-027 (argv) | `tests/vm-runner.sh` | argv checker and mutations, swap, sysctl, rules, isolation text | isolation per-check naming needs Q5, Q10 |
+| AC-021 | `tests/vm-runner.sh` | `boot.sh` order, chain wait, swap, no network | Q3 (reboot) |
+| AC-012, AC-013, AC-024 | `tests/runner-api.sh` | status map, flags, PAT on stdin, input, poll, private and infra checks | no |
+| AC-023 (helper) | `tests/runner-api.sh` | version check, 45-day boundary, property | Q9 |
+| AC-011, AC-012, AC-023 (workflow) | `tests/repo.sh`, `tests/vm-setup.sh` | guard, cron, dispatch, run block, `DILU_KEYS` | no |
+| AC-014, AC-025 | `tests/repo.sh` | image jobs, publish guard, `persist-credentials`, cache, `github.token` | smoke step |
+| AC-015, AC-029 | `tests/image.sh` | pins, `USER`, `RUNNER_VERSION`, Dependabot, entrypoint refusals | smoke step |
+| AC-017 | `tests/public.sh` | firewall block allow-list fixtures | no |
+| AC-010, AC-016, AC-018 to AC-022, AC-028, AC-030 | none | live or image smoke only | yes |

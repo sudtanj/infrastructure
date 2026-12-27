@@ -359,9 +359,117 @@ re_keys=$'(^|\n)[[:space:]]*DILU_KEYS:[[:space:]]+"([^"\n]*)"[[:space:]]*(\n|$)'
 re_loop='(^|[[:space:];&|(])(for|while|until|sleep)([[:space:];|&)]|$)'
 want_cmd="dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c \"\$(cat)\"' < scripts/vm/setup.sh"
 
+re_word_secret='(^|[^A-Za-z0-9_])(tok|pat|GH_RUNNER_PAT)([^A-Za-z0-9_]|$)'
+re_pat_copy='(^|[[:space:];])pat="?\$\{?GH_RUNNER_PAT\}?"?([[:space:];]|$)'
+re_pat_unset='(^|[[:space:];])unset[[:space:]]+([A-Za-z_]+[[:space:]]+)*GH_RUNNER_PAT([[:space:];]|$)'
+re_pat_export='(export|declare[[:space:]]+-x|typeset[[:space:]]+-x)[[:space:]]+([A-Za-z_]+=[^[:space:]]*[[:space:]]+)*GH_RUNNER_PAT'
+re_pat_per_command='GH_RUNNER_PAT="?\$\{?pat\}?"?[[:space:]]+scripts/ci/gh-runner-api\.sh'
+re_print='(^|[[:space:];&|(])(echo|printf)([[:space:]]|$)'
+re_print_pat='\$\{?pat\}?([^A-Za-z0-9_]|$)|GH_RUNNER_PAT'
+re_print_tok='\$\{?tok\}?([^A-Za-z0-9_]|$)'
+re_vrc27='vrc[[:space:]]*==[[:space:]]*27'
+want_second=(
+	'timeout -k 10 900'
+	'set +x; IFS= read -r t; IFS= read -r r; export RUNNER_REG_TOKEN=$t RUNNER_REPO=$r; exec bash -c "$(cat)"'
+)
+
+# check_run_block NAME TEXT: the run: block of the vm-setup job. Spec 002 AC-011, AC-012, AC-023,
+# invariants I17 and I21. The block must be a block scalar; the engineer settles the quoting, so
+# the checks read properties and order, not one exact text, except for the first command.
+check_run_block() {
+	local name=$1 text=$2 line t lead i in=0 ind=-1 is_block=0 ssh=0 rest
+	local first_ssh=-1 second_ssh=-1 copy_ln=-1 unset_ln=-1 mask_ln=-1 token_ln=-1 online_ln=-1 vrc27=0 stream_ln=-1
+	local -a rb=()
+	while IFS= read -r line || [[ -n $line ]]; do
+		trim "$line"
+		t=$REPLY
+		if ((in)); then
+			lead=${line%%[! ]*}
+			if [[ -n $t ]] && ((${#lead} <= ind)); then
+				in=0
+			else
+				[[ -n $t && $t != '#'* ]] && rb+=("$t")
+				continue
+			fi
+		fi
+		if [[ $t =~ ^(-[[:space:]]+)?run:[[:space:]]*[|][-+]?[[:space:]]*$ ]]; then
+			in=1
+			is_block=1
+			lead=${line%%[! ]*}
+			ind=${#lead}
+			[[ $t == -* ]] && ind=$((ind + 2))
+		fi
+	done <<<"$text"
+	((is_block)) || {
+		add "$name" run-block "the run: must be a block scalar (run: |)"
+		return
+	}
+	for ((i = 0; i < ${#rb[@]}; i++)); do
+		t=${rb[i]}
+		if [[ $t == *dilu-gcp-ssh* ]]; then
+			((ssh++))
+			((first_ssh < 0)) && first_ssh=$i || { ((second_ssh < 0)) && second_ssh=$i; }
+			rest=${t#*dilu-gcp-ssh}
+			[[ $rest =~ $re_word_secret ]] && add "$name" command-secret "tok, pat and GH_RUNNER_PAT must not appear inside a --command string"
+		fi
+		[[ $t =~ $re_pat_copy ]] && ((copy_ln < 0)) && copy_ln=$i
+		[[ $t =~ $re_pat_unset ]] && ((unset_ln < 0)) && unset_ln=$i
+		[[ $t =~ $re_pat_export ]] && add "$name" pat-export "GH_RUNNER_PAT must not be exported again"
+		[[ $t == *'::add-mask::'* ]] && ((mask_ln < 0)) && mask_ln=$i
+		[[ $t == *'scripts/vm/runner.sh'* ]] && stream_ln=$i
+		if [[ $t == *'scripts/ci/gh-runner-api.sh token'* ]]; then
+			((token_ln < 0)) && token_ln=$i
+			[[ $t =~ $re_pat_per_command ]] || add "$name" pat-pass "the helper gets the PAT as a per-command GH_RUNNER_PAT=\$pat assignment"
+		fi
+		if [[ $t == *'scripts/ci/gh-runner-api.sh online'* ]]; then
+			online_ln=$i
+			[[ $t =~ $re_pat_per_command ]] || add "$name" pat-pass "the helper gets the PAT as a per-command GH_RUNNER_PAT=\$pat assignment"
+		fi
+		[[ $t =~ $re_vrc27 ]] && vrc27=1
+		if [[ $t =~ $re_print ]]; then
+			[[ $t =~ $re_print_pat ]] && add "$name" pat-print "no echo or printf may name the PAT"
+			if [[ $t =~ $re_print_tok && $t != *'::add-mask::'* && $t != *'scripts/vm/runner.sh'* ]]; then
+				add "$name" tok-print "the token goes to the mask line and the stream, nowhere else"
+			fi
+		fi
+	done
+	if ((ssh != 2)); then
+		add "$name" ssh-count "the run block needs exactly two dilu-gcp-ssh calls, found $ssh"
+		return
+	fi
+	[[ ${rb[first_ssh]} == "$want_cmd" ]] || add "$name" command "the first command must be exactly: $want_cmd"
+	for t in "${want_second[@]}"; do
+		[[ ${rb[second_ssh]} == *"$t"* ]] || add "$name" command2 "the second command must hold: $t"
+	done
+	if ((stream_ln < 0)); then
+		add "$name" command2 "the second session must stream scripts/vm/runner.sh"
+	else
+		t=${rb[stream_ln]}
+		[[ ${t%%'"$tok"'*} != "$t" && ${t#*'"$tok"'} == *'"$GH_RUNNER_REPO"'* && ${t#*'"$GH_RUNNER_REPO"'} == *'scripts/vm/runner.sh'* ]] ||
+			add "$name" command2 "the stream is the token, then the repository, then the script, each quoted"
+		if ((stream_ln == second_ssh)); then
+			[[ $t == *'| dilu-gcp-ssh'* ]] || add "$name" command2 "the script must be piped into the second dilu-gcp-ssh call"
+		elif ((stream_ln != second_ssh - 1)) || [[ $t != *'|' ]]; then
+			add "$name" command2 "the script must be piped into the second dilu-gcp-ssh call"
+		fi
+	fi
+	if ((copy_ln < 0 || unset_ln < 0 || copy_ln > unset_ln || unset_ln > first_ssh)); then
+		add "$name" pat-unset "the PAT is copied (pat=\$GH_RUNNER_PAT) and unset before the first dilu-gcp-ssh"
+	fi
+	if ((token_ln < 0 || token_ln > first_ssh)); then
+		add "$name" token-first "the helper token call must come before the first dilu-gcp-ssh"
+	fi
+	if ((mask_ln < 0 || mask_ln > first_ssh || mask_ln < token_ln)); then
+		add "$name" mask "the ::add-mask:: line must follow the token call and precede every dilu-gcp-ssh"
+	fi
+	((online_ln > second_ssh)) || add "$name" online "the helper online call must follow the second session"
+	((vrc27)) || add "$name" defer27 "exit 27 (stale runner pin) must be deferred: test vrc == 27"
+	[[ ${rb[${#rb[@]} - 1]} == 'exit "$vrc"' ]] || add "$name" exit-last 'the last statement must be: exit "$vrc"'
+}
+
 # check_job NAME TEXT: the vm-setup job's command text.
 check_job() {
-	local name=$1 text=$2 line code="" t k runs=0 run_line=""
+	local name=$1 text=$2 line code="" t k runs=0
 	local -a keys=()
 	local -A seen=()
 	while IFS= read -r line || [[ -n $line ]]; do
@@ -371,24 +479,23 @@ check_job() {
 		code+="$line"$'\n'
 		if [[ $t =~ ^(-[[:space:]]+)?run:[[:space:]]*(.*)$ ]]; then
 			((runs++))
-			run_line=${BASH_REMATCH[2]}
 		fi
 	done <<<"$text"
 	[[ $code =~ $re_shell ]] || add "$name" shell "the step needs shell: dilu-env bash --noprofile --norc -euo pipefail {0}"
 	if [[ $code =~ $re_keys ]]; then
 		read -r -a keys <<<"${BASH_REMATCH[2]//,/ }"
 		for k in "${keys[@]}"; do seen[$k]=1; done
-		if ((${#keys[@]} != 4 || ${#seen[@]} != 4)) || [[ -z ${seen[GCP_SA_KEY]:-} || -z ${seen[GCP_PROJECT_ID]:-} || -z ${seen[GCP_ZONE]:-} || -z ${seen[GCP_VM_NAME]:-} ]]; then
-			add "$name" keys "DILU_KEYS must name exactly GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME"
+		if ((${#keys[@]} != 6 || ${#seen[@]} != 6)) || [[ -z ${seen[GCP_SA_KEY]:-} || -z ${seen[GCP_PROJECT_ID]:-} || -z ${seen[GCP_ZONE]:-} || -z ${seen[GCP_VM_NAME]:-} || -z ${seen[GH_RUNNER_PAT]:-} || -z ${seen[GH_RUNNER_REPO]:-} ]]; then
+			add "$name" keys "DILU_KEYS must name exactly GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_RUNNER_PAT GH_RUNNER_REPO"
 		fi
 	else
-		add "$name" keys "the step needs a quoted DILU_KEYS naming the four GCP keys"
+		add "$name" keys "the step needs a quoted DILU_KEYS naming the six keys"
 	fi
 	[[ $code == *'timeout -k 10 840'* ]] || add "$name" remote-timeout "the remote command needs: timeout -k 10 840"
 	if ((runs != 1)); then
 		add "$name" command "the job needs exactly one run: step, found $runs"
-	elif [[ $run_line != "$want_cmd" ]]; then
-		add "$name" command "the run: command must be exactly: $want_cmd"
+	else
+		check_run_block "$name" "$text"
 	fi
 	[[ $code == *gcloud* ]] && add "$name" gcloud "the job uses dilu-gcp-ssh, not gcloud"
 	[[ $code =~ $re_loop ]] && add "$name" retry "no retry loop and no sleep; dilu-gcp-ssh has no reconnect and the script is idempotent"
@@ -644,8 +751,17 @@ IFS= read -r -d '' good_job <<'EOF'
       - name: Run the VM script
         shell: dilu-env bash --noprofile --norc -euo pipefail {0}
         env:
-          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME"
-        run: dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c "$(cat)"' < scripts/vm/setup.sh
+          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_RUNNER_PAT GH_RUNNER_REPO"
+        run: |
+          pat=$GH_RUNNER_PAT; unset GH_RUNNER_PAT
+          vrc=0; tok=$(GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh token) || vrc=$?
+          ((vrc == 0 || vrc == 27)) || exit "$vrc"
+          [[ -z $tok ]] || echo "::add-mask::$tok"
+          dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c "$(cat)"' < scripts/vm/setup.sh
+          printf '%s\n%s\n%s\n' "$tok" "$GH_RUNNER_REPO" "$(<scripts/vm/runner.sh)" |
+            dilu-gcp-ssh --command 'sudo timeout -k 10 900 bash -c '\''set +x; IFS= read -r t; IFS= read -r r; export RUNNER_REG_TOKEN=$t RUNNER_REPO=$r; exec bash -c "$(cat)"'\'''
+          GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh online
+          exit "$vrc"
 EOF
 good_job=${good_job%$'\n'}
 job_ok() {
@@ -672,14 +788,86 @@ job_bad "shell without -u" shell "-euo pipefail" "-eo pipefail"
 job_bad "shell loads the profile" shell " --noprofile --norc" ""
 job_bad "no shell line" shell "        shell: dilu-env bash --noprofile --norc -euo pipefail {0}
 " ""
-job_bad "no DILU_KEYS" keys '          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME"
-' ""
-job_bad "DILU_KEYS missing a key" keys " GCP_VM_NAME\"" "\""
-job_bad "DILU_KEYS with a fifth key" keys "GCP_VM_NAME\"" "GCP_VM_NAME EXTRA\""
+all_keys='GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_RUNNER_PAT GH_RUNNER_REPO'
+job_bad "no DILU_KEYS" keys "          DILU_KEYS: \"$all_keys\"
+" ""
+job_bad "DILU_KEYS missing the repository key" keys " GH_RUNNER_REPO\"" "\""
+job_bad "DILU_KEYS missing the PAT key" keys " GH_RUNNER_PAT" ""
+job_bad "DILU_KEYS still the four GCP keys" keys " GH_RUNNER_PAT GH_RUNNER_REPO\"" "\""
+job_bad "DILU_KEYS with a seventh key" keys "GH_RUNNER_REPO\"" "GH_RUNNER_REPO EXTRA\""
 job_bad "DILU_KEYS with a repeated key" keys "GCP_ZONE GCP_VM_NAME" "GCP_ZONE GCP_ZONE"
 job_bad "DILU_KEYS names another key" keys "GCP_ZONE GCP_VM_NAME" "GCP_ZONE OTHER_KEY"
-job_bad "DILU_KEYS empty (loads everything)" keys 'GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME' ""
-job_bad "DILU_KEYS unquoted" keys '"GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME"' "GCP_SA_KEY"
+job_bad "DILU_KEYS empty (loads everything)" keys "$all_keys" ""
+job_bad "DILU_KEYS unquoted" keys "\"$all_keys\"" "GCP_SA_KEY"
+
+# the run block (AC-011, AC-012, AC-023 workflow half, I17)
+job_bad "run is an inline string" run-block "        run: |
+" "        run: x
+        # "
+job_bad "no first-session call" ssh-count "          dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c \"\$(cat)\"' < scripts/vm/setup.sh
+" ""
+job_bad "a third session" ssh-count "          GH_RUNNER_PAT=\$pat scripts/ci/gh-runner-api.sh online" "          dilu-gcp-ssh --command 'true'
+          GH_RUNNER_PAT=\$pat scripts/ci/gh-runner-api.sh online"
+job_bad "second command without the 900 s timeout" command2 "timeout -k 10 900" "timeout -k 10 840"
+job_bad "second command without the read of the token" command2 "IFS= read -r t; " ""
+job_bad "second command without the read of the repository" command2 "IFS= read -r r; " ""
+job_bad "second command exports the wrong name" command2 "RUNNER_REG_TOKEN=\$t" "TOK=\$t"
+job_bad "second command without set +x" command2 "set +x; " ""
+job_bad "second session does not run the script from stdin" command2 'exec bash -c "$(cat)"' 'exec bash'
+job_bad "runner.sh not streamed" command2 "scripts/vm/runner.sh" "scripts/vm/other.sh"
+job_bad "stream order: repository first" command2 '"$tok" "$GH_RUNNER_REPO"' '"$GH_RUNNER_REPO" "$tok"'
+job_bad "stream without the token" command2 '"$tok" "$GH_RUNNER_REPO"' '"$GH_RUNNER_REPO"'
+job_bad "stream not piped into the second call" command2 '"$(<scripts/vm/runner.sh)" |' '"$(<scripts/vm/runner.sh)"'
+job_bad "PAT not copied before the unset" pat-unset 'pat=$GH_RUNNER_PAT; ' ""
+job_bad "PAT never unset" pat-unset '; unset GH_RUNNER_PAT' ""
+job_bad "PAT unset after the first session" pat-unset 'pat=$GH_RUNNER_PAT; unset GH_RUNNER_PAT
+' 'pat=$GH_RUNNER_PAT
+'
+job_bad "PAT unset moved to the end" pat-unset '          pat=$GH_RUNNER_PAT; unset GH_RUNNER_PAT
+' ""
+job_bad "PAT exported again" pat-export "exit \"\$vrc\"" "export GH_RUNNER_PAT=\$pat
+          exit \"\$vrc\""
+job_bad "helper token call without the per-command PAT" pat-pass 'tok=$(GH_RUNNER_PAT=$pat scripts' 'tok=$(scripts'
+job_bad "helper online call without the per-command PAT" pat-pass 'GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh online' 'scripts/ci/gh-runner-api.sh online'
+l_tok='          vrc=0; tok=$(GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh token) || vrc=$?'
+l_chk='          ((vrc == 0 || vrc == 27)) || exit "$vrc"'
+l_mask='          [[ -z $tok ]] || echo "::add-mask::$tok"'
+l_ssh1="          dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c \"\$(cat)\"' < scripts/vm/setup.sh"
+job_bad "token call after the first session" token-first "$l_tok
+$l_chk
+$l_mask
+$l_ssh1" "$l_ssh1
+$l_tok
+$l_chk
+$l_mask"
+job_bad "no mask line" mask "$l_mask
+" ""
+job_bad "mask line after the first session" mask "$l_mask
+$l_ssh1" "$l_ssh1
+$l_mask"
+job_bad "mask line before the token call" mask "$l_tok
+$l_chk
+$l_mask" "$l_mask
+$l_tok
+$l_chk"
+job_bad "no online poll after the sessions" online 'GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh online
+' ""
+job_bad "online poll before the second session" online '          GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh online
+' ""
+job_bad "exit 27 not deferred" defer27 '((vrc == 0 || vrc == 27))' '((vrc == 0))'
+job_bad "final exit missing" exit-last '          exit "$vrc"' '          true'
+job_bad "token in the first command string" command-secret "840 bash -c" "840 \$tok bash -c"
+job_bad "tok in the second command string" command-secret "export RUNNER_REG_TOKEN=\$t" "export RUNNER_REG_TOKEN=\$tok"
+job_bad "PAT name in the second command string" command-secret "exec bash -c" "GH_RUNNER_PAT=x exec bash -c"
+job_bad "pat in a command string" command-secret "set +x;" "set +x; echo \$pat;"
+job_bad "echo of the token" tok-print '          exit "$vrc"' '          echo "$tok"
+          exit "$vrc"'
+job_bad "echo of the PAT" pat-print '          exit "$vrc"' '          echo "$pat"
+          exit "$vrc"'
+job_bad "printf of the PAT variable" pat-print '          exit "$vrc"' '          printf "%s" "$GH_RUNNER_PAT"
+          exit "$vrc"'
+job_ok "a comment between statements of the run block" "${good_job/'          exit "$vrc"'/'          # keep going
+          exit "$vrc"'}"
 job_bad "remote timeout missing" remote-timeout "timeout -k 10 840" "timeout 840"
 job_bad "remote timeout too long" remote-timeout "timeout -k 10 840" "timeout -k 10 3000"
 job_bad "script not streamed from setup.sh" command "< scripts/vm/setup.sh" "< scripts/vm/other.sh"
