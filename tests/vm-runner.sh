@@ -100,7 +100,13 @@ docker() {
 		*) echo "${STUB_CONTAINER_IMAGE:-$STUB_IMAGE_REF} ${STUB_LABEL:-$STUB_REV} ${STUB_POLICY:-unless-stopped 0} ${STUB_RUNNING:-true}" ;;
 		esac
 		;;
-	exec) return "${STUB_EXEC_RC:-0}" ;;
+	exec)
+		case "$*" in
+		*memory.peak*) [[ -n ${STUB_PEAK:-} ]] && echo "$STUB_PEAK"; return "${STUB_MEM_RC:-0}" ;;
+		*memory.events*) [[ -n ${STUB_OOM:-} ]] && echo "$STUB_OOM"; return "${STUB_MEM_RC:-0}" ;;
+		esac
+		return "${STUB_EXEC_RC:-0}"
+		;;
 	logs) echo "stub log line" ;;
 	esac
 	return 0
@@ -316,7 +322,7 @@ if [[ -f $runner ]]; then
 	text=$(make_copy "$runner")
 	unset STUB_IMAGE STUB_VOLS STUB_CONTAINER STUB_RULES STUB_SWAP_ON STUB_BUSY STUB_DOCKER_DOWN STUB_NO_IPTABLES STUB_NO_CHAIN
 	unset STUB_FAIL_RUN STUB_FAIL_PULL STUB_NO_REG STUB_POLICY STUB_LABEL STUB_RUNNING STUB_CONTAINER_IMAGE STUB_MISSING
-	unset STUB_SWAPON_FAIL STUB_FALLOCATE_FAIL STUB_FLOCK_RC STUB_EXEC_RC STUB_NO_DNS STUB_BOOT_REV STUB_FREED STUB_DF_KB
+	unset STUB_SWAPON_FAIL STUB_FALLOCATE_FAIL STUB_FLOCK_RC STUB_EXEC_RC STUB_PEAK STUB_OOM STUB_MEM_RC STUB_NO_DNS STUB_BOOT_REV STUB_FREED STUB_DF_KB
 	printf '20\n' >"$swappf"
 
 	t AC-001 "docker not answering: stops before any other call, exit 1"
@@ -518,6 +524,12 @@ if [[ -f $runner ]]; then
 	t AC-003 "the health step prints one mem line, unknown when the cgroup files cannot be read, and the run still passes"
 	STUB_LABEL=0-old RT= RR= run_copy "$text"
 	[[ $rc == 0 && $out == *'mem peak unknown, oom_kill unknown'* ]] || bad "mem line missing or run failed (exit $rc): $out"
+	STUB_PEAK=268435456 STUB_OOM=2 STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out == *'mem peak 256 MiB, oom_kill 2'* ]] || bad "readable values not printed as MiB and count (exit $rc): $out"
+	STUB_PEAK=junk STUB_OOM=x STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out == *'mem peak unknown, oom_kill unknown'* ]] || bad "non-numeric values must print unknown (exit $rc): $out"
+	STUB_PEAK=268435456 STUB_OOM=1 STUB_MEM_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out == *'mem peak unknown, oom_kill unknown'* ]] || bad "a failing cgroup read must print unknown and not fail the run (exit $rc): $out"
 
 	t AC-003 "a failed isolation check on an unchanged container stops it"
 	STUB_EXEC_RC=1 RT= RR= run_copy "$text"
@@ -799,6 +811,9 @@ if [[ -f $runner ]]; then
 	run_call=${calls[$(idx 'docker run -d*--name gh-runner *')]:-}
 	if [[ -n $run_call ]]; then check_argv "$runner" "$run_call"; else bad "no docker run -d call for gh-runner"; fi
 	[[ $run_call == *"$img_ref"* ]] || bad "the run container does not use the pinned image reference"
+	[[ $run_call == *' --tmpfs /tmp:rw,exec,nosuid,size=32m '* ]] || bad "/tmp tmpfs must be size=32m: $run_call"
+	[[ $rev == 3 ]] || bad "CONFIG_REV is $rev, want 3"
+	[[ $boot_rev_expected == 5 ]] || bad "BOOT_REV_EXPECTED is $boot_rev_expected, want 5"
 
 	t AC-026 "the eight rules have the same text in runner.sh and boot.sh"
 	for p in "$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_h" "$fw_g"; do
@@ -836,6 +851,7 @@ if [[ -f $boot ]]; then
 	trunc_check "$boot" "$btext"
 	barg=1
 	[[ $btext =~ BOOT_REV=([0-9]+) ]] && barg=${BASH_REMATCH[1]} || bad "boot.sh has no BOOT_REV=<n>"
+	[[ $barg == 5 ]] || bad "BOOT_REV is $barg, want 5"
 	[[ $barg == "$boot_rev_expected" ]] || bad "BOOT_REV $barg differs from BOOT_REV_EXPECTED $boot_rev_expected in runner.sh"
 	bcopy=$(make_copy "$boot")
 	boot_present() { export STUB_CONTAINER=1 STUB_RUNNING=false; }
