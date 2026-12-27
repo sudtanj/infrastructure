@@ -245,7 +245,7 @@ Rollback: revert PR 1 (restores `images/`, `runner-image.yml` and the ghcr publi
 ## Open risks
 
 - **R1** If `docker image inspect` reports a manifest digest rather than a config ID under a containerd image store, the ID check compares the wrong things. Hosted `ubuntu-24.04` uses the classic store today; the first live run proves the check. Fall back to comparing the tarball's SHA-256 if it does not.
-- **R2** The name rule allows `.`, which Docker Hub repository names may not. A dotted folder would build, then fail at push. The failure is loud; tighten the rule if it ever happens.
+- **R2** The name rule rejects `.` because Docker Hub repository names may not contain it.
 - **R3** Anonymous base-image pulls could hit Docker Hub limits.
 - **R4** Tags accumulate with no retention.
 - **R5** PR 2 changes only the image digest; the VM script's drift check should recreate the container. Confirm on the first run after PR 2.
