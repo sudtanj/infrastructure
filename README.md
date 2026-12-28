@@ -151,7 +151,7 @@ four places and the key list in step. Review each new script: it runs as root on
 Bitwarden keys, names only, by script:
 
 - `runner.sh`: `GH_RUNNER_PAT`, `GH_RUNNER_REPO`, plus the four GCP keys the SSH step uses.
-- `tailscale.sh`: `TS_AUTHKEY`, `CODEX_BASE_URL`.
+- `tailscale.sh`: `TAILSCALE_OAUTH_CLIENT_SECRET`, `TAILSCALE_TAGS`, `CODEX_BASE_URL`.
 - `feiyi.sh`: `CODEX_BASE_URL`, `CODEX_API_KEY`, `CODEX_MODEL`, `GH_TOKEN`, `GH_USERNAME`, `GH_EMAIL`,
   `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`,
   `CLAUDE_CODE_OAUTH_TOKEN`, `PASEO_PASSWORD` (required), `PASEO_APP_BASE_URL`, `PASEO_ZILONG_MCP_URL`,

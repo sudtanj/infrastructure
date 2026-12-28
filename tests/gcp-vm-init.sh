@@ -42,7 +42,8 @@ s_codex=fakecodexkey0001
 s_gh=fakeghtoken0002
 s_ant=fakeanthropic0003
 s_turso=faketurso0004
-s_ts=tskey-auth-FAKE0005
+s_ts=tskey-client-FAKE0005-FAKESECRET
+s_tags=tag:gcpvm,tag:home
 s_ghuser=fakeuser0006
 s_model=fake-model-0007
 s_url=http://codex.example.test:20129/v1
@@ -380,7 +381,7 @@ state_reset() {
 fy_in() {
 	IN=([CODEX_API_KEY]=$s_codex [GH_TOKEN]=$s_gh [PASEO_PASSWORD]=$s_pw)
 }
-ts_in() { IN=([TS_AUTHKEY]=$s_ts); }
+ts_in() { IN=([TAILSCALE_OAUTH_CLIENT_SECRET]=$s_ts [TAILSCALE_TAGS]=$s_tags); }
 export STUB_LOG=$stublog
 for f in n fw chain; do : >"$stublog.$f"; done
 
@@ -849,13 +850,13 @@ if [[ -f $ts ]]; then
 	tsc=$(make_copy "$ts")
 	pre_change=('sysctl*' 'mount*' 'umount*' 'curl*' 'tar*' 'systemctl*restart*' 'systemctl*enable*' 'tailscale up*' 'mkdir*')
 
-	t AC-023 "no key and not logged in (empty or '-'): exit non-zero naming TS_AUTHKEY before any sysctl, mount, download or restart"
+	t AC-023 "no key and not logged in (empty or '-'): exit non-zero naming TAILSCALE_OAUTH_CLIENT_SECRET before any sysctl, mount, download or restart"
 	for v in '' '-'; do
 		state_reset
-		IN=([TS_AUTHKEY]=$v)
+		IN=([TAILSCALE_OAUTH_CLIENT_SECRET]=$v [TAILSCALE_TAGS]=$s_tags)
 		run_copy "$tsc"
 		((rc != 0)) || bad "key '$v': exit 0"
-		[[ $out == *TS_AUTHKEY* || $logtxt == *TS_AUTHKEY* ]] || bad "key '$v': the failure does not name TS_AUTHKEY: $out"
+		[[ $out == *TAILSCALE_OAUTH_CLIENT_SECRET* || $logtxt == *TAILSCALE_OAUTH_CLIENT_SECRET* ]] || bad "key '$v': the failure does not name TAILSCALE_OAUTH_CLIENT_SECRET: $out"
 		for p in "${pre_change[@]}"; do
 			[[ $(idx "$p") == -1 ]] || bad "key '$v': a '$p' call ran before the precheck failed: ${calls[$(idx "$p")]}"
 		done
@@ -872,10 +873,10 @@ if [[ -f $ts ]]; then
 	up_call=$(call_at 'tailscale up *--auth-key*')
 	[[ -n $up_call ]] || bad "no tailscale up call with --auth-key"
 	[[ $up_call == *--auth-key=file:* ]] || bad "the key must go as --auth-key=file:<path>: $up_call"
-	for p in --advertise-exit-node --accept-routes --advertise-tags=tag:home; do
+	for p in --advertise-exit-node --accept-routes; do
 		[[ $up_call == *"$p"* ]] || bad "tailscale up lacks $p"
 	done
-	[[ $(<"$stublog.keyfile") == *"KEYFILE $s_ts"* ]] || bad "the key file did not hold the key when up read it"
+	[[ $(<"$stublog.keyfile") == "KEYFILE $s_ts?ephemeral=false&preauthorized=true" ]] || bad "the key file did not hold the key with the persistent suffix when up read it"
 	key_path=${up_call#*--auth-key=file:}
 	key_path=${key_path%% *}
 	[[ $key_path =~ \.key\.[0-9]+$ ]] || bad "the key file name must end in .key.<pid>: $key_path"
@@ -887,13 +888,61 @@ if [[ -f $ts ]]; then
 	((key_rm)) || bad "the key file $key_path was not removed after tailscale up"
 	no_leak "tailscale first run"
 	only_status "tailscale first run" tailscale
-	for w in 100.64.0.9 tag:home gcp-free-tier-vm login.tailscale.com; do
+	for w in 100.64.0.9 "$s_tags" gcp-free-tier-vm login.tailscale.com; do
 		[[ $out != *"$w"* ]] || bad "fd 3 names $w (AC-027)"
 	done
 	[[ $logtxt != *"$s_ts"* && $logtxt != *"$s_pw"* ]] || bad "a secret is in the VM log"
 	i_sha=$(idx 'sha256sum*')
 	i_tar=$(idx 'tar*')
 	((i_sha >= 0 && i_tar > i_sha)) || bad "sha256sum ($i_sha) must run before tar ($i_tar)"
+
+	t AC-021 "the tags go to --advertise-tags and the secret is never in argv"
+	state_reset
+	ts_in
+	run_copy "$tsc"
+	((rc == 0)) || bad "tags run exit $rc: $out"
+	up_call=$(call_at 'tailscale up *--auth-key*')
+	[[ $up_call == *" --advertise-tags=$s_tags "* ]] || bad "tailscale up lacks --advertise-tags=$s_tags: $up_call"
+	[[ $up_call != *tag:home\ * || $s_tags == *tag:home* ]] || bad "a hard-coded tag is still passed: $up_call"
+	[[ $up_call != *"$s_ts"* && $up_call != *ephemeral* ]] || bad "the secret or its attributes are in argv: $up_call"
+	no_leak "tags run"
+
+	t AC-021 "a secret that already holds '?' is written to the key file as it is"
+	state_reset
+	ts_in
+	IN[TAILSCALE_OAUTH_CLIENT_SECRET]="$s_ts?ephemeral=true"
+	run_copy "$tsc"
+	((rc == 0)) || bad "secret with attributes: exit $rc: $out"
+	[[ $(<"$stublog.keyfile") == "KEYFILE $s_ts?ephemeral=true" ]] || bad "a secret with attributes was changed: $(<"$stublog.keyfile")"
+
+	t AC-021 "a secret with missing or invalid tags fails naming TAILSCALE_TAGS before any change"
+	for v in '' '-' 'home' 'tag:' 'tag:a,' 'tag:a b' 'tag:a;rm' 'tag:a,home' ',tag:a' 'tag:-a'; do
+		state_reset
+		ts_in
+		IN[TAILSCALE_TAGS]=$v
+		run_copy "$tsc"
+		((rc != 0)) || bad "tags '$v': exit 0"
+		[[ $out == *TAILSCALE_TAGS* ]] || bad "tags '$v': the failure does not name TAILSCALE_TAGS: $out"
+		[[ $out != *"$s_ts"* && $out != *"tag:a;rm"* && $out != *"tag:a b"* ]] || bad "tags '$v': a value is in the status line: $out"
+		for p in "${pre_change[@]}"; do
+			[[ $(idx "$p") == -1 ]] || bad "tags '$v': a '$p' call ran before the precheck failed: ${calls[$(idx "$p")]}"
+		done
+	done
+	state_reset
+	ts_in
+	unset 'IN[TAILSCALE_TAGS]'
+	run_copy "$tsc"
+	((rc != 0)) || bad "no TAILSCALE_TAGS at all: exit 0"
+
+	t AC-019 "a logged-in node does not need tags, with or without a secret"
+	for v in '' bad-tags; do
+		state_reset
+		ts_in
+		IN[TAILSCALE_TAGS]=$v
+		STUB_AUTHED=1 run_copy "$tsc"
+		((rc == 0)) || bad "logged in, tags '$v': exit $rc: $out"
+		[[ $(idx 'tailscale up *--auth-key*') == -1 ]] || bad "logged in, tags '$v': the node was logged in again"
+	done
 
 	t AC-019 "an authenticated node gets tailscale set with the exit node only (routes stay on up), and no up"
 	state_reset
