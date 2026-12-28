@@ -2617,9 +2617,15 @@ vr_file=.github/workflows/gcp-vm-run.yml
 re_vr_script='scripts/gcp-vm/([A-Za-z0-9_-]+)\.sh(.*)'
 re_vr_for='^for k in ([A-Z][A-Z0-9_ ]*); do$'
 # the keys of the 009 contract (FR-010): the six vm-setup keys come from ci.yml, these follow in this order
-vr_keys_ts="TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS CODEX_BASE_URL"
+vr_keys_tailscale="TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS"
 vr_keys_feiyi="CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE"
-vr_keys_tail="TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS CODEX_BASE_URL ${vr_keys_feiyi#CODEX_BASE_URL }"
+vr_keys_runner="GH_RUNNER_PAT GH_RUNNER_REPO"
+# DILU_KEYS of gcp-vm-run.yml: the four GCP keys, then one group per script gated on its own input, in input order
+re_vr_keys='^"(GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME)'
+for vr_x in tailscale feiyi runner; do
+	re_vr_keys+='\$\{\{ inputs\.'$vr_x" && ' ([A-Z0-9_ ]+)' "'\|\| '"''"' \}\}'
+done
+re_vr_keys+='"$'
 re_vr_if='^if \[\[ \$RUN_([A-Z]+) == true \]\]; then$'
 re_vr_term='\$RUN_([A-Z]+) == true(.*)'
 
@@ -2688,8 +2694,8 @@ vr_parse() {
 		[[ $l =~ $re_xtrace ]] && vr_note vmrun-github-file "$n" "turns on xtrace"
 		[[ $t == continue-on-error* || $t == '- continue-on-error'* ]] && vr_note vmrun-steps "$n" "continue-on-error is not allowed (it would hide a failed step)"
 		if ((is_run)) && [[ $l == *'${{'* ]]; then vr_note vmrun-expr "$n" 'no ${{ }} inside a run: block'; fi
-		if [[ $l == *'inputs.'* ]] && ! [[ $top == jobs && $jobk == env && $ind == 6 ]]; then
-			vr_note vmrun-expr "$n" 'inputs. may only appear on a job-level RUN_ line'
+		if [[ $l == *'inputs.'* ]] && ! [[ $top == jobs && $jobk == env && $ind == 6 ]] && ! [[ $VR_STEPS == 3 && $t == 'DILU_KEYS: '* ]]; then
+			vr_note vmrun-expr "$n" 'inputs. may only appear on a job-level RUN_ line or the DILU_KEYS line of step 3'
 		fi
 		if [[ $l == *secrets.BWS_ACCESS_TOKEN* ]]; then
 			((VR_TOKN++))
@@ -2832,13 +2838,26 @@ vr_keys_line() {
 	done <<<"${VR_STT[3]:-}"
 }
 
+# vr_key_groups: splits VR_KEYSLINE into VR_KBASE (the four GCP keys) and VR_KG[tailscale|feiyi|runner], the
+# names each input adds. Fails when the line is not the four keys plus the three gated terms in order.
+vr_key_groups() {
+	local s=${VR_KEYSLINE#DILU_KEYS: }
+	declare -gA VR_KG=()
+	VR_KBASE=""
+	[[ $s =~ $re_vr_keys ]] || return 1
+	VR_KBASE=${BASH_REMATCH[1]}
+	VR_KG[tailscale]=${BASH_REMATCH[2]}
+	VR_KG[feiyi]=${BASH_REMATCH[3]}
+	VR_KG[runner]=${BASH_REMATCH[4]}
+}
+
 # check_vm_drift NAME CI_TEXT VR_TEXT: the vm-setup run lines (trimmed, without the setup.sh line) must
-# appear in order and contiguously as the runner block of gcp-vm-run.yml, and DILU_KEYS must start with
-# vm-setup's list (spec 009 FR-010: the six keys first, then the 009 keys; the dilu-env shell line is equal).
+# appear in order and contiguously as the runner block of gcp-vm-run.yml, and DILU_KEYS must name each of
+# vm-setup's keys (the four GCP keys always, the runner keys when ticked; the dilu-env shell line is equal).
 # This catches accidental drift only (someone fixes vm-setup and forgets the copy). It does not stop
 # a person who edits the copy and this test together: review and the main ruleset are the real control.
 check_vm_drift() {
-	local name=$1 i j=-1 s act
+	local name=$1 i j=-1 s act w
 	vr_ci_read "$2"
 	vr_parse "$3"
 	if ((${#CI_RUN[@]} == 0)); then
@@ -2860,8 +2879,13 @@ check_vm_drift() {
 		done
 	fi
 	vr_keys_line
-	s=$VR_KEYSLINE
-	[[ -n $CI_KEYS && $s == "${CI_KEYS%\"} "* ]] || add "$name" vmrun-drift "DILU_KEYS must start with vm-setup's list ($CI_KEYS) and go on with the 009 keys, got '$s'"
+	vr_key_groups || VR_KBASE=""
+	s=${CI_KEYS#DILU_KEYS: }
+	s=${s//\"/}
+	[[ -n $s ]] || add "$name" vmrun-drift "ci.yml holds no vm-setup DILU_KEYS"
+	for w in $s; do
+		[[ " $VR_KBASE ${VR_KG[runner]:-} " == *" $w "* ]] || add "$name" vmrun-drift "DILU_KEYS must name vm-setup's key $w ($CI_KEYS), got '$VR_KEYSLINE'"
+	done
 	[[ "shell: ${VR_STSH[3]:-}" == "$CI_SHELL" ]] || add "$name" vmrun-drift "dilu-env shell line differs from vm-setup: want '$CI_SHELL' got 'shell: ${VR_STSH[3]:-}'"
 }
 
@@ -3024,33 +3048,34 @@ vr_script_reads() {
 # check_vm_keys NAME: the key rules of spec 009 (AC-008, AC-009, FR-010, FR-011). Needs vr_parse and vr_ci_read
 # to have run on the same text.
 check_vm_keys() {
-	local name=$1 w x k want got dup seen l
-	local -a gw
+	local name=$1 w x k want dup seen l all
 	vr_keys_line
-	got=${VR_KEYSLINE#DILU_KEYS: }
-	got=${got//\"/}
-	read -ra gw <<<"$got"
-	# vmrun-keys: DILU_KEYS is vm-setup's six keys, then exactly the 19 keys of FR-010, in order, no duplicate
-	want=${CI_KEYS#DILU_KEYS: }
-	want=${want//\"/}
-	want="$want $vr_keys_tail"
-	got=${gw[*]:-}
-	seen=" "
-	dup=""
-	for w in "${gw[@]}"; do
-		[[ $seen == *" $w "* ]] && dup+=" $w"
-		seen+="$w "
+	if ! vr_key_groups; then
+		add "$name" vmrun-keys "DILU_KEYS must be the four GCP keys, then one \${{ inputs.X && ' KEYS' || '' }} term each for tailscale, feiyi and runner, in that order: got '$VR_KEYSLINE'"
+		return
+	fi
+	# vmrun-keys: the four GCP keys come first, unconditionally (the regex pins them), then one group per script,
+	# gated on its own input, in input order. Each group is exactly its contract list and holds no duplicate.
+	# A tailscale-only run loads the GCP four and the two tailscale keys, nothing else: the group is pinned exactly.
+	for x in tailscale feiyi runner; do
+		want=vr_keys_$x
+		seen=" "
+		dup=""
+		for w in ${VR_KG[$x]}; do
+			[[ $seen == *" $w "* ]] && dup+=" $w"
+			seen+="$w "
+		done
+		[[ -z $dup ]] || add "$name" vmrun-keys "the $x group of DILU_KEYS holds a duplicate:$dup"
+		[[ ${VR_KG[$x]} == "${!want}" ]] || add "$name" vmrun-keys "the $x group of DILU_KEYS must be exactly [${!want}] in order: got [${VR_KG[$x]}]"
 	done
-	[[ -z $dup ]] || add "$name" vmrun-keys "DILU_KEYS holds a duplicate:$dup"
-	[[ $got == "$want" ]] || add "$name" vmrun-keys "DILU_KEYS must be exactly vm-setup's six keys then the FR-010 keys in order: want [$want] got [$got]"
-	# every forwarded key is listed, and the lists are the contract lists (hard-coded, so widening needs a test edit)
+	# every forwarded key is in its own script's group
 	for x in tailscale feiyi; do
 		[[ -n ${VR_FORKEYS[$x]:-} ]] || { add "$name" vmrun-keys "the $x block has no 'for k in <keys>; do' line"; continue; }
 		for k in ${VR_FORKEYS[$x]}; do
-			[[ " $got " == *" $k "* ]] || add "$name" vmrun-keys "the $x block forwards $k, which is not in DILU_KEYS"
+			[[ " ${VR_KG[$x]} " == *" $k "* ]] || add "$name" vmrun-keys "the $x block forwards $k, which is not in the $x group of DILU_KEYS"
 		done
 	done
-	[[ ${VR_FORKEYS[tailscale]:-} == "$vr_keys_ts" ]] || add "$name" vmrun-keys "the tailscale block must forward exactly: $vr_keys_ts (got: ${VR_FORKEYS[tailscale]:-none})"
+	[[ ${VR_FORKEYS[tailscale]:-} == "$vr_keys_tailscale" ]] || add "$name" vmrun-keys "the tailscale block must forward exactly: $vr_keys_tailscale (got: ${VR_FORKEYS[tailscale]:-none})"
 	[[ ${VR_FORKEYS[feiyi]:-} == "$vr_keys_feiyi" ]] || add "$name" vmrun-keys "the feiyi block must forward exactly the 17 feiyi keys of FR-010, in order (got: ${VR_FORKEYS[feiyi]:-none})"
 	# each script reads only names in its block's list (FR-011: no second allowlist on the VM, so this is the pin)
 	vr_script_reads
@@ -3060,9 +3085,10 @@ check_vm_keys() {
 		done
 	done
 	# no --command string holds a key name (AC-009)
+	all="$VR_KBASE ${VR_KG[tailscale]} ${VR_KG[feiyi]} ${VR_KG[runner]}"
 	for l in "${VR_RUNLINES[@]}"; do
 		[[ $l == *--command* ]] || continue
-		for k in "${gw[@]}"; do
+		for k in $all; do
 			[[ $l != *"$k"* ]] || add "$name" vmrun-keys "a --command string names the key $k"
 		done
 	done
@@ -3222,7 +3248,12 @@ if [[ -n $vr ]]; then
 	# 6 (AC-008): the six leading keys reordered
 	vr_mut "fixture 6: the six vm-setup keys reordered" vmrun-keys 'DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID' 'DILU_KEYS: "GCP_PROJECT_ID GCP_SA_KEY'
 	# 7 (AC-008): a duplicate in DILU_KEYS
-	vr_mut "fixture 7: a duplicate key" vmrun-keys 'FEIYI_BACKUP_PASSPHRASE"' 'FEIYI_BACKUP_PASSPHRASE TAILSCALE_TAGS"'
+	vr_mut "fixture 7: a duplicate key in the feiyi group" vmrun-keys "FEIYI_BACKUP_PASSPHRASE' ||" "FEIYI_BACKUP_PASSPHRASE CODEX_MODEL' ||"
+	# the feiyi group gated on the tailscale input, and a GCP key gated on an input
+	vr_mut "the feiyi group gated on the wrong input" vmrun-keys 'inputs.feiyi && ' 'inputs.tailscale && '
+	vr_mut "the four GCP keys gated on an input" vmrun-keys 'DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME' "DILU_KEYS: \"\${{ inputs.runner && 'GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME' || '' }}"
+	vr_mut "CODEX_BASE_URL in the tailscale group" vmrun-keys "TAILSCALE_TAGS' ||" "TAILSCALE_TAGS CODEX_BASE_URL' ||"
+	vr_mut "a forwarded key missing from its group" vmrun-keys "TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS' ||" "TAILSCALE_OAUTH_CLIENT_SECRET' ||"
 	# 8 (AC-009): a key name inside a --command string
 	vr_mut "fixture 8: a key name in --command" vmrun-keys 'exit 66;' 'exit 66; : TAILSCALE_TAGS;'
 	# 9 (FR-012): the feiyi remote timeout changed
@@ -3304,19 +3335,18 @@ if [[ -n $vr ]]; then
 	vr_parse "$vr"
 	vr_keys_line
 	vr_kl=$VR_KEYSLINE
-	vr_inner=${vr_kl#DILU_KEYS: \"}
-	vr_inner=${vr_inner%\"}
-	read -ra vr_w <<<"$vr_inner"
-	((${#vr_w[@]} == 25)) || { echo "FAIL self-test: DILU_KEYS of gcp-vm-run.yml has ${#vr_w[@]} names, want 25"; st_fail=1; }
-	for ((vr_i = 0; vr_i < ${#vr_w[@]}; vr_i++)); do
-		vr_nk=""
-		for ((vr_j = 0; vr_j < ${#vr_w[@]}; vr_j++)); do
-			((vr_j == vr_i)) && continue
-			vr_nk+="${vr_nk:+ }${vr_w[vr_j]}"
-		done
-		vr_t=${vr/"$vr_kl"/"DILU_KEYS: \"$vr_nk\""}
+	vr_key_groups || { echo "FAIL self-test: DILU_KEYS of gcp-vm-run.yml does not parse"; st_fail=1; }
+	vr_w=()
+	for vr_k in $VR_KBASE ${VR_KG[tailscale]:-} ${VR_KG[feiyi]:-} ${VR_KG[runner]:-}; do
+		[[ " ${vr_w[*]:-} " == *" $vr_k "* ]] || vr_w+=("$vr_k")
+	done
+	((${#vr_w[@]} == 25)) || { echo "FAIL self-test: DILU_KEYS of gcp-vm-run.yml has ${#vr_w[@]} distinct names, want 25"; st_fail=1; }
+	for vr_k in "${vr_w[@]}"; do
+		vr_nk=${vr_kl/" $vr_k"/}
+		[[ $vr_nk != "$vr_kl" ]] || vr_nk=${vr_kl/"$vr_k"/}
+		vr_t=${vr/"$vr_kl"/"$vr_nk"}
 		[[ $vr_t != "$vr" ]] || { echo "FAIL self-test: DILU_KEYS fixture did not change the file (bad test)"; st_fail=1; continue; }
-		vr_fail "dropping ${vr_w[vr_i]} from DILU_KEYS fails vmrun-keys" vmrun-keys "$vr_t"
+		vr_fail "dropping $vr_k from DILU_KEYS fails vmrun-keys" vmrun-keys "$vr_t"
 	done
 fi
 

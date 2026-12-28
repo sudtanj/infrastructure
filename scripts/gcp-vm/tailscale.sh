@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 # CI step for Tailscale on the GCP VM. Streamed over IAP SSH and run as root by the gcp-vm-run workflow, which
-# sends TAILSCALE_OAUTH_CLIENT_SECRET, TAILSCALE_TAGS and CODEX_BASE_URL as GCPVM_IN_ variables. Plan:
+# sends TAILSCALE_OAUTH_CLIENT_SECRET and TAILSCALE_TAGS as GCPVM_IN_ variables. Plan:
 # specs/009-gcp-vm-init. A port of init-tailscale.sh without its tuning knobs. Only comments, main() and the
 # final call sit at the top level, so a copy cut by a dropped stream is a syntax error and runs nothing.
 # Tool output goes to the VM log. fd 3, the session's stdout, carries only "gcp-vm-tailscale:" lines, never the
@@ -12,11 +12,9 @@ main() {
 	# Header values are copied out and unset before any child process starts, so no child sees a header name.
 	ts_key=${GCPVM_IN_TAILSCALE_OAUTH_CLIENT_SECRET:-}
 	ts_tags=${GCPVM_IN_TAILSCALE_TAGS:-}
-	codex_url=${GCPVM_IN_CODEX_BASE_URL:-}
 	unset "${!GCPVM_IN_@}"
 	[[ $ts_key != - ]] || ts_key=
 	[[ $ts_tags != - ]] || ts_tags=
-	[[ $codex_url != - ]] || codex_url=
 	exec 9>/run/gcp-vm-tailscale.lock || { echo "gcp-vm-tailscale: cannot open lock (run as root)"; exit 1; }
 	flock -n 9 || { echo "gcp-vm-tailscale: busy"; exit 75; }
 	# A SIGKILL skips the EXIT trap and leaves its key file behind.
@@ -39,7 +37,6 @@ main() {
 	mds=http://169.254.169.254/computeMetadata/v1
 	dns64_servers="2001:4860:4860::6464 2001:4860:4860::64"
 	base=https://pkgs.tailscale.com/stable
-	re_url='^https?://[^[:space:]"'\''\\]+$'
 	re_state='"BackendState"[[:space:]]*:[[:space:]]*"([^"]+)"'
 	re_tags='^tag:[A-Za-z0-9][A-Za-z0-9_-]*(,tag:[A-Za-z0-9][A-Za-z0-9_-]*)*$'
 	re_tarball='"amd64"[[:space:]]*:[[:space:]]*"(tailscale_([0-9]+\.[0-9]+\.[0-9]+)_amd64\.tgz)"'
@@ -49,7 +46,6 @@ main() {
 		local l
 		while IFS= read -r l || [[ -n $l ]]; do
 			[[ -z $ts_key ]] || l=${l//"$ts_key"/***}
-			[[ -z $codex_url ]] || l=${l//"$codex_url"/***}
 			while [[ $l =~ (tskey-[A-Za-z0-9-]+|login\.tailscale\.com/a/[A-Za-z0-9]+|gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+) ]]; do
 				l=${l/"${BASH_REMATCH[0]}"/***}
 			done
@@ -104,10 +100,6 @@ main() {
 	trap on_signal TERM HUP INT
 
 	step=input
-	if [[ -n $codex_url && ! $codex_url =~ $re_url ]]; then
-		say "input failed: CODEX_BASE_URL must be an http or https URL"
-		exit 1
-	fi
 	if [[ ! $ts_key =~ ^[[:graph:]]*$ ]]; then
 		say "input failed: TAILSCALE_OAUTH_CLIENT_SECRET holds a space or a control character"
 		exit 1
@@ -470,28 +462,21 @@ main() {
 		say "$step unchanged"
 	fi
 
-	# CODEX_BASE_URL must answer over HTTP (any status: a 401 still proves the service is there). Without
-	# it, up to 3 online peers are pinged and a failure only warns.
+	# Up to 3 online peers are pinged and a failure only warns.
 	step=peers
-	if [[ -n $codex_url ]]; then
-		# The URL may carry credentials, so it goes through curl's stdin config and never into argv.
-		code=$(printf 'url = "%s"\n' "${codex_url%/}/models" | fetch -s -o /dev/null -m 8 -w '%{http_code}' -K - 2>/dev/null) || code=
-		if [[ $code =~ ^[1-5][0-9][0-9]$ ]]; then pass "CODEX_BASE_URL answered HTTP $code"; else bad "CODEX_BASE_URL did not answer"; fi
-	else
-		peers=()
-		peer_out=$(timeout 20 tailscale status 2>/dev/null) || peer_out=
-		skipped_self=0
-		while IFS= read -r l; do
-			if [[ $l =~ ^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)[[:space:]] && $l != *offline* ]]; then
-				if ((skipped_self && ${#peers[@]} < 3)); then peers+=("${BASH_REMATCH[1]}"); fi
-				skipped_self=1
-			fi
-		done <<<"$peer_out"
-		if ((${#peers[@]} == 0)); then warn "no online tailnet peers visible (none online, or the ACL hides them from the node)"; fi
-		for p in "${peers[@]}"; do
-			if timeout 20 tailscale ping -c 2 --timeout 5s "$p" >/dev/null 2>&1; then pass "tailscale ping to a peer answered"; else warn "tailscale ping to a peer failed"; fi
-		done
-	fi
+	peers=()
+	peer_out=$(timeout 20 tailscale status 2>/dev/null) || peer_out=
+	skipped_self=0
+	while IFS= read -r l; do
+		if [[ $l =~ ^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)[[:space:]] && $l != *offline* ]]; then
+			if ((skipped_self && ${#peers[@]} < 3)); then peers+=("${BASH_REMATCH[1]}"); fi
+			skipped_self=1
+		fi
+	done <<<"$peer_out"
+	if ((${#peers[@]} == 0)); then warn "no online tailnet peers visible (none online, or the ACL hides them from the node)"; fi
+	for p in "${peers[@]}"; do
+		if timeout 20 tailscale ping -c 2 --timeout 5s "$p" >/dev/null 2>&1; then pass "tailscale ping to a peer answered"; else warn "tailscale ping to a peer failed"; fi
+	done
 	fail_if_bad
 	say "$step unchanged"
 

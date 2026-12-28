@@ -981,17 +981,12 @@ if [[ -f $ts ]]; then
 	t AC-021 "a failed update restores the .bak binaries (text rule; the restore itself is live)"
 	[[ $ts_text == *.bak* ]] || bad "tailscale.sh has no .bak backup and restore"
 
-	t AC-025 "CODEX_BASE_URL set and unreachable: exit non-zero; '-' or empty: warning only"
+	t AC-025 "a failed peer ping only warns; the script reads no CODEX_BASE_URL"
 	state_reset
 	ts_in
-	IN[CODEX_BASE_URL]=$s_url
 	STUB_PEER_FAIL=1 run_copy "$tsc"
-	((rc != 0)) || bad "an unreachable CODEX_BASE_URL did not fail the run"
-	state_reset
-	ts_in
-	IN[CODEX_BASE_URL]=-
-	STUB_PEER_FAIL=1 run_copy "$tsc"
-	((rc == 0)) || bad "CODEX_BASE_URL '-' must count as unset (exit $rc): $out"
+	((rc == 0)) || bad "a failed peer ping must only warn (exit $rc): $out"
+	[[ $ts_text != *CODEX_BASE_URL* ]] || bad "tailscale.sh must not read CODEX_BASE_URL: the tailscale run loads no feiyi key"
 	no_leak "peer check"
 
 	t L5 "SIGPIPE: stdout closed after the first line, the run still completes"

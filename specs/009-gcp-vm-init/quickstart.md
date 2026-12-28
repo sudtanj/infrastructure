@@ -55,7 +55,7 @@ Push a throwaway branch that deletes the job `if:` line and dispatch it with `ru
 2. On the VM: `tailscaled` active, `tailscale0` up, a tailnet IPv4. The identity block is in `/var/log/gcp-vm-tailscale.log`.
 3. Dispatch again: every step `unchanged`; `systemctl show tailscaled -p ActiveEnterTimestamp` did not move.
 4. Unit and OOM: `MemoryHigh=48M`, `MemoryMax=80M`, `CPUQuota=20%`; `cat /proc/$(pidof tailscaled)/oom_score_adj` prints `-900`.
-5. Error cases, one at a time: `TAILSCALE_OAUTH_CLIENT_SECRET` set to `-` on a VM that is not logged in (fails naming `TAILSCALE_OAUTH_CLIENT_SECRET`, host network untouched); a `CODEX_BASE_URL` whose host does not answer (fails); a peer advertising a route that covers the metadata server (`routes changed`, accept-routes off).
+5. Error cases, one at a time: `TAILSCALE_OAUTH_CLIENT_SECRET` set to `-` on a VM that is not logged in (fails naming `TAILSCALE_OAUTH_CLIENT_SECRET`, host network untouched); a peer advertising a route that covers the metadata server (`routes changed`, accept-routes off).
 6. After the node is enrolled, a later run uses `tailscale set` only and ignores both Tailscale keys.
 
 ## 6. feiyi (AC-012 to AC-018, 026 to 029)
