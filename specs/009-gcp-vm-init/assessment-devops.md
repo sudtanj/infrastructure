@@ -10,7 +10,7 @@ Verdict: one blocker (CI goes red on its own tree), six major findings, the rest
 
 The plan's `vm-run` pattern is `(^|[^a-z-])vm-run`, with no trailing boundary. It matches `vm-runner`. The plan keeps `vm-runner:` as the output prefix (D1), `/run/vm-runner.lock` and `/var/log/vm-runner.log` in `runner.sh`, the `vm-runner` service account in `scripts/gcp/bootstrap.sh` (inside the scanned glob `scripts/*/*.sh`), and `tests/vm-runner.sh` by name in README and `ci.yml`. `tests/vm-runner.sh` is in the scanned `tests/*.sh` set and holds dozens of `vm-runner` lines, and `bootstrap.sh` and `runner.sh` add more. `tests/repo.sh` would fail on the finished tree, and the fixture "text with `gcp-vm-run` passes" would not catch it.
 
-Fix: add a trailing boundary: `(^|[^a-z-])vm-run([^a-z0-9_-]|$)`. I ran that pattern over `.github scripts tests README.md CLAUDE.md .specify/memory docker-images` on the current tree. It leaves only `vm-run.yml` (3 hits) and README (4 hits), which are the real old names. Add two passing fixtures (`vm-runner:` and `vm-runner@x.iam`) next to the failing ones.
+Fix: add a trailing boundary: `(^|[^a-z-])vm-run([^a-z0-9_-]|$)`. I ran that pattern over `.github scripts tests README.md CLAUDE.md .specify/memory docker-images` on the current tree. It leaves only `vm-run.yml` (3 hits) and README (4 hits), which are the real old names. Add two passing fixtures (`vm-runner:` and a `vm-runner` service-account string) next to the failing ones.
 
 ## Major
 
