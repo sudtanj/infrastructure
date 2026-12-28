@@ -903,7 +903,7 @@ if [[ -f $ts ]]; then
 	set_call=$(call_at 'tailscale set *')
 	[[ $set_call == *--advertise-exit-node* ]] || bad "tailscale set must carry --advertise-exit-node: ${set_call:-no set call}"
 	for ((i = 0; i < ${#calls[@]}; i++)); do
-		[[ ${calls[i]} != "tailscale set"*--accept-routes=true* ]] || bad "tailscale set must not carry --accept-routes=true: ${calls[i]}"
+		[[ ${calls[i]} != "tailscale set"*--accept-routes* || ${calls[i]} == *--accept-routes=false* ]] || bad "tailscale set must not turn --accept-routes on (bare, =true or =1): ${calls[i]}"
 	done
 	[[ $(idx 'tailscale up *--auth-key*') == -1 ]] || bad "an authenticated node was logged in again"
 
