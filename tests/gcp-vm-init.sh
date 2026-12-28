@@ -56,6 +56,7 @@ rec() {
 	printf '%s\n' "$*" >>"$STUB_LOG"
 }
 command_not_found_handle() { printf 'NOTFOUND %s\n' "$1" >>"$STUB_LOG"; return 127; }
+authed() { [[ -s $STUB_LOG.authed && $(<"$STUB_LOG.authed") == 1 ]] || [[ -n ${STUB_AUTHED:-} ]]; }
 st() { [[ -f $STUB_LOG.$1 ]] && REPLY=$(<"$STUB_LOG.$1") || REPLY=; }
 now() { local n=1000; [[ -s $STUB_LOG.clock ]] && n=$(<"$STUB_LOG.clock"); printf "%s" "$n"; }
 date() { rec "date $*"; now; echo; }
@@ -67,7 +68,7 @@ sleep() {
 	SECONDS=$((SECONDS + ${k:-0}))
 	n=0
 	[[ -f $STUB_LOG.n ]] && n=$(<"$STUB_LOG.n")
-	((n++))
+	n=$((n + 1))
 	printf '%s' "$n" >"$STUB_LOG.n"
 	((n > 900)) && kill -9 $$
 	return 0
@@ -132,11 +133,11 @@ tailscale() {
 		for a in "$@"; do
 			[[ $a == --auth-key=file:* ]] && printf 'KEYFILE %s\n' "$(<"${a#--auth-key=file:}")" >>"$STUB_LOG.keyfile"
 		done
-		: >"$STUB_LOG.authed"
+		printf 1 >"$STUB_LOG.authed"
 		;;
-	*"ip -4"* | *"ip"*) [[ -f $STUB_LOG.authed || -n ${STUB_AUTHED:-} ]] && echo 100.64.0.9 || return 1 ;;
+	*"ip -4"* | *"ip"*) authed && echo 100.64.0.9 || return 1 ;;
 	*"status --json"* | *"status"*)
-		if [[ -f $STUB_LOG.authed || -n ${STUB_AUTHED:-} ]]; then echo '{"BackendState":"Running","Self":{"Online":true}}'; else echo '{"BackendState":"NeedsLogin"}'; fi
+		if authed; then echo '{"BackendState":"Running","Self":{"Online":true}}'; else echo '{"BackendState":"NeedsLogin"}'; fi
 		;;
 	esac
 	return 0
@@ -151,17 +152,17 @@ iptables() {
 	*" -F GCPVM_FEIYI "*) printf '%s\n' "-N GCPVM_FEIYI" >"$c" ;;
 	*" -S GCPVM_FEIYI "*) [[ -s $c ]] || return 1; cat "$c" ;;
 	*" -S INPUT "*) echo "-P INPUT ACCEPT"; while IFS= read -r l; do [[ -n $l ]] && echo "-A INPUT $l"; done <"$f" ;;
-	*" -C GCPVM_FEIYI "*) rest=${*#*-C GCPVM_FEIYI }; [[ -s $c && $(<"$c") == *"-A GCPVM_FEIYI $rest"* ]] ;;
-	*" -A GCPVM_FEIYI "*) [[ -n ${STUB_FW_FAIL:-} ]] && return 1; printf '%s\n' "-A GCPVM_FEIYI ${*#*-A GCPVM_FEIYI }" >>"$c" ;;
-	*" -C INPUT "*) rest=${*#*-C INPUT }; while IFS= read -r l; do [[ $l == "$rest" ]] && return 0; done <"$f"; return 1 ;;
+	*" -C GCPVM_FEIYI "*) rest="$*"; rest=${rest#*-C GCPVM_FEIYI }; [[ -s $c && $(<"$c") == *"-A GCPVM_FEIYI $rest"* ]] ;;
+	*" -A GCPVM_FEIYI "*) rest="$*"; rest=${rest#*-A GCPVM_FEIYI }; [[ -n ${STUB_FW_FAIL:-} ]] && return 1; printf '%s\n' "-A GCPVM_FEIYI ${rest}" >>"$c" ;;
+	*" -C INPUT "*) rest="$*"; rest=${rest#*-C INPUT }; while IFS= read -r l; do [[ $l == "$rest" ]] && return 0; done <"$f"; return 1 ;;
 	*" -I INPUT "*)
 		[[ -n ${STUB_FW_FAIL:-} ]] && return 1
 		pos=1
-		rest=${*#*-I INPUT }
+		rest="$*"; rest=${rest#*-I INPUT }
 		[[ $rest =~ ^([0-9]+)[[:space:]](.*)$ ]] && { pos=${BASH_REMATCH[1]}; rest=${BASH_REMATCH[2]}; }
 		while IFS= read -r l; do
 			[[ -z $l ]] && continue
-			((k++))
+			k=$((k + 1))
 			((k == pos)) && out+=$rest$'\n'
 			out+=$l$'\n'
 		done <"$f"
@@ -543,7 +544,7 @@ if [[ -f $fy ]]; then
 	[[ $envc != *GH_USERNAME* ]] || bad "GH_USERNAME '-' reached the env file"
 	seed=$(call_at 'stdin*')
 	if [[ -n $seed ]]; then
-		[[ $seed == "stdin $s_url // // "* ]] || bad "CODEX_MODEL '-' should leave the second seed line empty: ${seed:0:60}"
+		[[ $seed == "stdin $s_url //  // "* ]] || bad "CODEX_MODEL '-' should leave the second seed line empty: ${seed:0:60}"
 	else
 		bad "no seed script was sent on stdin although CODEX_BASE_URL is set"
 	fi
@@ -776,10 +777,8 @@ if [[ -f $ts ]]; then
 
 	t AC-019 "an authenticated node gets tailscale set with exit node and routes, and no up"
 	state_reset
-	STUB_AUTHED=1
 	IN=()
-	run_copy "$tsc"
-	unset STUB_AUTHED
+	STUB_AUTHED=1 run_copy "$tsc"
 	((rc == 0)) || bad "authenticated run exit $rc: $out"
 	set_call=$(call_at 'tailscale set *')
 	[[ $set_call == *--advertise-exit-node* && $set_call == *--accept-routes* ]] || bad "tailscale set must carry --advertise-exit-node and --accept-routes: ${set_call:-no set call}"
