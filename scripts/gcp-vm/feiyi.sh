@@ -21,7 +21,7 @@ main() {
 		printf -v "$k" %s "$v"
 	done
 	# No child process may see a header name, so this comes before the lock.
-	for v in $(compgen -v GCPVM_IN_); do unset "$v"; done
+	unset "${!GCPVM_IN_@}"
 	exec 9>/run/gcp-vm-feiyi.lock || { echo "gcp-vm-feiyi: cannot open lock (run as root)"; exit 1; }
 	flock -n 9 || { echo "gcp-vm-feiyi: busy"; exit 75; }
 	LC_ALL=C
