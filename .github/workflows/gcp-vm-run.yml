@@ -1,4 +1,4 @@
-name: vm-run
+name: gcp-vm-run
 
 on:
   workflow_dispatch:
@@ -12,11 +12,11 @@ permissions:
   contents: read
 
 jobs:
-  vm-run:
+  gcp-vm-run:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment: vm
+    environment: gcp-vm
     concurrency:
       group: vm-setup
       cancel-in-progress: false
@@ -35,7 +35,7 @@ jobs:
       - name: Select scripts
         shell: bash --noprofile --norc -euo pipefail {0}
         run: |
-          [[ $RUN_RUNNER == true ]] || { echo "vm-run: tick at least one script"; exit 1; }
+          [[ $RUN_RUNNER == true ]] || { echo "gcp-vm-run: tick at least one script"; exit 1; }
 
       - name: Run the VM scripts
         shell: dilu-env bash --noprofile --norc -euo pipefail {0}
@@ -48,7 +48,7 @@ jobs:
             vrc=0; tok=$(GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh token) || vrc=$?
             ((vrc == 0 || vrc == 27)) || exit "$vrc"
             [[ -z $tok ]] || echo "::add-mask::$tok"
-            printf '%s\n%s\n%s\n' "$tok" "$GH_RUNNER_REPO" "$(<scripts/vm/runner.sh)" |
+            printf '%s\n%s\n%s\n' "$tok" "$GH_RUNNER_REPO" "$(<scripts/gcp-vm/runner.sh)" |
               dilu-gcp-ssh --command 'sudo timeout -k 10 900 bash -c '\''set +x; IFS= read -r t; IFS= read -r r; export RUNNER_REG_TOKEN=$t RUNNER_REPO=$r; exec bash -c "$(cat)"'\'''
             GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh online
             exit "$vrc"
