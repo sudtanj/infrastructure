@@ -867,7 +867,6 @@ if [[ -f $ts ]]; then
 	ts_in
 	IN[PASEO_PASSWORD]=$s_pw
 	IN[CODEX_API_KEY]=$s_codex
-	IN[CODEX_BASE_URL]=-
 	run_copy "$tsc"
 	((rc == 0)) || bad "first run exit $rc: $out | $(<"$errf")"
 	up_call=$(call_at 'tailscale up *--auth-key*')
