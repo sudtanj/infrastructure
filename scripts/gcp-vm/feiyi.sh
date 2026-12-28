@@ -201,7 +201,6 @@ main() {
 	say "$step $action"
 	action=unchanged
 
-
 	# The chain limits port 6768 to lo and tailscale0. Its jump sits after the runner's GHR_IN jump when that
 	# one is INPUT row 1, so GHR_IN stays row 1 (fw_complete in runner.sh needs that). A rebuild fills a new
 	# chain, puts its jump in, deletes the old jump, then drops the old chain: there is no unfiltered moment.
@@ -221,7 +220,15 @@ main() {
 		"$1" -w -C INPUT $jump 2>/dev/null
 	}
 	fw_apply() {
-		local pos=1
+		local pos=1 jnew="-p tcp --dport 6768 -j GCPVM_FEIYI_NEW"
+		# A run that died after the old chain was dropped leaves INPUT jumping only to the new one: rename it
+		# first, so the port stays filtered. Otherwise remove every leftover jump before the new chain goes.
+		# shellcheck disable=SC2086
+		if ! "$1" -w -S GCPVM_FEIYI >/dev/null 2>&1 && "$1" -w -C INPUT $jnew 2>/dev/null; then
+			"$1" -w -E GCPVM_FEIYI_NEW GCPVM_FEIYI
+		fi
+		# shellcheck disable=SC2086
+		while "$1" -w -D INPUT $jnew 2>/dev/null; do :; done
 		if "$1" -w -F GCPVM_FEIYI_NEW 2>/dev/null; then "$1" -w -X GCPVM_FEIYI_NEW; fi
 		"$1" -w -N GCPVM_FEIYI_NEW
 		"$1" -w -A GCPVM_FEIYI_NEW -i lo -j ACCEPT
@@ -253,7 +260,11 @@ main() {
 		fi
 	}
 	fw_sync iptables icmp-port-unreachable 1
-	if command -v ip6tables >/dev/null; then fw_sync ip6tables icmp6-port-unreachable "$has_v6"; fi
+	if command -v ip6tables >/dev/null; then
+		fw_sync ip6tables icmp6-port-unreachable "$has_v6"
+	elif ((has_v6)); then
+		say "$step warning: ip6tables is missing on a VM with IPv6"
+	fi
 	say "$step $action"
 	action=unchanged
 

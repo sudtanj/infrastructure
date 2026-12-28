@@ -688,9 +688,30 @@ if [[ -f $fy ]]; then
 	want_chain=$'-N GCPVM_FEIYI\n-A GCPVM_FEIYI -i lo -j ACCEPT\n-A GCPVM_FEIYI -i tailscale0 -j ACCEPT\n-A GCPVM_FEIYI -j REJECT --reject-with icmp-port-unreachable'
 	[[ $(<"$stublog.chain") == "$want_chain" ]] || bad "stale chain: rows not rebuilt in order: $(<"$stublog.chain")"
 	i_ins=$(idx 'iptables*-I INPUT*GCPVM_FEIYI_NEW')
-	i_del=$(idx 'iptables*-D INPUT*')
+	i_del=$(idx 'iptables*-D INPUT*-j GCPVM_FEIYI')
 	i_old=$(idx 'iptables -w -F GCPVM_FEIYI')
 	((i_ins >= 0 && i_ins < i_del && i_del < i_old)) || bad "stale chain: want insert new jump ($i_ins), delete old jump ($i_del), then flush the old chain ($i_old)"
+	t L2 "firewall: a run died after the old chain was dropped (INPUT jumps only to the _NEW chain): recovered, port never open"
+	state_reset
+	fy_in
+	printf '%s\n' '-j GHR_IN' '-p tcp --dport 6768 -j GCPVM_FEIYI_NEW' >"$stublog.fw"
+	printf '%s\n' '-N GCPVM_FEIYI_NEW' '-A GCPVM_FEIYI_NEW -i lo -j ACCEPT' >"$stublog.chainnew"
+	run_copy "$fyc"
+	((rc == 0)) || bad "partial swap: exit $rc: $out"
+	mapfile -t rows <"$stublog.fw"
+	[[ ${rows[0]:-} == '-j GHR_IN' && ${rows[1]:-} == "$fw_jump" && ${#rows[@]} == 2 ]] || bad "partial swap: want GHR_IN row 1 and the feiyi jump row 2, got: ${rows[*]:-none}"
+	[[ -z $(<"$stublog.chainnew") ]] || bad "partial swap: a _NEW chain is left: $(<"$stublog.chainnew")"
+	[[ $(<"$stublog.chain") == *'-i tailscale0 -j ACCEPT'* ]] || bad "partial swap: the feiyi chain was not rebuilt"
+	t L2 "firewall: a leftover _NEW chain that INPUT still references is unhooked, then dropped"
+	state_reset
+	fy_in
+	printf '%s\n' '-j GHR_IN' '-p tcp --dport 6768 -j GCPVM_FEIYI_NEW' >"$stublog.fw"
+	printf '%s\n' '-N GCPVM_FEIYI_NEW' '-A GCPVM_FEIYI_NEW -i lo -j ACCEPT' >"$stublog.chainnew"
+	printf '%s\n' '-N GCPVM_FEIYI' '-A GCPVM_FEIYI -i lo -j ACCEPT' >"$stublog.chain"
+	run_copy "$fyc"
+	((rc == 0)) || bad "leftover _NEW: exit $rc: $out"
+	mapfile -t rows <"$stublog.fw"
+	[[ ${rows[0]:-} == '-j GHR_IN' && ${rows[1]:-} == "$fw_jump" && ${#rows[@]} == 2 && -z $(<"$stublog.chainnew") ]] || bad "leftover _NEW: want GHR_IN, one feiyi jump and no _NEW chain, got: ${rows[*]:-none}"
 	t L2 "firewall: ip6tables fails on a VM with a global IPv6 address: the step fails before docker run"
 	state_reset
 	fy_in
