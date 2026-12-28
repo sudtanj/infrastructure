@@ -114,13 +114,13 @@ Start from `vm-run.yml` (`git mv`), then change exactly:
 - Inputs, in this order, each `type: boolean`, `default: false`, description by file name only (no `scripts/` text): `tailscale` (`tailscale.sh (install or update Tailscale and join the tailnet)`), `feiyi` (`feiyi.sh (replace the feiyi container with fixed caps)`), `runner` (unchanged).
 - Job `env:` in the same order: `RUN_TAILSCALE`, `RUN_FEIYI`, `RUN_RUNNER`, each `${{ inputs.<x> }}`.
 - Step 2, exactly: `[[ $RUN_TAILSCALE == true || $RUN_FEIYI == true || $RUN_RUNNER == true ]] || { echo "gcp-vm-run: tick at least one script"; exit 1; }`
-- `DILU_KEYS` (24 keys, this order): `GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_RUNNER_PAT GH_RUNNER_REPO`, then `TS_AUTHKEY CODEX_BASE_URL`, then `CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE`. `CODEX_BASE_URL` is listed once and forwarded to both scripts.
+- `DILU_KEYS` (25 keys, this order): `GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_RUNNER_PAT GH_RUNNER_REPO`, then `TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS CODEX_BASE_URL`, then `CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE`. `CODEX_BASE_URL` is listed once and forwarded to both scripts.
 - The run block holds three `if` blocks. `runner` is `vm-setup`'s eight lines verbatim at the new path (the final `exit "$vrc"` is correct because `runner` is last). The new blocks, lines trimmed, indented two spaces per level in the file:
 
 ```bash
 if [[ $RUN_TAILSCALE == true ]]; then
   hdr=""
-  for k in TS_AUTHKEY CODEX_BASE_URL; do
+  for k in TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS CODEX_BASE_URL; do
     v=${!k:-}
     [[ $v != *[[:cntrl:]]* && ${#v} -le 4096 ]] || { echo "gcp-vm-run: $k holds a control character or is over 4096 characters"; exit 1; }
     [[ -z $v ]] || hdr+=$k=$v$'\n'
@@ -158,18 +158,18 @@ Detail (hostname, addresses, tailnet, node, tags, container ids, host snapshot) 
 
 ### `scripts/gcp-vm/tailscale.sh`
 
-Port of `init-tailscale.sh`. Reads `TS_AUTHKEY` and `CODEX_BASE_URL`. Constants: hostname `gcp-free-tier-vm`, tag `tag:home`, exit node on, accept routes on, DNS64 auto, check interval 720 minutes.
+Port of `init-tailscale.sh`. Reads `TAILSCALE_OAUTH_CLIENT_SECRET`, `TAILSCALE_TAGS` and `CODEX_BASE_URL`. Constants: hostname `gcp-free-tier-vm`, exit node on, accept routes on, DNS64 auto, check interval 720 minutes.
 
 | Step | Reference section | Port notes |
 |------|-------------------|------------|
 | `input` | env parsing | Map every value of `-` to unset. `CODEX_BASE_URL` empty or `http(s)://` with no space, quote or backslash. Fails name-only. |
-| `precheck` | new | Node already authenticated (`tailscale ip -4` answers or state `Running`), or `TS_AUTHKEY` non-empty. Else fail `TS_AUTHKEY is empty`, before any network, mount or sysctl change (AC-023). |
+| `precheck` | new | Node already authenticated (`tailscale ip -4` answers or state `Running`), or `TAILSCALE_OAUTH_CLIENT_SECRET` non-empty. Else fail `TAILSCALE_OAUTH_CLIENT_SECRET is empty`, before any network, mount or sysctl change (AC-023). |
 | `bindir` | exec-capable dir | Fixed dir `/var/lib/docker/tailscale-bin`. COS mounts `/var` noexec, so the dir is bound onto itself and remounted `exec` on every run; the unit repeats the mount after a reboot. No exec probe, no reuse of another install dir, no tmpfs fallback. |
 | `dns64` | `ensure_dns64` | Auto detection only (no `on` or `off`). |
 | `binary` | version check and install | Version from the JSON endpoint; skip the check when the stamp is under 720 minutes old. Download the tarball and its `<tarball>.sha256` (Tailscale publishes one next to each tarball, hash only), compare with `sha256sum` (the published value must be 64 lowercase hex digits), then `tar`. A mismatch fails the run and the EXIT trap restores the `.bak` binaries and deletes the tarball. After the unpack the new binary must answer `tailscale version`. This detects corruption, not a hostile origin (accepted, disposition M-4). `curl --proto '=http,https' --max-redirs 0 -m <n>` on every request. |
 | `sysctl` | exit-node forwarding | Ported with the `accept_ra` guard. |
 | `unit` | systemd unit | Reference text with `MemoryHigh=48M`, `MemoryMax=80M`, `CPUQuota=20%`, `GOMEMLIMIT=40MiB` and `OOMScoreAdjust=-900`. `cmp` first; restart only when unit or binary changed or the service is down. |
-| `auth` | `up` or `set` | Authenticated and not `NeedsLogin`: `tailscale set` only. Otherwise `tailscale up --auth-key=file:<root-only file under /run>` (removed at once and by trap), `--hostname`, `--advertise-tags=tag:home`, `--accept-dns=true`, `--timeout=60s`. If `tailscale up --help` does not mention `file:`, fail with `TS_AUTHKEY needs file: support`. No argv fallback. All `up` output goes to the log, so a login URL never reaches fd 3. A revoked node re-enrols on the next run because `NeedsLogin` with a key triggers `up`. |
+| `auth` | `up` or `set` | Authenticated and not `NeedsLogin`: `tailscale set` only. Otherwise `tailscale up --auth-key=file:<root-only file under /run>` (the file holds the secret plus `?ephemeral=false&preauthorized=true` unless it already holds a `?`) (removed at once and by trap), `--hostname`, `--advertise-tags="$TAILSCALE_TAGS"` (validated in `precheck` for a first login only), `--accept-dns=true`, `--timeout=60s`. If `tailscale up --help` does not mention `file:`, fail with `TAILSCALE_OAUTH_CLIENT_SECRET needs file: support`. No argv fallback. All `up` output goes to the log, so a login URL never reaches fd 3. A revoked node re-enrols on the next run because `NeedsLogin` with a key triggers `up`. |
 | `protect` | new (L3) | Write `-900` to `/proc/<pid>/oom_score_adj` of `tailscaled` (the unit also sets it for restarts). |
 | `health` | verification 1 to 10 | Checks by exit status and `tailscale status --json`, not by parsing text: unit active, restart count, `BackendState` Running, a tailnet IPv4, `tailscale0` present, health list empty (warning only), `MemoryMax` applied, forwarding applied. Detail to the log; any `bad` fails the run. |
 | `routes` | step 10 | Ported with the VPC-gateway and metadata guard. When it turns accept-routes off: `routes changed`; the log says `turned off`. |
@@ -206,7 +206,7 @@ Between `# vm-run BEGIN` and `# vm-run END` (markers unchanged):
 - Re-point: `vr_file`, `re_vr_script` (`scripts/gcp-vm/`), job `gcp-vm-run`, `environment: vm`, the guard message, the missing-file message. In `vr_ci_read` the setup line is `*scripts/gcp-vm/setup.sh*`. Rule `vm-env` at line 935 wants `gcp-vm`.
 - `vmrun-input`: inputs exactly `tailscale feiyi runner` in that order. `vmrun-block` and `vmrun-script` keep their mechanism. New `vmrun-order`: run-step block order equals the input order.
 - `vmrun-runblock`: a template table keyed by input name. `runner`: `vm-setup`'s lines as today. `tailscale` and `feiyi`: the exact lines above, with the key list from the block's own `for` line, the script file from the input name and the timeout from a table (180, 480). An input with no template fails, so a new script is a test edit by design.
-- `vmrun-keys`: `DILU_KEYS` words are `vm-setup`'s six, then exactly the 18 above, in order, no duplicate (`check_vm_drift` changes from equality to prefix); each block's `for` keys are in `DILU_KEYS`; each `GCPVM_IN_<NAME>` read in a script is in its block's list; the tailscale list is `TS_AUTHKEY CODEX_BASE_URL` and the feiyi list is the 17 keys (hard-coded, so widening needs a test edit); no `--command` string holds a key name.
+- `vmrun-keys`: `DILU_KEYS` words are `vm-setup`'s six, then exactly the 19 above, in order, no duplicate (`check_vm_drift` changes from equality to prefix); each block's `for` keys are in `DILU_KEYS`; each `GCPVM_IN_<NAME>` read in a script is in its block's list; the tailscale list is `TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS CODEX_BASE_URL` and the feiyi list is the 17 keys (hard-coded, so widening needs a test edit); no `--command` string holds a key name.
 - `vmrun-steps`: the guard line with three terms.
 
 Fixtures (one mutation of the real file each; keep the existing ones, re-pointed): 1 inputs in the wrong order; 2 `RUN_FEIYI` env line missing; 3 blocks swapped; 4 extra `echo "$v"` in the tailscale block; 5 a key in a `for` list that is not in `DILU_KEYS`; 6 `DILU_KEYS` with the six leading keys reordered; 7 a duplicate in `DILU_KEYS`; 8 a key name inside a `--command`; 9 `timeout -k 45 480` changed in the feiyi block; 10 the control-character check line removed; 11 `environment: vm`; 12 the guard message still `vm-run:`; 13 `--memory 256m` back on the runner (in `tests/vm-runner.sh`); 14 `CONFIG_REV=5` (same file). That is 12 in `repo.sh` and 2 in `vm-runner.sh`.
@@ -229,7 +229,7 @@ Follows `tests/vm-runner.sh`: each script runs from a copy whose lock, log, env 
 | Pull | stub pull that never ends: killed at 360 (the stub `sleep` advances a fake clock), container untouched, exit 1 | 018 |
 | SIGPIPE | stdout closed after the first line: the run still completes and the stub log shows the later steps | L5 |
 | Env file | present during `docker run`, mode 600, absent afterwards; a stale file is deleted at start | FR-011 |
-| Tailscale | key arrives as `file:` and the file holds the sentinel; argv never holds it; a `TS_AUTHKEY` of `-` counts as no key; the stub `tailscale` receives `--advertise-exit-node` and `--accept-routes` on `up` and on `set` (AC-019); `up --help` without `file:` fails; empty key and logged out fails before any `sysctl`, `mount` or resolver stub call; sha256 mismatch fails and restores `.bak` | 021 to 025 |
+| Tailscale | key arrives as `file:` and the file holds the sentinel; argv never holds it; a `TAILSCALE_OAUTH_CLIENT_SECRET` of `-` counts as no key; the stub `tailscale` receives `--advertise-exit-node` and `--accept-routes` on `up` and on `set` (AC-019); `up --help` without `file:` fails; empty key and logged out fails before any `sysctl`, `mount` or resolver stub call; sha256 mismatch fails and restores `.bak` | 021 to 025 |
 | Shape | only comments, `main()` and its call at top level; one definition of each cap constant; every cap string present; no `fallocate`, `/swapfile`, `swappiness`, `docker.sock`, `--authkey`, `TS_EXTRA_ARGS`, `TS_EXIT_NODE`, `TS_ACCEPT_ROUTES`, `TS_DNS64`, `DNS64_MODE`, `FORCE`, `TS_FORCE_REAUTH`, `INIT_DEBUG` (AC-019); `sha256sum` before `tar`; script size under 96 KiB | 012, 026, 028 |
 
 ## Resource budget (README table, FR-005)
@@ -289,7 +289,7 @@ Tests qa can write before any code exists: the `repo.sh` rules and fixtures (all
 | feiyi | port 6768 taken | `ss` check | legacy start attempted, exit 1 | stub group Port |
 | feiyi | `docker run` fails or the container is unstable in 5 s | exit status, state | legacy restored, exit 1 | stub group Migration |
 | feiyi | killed by `-k 45` mid-migration | next run's `recover` and normal flow | migration repeats; stale env file deleted | stub group Env file |
-| tailscale | key empty, not logged in | step `precheck` | exit 1 naming `TS_AUTHKEY`, nothing changed | stub group Tailscale |
+| tailscale | key empty, not logged in | step `precheck` | exit 1 naming `TAILSCALE_OAUTH_CLIENT_SECRET`, nothing changed | stub group Tailscale |
 | tailscale | `up` lacks `file:` | `--help` probe | exit 1 | stub group Tailscale |
 | tailscale | tarball hash mismatch or download fails | step `binary` | tarball deleted, `.bak` restored, exit 1 | stub group Tailscale |
 | tailscale | accepted route captures the gateway | step `routes` | accept-routes off, `routes changed` | live AC-024 |

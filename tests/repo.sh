@@ -2617,9 +2617,9 @@ vr_file=.github/workflows/gcp-vm-run.yml
 re_vr_script='scripts/gcp-vm/([A-Za-z0-9_-]+)\.sh(.*)'
 re_vr_for='^for k in ([A-Z][A-Z0-9_ ]*); do$'
 # the keys of the 009 contract (FR-010): the six vm-setup keys come from ci.yml, these follow in this order
-vr_keys_ts="TS_AUTHKEY CODEX_BASE_URL"
+vr_keys_ts="TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS CODEX_BASE_URL"
 vr_keys_feiyi="CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE"
-vr_keys_tail="TS_AUTHKEY CODEX_BASE_URL ${vr_keys_feiyi#CODEX_BASE_URL }"
+vr_keys_tail="TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS CODEX_BASE_URL ${vr_keys_feiyi#CODEX_BASE_URL }"
 re_vr_if='^if \[\[ \$RUN_([A-Z]+) == true \]\]; then$'
 re_vr_term='\$RUN_([A-Z]+) == true(.*)'
 
@@ -3030,7 +3030,7 @@ check_vm_keys() {
 	got=${VR_KEYSLINE#DILU_KEYS: }
 	got=${got//\"/}
 	read -ra gw <<<"$got"
-	# vmrun-keys: DILU_KEYS is vm-setup's six keys, then exactly the 18 keys of FR-010, in order, no duplicate
+	# vmrun-keys: DILU_KEYS is vm-setup's six keys, then exactly the 19 keys of FR-010, in order, no duplicate
 	want=${CI_KEYS#DILU_KEYS: }
 	want=${want//\"/}
 	want="$want $vr_keys_tail"
@@ -3218,13 +3218,13 @@ if [[ -n $vr ]]; then
 	# 4 (AC-009): an extra echo of the value in the tailscale block
 	vr_mut "fixture 4: echo \"\$v\" in the tailscale block" vmrun-runblock 'v=${!k:-}' $'v=${!k:-}\n          echo "$v"'
 	# 5 (AC-008): a forwarded key that is not in DILU_KEYS
-	vr_mut "fixture 5: a for-list key not in DILU_KEYS" vmrun-keys 'for k in TS_AUTHKEY' 'for k in TS_AUTHKEY TS_UNLISTED'
+	vr_mut "fixture 5: a for-list key not in DILU_KEYS" vmrun-keys 'for k in TAILSCALE_OAUTH_CLIENT_SECRET' 'for k in TAILSCALE_OAUTH_CLIENT_SECRET TS_UNLISTED'
 	# 6 (AC-008): the six leading keys reordered
 	vr_mut "fixture 6: the six vm-setup keys reordered" vmrun-keys 'DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID' 'DILU_KEYS: "GCP_PROJECT_ID GCP_SA_KEY'
 	# 7 (AC-008): a duplicate in DILU_KEYS
-	vr_mut "fixture 7: a duplicate key" vmrun-keys 'FEIYI_BACKUP_PASSPHRASE"' 'FEIYI_BACKUP_PASSPHRASE TS_AUTHKEY"'
+	vr_mut "fixture 7: a duplicate key" vmrun-keys 'FEIYI_BACKUP_PASSPHRASE"' 'FEIYI_BACKUP_PASSPHRASE TAILSCALE_TAGS"'
 	# 8 (AC-009): a key name inside a --command string
-	vr_mut "fixture 8: a key name in --command" vmrun-keys 'exit 66;' 'exit 66; : TS_AUTHKEY;'
+	vr_mut "fixture 8: a key name in --command" vmrun-keys 'exit 66;' 'exit 66; : TAILSCALE_TAGS;'
 	# 9 (FR-012): the feiyi remote timeout changed
 	vr_mut "fixture 9: feiyi timeout -k 45 480 changed" vmrun-runblock 'timeout -k 45 480' 'timeout -k 45 900'
 	# 10 (AC-014): the control-character and size check removed from the tailscale block
@@ -3245,7 +3245,7 @@ if [[ -n $vr ]]; then
 	vr_mut "drift: mask line changed" vmrun-drift 'echo "::add-mask::$tok"' 'echo "::mask::$tok"'
 	vr_mut "drift: one shared line removed" vmrun-drift 'exit "$vrc"' ""
 	vr_mut "drift: one of the six leading keys changed" vmrun-drift 'GCP_ZONE GCP_VM_NAME' 'GCP_ZONE GCP_VM_NOME'
-	vr_mut "keys: an extra key between the six and the 009 keys" vmrun-keys 'GH_RUNNER_REPO TS_AUTHKEY' 'GH_RUNNER_REPO EXTRA_KEY TS_AUTHKEY'
+	vr_mut "keys: an extra key between the six and the 009 keys" vmrun-keys 'GH_RUNNER_REPO TAILSCALE_OAUTH_CLIENT_SECRET' 'GH_RUNNER_REPO EXTRA_KEY TAILSCALE_OAUTH_CLIENT_SECRET'
 	vr_fail "drift: ci.yml copy changed, gcp-vm-run.yml not" vmrun-drift "$vr" "${ci_text/"gh-runner-api.sh online"/"gh-runner-api.sh status"}"
 	vr_fail "drift: ci.yml keys changed, gcp-vm-run.yml not" vmrun-drift "$vr" "${ci_text/'GH_RUNNER_REPO"'/'GH_RUNNER_REPO EXTRA_KEY"'}"
 	[[ ${ci_text/'GH_RUNNER_REPO"'/'GH_RUNNER_REPO EXTRA_KEY"'} != "$ci_text" ]] || { echo "FAIL self-test: the ci.yml keys fixture did not change the file (bad test)"; st_fail=1; }
@@ -3307,7 +3307,7 @@ if [[ -n $vr ]]; then
 	vr_inner=${vr_kl#DILU_KEYS: \"}
 	vr_inner=${vr_inner%\"}
 	read -ra vr_w <<<"$vr_inner"
-	((${#vr_w[@]} == 24)) || { echo "FAIL self-test: DILU_KEYS of gcp-vm-run.yml has ${#vr_w[@]} names, want 24"; st_fail=1; }
+	((${#vr_w[@]} == 25)) || { echo "FAIL self-test: DILU_KEYS of gcp-vm-run.yml has ${#vr_w[@]} names, want 25"; st_fail=1; }
 	for ((vr_i = 0; vr_i < ${#vr_w[@]}; vr_i++)); do
 		vr_nk=""
 		for ((vr_j = 0; vr_j < ${#vr_w[@]}; vr_j++)); do

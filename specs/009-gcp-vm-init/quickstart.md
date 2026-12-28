@@ -27,7 +27,7 @@ Paste the output of each proof into the pull request, with placeholders for name
    - The `main` ruleset requires a pull request, blocks force push and deletion, has a required `test` check, and no bypass for collaborators. Check it does not "require deployments to succeed" on `vm`.
    - The Bitwarden machine account is read-only and scoped to one project that holds only the keys in `DILU_KEYS`.
    - Optional one-liner: add yourself as required reviewer on `vm`, so a dispatch waits for a click.
-3. Create the 18 keys that `vm-setup` does not use: `TS_AUTHKEY CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE`. Required to run `feiyi`: `CODEX_API_KEY`, `GH_TOKEN`, and `PASEO_PASSWORD` of at least 24 characters. `TS_AUTHKEY` should be a one-off, expiring key limited to the tag. Give every key a non-empty value. An optional key you do not use gets the placeholder `-`, which the scripts treat as unset. A value of `-` for `CODEX_API_KEY`, `GH_TOKEN` or `PASEO_PASSWORD` fails the run. Use a Turso token limited to one database and a `GH_TOKEN` scoped to named repositories with no admin or workflow scope.
+3. Create the 19 keys that `vm-setup` does not use: `TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE`. Required to run `feiyi`: `CODEX_API_KEY`, `GH_TOKEN`, and `PASEO_PASSWORD` of at least 24 characters. `TAILSCALE_OAUTH_CLIENT_SECRET` is a Tailscale OAuth client secret (`tskey-client-`) allowed to create auth keys for the tags; `TAILSCALE_TAGS` is a comma-separated list such as `tag:name`. Give every key a non-empty value. An optional key you do not use gets the placeholder `-`, which the scripts treat as unset. A value of `-` for `CODEX_API_KEY`, `GH_TOKEN` or `PASEO_PASSWORD` fails the run. Use a Turso token limited to one database and a `GH_TOKEN` scoped to named repositories with no admin or workflow scope.
 4. There is no pre-merge test of `dilu-env` with Bitwarden values: `gcp-vm-run.yml` and the `vm` environment work only from `main`. Every key therefore has a non-empty value (step 3), and the first dispatch after merge (`runner` alone, section 3 or 2) is the check. A missing key shows as exit 65 in Loki.
 5. On the VM, run `command -v` over: `awk sed grep curl ip ss cmp tee tar mountpoint modprobe flock timeout journalctl sha256sum iptables ip6tables systemctl docker nproc free`. Record any missing tool. Also record `ls /sys/block/zram0` and whether `/etc` is a writable overlay.
 6. VM service account: no roles, narrowest scopes (log write at most). This is the mitigation for the accepted metadata-server exposure (security M-1, M-2).
@@ -55,8 +55,8 @@ Push a throwaway branch that deletes the job `if:` line and dispatch it with `ru
 2. On the VM: `tailscaled` active, `tailscale0` up, a tailnet IPv4. The identity block is in `/var/log/gcp-vm-tailscale.log`.
 3. Dispatch again: every step `unchanged`; `systemctl show tailscaled -p ActiveEnterTimestamp` did not move.
 4. Unit and OOM: `MemoryHigh=48M`, `MemoryMax=80M`, `CPUQuota=20%`; `cat /proc/$(pidof tailscaled)/oom_score_adj` prints `-900`.
-5. Error cases, one at a time: `TS_AUTHKEY` set to `-` on a VM that is not logged in (fails naming `TS_AUTHKEY`, host network untouched); a `CODEX_BASE_URL` whose host does not answer (fails); a peer advertising a route that covers the metadata server (`routes changed`, accept-routes off).
-6. After the node is enrolled, set the `TS_AUTHKEY` value in Bitwarden to `-`. A later run uses `tailscale set` only.
+5. Error cases, one at a time: `TAILSCALE_OAUTH_CLIENT_SECRET` set to `-` on a VM that is not logged in (fails naming `TAILSCALE_OAUTH_CLIENT_SECRET`, host network untouched); a `CODEX_BASE_URL` whose host does not answer (fails); a peer advertising a route that covers the metadata server (`routes changed`, accept-routes off).
+6. After the node is enrolled, a later run uses `tailscale set` only and ignores both Tailscale keys.
 
 ## 6. feiyi (AC-012 to AC-018, 026 to 029)
 
@@ -72,7 +72,7 @@ Push a throwaway branch that deletes the job `if:` line and dispatch it with `ru
 ## 7. All three, stop on failure, load (AC-006, AC-031)
 
 1. Tick all three on a converged VM: three summaries in order, all `unchanged`, under 5 minutes. A first run on a bare VM is three separate dispatches; the three remote ceilings (180, 480, 900 s) exceed the 20-minute job cap together.
-2. Break `TS_AUTHKEY` on a VM that is not logged in and tick all three: `tailscale` fails and the others never start.
+2. Break `TAILSCALE_OAUTH_CLIENT_SECRET` on a VM that is not logged in and tick all three: `tailscale` fails and the others never start.
 3. Load: run a runner job that needs about 300 MiB while feiyi has work. feiyi `OOMKilled` stays `false`, its restart count does not move, and the job finishes from swap (read the runner's `mem peak, swap peak, oom_kill` line). Read `/proc/pressure/memory` during the job: if `some avg10` stays above 20, the VM is swapping hard; tell the lead.
 
 ## 8. Read the first ten runs (AC-027, SC-004)

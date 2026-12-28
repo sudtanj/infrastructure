@@ -1,8 +1,8 @@
 #!/usr/bin/bash
 # CI step for Tailscale on the GCP VM. Streamed over IAP SSH and run as root by the gcp-vm-run workflow, which
-# sends TS_AUTHKEY and CODEX_BASE_URL as GCPVM_IN_ variables. Plan: specs/009-gcp-vm-init. A port of
-# init-tailscale.sh without its tuning knobs. Only comments, main() and the final call sit at the top level,
-# so a copy cut by a dropped stream is a syntax error and runs nothing.
+# sends TAILSCALE_OAUTH_CLIENT_SECRET, TAILSCALE_TAGS and CODEX_BASE_URL as GCPVM_IN_ variables. Plan:
+# specs/009-gcp-vm-init. A port of init-tailscale.sh without its tuning knobs. Only comments, main() and the
+# final call sit at the top level, so a copy cut by a dropped stream is a syntax error and runs nothing.
 # Tool output goes to the VM log. fd 3, the session's stdout, carries only "gcp-vm-tailscale:" lines, never the
 # key, an address, the tailnet or the node name. Each step checks the state first, so a second run on a
 # converged VM prints "unchanged" and does not restart tailscaled.
@@ -10,10 +10,12 @@ main() {
 	umask 077
 	trap '' PIPE
 	# Header values are copied out and unset before any child process starts, so no child sees a header name.
-	ts_key=${GCPVM_IN_TS_AUTHKEY:-}
+	ts_key=${GCPVM_IN_TAILSCALE_OAUTH_CLIENT_SECRET:-}
+	ts_tags=${GCPVM_IN_TAILSCALE_TAGS:-}
 	codex_url=${GCPVM_IN_CODEX_BASE_URL:-}
 	unset "${!GCPVM_IN_@}"
 	[[ $ts_key != - ]] || ts_key=
+	[[ $ts_tags != - ]] || ts_tags=
 	[[ $codex_url != - ]] || codex_url=
 	exec 9>/run/gcp-vm-tailscale.lock || { echo "gcp-vm-tailscale: cannot open lock (run as root)"; exit 1; }
 	flock -n 9 || { echo "gcp-vm-tailscale: busy"; exit 75; }
@@ -39,6 +41,7 @@ main() {
 	base=https://pkgs.tailscale.com/stable
 	re_url='^https?://[^[:space:]"'\''\\]+$'
 	re_state='"BackendState"[[:space:]]*:[[:space:]]*"([^"]+)"'
+	re_tags='^tag:[A-Za-z0-9][A-Za-z0-9_-]*(,tag:[A-Za-z0-9][A-Za-z0-9_-]*)*$'
 	re_tarball='"amd64"[[:space:]]*:[[:space:]]*"(tailscale_([0-9]+\.[0-9]+\.[0-9]+)_amd64\.tgz)"'
 
 	# Secrets and the tailnet never reach the log unmasked: literal values first, then token shapes.
@@ -106,7 +109,7 @@ main() {
 		exit 1
 	fi
 	if [[ ! $ts_key =~ ^[[:graph:]]*$ ]]; then
-		say "input failed: TS_AUTHKEY holds a space or a control character"
+		say "input failed: TAILSCALE_OAUTH_CLIENT_SECRET holds a space or a control character"
 		exit 1
 	fi
 	say "$step unchanged"
@@ -127,7 +130,12 @@ main() {
 	# Nothing below changes the host until the node is logged in or a key is there to log it in.
 	step=precheck
 	if ! is_authed && [[ -z $ts_key ]]; then
-		say "precheck failed: TS_AUTHKEY is empty and the node is not logged in"
+		say "precheck failed: TAILSCALE_OAUTH_CLIENT_SECRET is empty and the node is not logged in"
+		exit 1
+	fi
+	# A logged-in node is only touched with tailscale set, which takes no tags; they matter on the first login.
+	if ! is_authed && [[ ! $ts_tags =~ $re_tags ]]; then
+		say "precheck failed: TAILSCALE_TAGS must be a comma-separated list of tag:name for a login"
 		exit 1
 	fi
 	say "$step unchanged"
@@ -364,17 +372,20 @@ main() {
 		say "$step unchanged"
 	else
 		if [[ -z $ts_key ]]; then
-			say "auth failed: TS_AUTHKEY is empty and the node is not logged in"
+			say "auth failed: TAILSCALE_OAUTH_CLIENT_SECRET is empty and the node is not logged in"
 			exit 1
 		fi
 		help_text=$(tailscale up --help 2>&1) || true
 		if [[ $help_text != *file:* ]]; then
-			say "auth failed: TS_AUTHKEY needs file: support in tailscale up"
+			say "auth failed: TAILSCALE_OAUTH_CLIENT_SECRET needs file: support in tailscale up"
 			exit 1
 		fi
+		# A persistent VM: an OAuth client secret defaults to an ephemeral, unapproved node.
+		ts_attrs=
+		[[ $ts_key != tskey-client-* || $ts_key == *\?* ]] || ts_attrs='?ephemeral=false&preauthorized=true'
 		keyfile=/run/gcp-vm-tailscale.key.$$
-		printf '%s' "$ts_key" >"$keyfile"
-		if up_out=$(tailscale up --auth-key=file:"$keyfile" --hostname="$hostname" --advertise-tags=tag:home --accept-dns=true --accept-routes=true --advertise-exit-node=true --timeout=60s 2>&1); then up_rc=0; else up_rc=$?; fi
+		printf '%s' "$ts_key$ts_attrs" >"$keyfile"
+		if up_out=$(tailscale up --auth-key=file:"$keyfile" --hostname="$hostname" --advertise-tags="$ts_tags" --accept-dns=true --accept-routes=true --advertise-exit-node=true --timeout=60s 2>&1); then up_rc=0; else up_rc=$?; fi
 		rm -f "$keyfile"
 		keyfile=
 		if [[ -n $up_out ]]; then redact <<<"$up_out"; fi
@@ -419,7 +430,7 @@ main() {
 	if [[ $state == Running ]]; then
 		pass "backend state is Running"
 	elif [[ $state == NeedsLogin && -z $ts_key ]]; then
-		bad "the node is logged out and TS_AUTHKEY is empty"
+		bad "the node is logged out and TAILSCALE_OAUTH_CLIENT_SECRET is empty"
 	else
 		bad "backend state is ${state:-unknown}, want Running (NeedsLogin with a key means it was invalid, expired or used)"
 	fi
