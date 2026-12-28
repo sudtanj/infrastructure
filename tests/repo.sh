@@ -611,6 +611,7 @@ scan_workflow() {
 			[[ $line == *GH_TOKEN* ]] && add "$name:$n" scope-token "the scope job has no GH_TOKEN"
 		fi
 		[[ $line == *pull_request_target* ]] && add "$name:$n" pull-request-target "pull_request_target is not allowed"
+		[[ $line == *pull_request_target* || $line == *workflow_run* ]] && add "$name:$n" wf-triggers "pull_request_target and workflow_run are not allowed in any workflow"
 		shopt -s nocasematch
 		if [[ $line =~ $re_strict ]]; then add "$name:$n" host-key "host key checking must stay on"; fi
 		shopt -u nocasematch
@@ -1233,6 +1234,7 @@ mutate "id-token none" id-token "  contents: read
 "
 mutate "vars context" vars "persist-credentials: false" 'token: ${{ vars.TOKEN }}'
 mutate "pull_request_target" pull-request-target "  pull_request:" "  pull_request_target:"
+mutate "workflow_run trigger" wf-triggers "  pull_request:" "  workflow_run:"
 mutate "strict host key no" host-key "< scripts/gcp-vm/setup.sh" "-o StrictHostKeyChecking=no < scripts/gcp-vm/setup.sh"
 mutate "strict host key no (spaced)" host-key "< scripts/gcp-vm/setup.sh" "-o 'StrictHostKeyChecking no' < scripts/gcp-vm/setup.sh"
 mutate "secrets.GITHUB_TOKEN" secrets "persist-credentials: false" 'token: ${{ secrets.GITHUB_TOKEN }}'

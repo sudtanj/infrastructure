@@ -92,7 +92,7 @@ ln() { rec "ln $*"; }
 stat() { rec "stat $*"; echo tmpfs; }
 umount() { rec "umount $*"; return 0; }
 sysctl() { rec "sysctl $*"; return 0; }
-ip() { rec "ip $*"; return 0; }
+ip() { rec "ip $*"; [[ " $* " == *" -6 "* && -n ${STUB_V6:-} ]] && echo "inet6 2001:db8::1/64 scope global"; return 0; }
 journalctl() { rec "journalctl $*"; return 0; }
 sha256sum() {
 	rec "sha256sum $*"
@@ -102,9 +102,13 @@ tar() { rec "tar $*"; return "${STUB_TAR_RC:-0}"; }
 curl() {
 	local a in=
 	rec "curl $*"
-	for a in "$@"; do [[ $a == - ]] && IFS= read -r -d '' in && rec "curl-stdin ${in//$'\n'/ // }"; done
+	for a in "$@"; do
+		[[ $a == - ]] || continue
+		IFS= read -r -d '' in || :
+		rec "curl-stdin ${in//$'\n'/ // }"
+	done
 	[[ -n ${STUB_CURL_FAIL:-} ]] && return 22
-	case " $* " in
+	case " $* $in " in
 	*codex.example.test*) [[ -n ${STUB_PEER_FAIL:-} ]] && { printf 000; return 7; }; printf 200 ;;
 	*pkgs.tailscale.com*mode=json*) printf '{"Version":"1.2.3","Tarballs":{"amd64":"tailscale_1.2.3_amd64.tgz"}}\n' ;;
 	*.sha256*) echo "${STUB_SHA:-1111111111111111111111111111111111111111111111111111111111111111}" ;;
@@ -142,37 +146,92 @@ tailscale() {
 	esac
 	return 0
 }
-iptables() {
-	rec "iptables $*"
-	local f=$STUB_LOG.fw c=$STUB_LOG.chain l out= k=0 pos rest
+# fwx FAMILY ARGS: a small iptables for one address family (4 or 6). State lives in $STUB_LOG.fw<6>
+# (INPUT rules), .chain<6> (GCPVM_FEIYI) and .chainnew<6> (GCPVM_FEIYI_NEW), one rule per line.
+fwx() {
+	local fam=$1 sfx= fail=${STUB_FW_FAIL:-} l out= k=0 pos rest c c2 n text found=0
+	shift
+	[[ $fam == 6 ]] && { sfx=6; fail=${STUB_FW6_FAIL:-}; }
+	local f=$STUB_LOG.fw$sfx
+	local -a a=("$@")
+	[[ ${a[0]:-} == -w ]] && a=("${a[@]:1}")
+	local op=${a[0]:-} ch=${a[1]:-} body="${a[*]:2}"
 	: >>"$f"
-	: >>"$c"
-	case " $* " in
-	*" -N GCPVM_FEIYI "*) [[ -n ${STUB_FW_FAIL:-} ]] && return 1; [[ -s $c ]] && return 1; printf '%s\n' "-N GCPVM_FEIYI" >"$c" ;;
-	*" -F GCPVM_FEIYI "*) printf '%s\n' "-N GCPVM_FEIYI" >"$c" ;;
-	*" -S GCPVM_FEIYI "*) [[ -s $c ]] || return 1; cat "$c" ;;
-	*" -S INPUT "*) echo "-P INPUT ACCEPT"; while IFS= read -r l; do [[ -n $l ]] && echo "-A INPUT $l"; done <"$f" ;;
-	*" -C GCPVM_FEIYI "*) rest="$*"; rest=${rest#*-C GCPVM_FEIYI }; [[ -s $c && $(<"$c") == *"-A GCPVM_FEIYI $rest"* ]] ;;
-	*" -A GCPVM_FEIYI "*) rest="$*"; rest=${rest#*-A GCPVM_FEIYI }; [[ -n ${STUB_FW_FAIL:-} ]] && return 1; printf '%s\n' "-A GCPVM_FEIYI ${rest}" >>"$c" ;;
-	*" -C INPUT "*) rest="$*"; rest=${rest#*-C INPUT }; while IFS= read -r l; do [[ $l == "$rest" ]] && return 0; done <"$f"; return 1 ;;
-	*" -I INPUT "*)
-		[[ -n ${STUB_FW_FAIL:-} ]] && return 1
+	case $ch in
+	GCPVM_FEIYI) c=$STUB_LOG.chain$sfx ;;
+	GCPVM_FEIYI_NEW) c=$STUB_LOG.chainnew$sfx ;;
+	*) c= ;;
+	esac
+	[[ -z $c ]] || : >>"$c"
+	case $op in
+	-N) [[ -z $fail ]] || return 1; [[ ! -s $c ]] || return 1; printf '%s\n' "-N $ch" >"$c" ;;
+	-F) [[ -s $c ]] || return 1; printf '%s\n' "-N $ch" >"$c" ;;
+	-X)
+		[[ -s $c ]] || return 1
+		while IFS= read -r l; do [[ $l != *"-j $ch" ]] || return 1; done <"$f"
+		: >"$c"
+		;;
+	-E)
+		n=${a[2]}
+		c2=$STUB_LOG.chain$sfx
+		[[ $n == GCPVM_FEIYI_NEW ]] && c2=$STUB_LOG.chainnew$sfx
+		[[ -s $c && ! -s $c2 ]] || return 1
+		text=$(<"$c")
+		printf '%s\n' "${text//"$ch"/$n}" >"$c2"
+		: >"$c"
+		while IFS= read -r l; do
+			[[ -z $l ]] && continue
+			[[ $l != *"-j $ch" ]] || l=${l%"-j $ch"}"-j $n"
+			out+=$l$'\n'
+		done <"$f"
+		printf '%s' "$out" >"$f"
+		;;
+	-S)
+		if [[ $ch == INPUT ]]; then
+			echo "-P INPUT ACCEPT"
+			while IFS= read -r l; do [[ -z $l ]] || echo "-A INPUT $l"; done <"$f"
+		else
+			[[ -s $c ]] || return 1
+			cat "$c"
+		fi
+		;;
+	-A) [[ -z $fail ]] || return 1; [[ -s $c ]] || return 1; printf '%s\n' "-A $ch $body" >>"$c" ;;
+	-C)
+		if [[ $ch == INPUT ]]; then
+			while IFS= read -r l; do [[ $l != "$body" ]] || return 0; done <"$f"
+		elif [[ -s $c ]]; then
+			while IFS= read -r l; do [[ $l != "-A $ch $body" ]] || return 0; done <"$c"
+		fi
+		return 1
+		;;
+	-D)
+		while IFS= read -r l; do
+			[[ -z $l ]] && continue
+			if [[ $l == "$body" && $found == 0 ]]; then found=1; continue; fi
+			out+=$l$'\n'
+		done <"$f"
+		((found)) || return 1
+		printf '%s' "$out" >"$f"
+		;;
+	-I)
+		[[ -z $fail ]] || return 1
 		pos=1
-		rest="$*"; rest=${rest#*-I INPUT }
+		rest=$body
 		[[ $rest =~ ^([0-9]+)[[:space:]](.*)$ ]] && { pos=${BASH_REMATCH[1]}; rest=${BASH_REMATCH[2]}; }
 		while IFS= read -r l; do
 			[[ -z $l ]] && continue
 			k=$((k + 1))
-			((k == pos)) && out+=$rest$'\n'
+			[[ $k != "$pos" ]] || out+=$rest$'\n'
 			out+=$l$'\n'
 		done <"$f"
-		((k < pos)) && out+=$rest$'\n'
+		((k >= pos)) || out+=$rest$'\n'
 		printf '%s' "$out" >"$f"
 		;;
 	esac
 	return 0
 }
-ip6tables() { rec "ip6tables $*"; return 0; }
+iptables() { rec "iptables $*"; fwx 4 "$@"; }
+ip6tables() { rec "ip6tables $*"; fwx 6 "$@"; }
 docker() {
 	rec "docker $*"
 	local a fmt= i name=${*: -1} prev= envfile= in
@@ -313,8 +372,8 @@ only_status() { # label script
 }
 state_reset() {
 	local f
-	for f in n clock labels legrm legstopped legstarted fcont nofeiyi imgrm envcopy envseen fw chain keyfile authed; do : >"$stublog.$f"; done
-	unset STUB_LEGACY STUB_FEIYI STUB_RUN_FAIL STUB_RUN_LEAK STUB_RUN_EXITS STUB_PORT_BUSY STUB_PULL_HANG STUB_PULL_FAIL STUB_TERM_ON_RUN STUB_FW_FAIL STUB_DOCKER_DOWN STUB_RESTARTS STUB_SWAP_ON STUB_AUTHED STUB_NO_FILE_FORM STUB_SHA_BAD STUB_CURL_FAIL STUB_TSD_DOWN STUB_EXEC_RC STUB_FLOCK_RC STUB_TAR_RC STUB_NO_ZRAM STUB_PEER_FAIL
+	for f in n clock labels legrm legstopped legstarted fcont nofeiyi imgrm envcopy envseen fw chain chainnew fw6 chain6 chainnew6 keyfile authed; do : >"$stublog.$f"; done
+	unset STUB_LEGACY STUB_FEIYI STUB_RUN_FAIL STUB_RUN_LEAK STUB_RUN_EXITS STUB_PORT_BUSY STUB_PULL_HANG STUB_PULL_FAIL STUB_TERM_ON_RUN STUB_FW_FAIL STUB_DOCKER_DOWN STUB_RESTARTS STUB_SWAP_ON STUB_AUTHED STUB_NO_FILE_FORM STUB_SHA_BAD STUB_CURL_FAIL STUB_TSD_DOWN STUB_EXEC_RC STUB_FLOCK_RC STUB_TAR_RC STUB_NO_ZRAM STUB_PEER_FAIL STUB_V6 STUB_FW6_FAIL
 	IN=()
 }
 # fy_in: the minimal valid feiyi header
@@ -617,6 +676,38 @@ if [[ -f $fy ]]; then
 	[[ ${rows[0]:-} == '-j GHR_IN' && ${rows[1]:-} == *"$fw_jump"* && ${#rows[@]} == 2 ]] || bad "after runner then feiyi: want GHR_IN row 1, feiyi row 2 and nothing else: ${rows[*]:-none}"
 	[[ $out == *'firewall unchanged'* ]] || bad "the re-run did not print 'firewall unchanged': $out"
 	[[ $(idx 'iptables*-I *') == -1 && $(idx 'iptables*-D *') == -1 ]] || bad "the re-run moved or inserted a rule"
+	t L2 "firewall: stale chain rows out of order are rebuilt; the new jump goes in before the old one is deleted"
+	state_reset
+	fy_in
+	printf '%s\n' '-j GHR_IN' "$fw_jump" >"$stublog.fw"
+	printf '%s\n' '-N GCPVM_FEIYI' '-A GCPVM_FEIYI -j REJECT --reject-with icmp-port-unreachable' '-A GCPVM_FEIYI -i lo -j ACCEPT' >"$stublog.chain"
+	run_copy "$fyc"
+	((rc == 0)) || bad "stale chain: exit $rc: $out"
+	mapfile -t rows <"$stublog.fw"
+	[[ ${rows[0]:-} == '-j GHR_IN' && ${rows[1]:-} == "$fw_jump" && ${#rows[@]} == 2 ]] || bad "stale chain: want GHR_IN row 1 and one feiyi jump row 2, got: ${rows[*]:-none}"
+	want_chain=$'-N GCPVM_FEIYI\n-A GCPVM_FEIYI -i lo -j ACCEPT\n-A GCPVM_FEIYI -i tailscale0 -j ACCEPT\n-A GCPVM_FEIYI -j REJECT --reject-with icmp-port-unreachable'
+	[[ $(<"$stublog.chain") == "$want_chain" ]] || bad "stale chain: rows not rebuilt in order: $(<"$stublog.chain")"
+	i_ins=$(idx 'iptables*-I INPUT*GCPVM_FEIYI_NEW')
+	i_del=$(idx 'iptables*-D INPUT*')
+	i_old=$(idx 'iptables -w -F GCPVM_FEIYI')
+	((i_ins >= 0 && i_ins < i_del && i_del < i_old)) || bad "stale chain: want insert new jump ($i_ins), delete old jump ($i_del), then flush the old chain ($i_old)"
+	t L2 "firewall: ip6tables fails on a VM with a global IPv6 address: the step fails before docker run"
+	state_reset
+	fy_in
+	STUB_V6=1 STUB_FW6_FAIL=1 run_copy "$fyc"
+	((rc != 0)) || bad "an ip6tables failure with a global IPv6 address exited 0"
+	[[ $out == *'failed firewall'* && $(idx 'docker run*') == -1 ]] || bad "want failed firewall and no docker run: $out"
+	t L2 "firewall: ip6tables fails on a VM without IPv6: best effort, the run goes on"
+	state_reset
+	fy_in
+	STUB_FW6_FAIL=1 run_copy "$fyc"
+	((rc == 0)) || bad "an ip6tables failure without IPv6 failed the run: exit $rc: $out"
+	t L2 "firewall: IPv6 chain made on the first run, unchanged on the second"
+	state_reset
+	fy_in
+	STUB_V6=1 run_copy "$fyc"
+	STUB_V6=1 run_copy "$fyc"
+	[[ $(idx 'ip6tables*-I *') == -1 && $(idx 'ip6tables*-N *') == -1 && $out == *'firewall unchanged'* ]] || bad "the second run changed the IPv6 firewall: $out"
 	t L2 "firewall failure exits non-zero before docker run"
 	state_reset
 	fy_in
@@ -764,7 +855,15 @@ if [[ -f $ts ]]; then
 		[[ $up_call == *"$p"* ]] || bad "tailscale up lacks $p"
 	done
 	[[ $(<"$stublog.keyfile") == *"KEYFILE $s_ts"* ]] || bad "the key file did not hold the key when up read it"
-	[[ $(idx 'rm*gcp-vm-tailscale*') != -1 ]] || bad "the key file was never removed"
+	key_path=${up_call#*--auth-key=file:}
+	key_path=${key_path%% *}
+	[[ $key_path =~ \.key\.[0-9]+$ ]] || bad "the key file name must end in .key.<pid>: $key_path"
+	i_up=$(idx 'tailscale up *--auth-key*')
+	key_rm=0
+	for ((i = i_up + 1; i < ${#calls[@]}; i++)); do
+		[[ ${calls[i]} == "rm "*"$key_path" ]] && key_rm=1
+	done
+	((key_rm)) || bad "the key file $key_path was not removed after tailscale up"
 	no_leak "tailscale first run"
 	only_status "tailscale first run" tailscale
 	for w in 100.64.0.9 tag:home gcp-free-tier-vm login.tailscale.com; do
@@ -775,13 +874,16 @@ if [[ -f $ts ]]; then
 	i_tar=$(idx 'tar*')
 	((i_sha >= 0 && i_tar > i_sha)) || bad "sha256sum ($i_sha) must run before tar ($i_tar)"
 
-	t AC-019 "an authenticated node gets tailscale set with exit node and routes, and no up"
+	t AC-019 "an authenticated node gets tailscale set with the exit node only (routes stay on up), and no up"
 	state_reset
 	IN=()
 	STUB_AUTHED=1 run_copy "$tsc"
 	((rc == 0)) || bad "authenticated run exit $rc: $out"
 	set_call=$(call_at 'tailscale set *')
-	[[ $set_call == *--advertise-exit-node* && $set_call == *--accept-routes* ]] || bad "tailscale set must carry --advertise-exit-node and --accept-routes: ${set_call:-no set call}"
+	[[ $set_call == *--advertise-exit-node* ]] || bad "tailscale set must carry --advertise-exit-node: ${set_call:-no set call}"
+	for ((i = 0; i < ${#calls[@]}; i++)); do
+		[[ ${calls[i]} != "tailscale set"*--accept-routes=true* ]] || bad "tailscale set must not carry --accept-routes=true: ${calls[i]}"
+	done
 	[[ $(idx 'tailscale up *--auth-key*') == -1 ]] || bad "an authenticated node was logged in again"
 
 	t AC-021 "up without file: support fails closed, the key never goes on a command line"

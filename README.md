@@ -133,6 +133,11 @@ replace a pending push run, and the reverse. Do not dispatch while a deploy is p
 check that `vm-setup` has run since the last push to `main`. The first push run after a feiyi-first deploy
 restarts the runner once, because the `vm-setup` firewall rebuild puts the runner chain back at the top.
 
+After a VM reboot, run `tailscale` and `feiyi` again. The port 6768 firewall rules are lost at reboot. Until
+`feiyi` runs again, the feiyi container (Docker restarts it by itself) answers on every network interface and
+only its password protects it. The GCP VPC ingress rules still block traffic from outside, so the exposure is
+limited to the VPC.
+
 To add a script, edit four places in `.github/workflows/gcp-vm-run.yml`:
 
 - an input, boolean with default false, named in lowercase letters (`foo` runs `scripts/gcp-vm/foo.sh`);

@@ -100,7 +100,8 @@ main() {
 		done
 		printf '%s\n' "$out$t"
 	}
-	# digest: 64-bit FNV-1a of its argument, 16 hex digits. It only tells whether the config changed.
+	# digest: 64-bit FNV-1a of its argument, 16 hex digits. It only tells whether the config changed; it is not
+	# sha256sum because the test stub for that tool returns a constant, so a changed secret would go unseen.
 	digest() {
 		local s=$1 h=-3750763034362895579 i c
 		for ((i = 0; i < ${#s}; i++)); do
@@ -200,46 +201,61 @@ main() {
 	say "$step $action"
 	action=unchanged
 
+
 	# The chain limits port 6768 to lo and tailscale0. Its jump sits after the runner's GHR_IN jump when that
-	# one is INPUT row 1, so GHR_IN stays row 1 (fw_complete in runner.sh needs that).
+	# one is INPUT row 1, so GHR_IN stays row 1 (fw_complete in runner.sh needs that). A rebuild fills a new
+	# chain, puts its jump in, deletes the old jump, then drops the old chain: there is no unfiltered moment.
 	step=firewall
 	local -a rows
-	local jump="-p tcp --dport 6768 -j GCPVM_FEIYI"
+	local jump="-p tcp --dport 6768 -j GCPVM_FEIYI" has_v6=0
+	v=$(ip -6 addr show scope global 2>/dev/null) || v=
+	if [[ $v == *inet6* ]]; then has_v6=1; fi
+	# fw_ok IPTABLES REJECT: the chain holds exactly the wanted rules, in order, and INPUT jumps to it.
 	fw_ok() {
-		iptables -w -C GCPVM_FEIYI -i lo -j ACCEPT 2>/dev/null || return 1
-		iptables -w -C GCPVM_FEIYI -i tailscale0 -j ACCEPT 2>/dev/null || return 1
-		iptables -w -C GCPVM_FEIYI -j REJECT 2>/dev/null || return 1
-		mapfile -t rows < <(iptables -w -S GCPVM_FEIYI 2>/dev/null)
-		((${#rows[@]} == 4)) || return 1
+		local want
+		want="-N GCPVM_FEIYI"$'\n'"-A GCPVM_FEIYI -i lo -j ACCEPT"$'\n'"-A GCPVM_FEIYI -i tailscale0 -j ACCEPT"
+		want+=$'\n'"-A GCPVM_FEIYI -j REJECT --reject-with $2"
+		v=$("$1" -w -S GCPVM_FEIYI 2>/dev/null) || return 1
+		[[ $v == "$want" ]] || return 1
 		# shellcheck disable=SC2086
-		iptables -w -C INPUT $jump 2>/dev/null
+		"$1" -w -C INPUT $jump 2>/dev/null
 	}
-	if fw_ok; then
-		say "$step unchanged"
-	else
-		iptables -w -N GCPVM_FEIYI 2>/dev/null || true
-		iptables -w -F GCPVM_FEIYI
-		iptables -w -A GCPVM_FEIYI -i lo -j ACCEPT
-		iptables -w -A GCPVM_FEIYI -i tailscale0 -j ACCEPT
-		iptables -w -A GCPVM_FEIYI -j REJECT
+	fw_apply() {
+		local pos=1
+		if "$1" -w -F GCPVM_FEIYI_NEW 2>/dev/null; then "$1" -w -X GCPVM_FEIYI_NEW; fi
+		"$1" -w -N GCPVM_FEIYI_NEW
+		"$1" -w -A GCPVM_FEIYI_NEW -i lo -j ACCEPT
+		"$1" -w -A GCPVM_FEIYI_NEW -i tailscale0 -j ACCEPT
+		"$1" -w -A GCPVM_FEIYI_NEW -j REJECT --reject-with "$2"
+		mapfile -t rows < <("$1" -w -S INPUT)
+		if [[ ${rows[1]:-} == "-A INPUT -j GHR_IN" ]]; then pos=2; fi
+		"$1" -w -I INPUT "$pos" -p tcp --dport 6768 -j GCPVM_FEIYI_NEW
 		# shellcheck disable=SC2086
-		if ! iptables -w -C INPUT $jump 2>/dev/null; then
-			mapfile -t rows < <(iptables -w -S INPUT)
-			i=1
-			if [[ ${rows[1]:-} == "-A INPUT -j GHR_IN" ]]; then i=2; fi
-			# shellcheck disable=SC2086
-			iptables -w -I INPUT "$i" $jump || { say "failed $step line $LINENO"; exit 1; }
+		if "$1" -w -C INPUT $jump 2>/dev/null; then "$1" -w -D INPUT $jump; fi
+		if "$1" -w -F GCPVM_FEIYI 2>/dev/null; then "$1" -w -X GCPVM_FEIYI; fi
+		"$1" -w -E GCPVM_FEIYI_NEW GCPVM_FEIYI
+	}
+	# fw_sync IPTABLES REJECT REQUIRED: IPv6 without a global address is best effort, everything else must hold.
+	fw_sync() {
+		if fw_ok "$1" "$2"; then return 0; fi
+		if (($3)); then
+			fw_apply "$1" "$2"
+		else
+			fw_apply "$1" "$2" >/dev/null 2>&1 || true
 		fi
-		# IPv6 is best effort: a VM without it has no ip6tables rules to protect.
-		{
-			ip6tables -w -N GCPVM_FEIYI &&
-				ip6tables -w -A GCPVM_FEIYI -i lo -j ACCEPT &&
-				ip6tables -w -A GCPVM_FEIYI -i tailscale0 -j ACCEPT &&
-				ip6tables -w -A GCPVM_FEIYI -j REJECT &&
-				ip6tables -w -I INPUT 1 -p tcp --dport 6768 -j GCPVM_FEIYI
-		} >/dev/null 2>&1 || true
-		say "$step changed"
-	fi
+		if fw_ok "$1" "$2"; then
+			action=changed
+			return 0
+		fi
+		if (($3)); then
+			say "failed $step line $LINENO"
+			exit 1
+		fi
+	}
+	fw_sync iptables icmp-port-unreachable 1
+	if command -v ip6tables >/dev/null; then fw_sync ip6tables icmp6-port-unreachable "$has_v6"; fi
+	say "$step $action"
+	action=unchanged
 
 	# DNS64 resolvers only on an IPv6-only VM: no external IPv4 address, a global IPv6 address, readable metadata.
 	step=dns
@@ -446,14 +462,14 @@ EOF
 	fi
 
 	# The container shares the host network, so curl here takes the route Codex takes. The key goes in on
-	# stdin so it never shows in ps. Only the host part of the URL is logged, and the check never fails the run.
+	# stdin so neither it nor the URL shows in ps. Only the host part of the URL is logged, and the check never fails the run.
 	step=codex
 	if [[ -n $CODEX_BASE_URL ]]; then
 		local c_code c_rc=0 c_host=${CODEX_BASE_URL#*://}
 		c_host=${c_host#*@}
 		echo "codex endpoint host: ${c_host%%[/:?]*}"
-		c_code=$(printf 'header = "Authorization: Bearer %s"\n' "$CODEX_API_KEY" |
-			curl -s -o /dev/null -m 10 --proto '=http,https' --max-redirs 0 -w '%{http_code}' -K - "${CODEX_BASE_URL%/}/models" 2>/dev/null) || c_rc=$?
+		c_code=$(printf 'url = "%s/models"\nheader = "Authorization: Bearer %s"\n' "${CODEX_BASE_URL%/}" "$CODEX_API_KEY" |
+			curl -s -o /dev/null -m 10 --proto '=http,https' --max-redirs 0 -w '%{http_code}' -K - 2>/dev/null) || c_rc=$?
 		echo "codex endpoint answered ${c_code:-000} (curl exit $c_rc)"
 		case ${c_code:-000} in
 		401 | 403) say "$step rejects the key" ;;
