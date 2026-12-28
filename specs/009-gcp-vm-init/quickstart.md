@@ -20,24 +20,24 @@ The last runs of `vm-setup` on `main` failed (status 2, about 2 s after `dilu-en
 
 Paste the output of each proof into the pull request, with placeholders for names.
 
-1. Create the environment `gcp-vm`. **Copy** `BWS_ACCESS_TOKEN` into it; leave the old `vm` environment and its token alone until quickstart 11, so pushes to `main` keep working until the merge.
+1. Check that the environment `vm` holds `BWS_ACCESS_TOKEN`. The environment keeps its name; nothing moves.
 2. Gate proofs (security B-2):
-   - `gh api repos/<owner>/<repo>/environments/gcp-vm` shows `deployment_branch_policy` with `custom_branch_policies: true` and exactly one policy, `main`, type branch, no tag policy.
+   - `gh api repos/<owner>/<repo>/environments/vm` shows `deployment_branch_policy` with `custom_branch_policies: true` and exactly one policy, `main`, type branch, no tag policy.
    - `gh api repos/<owner>/<repo>/actions/secrets` and the organisation equivalent list no `BWS_ACCESS_TOKEN`. It exists only as an environment secret.
    - The `main` ruleset requires a pull request, blocks force push and deletion, has a required `test` check, and no bypass for collaborators. Check it does not "require deployments to succeed" on `vm`.
    - The Bitwarden machine account is read-only and scoped to one project that holds only the keys in `DILU_KEYS`.
-   - Optional one-liner: add yourself as required reviewer on `gcp-vm`, so a dispatch waits for a click.
+   - Optional one-liner: add yourself as required reviewer on `vm`, so a dispatch waits for a click.
 3. Create the 18 keys that `vm-setup` does not use: `TS_AUTHKEY CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE`. Required to run `feiyi`: `CODEX_API_KEY`, `GH_TOKEN`, and `PASEO_PASSWORD` of at least 24 characters. `TS_AUTHKEY` should be a one-off, expiring key limited to the tag. Give every key a non-empty value. An optional key you do not use gets the placeholder `-`, which the scripts treat as unset. A value of `-` for `CODEX_API_KEY`, `GH_TOKEN` or `PASEO_PASSWORD` fails the run. Use a Turso token limited to one database and a `GH_TOKEN` scoped to named repositories with no admin or workflow scope.
-4. There is no pre-merge test of `dilu-env` with Bitwarden values: `gcp-vm-run.yml` and the `gcp-vm` environment work only from `main`. Every key therefore has a non-empty value (step 3), and the first dispatch after merge (`runner` alone, section 3 or 2) is the check. A missing key shows as exit 65 in Loki.
+4. There is no pre-merge test of `dilu-env` with Bitwarden values: `gcp-vm-run.yml` and the `vm` environment work only from `main`. Every key therefore has a non-empty value (step 3), and the first dispatch after merge (`runner` alone, section 3 or 2) is the check. A missing key shows as exit 65 in Loki.
 5. On the VM, run `command -v` over: `awk sed grep curl ip ss cmp tee tar mountpoint modprobe flock timeout journalctl sha256sum iptables ip6tables systemctl docker nproc free`. Record any missing tool. Also record `ls /sys/block/zram0` and whether `/etc` is a writable overlay.
 6. VM service account: no roles, narrowest scopes (log write at most). This is the mitigation for the accepted metadata-server exposure (security M-1, M-2).
 7. On the VM, copy the two feiyi volumes (`paseo-lite-home`, `paseo-workspace`) to a tarball outside Docker. Note size and place.
 
 ## 2. The rename went through (AC-003, AC-011)
 
-1. Merge. Read the `vm-setup` run in Loki. It runs in `gcp-vm` and ends green.
+1. Merge. Read the `vm-setup` run in Loki. It runs in `vm` and ends green.
 2. On the VM: `docker inspect gh-runner --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpuShares}} {{.HostConfig.OomScoreAdj}}'` prints `167772160 536870912 128 1000`. The first post-merge run exits 75 if the runner holds a job for over 240 s, which delays the 160m cap to the next push or the Monday run. **Do not dispatch `feiyi` until this prints the 160m value.**
-3. Error case, on a copy of the settings: with `gcp-vm` missing, `vm-setup` and `gcp-vm-run` fail at the Bitwarden step before any SSH call.
+3. Error case, on a copy of the settings: with `vm` missing, `vm-setup` and `gcp-vm-run` fail at the Bitwarden step before any SSH call.
 4. If `feiyi` ran before any `runner.sh` run created the `GHR_IN` firewall chain, the next push-triggered `vm-setup` rebuilds the runner firewall and restarts the runner once (it can exit 75 for up to 240 s while a job runs). That is expected, not a failure.
 5. After any dispatch, check the run list: a push run and a dispatch share one group and one pending slot, so one can displace the other.
 
@@ -85,13 +85,13 @@ After a VM stop and start: feiyi comes back through its Docker restart policy. `
 
 ## 10. After 14 and 30 days
 
-- 14 days: feiyi `RestartCount` and `OOMKilled` zero while the runner ran at least 5 jobs (SC-003). Keep the `vm` environment until now.
+- 14 days: feiyi `RestartCount` and `OOMKilled` zero while the runner ran at least 5 jobs (SC-003).
 - 30 days: at least one dispatch with `feiyi` or `tailscale` ticked, and no use of the `infrastructure-tools` scripts on this VM (SC-005).
 - Runner: if any of the first 5 jobs after the 160m cap is OOM-killed or takes more than three times as long as before, move the cap to 192m (SC-006).
 
-## 11. Delete the old environment
+## 11. Environment
 
-14 days after the first green run and a green weekly `vm-setup`: delete `vm`. Keep the old token value recoverable in Bitwarden until then, because a revert of the pull request needs `vm` and its secret.
+No environment cleanup: the environment keeps its name `vm`.
 
 ## Drift check (any time)
 

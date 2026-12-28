@@ -13,7 +13,7 @@ Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.co
 the Bitwarden Secrets Manager CLI `bws`, `dilu-env` and `dilu-gcp-ssh`, and nothing else: no
 coreutils, no package manager, no `curl` or `git`. Scripts here use bash builtins. The `vm-setup`
 job (feature `001-ci-vm-iap`) runs `scripts/gcp-vm/setup.sh` on a GCP VM with `dilu-gcp-ssh`, which
-does IAP SSH with OS Login without `gcloud` or `ssh`. It runs on `main` only, in the `gcp-vm`
+does IAP SSH with OS Login without `gcloud` or `ssh`. It runs on `main` only, in the `vm`
 environment, through `dilu-env`, with `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`
 loaded from Bitwarden. It also runs once a week on a schedule. The `test` job checks that the
 pinned image contains `dilu-gcp-ssh`.
@@ -46,7 +46,7 @@ ever sees the one-hour token, on stdin.
   runner release newer than the pin has been out for more than 45 days: bump `RUNNER_VERSION` and
   its checksum in the Dockerfile. GitHub disables scheduled workflows after 60 days without
   activity in a public repository; a push to `main` re-enables it.
-- One-time owner steps (PAT, Bitwarden, the `gcp-vm` environment, the public package, the boot hook)
+- One-time owner steps (PAT, Bitwarden, the `vm` environment, the public package, the boot hook)
   are in `specs/002-vm-gh-runner/quickstart.md`.
 
 ### The feiyi image (feature `007-feiyi-image`)
@@ -182,13 +182,12 @@ Accepted risks:
 - The VM is a Tailscale exit node and accepts routes. A VPC guard limits what that reaches.
 - feiyi runs on the host network and pulls `sudtanj/feiyi:latest`, so a bad image reaches the VM on the next run.
 
-Owner steps, in order: copy `BWS_ACCESS_TOKEN` into the `gcp-vm` environment and limit its deployment branches
-to `main`; run the proofs in `specs/009-gcp-vm-init/quickstart.md` before the merge; merge; dispatch `tailscale`,
-then `feiyi`, then all three. Delete the `vm` environment 14 days after the first green run.
+Owner steps, in order: add the new Bitwarden keys; run the proofs in `specs/009-gcp-vm-init/quickstart.md`
+before the merge; merge; dispatch `tailscale`, then `feiyi`, then all three.
 
 The owner sets these in the repository settings; the tests cannot read them:
 
-- Environment `gcp-vm`: deployment branches limited to exactly `main`, with `BWS_ACCESS_TOKEN` as its only secret.
+- Environment `vm`: deployment branches limited to exactly `main`, with `BWS_ACCESS_TOKEN` as its only secret.
 - No repository-level Actions secret.
 - Ruleset on `main`: pull request required, `test` check required, no bypass, no force push or deletion.
 - `GH_RUNNER_PAT` scoped to the runner repository with Administration only. The service account has IAP SSH rights only.

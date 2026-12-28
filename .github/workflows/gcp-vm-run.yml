@@ -24,7 +24,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment: gcp-vm
+    environment: vm
     concurrency:
       group: vm-setup
       cancel-in-progress: false

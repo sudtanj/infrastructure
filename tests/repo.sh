@@ -933,7 +933,7 @@ scan_workflow() {
 		((vm_jobs++))
 		((n_cron == 1 && !cron_bad)) || add "$name" schedule "the workflow needs exactly one weekly cron under schedule: (fixed minute off the hour, fixed hour, * * day-of-week)"
 		v=${f_env[$j]:-}
-		[[ $v == gcp-vm ]] || add "$name" vm-env "vm-setup needs environment: gcp-vm"
+		[[ $v == vm ]] || add "$name" vm-env "vm-setup needs environment: vm"
 		v=${f_if[$j]:-}
 		v=${v//\"/\'}
 		v=${v%%[[:space:]]#*}
@@ -1127,7 +1127,7 @@ jobs:
     if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment: gcp-vm
+    environment: vm
     concurrency:
       group: vm-setup
       cancel-in-progress: false
@@ -1244,8 +1244,8 @@ mutate "action pinned to a branch" sha-pin "actions/checkout@$sha" "actions/chec
 mutate "action pinned to 39 chars" sha-pin "actions/checkout@$sha" "actions/checkout@${sha:0:39}"
 mutate "action pinned to uppercase sha" sha-pin "actions/checkout@$sha" "actions/checkout@${sha//1/A}"
 
-drop_line "vm-setup without environment" vm-env "    environment: gcp-vm"
-mutate "vm-setup in another environment" vm-env "environment: gcp-vm" "environment: prod"
+drop_line "vm-setup without environment" vm-env "    environment: vm"
+mutate "vm-setup in another environment" vm-env "environment: vm" "environment: prod"
 vm_if_line="    if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'"
 drop_line "vm-setup without main guard" vm-if "$vm_if_line"
 mutate "vm-setup guard on another branch" vm-if "refs/heads/main'" "refs/heads/dev'"
@@ -1727,7 +1727,7 @@ imutate "publish without needs" image-publish-needs "    needs: build
 " ""
 imutate "publish needs another job" image-publish-needs "needs: build" "needs: lint"
 idrop "publish without environment" image-publish-env "    environment: docker-hub"
-imutate "publish in the vm environment" image-publish-env "environment: docker-hub" "environment: gcp-vm"
+imutate "publish in the vm environment" image-publish-env "environment: docker-hub" "environment: vm"
 idrop "publish without the if guard" publish-guard "    if: \${{ !cancelled() && github.ref == 'refs/heads/main' && needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}"
 imutate "publish guard on another branch" publish-guard "github.ref == 'refs/heads/main' && needs" "github.ref == 'refs/heads/dev' && needs"
 imutate "publish guard without the ref test" publish-guard " && github.ref == 'refs/heads/main'" ""
@@ -2134,7 +2134,7 @@ cmut "scope reads another secret in a with: block" scope-secrets "          fetc
           token: \${{ secrets.PAT }}"
 cmut "scope uses an environment" scope-env "    timeout-minutes: 5
     permissions:" "    timeout-minutes: 5
-    environment: gcp-vm
+    environment: vm
     permissions:"
 cmut "scope uses an environment (docker-hub)" scope-env "    timeout-minutes: 5
     permissions:" "    timeout-minutes: 5
@@ -2332,7 +2332,7 @@ fvm "GH_TOKEN from a secret (also not github.token)" fv-gh-token "          GH_T
         run: bash scripts/ci/feiyi-resolve.sh" "          GH_TOKEN: \${{ secrets.GH_PAT }}
         run: bash scripts/ci/feiyi-resolve.sh"
 fvm "an environment on the job" fv-env "    timeout-minutes: 20" "    timeout-minutes: 20
-    environment: gcp-vm"
+    environment: vm"
 fvm "a container on the job" fv-container "    timeout-minutes: 20" "    timeout-minutes: 20
     container:
       image: docker.io/sudtanj/dilu-runner@sha256:$d1"
@@ -2925,7 +2925,7 @@ check_vm_run() {
 	[[ $REPLY == "github.ref == 'refs/heads/main'" ]] || add "$name" vmrun-if "the job if: must be exactly github.ref == 'refs/heads/main', found: '$VR_IF'"
 
 	# vmrun-env, vmrun-perms, vmrun-timeout (AC-014)
-	[[ $VR_ENV == gcp-vm ]] || add "$name" vmrun-env "the job must use environment: gcp-vm, found '$VR_ENV'"
+	[[ $VR_ENV == vm ]] || add "$name" vmrun-env "the job must use environment: vm, found '$VR_ENV'"
 	[[ $VR_WPERM == 'contents: read|' ]] || add "$name" vmrun-perms "workflow permissions must be contents: read only, found '$VR_WPERM'"
 	[[ $VR_JPERM == 'contents: read|' ]] || add "$name" vmrun-perms "job permissions must be contents: read only, found '$VR_JPERM'"
 	if [[ $VR_TIMEOUT =~ ^[0-9]+$ ]] && ((10#$VR_TIMEOUT >= 1 && 10#$VR_TIMEOUT <= 20)); then :; else
@@ -3158,7 +3158,7 @@ if [[ -n $vr ]]; then
 	vr_mut "job if on another branch" vmrun-if "refs/heads/main'" "refs/heads/dev'"
 	vr_mut "job if removed" vmrun-if $'    if: github.ref == \'refs/heads/main\'\n' ""
 	# 5, perms, timeout, checkout, concurrency (AC-007, AC-008, AC-014)
-	vr_mut "environment prod" vmrun-env "environment: gcp-vm" "environment: prod"
+	vr_mut "environment prod" vmrun-env "environment: vm" "environment: prod"
 	vr_mut "workflow permissions write" vmrun-perms "  contents: read" "  contents: write"
 	vr_mut "job permissions with an extra scope" vmrun-perms "      contents: read" $'      contents: read\n      issues: write'
 	vr_mut "timeout above the cap" vmrun-timeout "timeout-minutes: 20" "timeout-minutes: 21"
@@ -3230,8 +3230,8 @@ if [[ -n $vr ]]; then
 	# 10 (AC-014): the control-character and size check removed from the tailscale block
 	vr_chk='[[ $v != *[[:cntrl:]]* && ${#v} -le 4096 ]] || { echo "gcp-vm-run: $k holds a control character or is over 4096 characters"; exit 1; }'
 	vr_mut "fixture 10: the control-character check removed" vmrun-runblock "$vr_chk" "true"
-	# 11 (AC-007): the old environment name
-	vr_mut "fixture 11: environment: vm" vmrun-env "environment: gcp-vm" "environment: vm"
+	# 11 (AC-007): a renamed environment
+	vr_mut "fixture 11: environment: gcp-vm" vmrun-env "environment: vm" "environment: gcp-vm"
 	# 12 (FR-001): the guard message still says vm-run
 	vr_mut "fixture 12: guard message still vm-run:" vmrun-steps 'echo "gcp-vm-run: tick at least one script"' 'echo "vm-run: tick at least one script"'
 	# extra: the other inputs in the order, the hard-coded key lists, the timeout of the tailscale block

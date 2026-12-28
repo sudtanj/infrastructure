@@ -26,12 +26,12 @@ This feature is a hypothesis: one repository and one manual workflow can deploy 
 
 ### Session 2026-12-28 (owner decisions, not open for debate)
 
-- **Rename**. `scripts/vm/` becomes `scripts/gcp-vm/`. `.github/workflows/vm-run.yml` becomes `gcp-vm-run.yml`. The GitHub environment `vm` becomes `gcp-vm`: the owner creates it, limited to `main`, and moves `BWS_ACCESS_TOKEN` into it. Every reference follows: `ci.yml` `vm-setup`, the `tests/repo.sh` rules and fixtures, README, `CLAUDE.md`, the constitution and the `boot.sh` paths. `scripts/gcp/bootstrap.sh` (owner-side project bootstrap) stays. Folders under `specs/` are history and are not rewritten.
+- **Rename**. `scripts/vm/` becomes `scripts/gcp-vm/`. `.github/workflows/vm-run.yml` becomes `gcp-vm-run.yml`. The GitHub environment stays `vm`. Every reference follows: `ci.yml` `vm-setup`, the `tests/repo.sh` rules and fixtures, README, `CLAUDE.md`, the constitution and the `boot.sh` paths. `scripts/gcp/bootstrap.sh` (owner-side project bootstrap) stays. Folders under `specs/` are history and are not rewritten.
 - **Resources on the VM** (1 GB RAM, 2 shared vCPU, the 2 GiB host swap file). feiyi: `--memory 640m`, `--cpu-shares 1024`, `--oom-score-adj -500`. Runner: `--memory 160m`, `--cpu-shares 128` and `--oom-score-adj 1000` unchanged. Tailscale runs on the host and uses about 40 MB. feiyi must be the dominant user and CI must never starve it.
 - **init feiyi** is a full port of `init-feiyi.sh`: zram, automatic DNS64, the Turso backup secrets, the legacy `paseo-lite` migration that reuses the volumes, debug lines that redact secrets, the pull timeout and live OOM score writes. One exception: fixed `640m` and CPU caps replace its auto-sizing. Image `sudtanj/feiyi` (feature 007). It reuses the existing container volumes so agents, logins and state survive.
 - **init tailscale** is a port of `init-tailscale.sh`: host binary under `/var/lib/docker`, systemd unit, exit node, accept routes with the VPC-gateway guard, DNS64, the ping-peer check and the check interval.
 - **Triggering**: new boolean checkboxes `feiyi` and `tailscale` in `gcp-vm-run.yml` next to `runner`, in a fixed order, stop on fail. The push-triggered `vm-setup` keeps `setup.sh` plus `runner.sh`.
-- **Secrets** come from Bitwarden through `dilu-env` in the `gcp-vm` environment, with the key names the reference scripts use. They travel to the VM over SSH stdin, never on a command line, and are never printed.
+- **Secrets** come from Bitwarden through `dilu-env` in the `vm` environment, with the key names the reference scripts use. They travel to the VM over SSH stdin, never on a command line, and are never printed.
 - `infrastructure-tools` is left alone. Both repositories deploy to the same VM and the last run wins (accepted risk R1).
 
 ### Session 2026-12-28 (PM calls)
@@ -63,7 +63,7 @@ Applied after the devops, security and critic reviews (`assessment-devops.md`, `
 
 ### User Story 1 - Rename to gcp-vm without breaking the deploy (Priority: P1)
 
-The owner merges the rename after creating the `gcp-vm` environment. The next push-triggered `vm-setup` runs `scripts/gcp-vm/setup.sh` and `runner.sh` in `gcp-vm`, goes green, and recreates the runner with the 160m cap. `gcp-vm-run` replaces `vm-run` in the Actions list.
+The owner merges the rename after creating the `vm` environment. The next push-triggered `vm-setup` runs `scripts/gcp-vm/setup.sh` and `runner.sh` in `vm`, goes green, and recreates the runner with the 160m cap. `gcp-vm-run` replaces `vm-run` in the Actions list.
 
 **Why this priority**: Every later story builds on the new names, and a missed reference breaks the weekly deploy.
 
@@ -71,7 +71,7 @@ The owner merges the rename after creating the `gcp-vm` environment. The next pu
 
 **Acceptance Scenarios**:
 
-1. **Given** the `gcp-vm` environment holds `BWS_ACCESS_TOKEN`, **When** the rename merges, **Then** `vm-setup` runs in `gcp-vm` and ends green.
+1. **Given** the `vm` environment holds `BWS_ACCESS_TOKEN`, **When** the rename merges, **Then** `vm-setup` runs in `vm` and ends green.
 2. **Given** the environment does not exist when the rename merges, **When** `vm-setup` starts, **Then** it fails at the Bitwarden step (secret empty) and the owner steps say to create it first.
 
 ---
@@ -150,7 +150,7 @@ Answers to the `feiyi-edge-cases` checklist, one line per group.
 
 **Rename**
 
-- **FR-001**: `git mv` `scripts/vm/` to `scripts/gcp-vm/` and `.github/workflows/vm-run.yml` to `gcp-vm-run.yml`. The workflow `name:` and its job become `gcp-vm-run`, and its messages say `gcp-vm-run:`. The environment named in `ci.yml` and `gcp-vm-run.yml` becomes `gcp-vm`. `scripts/gcp/bootstrap.sh` and every file under `specs/` stay unedited. The job `vm-setup` and the concurrency group `vm-setup` keep their names.
+- **FR-001**: `git mv` `scripts/vm/` to `scripts/gcp-vm/` and `.github/workflows/vm-run.yml` to `gcp-vm-run.yml`. The workflow `name:` and its job become `gcp-vm-run`, and its messages say `gcp-vm-run:`. The environment named in `ci.yml` and `gcp-vm-run.yml` stays `vm`. `scripts/gcp/bootstrap.sh` and every file under `specs/` stay unedited. The job `vm-setup` and the concurrency group `vm-setup` keep their names.
 - **FR-002**: Every reference follows the rename: `ci.yml` (script paths, environment), `tests/repo.sh` (rules, fixtures, the exact-lines allowlist, the exec-bit scan), `tests/public.sh` if it names a path, `README.md`, `CLAUDE.md`, the comments of `setup.sh`, `runner.sh` and `boot.sh`, and the `boot.sh` path in owner steps. The constitution names none of them and is not edited. A search outside `specs/` finds no `scripts/vm/`, no `vm-run` as a name (`vm-runner` is a different name and stays) and no `environment: vm`, except the comment in `docker-images/gh-runner/probe.sh`, which is left alone so the gh-runner image is not republished.
 
 **Scripts**
@@ -164,7 +164,7 @@ Answers to the `feiyi-edge-cases` checklist, one line per group.
 
 **Workflow**
 
-- **FR-009**: `gcp-vm-run.yml` has three boolean inputs in this order: `tailscale`, `feiyi`, `runner`, each default `false`, each with a description that names the file only (`tailscale.sh`, `feiyi.sh`, `runner.sh`). Each has one job-level `env:` line, one `if [[ $RUN_<INPUT> == true ]]; then ... fi` block in the run step, in that textual order, and one term in the step-2 check. Order of execution is textual order. All 008 rules remain: only `workflow_dispatch`; `main` only; `environment: gcp-vm`; the same dilu-runner digest as `ci.yml`; SHA-pinned checkout with `persist-credentials: false`; `timeout-minutes` 20 or less; the `vm-setup` concurrency group with `cancel-in-progress: false`; no `${{ }}` in a `run:` block; `-euo pipefail`; stop on first failure.
+- **FR-009**: `gcp-vm-run.yml` has three boolean inputs in this order: `tailscale`, `feiyi`, `runner`, each default `false`, each with a description that names the file only (`tailscale.sh`, `feiyi.sh`, `runner.sh`). Each has one job-level `env:` line, one `if [[ $RUN_<INPUT> == true ]]; then ... fi` block in the run step, in that textual order, and one term in the step-2 check. Order of execution is textual order. All 008 rules remain: only `workflow_dispatch`; `main` only; `environment: vm`; the same dilu-runner digest as `ci.yml`; SHA-pinned checkout with `persist-credentials: false`; `timeout-minutes` 20 or less; the `vm-setup` concurrency group with `cancel-in-progress: false`; no `${{ }}` in a `run:` block; `-euo pipefail`; stop on first failure.
 - **FR-010**: `DILU_KEYS` of `gcp-vm-run` is the six keys of `vm-setup` first, in the same order, then the keys below. A script's block forwards only its own keys, and only the keys that are non-empty. Every key exists in Bitwarden with a non-empty value: a key the owner does not use holds the placeholder `-`, which each script maps to unset right after reading it. Required keys (`CODEX_API_KEY`, `GH_TOKEN`, `PASEO_PASSWORD`) hold real values. The list is trimmed to what the scripts read; tuning values are script constants. Anything absent is unset on the VM.
   - `tailscale`: `TS_AUTHKEY`, `CODEX_BASE_URL`.
   - `feiyi`: `CODEX_BASE_URL`, `CODEX_API_KEY`, `CODEX_MODEL`, `GH_TOKEN`, `GH_USERNAME`, `GH_EMAIL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `CLAUDE_CODE_OAUTH_TOKEN`, `PASEO_PASSWORD`, `PASEO_APP_BASE_URL`, `PASEO_ZILONG_MCP_URL`, `FEIYI_BACKUP_TURSO_URL`, `FEIYI_BACKUP_TURSO_TOKEN`, `FEIYI_BACKUP_PASSPHRASE`. Required to run: `CODEX_API_KEY`, `GH_TOKEN`, `PASEO_PASSWORD`.
@@ -193,11 +193,11 @@ Answers to the `feiyi-edge-cases` checklist, one line per group.
 |----|-----------|------|
 | AC-001 | WHEN the repository is searched outside `specs/`, THE SYSTEM SHALL show no `scripts/vm/`, no `vm-run` as a name and no `environment: vm`, except the comment in `docker-images/gh-runner/probe.sh` | Review check (manual search in T001, scoped, and T008, full tree) |
 | AC-002 | WHEN `scripts/gcp/bootstrap.sh` and the folders under `specs/` are compared with the base branch, THE SYSTEM SHALL show them unchanged (boundary: the one folder the rename must not touch) | Review check on the diff |
-| AC-003 | WHEN the `gcp-vm` environment is missing or has no `BWS_ACCESS_TOKEN`, THE SYSTEM SHALL fail `vm-setup` and `gcp-vm-run` at the Bitwarden step before any SSH call | Live: quickstart (error case) |
+| AC-003 | WHEN the `vm` environment is missing or has no `BWS_ACCESS_TOKEN`, THE SYSTEM SHALL fail `vm-setup` and `gcp-vm-run` at the Bitwarden step before any SSH call | Live: quickstart (error case) |
 | AC-004 | WHEN `gcp-vm-run.yml` is read, THE SYSTEM SHALL show inputs `tailscale`, `feiyi`, `runner` in that order, all boolean, default false, each with its `env:` line, `if` block and step-2 term | Static: `tests/repo.sh`, fixtures: wrong order, missing partner, non-boolean |
 | AC-005 | WHEN no checkbox is ticked, THE SYSTEM SHALL exit non-zero in the first step with no secret loaded and no SSH call | Static (008 AC-002 extended to three terms). Live |
 | AC-006 | WHEN several scripts are ticked, THE SYSTEM SHALL run them in the order tailscale, feiyi, runner and start none after a failure | Static: block order, `-euo pipefail`. Live: all three, then a failing tailscale key |
-| AC-007 | WHEN `gcp-vm-run.yml` or `ci.yml` is read, THE SYSTEM SHALL show `environment: gcp-vm`, the `main` guard, `permissions: contents: read`, `timeout-minutes` 1 to 20 and the shared dilu-runner digest | Static: `tests/repo.sh` |
+| AC-007 | WHEN `gcp-vm-run.yml` or `ci.yml` is read, THE SYSTEM SHALL show `environment: vm`, the `main` guard, `permissions: contents: read`, `timeout-minutes` 1 to 20 and the shared dilu-runner digest | Static: `tests/repo.sh` |
 | AC-008 | WHEN `DILU_KEYS` of `gcp-vm-run` is read, THE SYSTEM SHALL show `vm-setup`'s six keys first and then exactly the FR-010 keys, with no duplicate and every forwarded key listed | Static: `tests/repo.sh`, fixtures: reordered, duplicate, unlisted forwarded key |
 | AC-009 | WHEN the workflow text is read, THE SYSTEM SHALL show no secret name inside a `--command` string, no `${{ }}` in a `run:` block, no `set -x`, and no write to `GITHUB_ENV`, `GITHUB_OUTPUT` or `GITHUB_PATH` | Static: `tests/repo.sh`, fixtures |
 | AC-010 | WHEN `runner.sh` is read, THE SYSTEM SHALL show `--memory 160m --memory-swap 512m --cpu-shares 128 --oom-score-adj 1000` on the runner container and `CONFIG_REV=6` | Static: grep rule in `tests/repo.sh` |
@@ -275,7 +275,7 @@ AC-003, AC-011, AC-012, AC-021 to AC-026 (the kernel, Docker and Tailscale parts
 - **R5. Memory budget is tight.** 640 + 160 + 80 = 880 MB of caps leaves about 140 MB for the OS on 1 GB. Caps are limits, not reservations, and the kernel kills the runner first (score 1000), then feiyi's agents (container -500), never `sshd`, `tailscaled` or `docker` (-900). A first feiyi OOM kill is data for SC-003.
 - **R6. Migration on live state.** The `paseo-lite` migration reuses volumes with agents and logins. The port is long and copied, not run. A bug in the rollback path is found only on the live VM. Mitigation: the legacy container is stopped and kept until feiyi has stayed up; take a Docker volume copy before the first run (owner step).
 - **R7. Secrets on a public repository.** The workflow is public; step output goes to Loki, not the Actions page. The controls are FR-003, FR-008, FR-011, the `gcp-vm` branch limit (owner proofs in quickstart 1), and AC-027. One `dilu-env` step loads every key into the job, so a bypass of the `main` gate costs all of them (security M-6, accepted); the owner proofs are hard preconditions. Docker still stores container env in `docker inspect`, readable by root. The agent container holds both Turso halves by design.
-- **R8. Environment rename gap.** Between the merge and the owner creating `gcp-vm`, any run that names it gets an empty secret, or an unprotected auto-created environment. The owner step order closes it: create and limit `gcp-vm` first, merge second.
+- **R8. Environment.** Dropped: the environment keeps its name `vm`, so the merge needs no environment change.
 - **R9. Allowlist growth.** Two more scripts widen what a write-access user can run as root on the VM, and an exit node plus accepted routes reach into the VPC (accepted, M-1), and host-network feiyi can reach the metadata server (accepted, M-2; the VM service account keeps minimal scopes). Review each addition for what it does alone, out of order or twice.
 - **R10. Reboot opens port 6768 to the host network (accepted).** The `GCPVM_FEIYI` chain lives in the kernel and is lost at reboot. feiyi comes back through its Docker restart policy and listens on all interfaces with only its password in front until `feiyi.sh` runs again. The GCP VPC ingress rules still block outside traffic, and the password is 24 characters or more. Mitigation: run `feiyi` after every reboot; the README says so.
 
@@ -284,13 +284,13 @@ AC-003, AC-011, AC-012, AC-021 to AC-026 (the kernel, Docker and Tailscale parts
 Before merge:
 
 0. Get one green push `vm-setup` run (it has been red; plan T000).
-1. Create the GitHub environment `gcp-vm`. Deployment branches: selected branches, exactly `main`. **Copy** `BWS_ACCESS_TOKEN` into it; do not move it, so pushes to `main` keep working until the merge. Paste the gate proofs of quickstart 1 into the pull request.
+1. Check that the GitHub environment `vm` has deployment branches limited to exactly `main` and holds `BWS_ACCESS_TOKEN`. Paste the gate proofs of quickstart 1 into the pull request.
 2. In Bitwarden, create the 18 keys of FR-010 that do not exist yet, each with a non-empty value: a real value, or `-` for an optional key you do not use (the scripts treat `-` as unset). `PASEO_PASSWORD` needs 24 characters or more. There is no pre-merge dispatch to test this; the first live dispatch is the test.
 3. Take a copy of the two feiyi volumes on the VM (state, logins).
-4. Merge. `vm-setup` runs in `gcp-vm` and recreates the runner at 160m.
+4. Merge. `vm-setup` runs in `vm` and recreates the runner at 160m.
 
 After merge:
 
-5. Delete the old `vm` environment 14 days after the first green run and a green weekly `vm-setup`. Keep the old token value recoverable in Bitwarden until then: a revert of the pull request needs it.
+5. No environment cleanup: the environment keeps its name `vm`.
 6. Dispatch `gcp-vm-run` from `main` with `tailscale`, then with `feiyi`, then all three, and read the checks in the quickstart.
 7. Look at `/etc` on the VM once to confirm the reboot limitation (quickstart 9).

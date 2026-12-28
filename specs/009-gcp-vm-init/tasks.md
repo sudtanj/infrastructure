@@ -38,7 +38,7 @@
 
   **Build**:
   - `git mv scripts/vm scripts/gcp-vm`; `git mv .github/workflows/vm-run.yml .github/workflows/gcp-vm-run.yml`. Keep modes (644).
-  - `.github/workflows/ci.yml`: `environment: gcp-vm` (line 78) and the two script paths (lines 102, 103). Nothing else.
+  - `.github/workflows/ci.yml`: `environment: vm` (line 78) and the two script paths (lines 102, 103). Nothing else.
   - `scripts/gcp-vm/{setup,runner,boot}.sh`: comment paths only. No output prefix changes; `BOOT_REV` stays 5.
   - `tests/vm-runner.sh` lines 2, 16, 17; `tests/vm-setup.sh` every `scripts/vm/`; `tests/public.sh` lines 30, 259, 275, 289 to 291; `CLAUDE.md` line 5.
   - `tests/repo.sh`: every `scripts/vm/` and `environment: vm` in the `vm-setup` rules and fixtures (lines about 935, 1129, 1147, 1236 to 1246, 1328, 1356 to 1363, 1728, 1743, 1744, 2135, 2333). Leave the `# vm-run BEGIN/END` section for T005.
@@ -138,9 +138,9 @@
 
 ## Phase 4: Owner
 
-- [ ] T010 [OWNER] Before merge: quickstart 1. Create and limit `gcp-vm`, copy `BWS_ACCESS_TOKEN` into it (do not move), run the B-2 proofs and paste the output into the pull request, create the 18 Bitwarden keys with non-empty values (`-` for unused optional keys), check the VM tool list, check the VM service account, copy the two feiyi volumes.
+- [ ] T010 [OWNER] Before merge: quickstart 1. check the `vm` environment, run the B-2 proofs and paste the output into the pull request, create the 18 Bitwarden keys with non-empty values (`-` for unused optional keys), check the VM tool list, check the VM service account, copy the two feiyi volumes.
 
-- [ ] T011 [OWNER] After merge: quickstart 2 to 10; delete `vm` 14 days after the first green run and a green weekly `vm-setup`. An agent writes the results into `spec.md` Status.
+- [ ] T011 [OWNER] After merge: quickstart 2 to 10. An agent writes the results into `spec.md` Status.
 
 ## Dependencies
 

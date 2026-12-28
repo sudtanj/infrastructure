@@ -25,7 +25,7 @@
 | L9 | `sudtanj/feiyi:latest` stays. Security M-3 is accepted. |
 | L10 | `tests/gcp-vm-init.sh` (stub-based, like `tests/vm-runner.sh`) is required. `tests/repo.sh` gets 12 to 15 fixtures for new mechanisms only. |
 | L11 | Step output of `dilu-env` goes to Loki, not the Actions page. AC-027, SC-004 and the quickstart read Loki by `run_id`. |
-| L12 | Owner order: copy `BWS_ACCESS_TOKEN` into `gcp-vm` before merge, delete `vm` 14 days after the first green run, run the security B-2 proofs before merge. |
+| L12 | Owner order: the environment keeps its name `vm`; run the security B-2 proofs before merge. |
 | L13 | Factual fixes: `repo.sh` takes about 2 minutes in CI; README has three runner-memory spots; FR-002 and the constitution agree (no edit). |
 
 **Planner calls where nothing was decided**:
@@ -48,7 +48,7 @@ Rename `scripts/vm/` to `scripts/gcp-vm/`, `vm-run.yml` to `gcp-vm-run.yml` and 
 
 **Execution environment**: workflow job in the pinned dilu-runner image. The scripts run on the VM (Container-Optimized OS) as root with the VM's own tools: `awk sed grep curl ip ss cmp tee tar mountpoint modprobe flock timeout journalctl sha256sum iptables systemctl docker`. Quickstart 1 runs `command -v` over that list once. Tests run in dilu-runner: bash 5.3 builtins only.
 
-**Secrets**: `BWS_ACCESS_TOKEN` only, from the `gcp-vm` environment. 24 Bitwarden keys in `DILU_KEYS`.
+**Secrets**: `BWS_ACCESS_TOKEN` only, from the `vm` environment. 24 Bitwarden keys in `DILU_KEYS`.
 
 **Where output goes**: `dilu-env` sends the step's output to Grafana Loki, labelled with the run id. The Actions page shows only the exit status. All "read the log" checks read Loki. The rule that no tailnet detail, address or name reaches that stream stays.
 
@@ -110,7 +110,7 @@ Mode bits: the new scripts are 644 like `runner.sh`; the workflow only reads the
 
 Start from `vm-run.yml` (`git mv`), then change exactly:
 
-- `name: gcp-vm-run`; job id `gcp-vm-run`; `environment: gcp-vm`.
+- `name: gcp-vm-run`; job id `gcp-vm-run`; `environment: vm`.
 - Inputs, in this order, each `type: boolean`, `default: false`, description by file name only (no `scripts/` text): `tailscale` (`tailscale.sh (install or update Tailscale and join the tailnet)`), `feiyi` (`feiyi.sh (replace the feiyi container with fixed caps)`), `runner` (unchanged).
 - Job `env:` in the same order: `RUN_TAILSCALE`, `RUN_FEIYI`, `RUN_RUNNER`, each `${{ inputs.<x> }}`.
 - Step 2, exactly: `[[ $RUN_TAILSCALE == true || $RUN_FEIYI == true || $RUN_RUNNER == true ]] || { echo "gcp-vm-run: tick at least one script"; exit 1; }`
@@ -203,7 +203,7 @@ Port of `init-feiyi.sh`. Reads the 17 keys: `CODEX_BASE_URL CODEX_API_KEY CODEX_
 
 Between `# vm-run BEGIN` and `# vm-run END` (markers unchanged):
 
-- Re-point: `vr_file`, `re_vr_script` (`scripts/gcp-vm/`), job `gcp-vm-run`, `environment: gcp-vm`, the guard message, the missing-file message. In `vr_ci_read` the setup line is `*scripts/gcp-vm/setup.sh*`. Rule `vm-env` at line 935 wants `gcp-vm`.
+- Re-point: `vr_file`, `re_vr_script` (`scripts/gcp-vm/`), job `gcp-vm-run`, `environment: vm`, the guard message, the missing-file message. In `vr_ci_read` the setup line is `*scripts/gcp-vm/setup.sh*`. Rule `vm-env` at line 935 wants `gcp-vm`.
 - `vmrun-input`: inputs exactly `tailscale feiyi runner` in that order. `vmrun-block` and `vmrun-script` keep their mechanism. New `vmrun-order`: run-step block order equals the input order.
 - `vmrun-runblock`: a template table keyed by input name. `runner`: `vm-setup`'s lines as today. `tailscale` and `feiyi`: the exact lines above, with the key list from the block's own `for` line, the script file from the input name and the timeout from a table (180, 480). An input with no template fails, so a new script is a test edit by design.
 - `vmrun-keys`: `DILU_KEYS` words are `vm-setup`'s six, then exactly the 18 above, in order, no duplicate (`check_vm_drift` changes from equality to prefix); each block's `for` keys are in `DILU_KEYS`; each `GCPVM_IN_<NAME>` read in a script is in its block's list; the tailscale list is `TS_AUTHKEY CODEX_BASE_URL` and the feiyi list is the 17 keys (hard-coded, so widening needs a test edit); no `--command` string holds a key name.
@@ -351,7 +351,7 @@ The real reviews are [assessment-devops.md](./assessment-devops.md), [assessment
 | DO-M2 | OOM drop-ins never take effect | **Fixed** (L3): live `/proc/<pid>/oom_score_adj` writes, read-back, quickstart check. |
 | DO-M3 | Reboot leaves tailscaled, zram and the firewall dead | **Accepted** (L4, owner decision 1). Wording is plain: `/etc` is lost, feiyi returns by restart policy, the rest waits for a hand run. Quickstart 9 checks the claim. |
 | DO-M4, CR-M4 | SIGPIPE and cancel kill the script mid-migration; timeouts exceed the cap | **Fixed** (L5): `trap '' PIPE`, `say ... || true`, restore on TERM HUP INT, `-k 45`, tailscale 180 s. **Not fixable**: 180 + 480 + 900 s still exceeds 1200 s with the runner line verbatim; stated, single scripts fit, first runs are separate dispatches. |
-| DO-M5 | Rollback wording contradicts; no image rollback | **Fixed**: `vm` kept 14 days (L12); `:prev` image tag (D9). The script has no skip-pull path, so the manual rollback is `docker tag` plus a hand `docker run` (accepted). |
+| DO-M5 | Rollback wording contradicts; no image rollback | **Fixed**: the environment keeps its name `vm` (L12); `:prev` image tag (D9). The script has no skip-pull path, so the manual rollback is `docker tag` plus a hand `docker run` (accepted). |
 | DO-M6 | No monitoring | **Accepted.** A `health` step in `setup.sh` changes a file the spec fixes to path-only edits (PM call) and the weekly cadence is slow. Replaced by quickstart 6 and 10 readings. Listed as the follow-up if SC-003 fails. |
 | SEC-B-1 | feiyi unauthenticated on 6768 | **Fixed** (L2): password required, 24 characters; firewall chain. |
 | SEC-B-2 | The `main` gate is an unverified owner setting | **Fixed as preconditions**: quickstart 1 holds the proofs (environment branch policy, no repo or org token, ruleset, scoped Bitwarden account) to paste into the pull request. Required reviewer is an optional one-liner there. A `wf-triggers` rule is **accepted as skipped** (not a one-line change). |
@@ -373,9 +373,9 @@ Minor findings applied: DO-m1 (retry resumes, quickstart), DO-m2 (`cpu.weight`, 
 
 ## Rollout and rollback
 
-**Rollout**: T000, then owner steps (quickstart 1), then one pull request, `test` green, merge. `vm-setup` runs in `gcp-vm` and recreates the runner at 160m once it is idle. Dispatch `tailscale`, then `feiyi`, then all three. Delete `vm` 14 days after the first green run.
+**Rollout**: T000, then owner steps (quickstart 1), then one pull request, `test` green, merge. `vm-setup` runs in `vm` and recreates the runner at 160m once it is idle. Dispatch `tailscale`, then `feiyi`, then all three.
 
-**Rollback**: revert the pull request. The reverted `runner.sh` (rev 5, label 6) recreates the runner at 256m on the next push run. A feiyi container with the new caps keeps running; the previous image is `sudtanj/feiyi:prev`. The reverted workflows need the `vm` environment and its token, which is why `vm` stays 14 days and the token stays recoverable in Bitwarden. To stop without a revert, disable the workflow in the Actions tab.
+**Rollback**: revert the pull request. The reverted `runner.sh` (rev 5, label 6) recreates the runner at 256m on the next push run. A feiyi container with the new caps keeps running; the previous image is `sudtanj/feiyi:prev`. The reverted workflows use the same `vm` environment. To stop without a revert, disable the workflow in the Actions tab.
 
 ## Open risks
 
