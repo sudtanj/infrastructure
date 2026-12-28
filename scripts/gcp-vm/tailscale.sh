@@ -380,9 +380,9 @@ main() {
 			say "auth failed: TAILSCALE_OAUTH_CLIENT_SECRET needs file: support in tailscale up"
 			exit 1
 		fi
-		# A persistent VM: the OAuth defaults are an ephemeral, unapproved node.
+		# A persistent VM: an OAuth client secret defaults to an ephemeral, unapproved node.
 		ts_attrs=
-		[[ $ts_key == *\?* ]] || ts_attrs='?ephemeral=false&preauthorized=true'
+		[[ $ts_key != tskey-client-* || $ts_key == *\?* ]] || ts_attrs='?ephemeral=false&preauthorized=true'
 		keyfile=/run/gcp-vm-tailscale.key.$$
 		printf '%s' "$ts_key$ts_attrs" >"$keyfile"
 		if up_out=$(tailscale up --auth-key=file:"$keyfile" --hostname="$hostname" --advertise-tags="$ts_tags" --accept-dns=true --accept-routes=true --advertise-exit-node=true --timeout=60s 2>&1); then up_rc=0; else up_rc=$?; fi

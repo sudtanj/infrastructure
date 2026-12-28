@@ -43,7 +43,7 @@ s_gh=fakeghtoken0002
 s_ant=fakeanthropic0003
 s_turso=faketurso0004
 s_ts=tskey-client-FAKE0005-FAKESECRET
-s_tags=tag:gcpvm,tag:home
+s_tags=tag:gcpvm,tag:ci
 s_ghuser=fakeuser0006
 s_model=fake-model-0007
 s_url=http://codex.example.test:20129/v1
@@ -903,7 +903,7 @@ if [[ -f $ts ]]; then
 	((rc == 0)) || bad "tags run exit $rc: $out"
 	up_call=$(call_at 'tailscale up *--auth-key*')
 	[[ $up_call == *" --advertise-tags=$s_tags "* ]] || bad "tailscale up lacks --advertise-tags=$s_tags: $up_call"
-	[[ $up_call != *tag:home\ * || $s_tags == *tag:home* ]] || bad "a hard-coded tag is still passed: $up_call"
+	[[ $up_call != *tag:home* ]] || bad "a hard-coded tag is still passed: $up_call"
 	[[ $up_call != *"$s_ts"* && $up_call != *ephemeral* ]] || bad "the secret or its attributes are in argv: $up_call"
 	no_leak "tags run"
 
@@ -914,6 +914,14 @@ if [[ -f $ts ]]; then
 	run_copy "$tsc"
 	((rc == 0)) || bad "secret with attributes: exit $rc: $out"
 	[[ $(<"$stublog.keyfile") == "KEYFILE $s_ts?ephemeral=true" ]] || bad "a secret with attributes was changed: $(<"$stublog.keyfile")"
+
+	t AC-021 "a plain auth key is written to the key file as it is"
+	state_reset
+	ts_in
+	IN[TAILSCALE_OAUTH_CLIENT_SECRET]=tskey-auth-FAKE0006-FAKESECRET
+	run_copy "$tsc"
+	((rc == 0)) || bad "plain auth key: exit $rc: $out"
+	[[ $(<"$stublog.keyfile") == "KEYFILE tskey-auth-FAKE0006-FAKESECRET" ]] || bad "a plain auth key got the OAuth suffix: $(<"$stublog.keyfile")"
 
 	t AC-021 "a secret with missing or invalid tags fails naming TAILSCALE_TAGS before any change"
 	for v in '' '-' 'home' 'tag:' 'tag:a,' 'tag:a b' 'tag:a;rm' 'tag:a,home' ',tag:a' 'tag:-a'; do
