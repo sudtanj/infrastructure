@@ -114,19 +114,19 @@
 
   **Goal**: AC-032, FR-015.
 
-  **Build**: rename every old name; update the three runner-memory spots (README lines about 24, 36, 37) to 160 MiB; rewrite "Run a VM script by hand" for three scripts (order, stop on first failure, nothing ticked fails fast, separate first dispatches, the four-place rule plus the key-list rule); the budget table from plan.md with the clamping and swap notes; Bitwarden keys per script (names only, 18 new, `PASEO_PASSWORD` required); the owner steps in the L12 order; where step output is read (Loki by `run_id`); accepted risks R1 to R3, reboot (plain wording), exit node, host-network feiyi, `:latest`; how to run each script by hand; Layout bullets.
+  **Build**: rename every old name; update the three runner-memory spots (README lines about 24, 36, 37) to 160 MiB; rewrite "Run a VM script by hand" for three scripts (order, stop on first failure, nothing ticked fails fast, separate first dispatches, the four-place rule plus the key-list rule); the budget table from plan.md with the clamping and swap notes; Bitwarden keys per script (names only, 18 new, `PASEO_PASSWORD` required); the owner steps in the L12 order; where step output is read (Loki by `run_id`); accepted risks R1 to R3, reboot (plain wording), exit node, host-network feiyi, `:latest`; how to run each script by hand; Layout bullets; a note that the first push run after a feiyi-first deploy restarts the runner once (firewall chain order).
 
   **Acceptance criteria**: every item present; no real identifier; no em dashes; `tests/public.sh` passes.
 
 ## Phase 3: Workflow and integration
 
-- [ ] T008 [US1, US5] `.github/workflows/gcp-vm-run.yml`. After T003, T004, T005.
+- [ ] T008 [US1, US5] `.github/workflows/gcp-vm-run.yml`. After T003, T004, T005 and T007.
 
   **Goal**: AC-004 to AC-009; FR-009 to FR-012.
 
   **Build**: apply plan.md "Workflow" exactly. Copy the `runner` lines from `ci.yml`; paste the two new blocks from the plan; key lists equal the names each script reads.
 
-  **Acceptance criteria**: `tests/repo.sh` passes; no placeholder digest or SHA; `${{` only on the three `RUN_*` lines and the token entry.
+  **Acceptance criteria**: `tests/repo.sh` passes; no placeholder digest or SHA; `${{` only on the three `RUN_*` lines and the token entry; the full-tree search is clean: outside `specs/`, no `scripts/vm/`, no `vm-run` as a name and no `environment: vm`, except the comment in `docker-images/gh-runner/probe.sh`. Exempt: `specs/008-vm-run` references (a feature folder name, not renamed), `vm-runner` in any form, and the `# vm-run BEGIN/END` markers.
 
   **Constraints**: no comment, `set +e`, `trap`, `|| true`, `set -x`, `GITHUB_*` file or `scripts/` text in an input description in the run block.
 
@@ -138,11 +138,11 @@
 
 ## Phase 4: Owner
 
-- [ ] T010 [OWNER] Before merge: quickstart 1. Create and limit `gcp-vm`, copy `BWS_ACCESS_TOKEN` into it (do not move), run the B-2 proofs and paste the output into the pull request, create the 18 Bitwarden keys, test an empty throwaway value, check the VM tool list, check the VM service account, copy the two feiyi volumes.
+- [ ] T010 [OWNER] Before merge: quickstart 1. Create and limit `gcp-vm`, copy `BWS_ACCESS_TOKEN` into it (do not move), run the B-2 proofs and paste the output into the pull request, create the 18 Bitwarden keys with non-empty values (`-` for unused optional keys), check the VM tool list, check the VM service account, copy the two feiyi volumes.
 
 - [ ] T011 [OWNER] After merge: quickstart 2 to 10; delete `vm` 14 days after the first green run and a green weekly `vm-setup`. An agent writes the results into `spec.md` Status.
 
 ## Dependencies
 
-- T000 before merge only. T001 first. T002 to T007 in parallel after it. T008 after T003, T004, T005. T009 after T008. T010 before merge, T011 after.
+- T000 before merge only. T001 first. T002 to T007 in parallel after it. T008 after T003, T004, T005, T007. T009 after T008. T010 before merge, T011 after.
 - Task count: 12 (9 for agents, 3 for the owner).

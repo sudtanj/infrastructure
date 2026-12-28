@@ -27,8 +27,8 @@ Paste the output of each proof into the pull request, with placeholders for name
    - The `main` ruleset requires a pull request, blocks force push and deletion, has a required `test` check, and no bypass for collaborators. Check it does not "require deployments to succeed" on `vm`.
    - The Bitwarden machine account is read-only and scoped to one project that holds only the keys in `DILU_KEYS`.
    - Optional one-liner: add yourself as required reviewer on `gcp-vm`, so a dispatch waits for a click.
-3. Create the 18 keys that `vm-setup` does not use: `TS_AUTHKEY CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE`. Required to run `feiyi`: `CODEX_API_KEY`, `GH_TOKEN`, and `PASEO_PASSWORD` of at least 24 characters. `TS_AUTHKEY` should be a one-off, expiring key limited to the tag. Leave the rest empty if unused. Use a Turso token limited to one database and a `GH_TOKEN` scoped to named repositories with no admin or workflow scope.
-4. **Empty-value gate.** `bws secret create` with an empty value on a throwaway key, add it to `DILU_KEYS` on a scratch branch or read the Bitwarden result, then delete it. Record whether Bitwarden accepts it. If not, stop: the engineer switches to one `dilu-env` step per script (plan, open risk 1).
+3. Create the 18 keys that `vm-setup` does not use: `TS_AUTHKEY CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE`. Required to run `feiyi`: `CODEX_API_KEY`, `GH_TOKEN`, and `PASEO_PASSWORD` of at least 24 characters. `TS_AUTHKEY` should be a one-off, expiring key limited to the tag. Give every key a non-empty value. An optional key you do not use gets the placeholder `-`, which the scripts treat as unset. A value of `-` for `CODEX_API_KEY`, `GH_TOKEN` or `PASEO_PASSWORD` fails the run. Use a Turso token limited to one database and a `GH_TOKEN` scoped to named repositories with no admin or workflow scope.
+4. There is no pre-merge test of `dilu-env` with Bitwarden values: `gcp-vm-run.yml` and the `gcp-vm` environment work only from `main`. Every key therefore has a non-empty value (step 3), and the first dispatch after merge (`runner` alone, section 3 or 2) is the check. A missing key shows as exit 65 in Loki.
 5. On the VM, run `command -v` over: `awk sed grep curl ip ss cmp tee tar mountpoint modprobe flock timeout journalctl sha256sum iptables ip6tables systemctl docker nproc free`. Record any missing tool. Also record `ls /sys/block/zram0` and whether `/etc` is a writable overlay.
 6. VM service account: no roles, narrowest scopes (log write at most). This is the mitigation for the accepted metadata-server exposure (security M-1, M-2).
 7. On the VM, copy the two feiyi volumes (`paseo-lite-home`, `paseo-workspace`) to a tarball outside Docker. Note size and place.
@@ -38,7 +38,8 @@ Paste the output of each proof into the pull request, with placeholders for name
 1. Merge. Read the `vm-setup` run in Loki. It runs in `gcp-vm` and ends green.
 2. On the VM: `docker inspect gh-runner --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpuShares}} {{.HostConfig.OomScoreAdj}}'` prints `167772160 536870912 128 1000`. The first post-merge run exits 75 if the runner holds a job for over 240 s, which delays the 160m cap to the next push or the Monday run. **Do not dispatch `feiyi` until this prints the 160m value.**
 3. Error case, on a copy of the settings: with `gcp-vm` missing, `vm-setup` and `gcp-vm-run` fail at the Bitwarden step before any SSH call.
-4. After any dispatch, check the run list: a push run and a dispatch share one group and one pending slot, so one can displace the other.
+4. If `feiyi` ran before any `runner.sh` run created the `GHR_IN` firewall chain, the next push-triggered `vm-setup` rebuilds the runner firewall and restarts the runner once (it can exit 75 for up to 240 s while a job runs). That is expected, not a failure.
+5. After any dispatch, check the run list: a push run and a dispatch share one group and one pending slot, so one can displace the other.
 
 ## 3. Nothing ticked (AC-005)
 
@@ -54,8 +55,8 @@ Push a throwaway branch that deletes the job `if:` line and dispatch it with `ru
 2. On the VM: `tailscaled` active, `tailscale0` up, a tailnet IPv4. The identity block is in `/var/log/gcp-vm-tailscale.log`.
 3. Dispatch again: every step `unchanged`; `systemctl show tailscaled -p ActiveEnterTimestamp` did not move.
 4. Unit and OOM: `MemoryHigh=48M`, `MemoryMax=80M`, `CPUQuota=20%`; `cat /proc/$(pidof tailscaled)/oom_score_adj` prints `-900`.
-5. Error cases, one at a time: empty `TS_AUTHKEY` on a VM that is not logged in (fails naming `TS_AUTHKEY`, host network untouched); a `CODEX_BASE_URL` whose host does not answer (fails); a peer advertising a route that covers the metadata server (`routes changed`, accept-routes off).
-6. After the node is enrolled, empty the `TS_AUTHKEY` value in Bitwarden. A later run uses `tailscale set` only.
+5. Error cases, one at a time: `TS_AUTHKEY` set to `-` on a VM that is not logged in (fails naming `TS_AUTHKEY`, host network untouched); a `CODEX_BASE_URL` whose host does not answer (fails); a peer advertising a route that covers the metadata server (`routes changed`, accept-routes off).
+6. After the node is enrolled, set the `TS_AUTHKEY` value in Bitwarden to `-`. A later run uses `tailscale set` only.
 
 ## 6. feiyi (AC-012 to AC-018, 026 to 029)
 
@@ -63,7 +64,7 @@ Push a throwaway branch that deletes the job `if:` line and dispatch it with `ru
 2. Dispatch with `feiyi` ticked alone, runner idle. A first pull can take minutes; a `pull waiting` line appears each minute. A 360 s timeout leaves fetched layers in place, so a second `feiyi`-only dispatch resumes.
 3. `docker inspect feiyi --format '{{.HostConfig.Memory}} {{.HostConfig.CpuShares}} {{.HostConfig.OomScoreAdj}} {{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}}'` prints `671088640 1024 -500 1750000000 320`. Both volumes are mounted; no socket mount. Record `cat` of the container's `cpu.weight` and `pids.peak`, and `docker images` shows `sudtanj/feiyi:prev` after a second pull of a new image.
 4. Host protection: `cat /proc/$(pidof dockerd)/oom_score_adj` prints `-900`; the same for `sshd` and `containerd`. `iptables -S GCPVM_FEIYI` shows the three rules; port 6768 answers from the tailnet and from `lo` and is refused from another VPC host.
-5. Password: tick `feiyi` with `PASEO_PASSWORD` empty, then 23 characters. Both fail naming `PASEO_PASSWORD` before the pull; the running container is untouched.
+5. Password: tick `feiyi` with `PASEO_PASSWORD` set to `-`, then 23 characters. Both fail naming `PASEO_PASSWORD` before the pull; the running container is untouched.
 6. Migration, on the volume copy if possible: with an old `paseo-lite` container present, it is stopped first, feiyi starts on the same volumes, and the old container and image are removed after about 5 s. Rollback: occupy port 6768 with another process; expect the old container started again and a red run.
 7. Second dispatch, same secrets: `container unchanged`, same `State.StartedAt`. Change one secret and dispatch: `container changed`.
 8. With host swap off (only on a copy): the log says `swap none`; no `/swapfile` appears.

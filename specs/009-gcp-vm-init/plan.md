@@ -144,8 +144,8 @@ Notes for the engineer:
 
 `main()` starts with, in this order:
 
-1. `umask 077`; lock `/run/gcp-vm-<script>.lock` with `exec 9>` and `flock -n 9 || { echo "gcp-vm-<script>: busy"; exit 75; }`. Every long-lived child (`docker pull` in the background) runs with `9>&-`.
-2. `trap '' PIPE`. Read `${GCPVM_IN_<NAME>:-}` into plain shell variables for the script's own names. `unset` every `GCPVM_IN_*` (`compgen -v GCPVM_IN_`). Export a value only where a child needs it (none does; Docker gets an env file, Tailscale a key file).
+1. `umask 077`; `trap '' PIPE`. Take the header values from `${GCPVM_IN_<NAME>:-}` into plain shell variables for the script's own names, map every value of `-` to unset, then `unset` every `GCPVM_IN_*` (`compgen -v GCPVM_IN_`). This comes before `flock` or any other child process, so no child (the `flock` stub included) ever sees a header name. Export a value only where a child needs it (none does; Docker gets an env file, Tailscale a key file).
+2. Lock `/run/gcp-vm-<script>.lock` with `exec 9>` and `flock -n 9 || { echo "gcp-vm-<script>: busy"; exit 75; }`. Every long-lived child (`docker pull` in the background) runs with `9>&-`.
 3. `LC_ALL=C`; trim the log to its last megabyte; `exec 3>&1 >>/var/log/gcp-vm-<script>.log 2>&1`; `say() { printf 'gcp-vm-<script>: %s\n' "$*" >&3 || true; }`.
 4. `set -euo pipefail; set -o errtrace`; `trap 'on_err $LINENO' ERR`; `trap on_signal TERM HUP INT`. `on_err` runs the undo (legacy restore for feiyi, `.bak` restore for Tailscale) and prints `failed <step> line <n>`.
 5. Steps. Each ends `say "<step> unchanged|changed|skipped"`.
@@ -162,7 +162,7 @@ Port of `init-tailscale.sh`. Reads `TS_AUTHKEY` and `CODEX_BASE_URL`. Constants:
 
 | Step | Reference section | Port notes |
 |------|-------------------|------------|
-| `input` | env parsing | `CODEX_BASE_URL` empty or `http(s)://` with no space, quote or backslash. Fails name-only. |
+| `input` | env parsing | Map every value of `-` to unset. `CODEX_BASE_URL` empty or `http(s)://` with no space, quote or backslash. Fails name-only. |
 | `precheck` | new | Node already authenticated (`tailscale ip -4` answers or state `Running`), or `TS_AUTHKEY` non-empty. Else fail `TS_AUTHKEY is empty`, before any network, mount or sysctl change (AC-023). |
 | `bindir` | exec-capable dir | Reuse an install dir read from `systemctl show` only if it matches `^/[A-Za-z0-9._/-]+$`; else `/var/lib/docker/tailscale-bin`. Bind mount, remount `exec`, tmpfs last resort: as the reference. |
 | `dns64` | `ensure_dns64` | Auto detection only (no `on` or `off`). |
@@ -183,12 +183,12 @@ Port of `init-feiyi.sh`. Reads the 17 keys: `CODEX_BASE_URL CODEX_API_KEY CODEX_
 
 | Area | Port |
 |------|------|
-| `input` | Fails, name only, before any change, when `CODEX_API_KEY`, `GH_TOKEN` or `PASEO_PASSWORD` is empty, or `PASEO_PASSWORD` is under 24 characters. `CODEX_MODEL` and `CODEX_BASE_URL` hold no `"`, backslash or control character (they land in TOML). URL keys empty or `http(s)://` with no space. The three backup keys all set or all empty. |
+| `input` | Map every value of `-` to unset. Fails, name only, before any change, when `CODEX_API_KEY`, `GH_TOKEN` or `PASEO_PASSWORD` is empty, or `PASEO_PASSWORD` is under 24 characters. `CODEX_MODEL` and `CODEX_BASE_URL` hold no `"`, backslash or control character (they land in TOML). URL keys empty or `http(s)://` with no space. The three backup keys all set or all empty. |
 | Caps | Constants once, with the comment `640 + 160 + 80 = 880 MB of caps on a 1 GB VM`: `--memory 640m --memory-reservation 512m --cpu-shares 1024 --cpus 1.75 --oom-score-adj -500 --pids-limit 320 --ulimit nproc=640:640`. `--memory-swap` is 640 plus zram (at most 512), or 640 with no zram. No auto-sizing, no overrides. |
 | `swap` | No `fallocate`, no `/swapfile`, no `swappiness`. If `swapon --show --noheadings` is empty: log `swap none`, continue. The 2 GiB host swap may not exist on the VM today (critique M2); this is a normal case, not an edge. |
 | `zram` | Ported, best effort, label `skipped` when the kernel lacks it. |
 | `protect` | Write `-900` to `/proc/<pid>/oom_score_adj` for `dockerd`, `containerd`, `sshd` (`MainPID` from `systemctl show`). Read first; equal means `unchanged`. No drop-in files. -500 and -900 both clamp feiyi and the host daemons to the lowest score; the only real ordering is "the runner first". |
-| `firewall` | Chain `GCPVM_FEIYI` in `iptables` and, best effort, `ip6tables`: `-i lo -j ACCEPT`, `-i tailscale0 -j ACCEPT`, `-j REJECT`, reached by one jump `-p tcp --dport 6768 -j GCPVM_FEIYI` at position 1 of `INPUT`, or position 2 when the first rule is the `GHR_IN` jump (`boot.sh` expects `GHR_IN` first). `-C` before `-N` and `-I`; rebuild the chain only if `-S` differs. No address literals. A failure to apply exits 1 before the container starts. State is lost at reboot (L4). |
+| `firewall` | Chain `GCPVM_FEIYI` in `iptables` and, best effort, `ip6tables`: `-i lo -j ACCEPT`, `-i tailscale0 -j ACCEPT`, `-j REJECT`, reached by one jump `-p tcp --dport 6768 -j GCPVM_FEIYI` directly after the `GHR_IN` jump when `INPUT` row 1 is that jump (`GHR_IN` stays row 1, as `fw_complete` in `runner.sh` and `boot.sh` requires). When `GHR_IN` does not exist yet, the jump goes to row 1, the only place it is effective; the next `vm-setup` run then rebuilds the runner firewall (`-I INPUT 1`), which puts `GHR_IN` back at row 1 with the feiyi jump at row 2, and restarts the runner once (README and quickstart 2 say so). A re-run of `feiyi.sh` finds its jump with `-C` anywhere in `INPUT` and never moves it. `-C` before `-N` and `-I`; rebuild the chain only if `-S` differs. No address literals. A failure to apply exits 1 before the container starts. State is lost at reboot (L4). |
 | Pull | `PULL_TIMEOUT_SECS=360`, background pull with `9>&-` and output in a root-only file under `/run`, removed on every exit. A `pull waiting` line on fd 3 every 60 s. Timeout: kill, leave the container alone, exit 1. Layers already fetched stay, so a retry resumes. Before the pull, `docker tag <current image id> sudtanj/feiyi:prev` and log both ids (D9). |
 | Hash | Reference inputs plus the new caps; `CONFIG_REV=9`. Equal hash and running: `container unchanged`, finish the legacy removal if needed, exit 0. |
 | `recover` | At the start: delete stale `/run/gcp-vm-feiyi.env.*` (a KILL skips the `EXIT` trap). If a legacy container exists with restart policy `no` and no `feiyi` container, the normal flow migrates again; no special code. |
@@ -220,17 +220,17 @@ Follows `tests/vm-runner.sh`: each script runs from a copy whose lock, log, env 
 | Group | Asserts | AC |
 |-------|---------|----|
 | Output | fd 3 holds only `gcp-vm-<script>:` lines; no sentinel appears on fd 3, in any stub argv, or in a file left under the scratch `/run` after success, after failure and after TERM; `say` arguments pass the literal-only text rule; the banned constructs are absent; `>&3` only in `say` | 027, 029 |
-| Secrets | each script reads only its own `GCPVM_IN_` names; every `GCPVM_IN_*` is unset before the first child; a feiyi-only sentinel present when `tailscale.sh` runs never reaches a stub | FR-011 |
-| Password | empty, 23 and 24 characters: the first two exit non-zero naming `PASEO_PASSWORD` with an empty docker and iptables stub log | L2 |
-| Firewall | chain created once; second run makes no change; jump position 2 when `GHR_IN` is first; failure exits before `docker run` | L2 |
+| Secrets | each script reads only its own `GCPVM_IN_` names; every `GCPVM_IN_*` is unset before the first child process, the `flock` stub included (the stub records its environment and holds no `GCPVM_IN_` name); a feiyi-only sentinel present when `tailscale.sh` runs never reaches a stub | FR-011 |
+| Password | empty, `-`, 23 and 24 characters: the first two exit non-zero naming `PASEO_PASSWORD` with an empty docker and iptables stub log | L2 |
+| Firewall | chain created once; second run makes no change; jump at row 2 when `GHR_IN` is row 1; jump at row 1 when `GHR_IN` is absent; "feiyi first, then runner": after a stub runner inserts `GHR_IN` at row 1, `GHR_IN` is row 1, the feiyi jump is row 2, and a second `feiyi.sh` run reports `firewall unchanged` and moves nothing; failure exits before `docker run` | L2 |
 | Migration | legacy present and `docker run` fails: legacy started, exit 1. Legacy present, run succeeds, container exits within 5 s: legacy started, exit 1. Stable: old container and image removed after the gate. TERM mid-migration: legacy started | 016 |
 | Idempotence | equal hash and running: no `docker run`, label `unchanged` | 013 |
 | Port | busy port: no `docker volume create`, legacy start attempted, exit 1 | 017 |
 | Pull | stub pull that never ends: killed at 360 (the stub `sleep` advances a fake clock), container untouched, exit 1 | 018 |
 | SIGPIPE | stdout closed after the first line: the run still completes and the stub log shows the later steps | L5 |
 | Env file | present during `docker run`, mode 600, absent afterwards; a stale file is deleted at start | FR-011 |
-| Tailscale | key arrives as `file:` and the file holds the sentinel; argv never holds it; `up --help` without `file:` fails; empty key and logged out fails before any `sysctl`, `mount` or resolver stub call; sha256 mismatch fails and restores `.bak` | 021 to 025 |
-| Shape | only comments, `main()` and its call at top level; one definition of each cap constant; every cap string present; no `fallocate`, `/swapfile`, `swappiness`, `docker.sock`, `--authkey`, `TS_EXTRA_ARGS`; `sha256sum` before `tar`; script size under 96 KiB | 012, 026, 028 |
+| Tailscale | key arrives as `file:` and the file holds the sentinel; argv never holds it; a `TS_AUTHKEY` of `-` counts as no key; the stub `tailscale` receives `--advertise-exit-node` and `--accept-routes` on `up` and on `set` (AC-019); `up --help` without `file:` fails; empty key and logged out fails before any `sysctl`, `mount` or resolver stub call; sha256 mismatch fails and restores `.bak` | 021 to 025 |
+| Shape | only comments, `main()` and its call at top level; one definition of each cap constant; every cap string present; no `fallocate`, `/swapfile`, `swappiness`, `docker.sock`, `--authkey`, `TS_EXTRA_ARGS`, `TS_EXIT_NODE`, `TS_ACCEPT_ROUTES`, `TS_DNS64`, `DNS64_MODE`, `FORCE`, `TS_FORCE_REAUTH`, `INIT_DEBUG` (AC-019); `sha256sum` before `tar`; script size under 96 KiB | 012, 026, 028 |
 
 ## Resource budget (README table, FR-005)
 
@@ -251,7 +251,7 @@ One pull request. The rename goes first because every later task edits files at 
 - **S0 (owner or engineer)**: T000, get one green push `vm-setup` run before merge (critique M2).
 - **S1 (sequential)**: T001 rename and path edits.
 - **S2 (parallel after S1)**: T002 `runner.sh`; T003 `tailscale.sh`; T004 `feiyi.sh`; T005 `tests/repo.sh`; T006 `tests/gcp-vm-init.sh`; T007 README and CLAUDE.md. T005 and T006 read the contracts in this plan, so they do not wait for T003 and T004.
-- **S3**: T008 the workflow edit (after T003, T004, T005). T009 integrate.
+- **S3**: T008 the workflow edit and the full-tree old-name search (after T003, T004, T005, T007). T009 integrate.
 - **S4 (owner)**: T010 before merge; T011 after.
 
 Briefs are in [tasks.md](./tasks.md).
@@ -265,7 +265,7 @@ Briefs are in [tasks.md](./tasks.md).
 | Behaviour, scripts | stub runs of both scripts | `tests/gcp-vm-init.sh` |
 | Static, runner | `--memory 160m`, `CONFIG_REV=6`, registration still 256m | `tests/vm-runner.sh` |
 | Static, public | no identifier or private-range literal | `tests/public.sh` |
-| Review | `bootstrap.sh` and `specs/00[1-8]*` unchanged; `ci.yml` diff is three lines; a manual search finds no `scripts/vm/`, `vm-run` (as a name, not `vm-runner`) or `environment: vm` outside `specs/` and the `probe.sh` comment | T001, T009 |
+| Review | `bootstrap.sh` and `specs/00[1-8]*` unchanged; `ci.yml` diff is three lines; a manual search finds no `scripts/vm/`, `vm-run` (as a name; `vm-runner`, `specs/008-vm-run` and the markers are exempt) or `environment: vm` outside `specs/` and the `probe.sh` comment | T001 (scoped), T008 (full tree) |
 | Live | AC-003, 011 to 026, 029, 031 | quickstart |
 
 Tests qa can write before any code exists: the `repo.sh` rules and fixtures (all fail until T008), and the whole of `tests/gcp-vm-init.sh` (fails until T003 and T004). No test uses `command rm`, `mktemp`, `grep`, `sed` or `awk`.
@@ -278,7 +278,7 @@ Tests qa can write before any code exists: the `repo.sh` rules and fixtures (all
 | Rename | a reference to `scripts/vm/` is missed | `bash -n`, `vmrun-script`, `tests/vm-setup.sh`, manual search | CI red | review |
 | Rename | `gcp-vm` missing or without the token | `dilu-env` gets an empty token | red at Bitwarden, no SSH | live AC-003 |
 | Dispatch | nothing ticked | step 2 | exit 1, no secret loaded | `vmrun-steps` |
-| Bitwarden | a key is missing, or an empty value is refused | `dilu-env` exit 65 | red before SSH. Fallback: one `dilu-env` step per script | quickstart 1 gate |
+| Bitwarden | a key is missing | `dilu-env` exit 65 | red before SSH. The owner creates every key with a non-empty value (placeholder `-` for unused optional keys), so no empty value is ever read | quickstart 1 |
 | Workflow | a value has a control character or is over 4096 characters | block check | exit 1 naming the key, no SSH | fixture 10, live |
 | SSH | IAP down, remote timeout, script fails | non-zero (pipefail) | later scripts do not start | flags static |
 | SSH | session dropped or job cancelled | SIGPIPE ignored, TERM trap | script finishes or restores on its own | stub group SIGPIPE, TERM |
@@ -300,7 +300,7 @@ Tests qa can write before any code exists: the `repo.sh` rules and fixtures (all
 
 Assume it shipped and broke. The five likeliest causes:
 
-1. **The first dispatch fails at `dilu-env`** (empty values refused, a key missing) or the baseline `vm-setup` is still red. Prevented by quickstart 0 and the quickstart 1 throwaway-key test before any engineer relies on empty values; fallback is one `dilu-env` step per script.
+1. **The first dispatch fails at `dilu-env`** (a key missing from Bitwarden) or the baseline `vm-setup` is still red. Prevented by quickstart 0 and by creating every key with a non-empty value; the placeholder `-` replaces the empty-value test, which nobody can run before merge.
 2. **A secret or tailnet detail leaves the VM on fd 3.** Prevented by literal-only `say`, `exec 2>/dev/null` in the wrapper, `redact()`, and the sentinel runs in `tests/gcp-vm-init.sh`. Quickstart 8 reads the first ten runs in Loki.
 3. **Memory pressure hangs the VM.** The budget oversubscribes RAM by design. Prevented only partly: runner first to die, zram, measurement step, SC-003 and SC-006 exit criteria. A hard reset then loses the `/etc` state (L4), which the README names.
 4. **The legacy migration loses state or leaves the service down.** Prevented by the restore on TERM, HUP, INT, ERR; SIGPIPE ignored; the 5 s gate; stale-file cleanup and a repeatable flow after a KILL; the owner's volume copy; the stub tests of each rollback branch.
@@ -361,7 +361,7 @@ The real reviews are [assessment-devops.md](./assessment-devops.md), [assessment
 | SEC-M-4 | Tailscale tarball unverified | **Partly fixed**: the published `.sha256` is fetched and checked before `tar`. It detects corruption only, since it comes from the same origin; version pinning is accepted as not done. |
 | SEC-M-5 | Public-log test too weak | **Fixed**: literal-only `say`, banned constructs, stderr to `/dev/null` before the log opens, `redact()` covers `tskey-` and login URLs, sentinel tests, AC-029 reworded. |
 | SEC-M-6 | Every dispatch loads every secret | **Accepted** with cost noted in R7: one `dilu-env` step kept; B-2 proofs are hard preconditions; unticked scripts send nothing to the VM. |
-| CR-M1 | Empty Bitwarden values unverified; `v=${!k}` aborts | **Fixed**: `${!k:-}`; keys trimmed (24); quickstart 1 gate tests an empty throwaway key before merge. |
+| CR-M1 | Empty Bitwarden values unverified; `v=${!k}` aborts | **Fixed**: `${!k:-}`; keys trimmed (24); no key is empty: unused optional keys hold the placeholder `-`, which both scripts map to unset (recheck item 1). |
 | CR-M2 | `vm-setup` red on `main`; swap and runner assumptions unsupported | **Fixed as a precondition**: T000 and quickstart 0 (read Loki, get one green run). `feiyi.sh` treats "no host swap" as normal (`swap none`). |
 | CR-M3 | Log verification reads the wrong place | **Fixed** (L11). |
 | CR-M5 | Ported logic has no executable test | **Fixed** (L10): `tests/gcp-vm-init.sh`. |
@@ -369,7 +369,7 @@ The real reviews are [assessment-devops.md](./assessment-devops.md), [assessment
 | CR-M7 | 160m untested | **Accepted** (owner's cap). zram residency counted in the budget; SC-006 now has an exit criterion tied to the first jobs. |
 | CR-M8 | Moving the token breaks `vm-setup` before merge | **Fixed** (L12): copy, do not move. |
 
-Minor findings applied: DO-m1 (retry resumes, quickstart), DO-m2 (`cpu.weight`, `pids.peak` readings), DO-m4 (empty script exits 66, size cap 96 KiB), DO-m5 (empty-value test), DO-m6 (gates, copy order), DO-m7 and CR-m8 (CI time, README spots, `9>&-`, AC-017 text, markers kept), DO-m10 (tool list), CR-m1 (VM allowlist dropped), CR-m2 (keys trimmed), CR-m3 (fixtures cut), CR-m4 (D5 deleted), CR-m5 (port by minimal change), CR-m6 (probe untouched), CR-m7 (FR-002), SEC-m-1 (no argv fallback), SEC-m-3 (stale file cleanup), SEC-m-4 (socket code deleted), SEC-m-5 (control characters, size cap), SEC-m-6 (curl flags). Accepted as not done: DO-m3 (swappiness, zram priority tuning), DO-m8 (moot), DO-m9 (exit node stays on, L8), SEC-m-2 (header via fd 4; root-only, would rewrite the wrapper), SEC-m-6 `https://` requirement (tailnet traffic is encrypted), SEC-m-7 (`--accept-dns` as the reference), SEC-m-8 (feiyi design, R7), SEC-m-9 (public names are generic).
+Minor findings applied: DO-m1 (retry resumes, quickstart), DO-m2 (`cpu.weight`, `pids.peak` readings), DO-m4 (empty script exits 66, size cap 96 KiB), DO-m5 (placeholder `-` instead of empty values), DO-m6 (gates, copy order), DO-m7 and CR-m8 (CI time, README spots, `9>&-`, AC-017 text, markers kept), DO-m10 (tool list), CR-m1 (VM allowlist dropped), CR-m2 (keys trimmed), CR-m3 (fixtures cut), CR-m4 (D5 deleted), CR-m5 (port by minimal change), CR-m6 (probe untouched), CR-m7 (FR-002), SEC-m-1 (no argv fallback), SEC-m-3 (stale file cleanup), SEC-m-4 (socket code deleted), SEC-m-5 (control characters, size cap), SEC-m-6 (curl flags). Accepted as not done: DO-m3 (swappiness, zram priority tuning), DO-m8 (moot), DO-m9 (exit node stays on, L8), SEC-m-2 (header via fd 4; root-only, would rewrite the wrapper), SEC-m-6 `https://` requirement (tailnet traffic is encrypted), SEC-m-7 (`--accept-dns` as the reference), SEC-m-8 (feiyi design, R7), SEC-m-9 (public names are generic).
 
 ## Rollout and rollback
 
@@ -379,7 +379,7 @@ Minor findings applied: DO-m1 (retry resumes, quickstart), DO-m2 (`cpu.weight`, 
 
 ## Open risks
 
-1. Bitwarden's acceptance of empty values is unverified (quickstart 1 gate); fallback is one `dilu-env` step per script.
+1. `dilu-env` fails closed on a missing key, so a typo in a key name turns every dispatch red; the first live dispatch (`runner` alone) is the check. No empty value is used, so the empty-value question is closed.
 2. `tailscale up --auth-key=file:` support is unverified; the script fails closed if the installed version lacks it.
 3. The migration port is tested against stubs, not Docker. A live run on a volume copy is the real proof (R6).
 4. Memory: the budget is oversubscribed and the caps are untested on this VM (CR-M7, DO-M1).

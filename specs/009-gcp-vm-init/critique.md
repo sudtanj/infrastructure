@@ -207,3 +207,38 @@ Real code: `ci.yml:34-106`, `vm-run.yml` (whole), `scripts/vm/{setup,runner,boot
 Reference scripts: key names and counts (19 feiyi keys, 18 new plus shared `CODEX_BASE_URL`, 28 total matches), auto-sizing block, `--network=host` (so the docker0 firewall in `runner.sh` does not block feiyi's tailnet route), `redact()`, `set -euo pipefail`, swap and zram handling.
 Verified correct in the plan: the three-line `ci.yml` diff, the `tests/vm-runner.sh` lines 850/872/887 (and 417 staying 256m), `vm-env` at `repo.sh:935`, the `public.sh` path lines, the 28-key count and order, the `if`/`fi` regex handling for the new blocks, the D4 command's quoting against the runner block's pattern.
 Not verified: live behaviour, the cause of the exit 2, Bitwarden empty values, `dilu-env` empty export, Tailscale `file:` support, runner memory needs.
+
+## Recheck (d207bfd)
+
+Read: spec, plan, tasks, quickstart at d207bfd against `ci.yml`, `vm-run.yml`, `scripts/vm/runner.sh`, `tests/repo.sh` and `tests/public.sh` at that commit. Nothing run. Note: the worktree already has uncommitted edits in `tests/` from someone else, so I read the commit, not the tree.
+
+**Q1, earlier findings.** B1 is resolved: no `vmrun-oldname` in the plan, and `ci.yml` needs exactly three changed lines (78, 102, 103). M3 to M5 and M8 are resolved as the table says. M6 is resolved except for one test (finding 3). M1 and M2 are only partly resolved (findings 1 and 4). **Q2, new breakage:** finding 2 (T001 cannot pass) and finding 5 (contract versus test). **Q3, uncovered criteria:** findings 3 and 6. No new blockers.
+
+### Major
+
+**1. The empty-value gate cannot be run where the plan puts it (`quickstart.md:31`, `plan.md:281`, `spec.md:258`).**
+`gcp-vm` is limited to `main`, `vm-setup` runs only on `main`, and `gcp-vm-run.yml` does not exist on `main` until merge. So a "scratch branch" cannot exercise `dilu-env`. "Read the Bitwarden result" tests only `bws secret create`, not whether `dilu-env` exports an empty value under `set -u`. That second half was the point of CR-M1, and it gates every dispatch (all 24 keys must exist). If it fails after merge, the one-step-per-script fallback is unbuilt work.
+Fix: replace step 4 with a local run of the pinned dilu-runner image with a read-only BWS token and `DILU_KEYS=<throwaway>`, running `dilu-env bash -c 'v=${X-unset}; echo "${#v}"'`. Pass only if it prints `0` and exits 0. Alternatively, cut `DILU_KEYS` to the keys the owner uses today and drop the gate.
+
+**2. T001's acceptance cannot pass at its own position (`tasks.md:43-47`).**
+It says a search outside `specs/` finds nothing except `probe.sh` and the section T005 owns. But after T001:
+- `README.md` lines 15, 25, 118-152, 161-163 still hold `scripts/vm/` and `vm-run`. T007 owns them and T001's build list omits them.
+- The moved `gcp-vm-run.yml` still holds `name: vm-run`, `environment: vm` and `vm-run:`. T008 owns those.
+- README and `repo.sh` comments name `specs/008-vm-run`, which is not renamed. The search term "`vm-run` as a name" matches it.
+Fix: say T001's search covers only the files T001 lists. Make the full search a T009 step (`plan.md:268` says T009 but `tasks.md:135` does not). State that `008-vm-run` and `vm-runner` are exempt.
+
+**3. AC-019 has no test, and AC-014 and AC-015 promise more than the workflow can deliver (`spec.md:207-208,212`, `plan.md:233`).**
+- AC-019 names shape rules for `TS_EXIT_NODE`, `TS_ACCEPT_ROUTES`, `TS_DNS64` and `DNS64_MODE`. The Shape group (`plan.md:233`) lists neither these nor the old knobs (`FORCE`, `INIT_DEBUG`). It also never asserts that exit node and accept-routes are actually on. Fix: add to Shape the banned names and `FORCE`, `TS_FORCE_REAUTH`, `INIT_DEBUG`. Add a Tailscale stub assertion that `tailscale` receives `--advertise-exit-node` and `--accept-routes`.
+- AC-014 and AC-015 say "before any change on the VM". The checks sit inside each block, and the feiyi password and required-key checks run on the VM. With all three ticked, tailscale has already changed the host when feiyi's value is refused. Fix: reword to "before that script changes anything". Say that earlier ticked scripts have already run (R4 covers it).
+
+**4. Spec still asserts the host swap exists (`spec.md:262`).**
+It reads "The 2 GiB host swap exists (made by `runner.sh` on any push-triggered run since feature 002)". This contradicts `spec.md:261`, T000, AC-026 and `plan.md:188`. The 7 red `vm-setup` runs mean no one knows. Fix: reword to "not verified; T000 records `swapon --show`; `feiyi.sh` treats no swap as normal".
+Also reword R3 (`spec.md:273`). "A cancelled job leaves a clean or restored state" is true only for the two new scripts. `runner.sh` is verbatim (FR-006): its `say` writes `>&3` with no `|| true` and has no `PIPE` trap (`runner.sh:20,55-56`). A cancel during the runner leg can still kill it mid-recreate. State the exception.
+
+**5. The VM contract order contradicts the Secrets test (`plan.md:147-148` versus `plan.md:223`).**
+Step 1 runs `flock` (an external command, so a child) while every `GCPVM_IN_*` is still exported. Unsetting happens in step 2. The Secrets group asserts every `GCPVM_IN_*` is unset before the first child. The `flock` stub is that child, so the test fails against the plan's own order.
+Fix: read the names into plain variables and `unset` first, then `exec 9>` and `flock -n 9`. Or restate the test as "before the first non-lock child".
+
+**6. The sequence "feiyi first, then runner" is untested against the firewall check (`plan.md:191`, `plan.md:225`; `runner.sh:196-205`).**
+`fw_complete` requires INPUT row 1 to be exactly `-j GHR_IN`. If `feiyi.sh` runs on a VM without `GHR_IN`, it puts `GCPVM_FEIYI` at position 1. The next `vm-setup` then sees `fw_complete` fail. It waits for the runner to be idle, stops it, and rebuilds (`-D`, `-I 1`). That works, but only by accident. It costs a runner stop and a `firewall changed` on the first post-feiyi push, and could exit 75 for up to 240 s. The Firewall group tests only "GHR_IN first".
+Fix: add a Firewall case, "no `GHR_IN` yet, jump goes to position 1". Add a README and quickstart 2 note that the next push run restarts the runner once.
