@@ -148,10 +148,12 @@ To add a script, edit four places in `.github/workflows/gcp-vm-run.yml`:
 Add the script's Bitwarden key names to `DILU_KEYS` in the same file as well. `tests/repo.sh` keeps the
 four places and the key list in step. Review each new script: it runs as root on the VM.
 
+A run loads only the keys of the scripts you tick, so a missing key of an unticked script cannot fail it.
 Bitwarden keys, names only, by script:
 
-- `runner.sh`: `GH_RUNNER_PAT`, `GH_RUNNER_REPO`, plus the four GCP keys the SSH step uses.
-- `tailscale.sh`: `TAILSCALE_OAUTH_CLIENT_SECRET`, `TAILSCALE_TAGS`, `CODEX_BASE_URL`.
+- always, for the SSH step: `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE`, `GCP_VM_NAME`.
+- `runner.sh`: `GH_RUNNER_PAT`, `GH_RUNNER_REPO`.
+- `tailscale.sh`: `TAILSCALE_OAUTH_CLIENT_SECRET`, `TAILSCALE_TAGS`.
 - `feiyi.sh`: `CODEX_BASE_URL`, `CODEX_API_KEY`, `CODEX_MODEL`, `GH_TOKEN`, `GH_USERNAME`, `GH_EMAIL`,
   `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`,
   `CLAUDE_CODE_OAUTH_TOKEN`, `PASEO_PASSWORD` (required), `PASEO_APP_BASE_URL`, `PASEO_ZILONG_MCP_URL`,
