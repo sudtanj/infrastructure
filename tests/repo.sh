@@ -3276,7 +3276,7 @@ if [[ -n $vr ]]; then
 	vr_mut "drift: mask line changed" vmrun-drift 'echo "::add-mask::$tok"' 'echo "::mask::$tok"'
 	vr_mut "drift: one shared line removed" vmrun-drift 'exit "$vrc"' ""
 	vr_mut "drift: one of the six leading keys changed" vmrun-drift 'GCP_ZONE GCP_VM_NAME' 'GCP_ZONE GCP_VM_NOME'
-	vr_mut "keys: an extra key between the six and the 009 keys" vmrun-keys 'GH_RUNNER_REPO TAILSCALE_OAUTH_CLIENT_SECRET' 'GH_RUNNER_REPO EXTRA_KEY TAILSCALE_OAUTH_CLIENT_SECRET'
+	vr_mut "keys: an extra key in the runner group" vmrun-keys "GH_RUNNER_REPO' ||" "GH_RUNNER_REPO EXTRA_KEY' ||"
 	vr_fail "drift: ci.yml copy changed, gcp-vm-run.yml not" vmrun-drift "$vr" "${ci_text/"gh-runner-api.sh online"/"gh-runner-api.sh status"}"
 	vr_fail "drift: ci.yml keys changed, gcp-vm-run.yml not" vmrun-drift "$vr" "${ci_text/'GH_RUNNER_REPO"'/'GH_RUNNER_REPO EXTRA_KEY"'}"
 	[[ ${ci_text/'GH_RUNNER_REPO"'/'GH_RUNNER_REPO EXTRA_KEY"'} != "$ci_text" ]] || { echo "FAIL self-test: the ci.yml keys fixture did not change the file (bad test)"; st_fail=1; }
