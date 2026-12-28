@@ -17,6 +17,8 @@ main() {
 	[[ $codex_url != - ]] || codex_url=
 	exec 9>/run/gcp-vm-tailscale.lock || { echo "gcp-vm-tailscale: cannot open lock (run as root)"; exit 1; }
 	flock -n 9 || { echo "gcp-vm-tailscale: busy"; exit 75; }
+	# A SIGKILL skips the EXIT trap and leaves its key file behind.
+	rm -f /run/gcp-vm-tailscale.key.*
 	LC_ALL=C
 	log=/var/log/gcp-vm-tailscale.log
 	{ IFS= read -r -N 1048577 _ <"$log"; } 2>/dev/null && : >"$log"
@@ -134,13 +136,11 @@ main() {
 	step=bindir
 	mkdir -p "$bindir"
 	chmod 755 "$bindir"
-	if mountpoint -q "$bindir"; then
-		say "$step unchanged"
-	else
-		mount --bind "$bindir" "$bindir"
-		mount -o remount,bind,exec "$bindir"
-		say "$step changed"
-	fi
+	# The remount runs every time: a mount left by an earlier run may still be noexec.
+	if mountpoint -q "$bindir"; then bound=1; else bound=0; fi
+	((bound)) || mount --bind "$bindir" "$bindir"
+	mount -o remount,bind,exec "$bindir"
+	if ((bound)); then say "$step unchanged"; else say "$step changed"; fi
 
 	# An IPv6-only VM cannot reach the IPv4-only download and control hosts without DNS64.
 	step=dns64
@@ -196,6 +196,7 @@ main() {
 		printf -v now '%(%s)T' -1
 		if [[ $last =~ ^[0-9]+$ ]] && ((now - last < check_minutes * 60)); then fresh=1; fi
 	fi
+	checked=0
 	if ((!fresh)); then
 		json=$(fetch -fsS -m 20 "$base/?mode=json") || json=
 		tgz_name=
@@ -205,8 +206,7 @@ main() {
 			latest=${BASH_REMATCH[2]}
 		fi
 		if [[ -n $tgz_name ]]; then
-			# The stamp only saves a request: a failed write is not an error.
-			{ printf '%(%s)T\n' -1 >"$stamp"; } 2>/dev/null || true
+			checked=1
 			if [[ -z $installed ]]; then
 				action=install
 			elif [[ $installed != "$latest" ]]; then
@@ -219,7 +219,10 @@ main() {
 			exit 1
 		fi
 	fi
+	# The stamp only saves a request, so a failed write is not an error. It is written after a check
+	# that ended well, never after a failed fetch or install.
 	if [[ $action == none ]]; then
+		if ((checked)); then { printf '%(%s)T\n' -1 >"$stamp"; } 2>/dev/null || true; fi
 		say "$step unchanged"
 	else
 		if [[ $action == update ]]; then
@@ -248,6 +251,7 @@ main() {
 		fi
 		rm -f "$bindir/tailscaled.bak" "$bindir/tailscale.bak"
 		updating=0
+		{ printf '%(%s)T\n' -1 >"$stamp"; } 2>/dev/null || true
 		say "$step changed"
 	fi
 
@@ -296,7 +300,7 @@ main() {
 		[Service]
 		Type=notify
 		# Re-create the exec bind mount after a reboot (no-op if the dir is already a mount; "-" ignores failure)
-		ExecStartPre=-/bin/sh -c 'mountpoint -q $bindir || { mount --bind $bindir $bindir && mount -o remount,bind,exec $bindir; }'
+		ExecStartPre=-/bin/sh -c 'mountpoint -q $bindir || mount --bind $bindir $bindir; mount -o remount,bind,exec $bindir'
 		ExecStartPre=$bindir/tailscaled --cleanup
 		ExecStart=$bindir/tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=$sock --port=41641
 		ExecStopPost=$bindir/tailscaled --cleanup
@@ -352,10 +356,10 @@ main() {
 	step=auth
 	if is_authed; then
 		# set changes only these prefs; up would need every non-default flag repeated.
-		if tailscale set --advertise-exit-node=true --accept-routes=true; then
-			pass "advertise exit node and accept routes are on"
+		if tailscale set --advertise-exit-node=true; then
+			pass "advertise exit node is on"
 		else
-			warn "could not set --advertise-exit-node and --accept-routes"
+			warn "could not set --advertise-exit-node"
 		fi
 		say "$step unchanged"
 	else
@@ -459,7 +463,8 @@ main() {
 	# it, up to 3 online peers are pinged and a failure only warns.
 	step=peers
 	if [[ -n $codex_url ]]; then
-		code=$(fetch -s -o /dev/null -m 8 -w '%{http_code}' --url "${codex_url%/}/models" 2>/dev/null) || code=
+		# The URL may carry credentials, so it goes through curl's stdin config and never into argv.
+		code=$(printf 'url = "%s"\n' "${codex_url%/}/models" | fetch -s -o /dev/null -m 8 -w '%{http_code}' -K - 2>/dev/null) || code=
 		if [[ $code =~ ^[1-5][0-9][0-9]$ ]]; then pass "CODEX_BASE_URL answered HTTP $code"; else bad "CODEX_BASE_URL did not answer"; fi
 	else
 		peers=()
