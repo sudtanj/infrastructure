@@ -57,8 +57,9 @@ main() {
 	say start
 
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
+	# Memory caps: 640 + 160 + 80 = 880 MB of caps on a 1 GB VM (feiyi 640m, this runner 160m, tailscaled 80M).
 	local image="ghcr.io/sudtanj/gh-runner@sha256:bd41e87bc94edb93991d1bdf612530c629fbf393d0ce7696272d465f9604dd27"
-	local CONFIG_REV=5 BOOT_REV_EXPECTED=5
+	local CONFIG_REV=6 BOOT_REV_EXPECTED=5
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
 	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition swap_mib=2048
 	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
@@ -330,7 +331,7 @@ main() {
 			timeout 60 docker rename "$name" gh-runner-old
 			phase=2
 		fi
-		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 256m --memory-swap 512m \
+		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 160m --memory-swap 512m \
 			--cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges \
 			--ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m \
 			--tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home \

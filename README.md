@@ -12,7 +12,7 @@ Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.co
 `docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of `feiyi-versions.yml` and job `scope` of `ci.yml` are the others (they need `git` and `gh`). The image has static bash 5.3,
 the Bitwarden Secrets Manager CLI `bws`, `dilu-env` and `dilu-gcp-ssh`, and nothing else: no
 coreutils, no package manager, no `curl` or `git`. Scripts here use bash builtins. The `vm-setup`
-job (feature `001-ci-vm-iap`) runs `scripts/vm/setup.sh` on a GCP VM with `dilu-gcp-ssh`, which
+job (feature `001-ci-vm-iap`) runs `scripts/gcp-vm/setup.sh` on a GCP VM with `dilu-gcp-ssh`, which
 does IAP SSH with OS Login without `gcloud` or `ssh`. It runs on `main` only, in the `vm`
 environment, through `dilu-env`, with `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`
 loaded from Bitwarden. It also runs once a week on a schedule. The `test` job checks that the
@@ -21,8 +21,8 @@ pinned image contains `dilu-gcp-ssh`.
 ### The self-hosted runner (feature `002-vm-gh-runner`)
 
 The VM also runs one GitHub Actions runner for one private repository, in a Docker container with
-a 256 MiB memory limit, no capabilities, a read-only root and no Docker socket. A second SSH
-session in `vm-setup` streams `scripts/vm/runner.sh`. Before that session, `scripts/ci/gh-runner-api.sh`
+a 160 MiB memory limit, no capabilities, a read-only root and no Docker socket. A second SSH
+session in `vm-setup` streams `scripts/gcp-vm/runner.sh`. Before that session, `scripts/ci/gh-runner-api.sh`
 checks that the runner repository is private and is not this one, asks GitHub whether the runner
 is online, and fetches a one-hour registration token only when it is not. After the session it
 polls until the runner shows `online`. The PAT stays in Bitwarden and in the CI step; the VM only
@@ -33,8 +33,8 @@ ever sees the one-hour token, on stdin.
 - Target it with `runs-on: [self-hosted, e2micro]` and a `timeout-minutes` of 20 or less.
 - The runner yields to the feiyi daemon on the same VM: `--cpu-shares 128` loses CPU contention and
   `--oom-score-adj 1000` makes it the first victim of a host OOM. `runner.sh` prints the container's
-  memory peak, swap peak and OOM kill count on every run, to tune the 256 MiB cap. The container gets
-  256 MiB of RAM and up to 256 MiB of swap in a 2 GiB host swap file. Jobs that spill into swap run
+  memory peak, swap peak and OOM kill count on every run, to tune the 160 MiB cap. The container gets
+  160 MiB of RAM and up to 352 MiB of swap in a 2 GiB host swap file. Jobs that spill into swap run
   slower on the standard persistent disk, and the runner keeps the lowest OOM and CPU priority.
   `swap peak` prints `unknown` on kernels older than 6.5, which have no `memory.swap.peak`.
 - The runner is not a sandbox. It serves one private repository and limits what a job reaches
@@ -115,28 +115,75 @@ is public, so keep real project IDs, VM names, account emails and private IPs ou
 placeholders. A new push to a pull request cancels its stale run. Every commit on `main` gets its own run,
 and a run in progress on `main` is never cancelled.
 
-### Run a VM script by hand (feature `008-vm-run`)
+### Run VM scripts by hand (features `008-vm-run` and `009-gcp-vm-init`)
 
-The `vm-run` workflow runs chosen scripts from `scripts/vm/` without a push. It does not run `setup.sh`.
+The `gcp-vm-run` workflow runs chosen scripts from `scripts/gcp-vm/` without a push. It does not run `setup.sh`.
+Three scripts exist: `tailscale.sh` joins the VM to the tailnet, `feiyi.sh` runs the feiyi daemon in Docker,
+and `runner.sh` registers or repairs the self-hosted runner.
 
-1. Open Actions, pick `vm-run`, click Run workflow.
+1. Open Actions, pick `gcp-vm-run`, click Run workflow.
 2. Keep the ref on `main`. Any other ref shows a skipped job and loads no secret.
-3. Tick the scripts to run. Today that is `runner`. Ticking nothing fails the `Select scripts` step
+3. Tick the scripts to run: `tailscale`, `feiyi`, `runner`. Ticking nothing fails the `Select scripts` step
    before any secret loads.
 
-Ticked scripts run in the order of the checkboxes and stop at the first failure. Anyone with write
-access can dispatch. The job shares the `vm-setup` concurrency group, and GitHub keeps one pending
-run per group. A dispatch can replace a pending push run, and the reverse. Do not dispatch while
-a deploy is pending. After any dispatch, check that `vm-setup` has run since the last push to `main`.
+Ticked scripts run in the order of the checkboxes (`tailscale`, `feiyi`, `runner`) and stop at the first
+failure. Dispatch each script alone the first time, then all three. Anyone with write access can dispatch.
+The job shares the `vm-setup` concurrency group, and GitHub keeps one pending run per group. A dispatch can
+replace a pending push run, and the reverse. Do not dispatch while a deploy is pending. After any dispatch,
+check that `vm-setup` has run since the last push to `main`. The first push run after a feiyi-first deploy
+restarts the runner once, because the `vm-setup` firewall rebuild puts the runner chain back at the top.
 
-To add a script, edit four places in `.github/workflows/vm-run.yml`:
+After a VM reboot, run `tailscale` and `feiyi` again. The port 6768 firewall rules are lost at reboot. Until
+`feiyi` runs again, the feiyi container (Docker restarts it by itself) answers on every network interface and
+only its password protects it. The GCP VPC ingress rules still block traffic from outside, so the exposure is
+limited to the VPC.
 
-- an input, boolean with default false, named in lowercase letters (`foo` runs `scripts/vm/foo.sh`);
+To add a script, edit four places in `.github/workflows/gcp-vm-run.yml`:
+
+- an input, boolean with default false, named in lowercase letters (`foo` runs `scripts/gcp-vm/foo.sh`);
 - a job-level `RUN_FOO: ${{ inputs.foo }}` line;
 - a `|| $RUN_FOO == true` term in the `Select scripts` check;
 - an `if [[ $RUN_FOO == true ]]; then ... fi` block in `Run the VM scripts`.
 
-`tests/repo.sh` keeps the four in step. Review each new script: it runs as root on the VM.
+Add the script's Bitwarden key names to `DILU_KEYS` in the same file as well. `tests/repo.sh` keeps the
+four places and the key list in step. Review each new script: it runs as root on the VM.
+
+Bitwarden keys, names only, by script:
+
+- `runner.sh`: `GH_RUNNER_PAT`, `GH_RUNNER_REPO`, plus the four GCP keys the SSH step uses.
+- `tailscale.sh`: `TS_AUTHKEY`, `CODEX_BASE_URL`.
+- `feiyi.sh`: `CODEX_BASE_URL`, `CODEX_API_KEY`, `CODEX_MODEL`, `GH_TOKEN`, `GH_USERNAME`, `GH_EMAIL`,
+  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`,
+  `CLAUDE_CODE_OAUTH_TOKEN`, `PASEO_PASSWORD` (required), `PASEO_APP_BASE_URL`, `PASEO_ZILONG_MCP_URL`,
+  `FEIYI_BACKUP_TURSO_URL`, `FEIYI_BACKUP_TURSO_TOKEN`, `FEIYI_BACKUP_PASSPHRASE`.
+
+Step output goes to Grafana Cloud Loki, labelled with the run id. The Actions page shows only the exit status.
+Each script also keeps a log on the VM.
+
+Memory budget on the 1 GB VM (about 950 MiB usable):
+
+| Tenant | Memory cap | Swap ceiling | CPU | OOM score adjust |
+|--------|-----------|--------------|-----|------------------|
+| feiyi | 640m (reservation 512m) | 640m plus zram up to 512m | shares 1024, `--cpus 1.75` | -500 |
+| runner | 160m | 512m total (352m of swap) | shares 128, `--cpus 1` | 1000 |
+| tailscaled | `MemoryMax=80M` | none set | `CPUQuota=20%` | -900 |
+| dockerd, containerd, sshd | none | none | none | -900 |
+| COS base | not capped | | | 200 to 300 MiB, estimated |
+
+The caps total 880 MiB and the base adds 200 to 300 MiB, so the VM is oversubscribed on purpose and holds
+only through swap. A full 512 MiB zram holds about 170 MiB of real memory. Under pressure the likely failure
+is a swap storm that stalls `sshd` and `dockerd`, not a clean OOM kill. The kernel clamps the OOM scores, so
+the only ordering it applies is that the runner dies first.
+
+Accepted risks:
+
+- A hard reset loses the state the scripts keep in `/etc` and `/run`: Tailscale, zram, the OOM values and the
+  port firewall stay gone until the next run. feiyi comes back through its Docker restart policy.
+- The VM is a Tailscale exit node and accepts routes. A VPC guard limits what that reaches.
+- feiyi runs on the host network and pulls `sudtanj/feiyi:latest`, so a bad image reaches the VM on the next run.
+
+Owner steps, in order: add the new Bitwarden keys; run the proofs in `specs/009-gcp-vm-init/quickstart.md`
+before the merge; merge; dispatch `tailscale`, then `feiyi`, then all three.
 
 The owner sets these in the repository settings; the tests cannot read them:
 
@@ -149,18 +196,20 @@ The owner sets these in the repository settings; the tests cannot read them:
 
 - `.github/workflows/ci.yml`: syntax-checks every `*.sh`, runs `tests/*.sh` inside dilu-runner and,
   on `main`, runs the `vm-setup` job.
-- `.github/workflows/vm-run.yml`: manual dispatch of chosen `scripts/vm/` scripts, `main` only.
+- `.github/workflows/gcp-vm-run.yml`: manual dispatch of chosen `scripts/gcp-vm/` scripts, `main` only.
 - `tests/repo.sh`: fails if a workflow job is not pinned to the same dilu-runner digest, if a
   workflow reads any secret other than `BWS_ACCESS_TOKEN`, or if `vm-setup` drops its guards
   (environment, `main` only, `needs: test`, read-only permissions, 20 minute limit). These rules
   catch mistakes in the merged file, not a pull request that edits the tests.
 - `tests/public.sh`: fails if a tracked file holds a key, token, private IP, personal email or
   stray UUID. It prints file, line and rule, never the matched text.
+- `tests/gcp-vm-init.sh`: runs `tailscale.sh` and `feiyi.sh` against stubs.
 - `tests/vm-setup.sh` and `tests/bootstrap.sh`: check the VM script, and run the bootstrap against
   a stub `gcloud`.
-- `scripts/vm/setup.sh`: the idempotent presetup the `vm-setup` job streams to the VM over IAP SSH.
-- `scripts/vm/runner.sh`: the second stream. Swap, firewall rules, image pull, registration and the
-  runner container, each step checking state first. `scripts/vm/boot.sh`: the owner pastes it into the
+- `scripts/gcp-vm/setup.sh`: the idempotent presetup the `vm-setup` job streams to the VM over IAP SSH.
+- `scripts/gcp-vm/tailscale.sh` and `scripts/gcp-vm/feiyi.sh`: run by `gcp-vm-run` only. The first joins the VM to the tailnet, the second runs the feiyi daemon in Docker.
+- `scripts/gcp-vm/runner.sh`: the second stream. Swap, firewall rules, image pull, registration and the
+  runner container, each step checking state first. `scripts/gcp-vm/boot.sh`: the owner pastes it into the
   VM's `startup-script` metadata; it restores firewall rules and swap at boot, then starts the container.
 - `scripts/ci/gh-runner-api.sh`: the CI helper (`token` and `online` modes, the version check).
 - `docker-images/<name>/`: one folder per image. `gh-runner/` is the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`). `feiyi/` is the feiyi image.

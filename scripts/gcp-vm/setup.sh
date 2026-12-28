@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 # CI presetup for the VM. Streamed over IAP SSH and run as root:
-#   sudo timeout -k 10 840 bash -c "$(cat)" < scripts/vm/setup.sh
+#   sudo timeout -k 10 840 bash -c "$(cat)" < scripts/gcp-vm/setup.sh
 # Plan: specs/001-ci-vm-iap (d), (e), (h). Only comments, main() and the final call sit at the top
 # level, so a copy cut by a dropped stream is a syntax error and runs nothing.
 # Tool output goes to the VM log. fd 3, the session's stdout, carries only "vm-setup:" lines.

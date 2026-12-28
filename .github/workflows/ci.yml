@@ -99,8 +99,8 @@ jobs:
           vrc=0; tok=$(GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh token) || vrc=$?
           ((vrc == 0 || vrc == 27)) || exit "$vrc"
           [[ -z $tok ]] || echo "::add-mask::$tok"
-          dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c "$(cat)"' < scripts/vm/setup.sh
-          printf '%s\n%s\n%s\n' "$tok" "$GH_RUNNER_REPO" "$(<scripts/vm/runner.sh)" |
+          dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c "$(cat)"' < scripts/gcp-vm/setup.sh
+          printf '%s\n%s\n%s\n' "$tok" "$GH_RUNNER_REPO" "$(<scripts/gcp-vm/runner.sh)" |
             dilu-gcp-ssh --command 'sudo timeout -k 10 900 bash -c '\''set +x; IFS= read -r t; IFS= read -r r; export RUNNER_REG_TOKEN=$t RUNNER_REPO=$r; exec bash -c "$(cat)"'\'''
           GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh online
           exit "$vrc"

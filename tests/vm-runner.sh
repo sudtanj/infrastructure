@@ -1,5 +1,5 @@
 #!/usr/bin/bash
-# Checks scripts/vm/runner.sh and scripts/vm/boot.sh (specs/002-vm-gh-runner S5). ACs 001 to 009, 021,
+# Checks scripts/gcp-vm/runner.sh and scripts/gcp-vm/boot.sh (specs/002-vm-gh-runner S5). ACs 001 to 009, 021,
 # 026, 027 (argv half); invariants I3 to I9, I15, I18, I20. Both scripts run from copies whose lock,
 # log, swap, state and swappiness paths point at scratch files, in a child bash with exported stubs for
 # docker, iptables, swapon, mkswap, fallocate, dd, journalctl, flock, timeout, sleep, df, chmod, mkdir,
@@ -13,8 +13,8 @@
 set -uo pipefail
 cd "${0%/*}/.." || exit 1
 
-runner=scripts/vm/runner.sh
-boot=scripts/vm/boot.sh
+runner=scripts/gcp-vm/runner.sh
+boot=scripts/gcp-vm/boot.sh
 max_bytes=65536
 dir=${TMPDIR:-/tmp}
 [[ -d $dir && -w $dir ]] || dir=$PWD
@@ -847,7 +847,7 @@ fi
 check_argv() {
 	local name=$1 a=" $2 " p n_v=0 w
 	local -a need=(
-		' docker run -d ' ' --name gh-runner ' ' --init ' ' --restart unless-stopped ' ' --memory 256m ' ' --memory-swap 512m '
+		' docker run -d ' ' --name gh-runner ' ' --init ' ' --restart unless-stopped ' ' --memory 160m ' ' --memory-swap 512m '
 		' --cpus 1 ' ' --cpu-shares 128 ' ' --oom-score-adj 1000 ' ' --pids-limit ' ' --cap-drop ALL ' ' --security-opt no-new-privileges ' ' --read-only '
 		' --log-driver local ' ' --log-opt max-size=' ' --log-opt max-file=' ' -v gh-runner-state:/state:ro '
 		' -v gh-runner-work:/home/runner/_work ' ' --tmpfs /tmp:' ' --tmpfs /home/runner/_diag:' ' -e HOME=/home/runner/_work/_home '
@@ -869,7 +869,7 @@ check_argv() {
 	((n_v == 2)) || { echo "FAIL $name: [argv] want exactly two -v, found $n_v"; fail=1; }
 }
 
-good_argv="docker run -d --name gh-runner --init --restart unless-stopped --memory 256m --memory-swap 512m --cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
+good_argv="docker run -d --name gh-runner --init --restart unless-stopped --memory 160m --memory-swap 512m --cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
 argv_mut() { # name old new: the mutated argv must produce a message
 	local t=${good_argv/"$2"/"$3"} before=$fail
 	[[ $t == "$good_argv" ]] && { echo "FAIL self-test: $1 did not change the fixture"; fail=1; return; }
@@ -884,7 +884,8 @@ fail=0
 [[ -z $(check_argv fixture "$good_argv") ]] || { fail=1; echo "FAIL self-test: the good argv fails: $(check_argv fixture "$good_argv")"; }
 ((fail)) && before=1
 fail=$before
-argv_mut "memory 1g" "--memory 256m" "--memory 1g"
+argv_mut "memory 1g" "--memory 160m" "--memory 1g"
+argv_mut "fixture 13: --memory 256m back on the runner" "--memory 160m" "--memory 256m"
 argv_mut "container swap" "--memory-swap 512m" "--memory-swap 1g"
 argv_mut "no cpus" "--cpus 1 " ""
 argv_mut "no oom-score-adj" "--oom-score-adj 1000 " ""
@@ -923,7 +924,12 @@ if [[ -f $runner ]]; then
 	if [[ -n $run_call ]]; then check_argv "$runner" "$run_call"; else bad "no docker run -d call for gh-runner"; fi
 	[[ $run_call == *"$img_ref"* ]] || bad "the run container does not use the pinned image reference"
 	[[ $run_call == *' --tmpfs /tmp:rw,exec,nosuid,size=32m '* ]] || bad "/tmp tmpfs must be size=32m: $run_call"
-	[[ $rev == 5 ]] || bad "CONFIG_REV is $rev, want 5"
+	[[ $rev == 6 ]] || bad "CONFIG_REV is $rev, want 6 (spec 009 FR-006: the memory cap changed)"
+	[[ $run_call == *' --memory 160m --memory-swap 512m '* && $run_call == *' --cpu-shares 128 '* && $run_call == *' --oom-score-adj 1000 '* ]] || bad "AC-010: the runner container must have --memory 160m --memory-swap 512m --cpu-shares 128 --oom-score-adj 1000: $run_call"
+	# fixture 14: the revision check refuses CONFIG_REV=5 in the script text
+	[[ $runner_text =~ CONFIG_REV=6([^0-9]|$) ]] || bad "runner.sh must hold CONFIG_REV=6"
+	old_text=${runner_text/CONFIG_REV=6/CONFIG_REV=5}
+	[[ $old_text != "$runner_text" && ! $old_text =~ CONFIG_REV=6([^0-9]|$) ]] || bad "fixture 14: CONFIG_REV=5 should fail the revision check"
 	[[ $boot_rev_expected == 5 ]] || bad "BOOT_REV_EXPECTED is $boot_rev_expected, want 5"
 
 	t AC-026 "the eight rules have the same text in runner.sh and boot.sh"

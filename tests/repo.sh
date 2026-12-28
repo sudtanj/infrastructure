@@ -611,6 +611,7 @@ scan_workflow() {
 			[[ $line == *GH_TOKEN* ]] && add "$name:$n" scope-token "the scope job has no GH_TOKEN"
 		fi
 		[[ $line == *pull_request_target* ]] && add "$name:$n" pull-request-target "pull_request_target is not allowed"
+		[[ $line == *pull_request_target* || $line == *workflow_run* ]] && add "$name:$n" wf-triggers "pull_request_target and workflow_run are not allowed in any workflow"
 		shopt -s nocasematch
 		if [[ $line =~ $re_strict ]]; then add "$name:$n" host-key "host key checking must stay on"; fi
 		shopt -u nocasematch
@@ -1144,7 +1145,7 @@ jobs:
         env:
           BWS_ACCESS_TOKEN: \${{ secrets.BWS_ACCESS_TOKEN }}
           DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_RUNNER_PAT GH_RUNNER_REPO"
-        run: dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c "\$(cat)"' < scripts/vm/setup.sh
+        run: dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c "\$(cat)"' < scripts/gcp-vm/setup.sh
 EOF
 base+=$'\n'
 
@@ -1233,8 +1234,9 @@ mutate "id-token none" id-token "  contents: read
 "
 mutate "vars context" vars "persist-credentials: false" 'token: ${{ vars.TOKEN }}'
 mutate "pull_request_target" pull-request-target "  pull_request:" "  pull_request_target:"
-mutate "strict host key no" host-key "< scripts/vm/setup.sh" "-o StrictHostKeyChecking=no < scripts/vm/setup.sh"
-mutate "strict host key no (spaced)" host-key "< scripts/vm/setup.sh" "-o 'StrictHostKeyChecking no' < scripts/vm/setup.sh"
+mutate "workflow_run trigger" wf-triggers "  pull_request:" "  workflow_run:"
+mutate "strict host key no" host-key "< scripts/gcp-vm/setup.sh" "-o StrictHostKeyChecking=no < scripts/gcp-vm/setup.sh"
+mutate "strict host key no (spaced)" host-key "< scripts/gcp-vm/setup.sh" "-o 'StrictHostKeyChecking no' < scripts/gcp-vm/setup.sh"
 mutate "secrets.GITHUB_TOKEN" secrets "persist-credentials: false" 'token: ${{ secrets.GITHUB_TOKEN }}'
 mutate "secrets.GCP_SA_KEY" secrets "secrets.BWS_ACCESS_TOKEN }}" "secrets.GCP_SA_KEY }}"
 mutate "action pinned to a tag" sha-pin "actions/checkout@$sha # v7.0.1" "actions/checkout@v4"
@@ -1325,7 +1327,7 @@ mutate "vm-setup checkout not pinned to a sha" vm-steps "      - uses: actions/c
       - name: Run the VM script"
 mutate "vm-setup writes GITHUB_ENV" vm-github-file "      - name: Run the VM script" "      - run: echo x >> \"\$GITHUB_ENV\"
       - name: Run the VM script"
-mutate "vm-setup writes GITHUB_PATH in the run line" vm-github-file "< scripts/vm/setup.sh" "< scripts/vm/setup.sh >> \$GITHUB_PATH"
+mutate "vm-setup writes GITHUB_PATH in the run line" vm-github-file "< scripts/gcp-vm/setup.sh" "< scripts/gcp-vm/setup.sh >> \$GITHUB_PATH"
 mutate "vm-setup writes GITHUB_OUTPUT" vm-github-file "persist-credentials: false
       - name: Run the VM script" "persist-credentials: false
       - run: echo a=b >> \$GITHUB_OUTPUT
@@ -1356,11 +1358,11 @@ mutate "vm-setup uploads an artifact" vm-artifact "      - name: Run the VM scri
 mutate "expression in run" vm-run-expr "840 bash" '${{ env.T }} bash'
 mutate "expression in one-line run" vm-run-expr "      - name: Run the VM script" '      - run: echo ${{ github.sha }}
       - name: Run the VM script'
-mutate "unquoted Bitwarden value" vm-quote "< scripts/vm/setup.sh" '--zone=$GCP_ZONE < scripts/vm/setup.sh'
-mutate "unquoted runner repository value" vm-quote "< scripts/vm/setup.sh" '--repo=$GH_RUNNER_REPO < scripts/vm/setup.sh'
-mutate "unquoted braced runner repository value" vm-quote "< scripts/vm/setup.sh" '${GH_RUNNER_REPO} < scripts/vm/setup.sh'
-must_pass "quoted runner repository value" "${base/'< scripts/vm/setup.sh'/'--repo="$GH_RUNNER_REPO" < scripts/vm/setup.sh'}"
-mutate "unquoted braced Bitwarden value" vm-quote "< scripts/vm/setup.sh" '${GCP_VM_NAME} < scripts/vm/setup.sh'
+mutate "unquoted Bitwarden value" vm-quote "< scripts/gcp-vm/setup.sh" '--zone=$GCP_ZONE < scripts/gcp-vm/setup.sh'
+mutate "unquoted runner repository value" vm-quote "< scripts/gcp-vm/setup.sh" '--repo=$GH_RUNNER_REPO < scripts/gcp-vm/setup.sh'
+mutate "unquoted braced runner repository value" vm-quote "< scripts/gcp-vm/setup.sh" '${GH_RUNNER_REPO} < scripts/gcp-vm/setup.sh'
+must_pass "quoted runner repository value" "${base/'< scripts/gcp-vm/setup.sh'/'--repo="$GH_RUNNER_REPO" < scripts/gcp-vm/setup.sh'}"
+mutate "unquoted braced Bitwarden value" vm-quote "< scripts/gcp-vm/setup.sh" '${GCP_VM_NAME} < scripts/gcp-vm/setup.sh'
 mutate "second token use in vm-setup" vm-token '          DILU_KEYS:' '          T: ${{ secrets.BWS_ACCESS_TOKEN }}
           DILU_KEYS:'
 mutate "token on a step whose shell is plain bash" vm-token "shell: dilu-env bash" "shell: bash"
@@ -1740,8 +1742,8 @@ imutate "publish runs buildx build" image-publish-code "      - name: Log in to 
         run: docker buildx build -t x .'
 imutate "publish runs another repository script" image-publish-code "      - name: Log in to Docker Hub" '      - name: Log in to Docker Hub
         run: bash scripts/ci/detect-images.sh'
-imutate "publish runs a script from scripts/vm" image-publish-code "      - name: Log in to Docker Hub" '      - name: Log in to Docker Hub
-        run: bash scripts/vm/runner.sh'
+imutate "publish runs a script from scripts/gcp-vm" image-publish-code "      - name: Log in to Docker Hub" '      - name: Log in to Docker Hub
+        run: bash scripts/gcp-vm/runner.sh'
 imutate "publish pushes latest" image-publish-code "            docker push \"\$ref\"" "            docker push \"\$ref\"
             docker push docker.io/sudtanj/\$name:latest"
 imutate "push trigger without branches" publish-push "    branches: [main]
@@ -2604,12 +2606,20 @@ fsm_bad "a second docker run without --network none" feiyi-smoke-net "$fsm_base"
 fsm_bad "no docker run at all" feiyi-smoke-run "#!/usr/bin/bash"$'\ntest -x claude --version sha256sum --help sh -n\n'
 
 must_fail "checkout without persist-credentials in ci.yml-style job" persist-credentials "${base/$'        with:\n          persist-credentials: false\n      - name: Tests'/$'      - name: Tests'}"
-# --- spec 008: rules for .github/workflows/vm-run.yml (self-contained; marker lines are used by the quick harness) ---
+# --- specs 008 and 009: rules for .github/workflows/gcp-vm-run.yml (self-contained; marker lines are used by the quick harness) ---
 # vm-run BEGIN
-# These are text checks on one frozen workflow shape (specs/008-vm-run/plan.md "Interfaces"): fixed
-# indents 2/4/6/8, no flow maps, no anchors. They fail closed on anything they cannot read.
-vr_file=.github/workflows/vm-run.yml
-re_vr_script='scripts/vm/([A-Za-z0-9_-]+)\.sh(.*)'
+# These are text checks on one frozen workflow shape (specs/009-gcp-vm-init/plan.md "Interfaces"): fixed
+# indents 2/4/6/8, no flow maps, no anchors. They fail closed on anything they cannot read. The exact-lines
+# rule catches accidental drift only: a person who edits the workflow and this test together is stopped by
+# review and the main ruleset, not by this file.
+# Tests written first (spec 009 T005): every rule and fixture below fails until T008 lands the workflow.
+vr_file=.github/workflows/gcp-vm-run.yml
+re_vr_script='scripts/gcp-vm/([A-Za-z0-9_-]+)\.sh(.*)'
+re_vr_for='^for k in ([A-Z][A-Z0-9_ ]*); do$'
+# the keys of the 009 contract (FR-010): the six vm-setup keys come from ci.yml, these follow in this order
+vr_keys_ts="TS_AUTHKEY CODEX_BASE_URL"
+vr_keys_feiyi="CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE"
+vr_keys_tail="TS_AUTHKEY CODEX_BASE_URL ${vr_keys_feiyi#CODEX_BASE_URL }"
 re_vr_if='^if \[\[ \$RUN_([A-Z]+) == true \]\]; then$'
 re_vr_term='\$RUN_([A-Z]+) == true(.*)'
 
@@ -2637,7 +2647,7 @@ vr_ci_read() {
 		t=$REPLY
 		if ((in_run)); then
 			if ((ind > 8)); then
-				[[ $t == *scripts/vm/setup.sh* ]] || CI_RUN+=("$t")
+				[[ $t == *scripts/gcp-vm/setup.sh* ]] || CI_RUN+=("$t")
 				continue
 			fi
 			in_run=0
@@ -2656,8 +2666,8 @@ vr_parse() {
 	local l t ind n=0 top="" jobk="" cur_on="" cur_in="" in_run=0 is_run kv v k rest f blk="" x
 	VR_FIND=() VR_ON=() VR_INPUTS=() VR_JOBS=() VR_ENVS=() VR_STT=() VR_STR=() VR_STSH=() VR_STNAME=()
 	VR_IFS=() VR_TERMS=() VR_RUNLINES=()
-	unset VR_TYPE VR_DEF VR_DESC VR_BLKNAMED
-	declare -gA VR_TYPE=() VR_DEF=() VR_DESC=() VR_BLKNAMED=()
+	unset VR_TYPE VR_DEF VR_DESC VR_BLKNAMED VR_FORKEYS
+	declare -gA VR_TYPE=() VR_DEF=() VR_DESC=() VR_BLKNAMED=() VR_FORKEYS=()
 	VR_OPTS="" VR_IF="" VR_ENV="" VR_TIMEOUT="" VR_GROUP="" VR_CANCEL="" VR_WPERM="" VR_JPERM="" VR_STEPS=0
 	VR_TOKN=0 VR_TOKSTEP=0 VR_TOKLINE=""
 	while IFS= read -r l || [[ -n $l ]]; do
@@ -2690,8 +2700,8 @@ vr_parse() {
 		while [[ $rest =~ $re_vr_script ]]; do
 			f=${BASH_REMATCH[1]}
 			rest=${BASH_REMATCH[2]}
-			case $f in setup | boot) vr_note vmrun-script "$n" "names scripts/vm/$f.sh, which is never allowed" ;; esac
-			[[ -f scripts/vm/$f.sh ]] || vr_note vmrun-script "$n" "scripts/vm/$f.sh is not a regular file"
+			case $f in setup | boot) vr_note vmrun-script "$n" "names scripts/gcp-vm/$f.sh, which is never allowed" ;; esac
+			[[ -f scripts/gcp-vm/$f.sh ]] || vr_note vmrun-script "$n" "scripts/gcp-vm/$f.sh is not a regular file"
 			((is_run)) && [[ -n $blk ]] && VR_BLKNAMED[$blk/$f]=1
 		done
 
@@ -2705,6 +2715,7 @@ vr_parse() {
 					VR_IFS+=("$blk")
 				fi
 				[[ $t == fi ]] && blk=""
+				[[ -n $blk && -z ${VR_FORKEYS[$blk]:-} && $t =~ $re_vr_for ]] && VR_FORKEYS[$blk]=${BASH_REMATCH[1]}
 			fi
 			if ((VR_STEPS == 2)); then
 				rest=$t
@@ -2811,12 +2822,23 @@ vr_lists() {
 	((bad)) || add "$1" vmrun-block "$2 differ from the inputs in order or count: want [$3] got [$4]"
 }
 
+# vr_keys_line: sets VR_KEYSLINE to the trimmed DILU_KEYS line of step 3 (empty when there is none).
+vr_keys_line() {
+	local act
+	VR_KEYSLINE=""
+	while IFS= read -r act; do
+		vr_trim "$act"
+		[[ $REPLY == 'DILU_KEYS: '* ]] && VR_KEYSLINE=$REPLY
+	done <<<"${VR_STT[3]:-}"
+}
+
 # check_vm_drift NAME CI_TEXT VR_TEXT: the vm-setup run lines (trimmed, without the setup.sh line) must
-# appear in order and contiguously in the run step of vm-run.yml; so must DILU_KEYS and the dilu-env shell
-# line. This catches accidental drift only (someone fixes vm-setup and forgets the copy). It does not stop
+# appear in order and contiguously as the runner block of gcp-vm-run.yml, and DILU_KEYS must start with
+# vm-setup's list (spec 009 FR-010: the six keys first, then the 009 keys; the dilu-env shell line is equal).
+# This catches accidental drift only (someone fixes vm-setup and forgets the copy). It does not stop
 # a person who edits the copy and this test together: review and the main ruleset are the real control.
 check_vm_drift() {
-	local name=$1 i j=-1 s act step3
+	local name=$1 i j=-1 s act
 	vr_ci_read "$2"
 	vr_parse "$3"
 	if ((${#CI_RUN[@]} == 0)); then
@@ -2837,13 +2859,9 @@ check_vm_drift() {
 			}
 		done
 	fi
-	step3=${VR_STT[3]:-}
-	s=""
-	while IFS= read -r act; do
-		vr_trim "$act"
-		[[ $REPLY == 'DILU_KEYS: '* ]] && s=$REPLY
-	done <<<"$step3"
-	[[ $s == "$CI_KEYS" ]] || add "$name" vmrun-drift "DILU_KEYS differs from vm-setup: want '$CI_KEYS' got '$s'"
+	vr_keys_line
+	s=$VR_KEYSLINE
+	[[ -n $CI_KEYS && $s == "${CI_KEYS%\"} "* ]] || add "$name" vmrun-drift "DILU_KEYS must start with vm-setup's list ($CI_KEYS) and go on with the 009 keys, got '$s'"
 	[[ "shell: ${VR_STSH[3]:-}" == "$CI_SHELL" ]] || add "$name" vmrun-drift "dilu-env shell line differs from vm-setup: want '$CI_SHELL' got 'shell: ${VR_STSH[3]:-}'"
 }
 
@@ -2875,6 +2893,8 @@ check_vm_run() {
 		[[ ${v//[\"\']/} == false ]] || add "$name" vmrun-input "input $x must default to false, found '$v'"
 		[[ ${VR_DESC[$x]:-} != *scripts/* ]] || add "$name" vmrun-input "input $x: the description must name the script by file name only, no scripts/ path"
 	done
+	# AC-004: the inputs are exactly these three, in this order (the run order is the textual order)
+	[[ $ins == "tailscale feiyi runner" ]] || add "$name" vmrun-input "the inputs must be exactly tailscale feiyi runner, in that order, found [$ins]"
 
 	# vmrun-block (AC-004, AC-009): input, RUN_ env line, step-2 term and step-3 if line agree, in order
 	for e in "${VR_ENVS[@]}"; do
@@ -2892,10 +2912,12 @@ check_vm_run() {
 	vr_lists "$name" "env line" "$ins" "$envl"
 	vr_lists "$name" "step-2 term" "$ins" "$terms"
 	vr_lists "$name" "if block" "$ins" "$ifs"
+	# vmrun-order (AC-006): the blocks of the run step follow the input order, so they run tailscale, feiyi, runner
+	[[ $ifs == "$ins" ]] || add "$name" vmrun-order "the if blocks of the run step must follow the input order: want [$ins] got [$ifs]"
 
-	# vmrun-script (AC-009): the block for input X names scripts/vm/X.sh (other scripts are checked per line)
+	# vmrun-script (AC-009): the block for input X names scripts/gcp-vm/X.sh (other scripts are checked per line)
 	for x in "${VR_INPUTS[@]}"; do
-		[[ -n ${VR_BLKNAMED[$x/$x]:-} ]] || add "$name" vmrun-script "the block for input $x does not name scripts/vm/$x.sh"
+		[[ -n ${VR_BLKNAMED[$x/$x]:-} ]] || add "$name" vmrun-script "the block for input $x does not name scripts/gcp-vm/$x.sh"
 	done
 
 	# vmrun-if (AC-003)
@@ -2911,7 +2933,7 @@ check_vm_run() {
 	fi
 
 	# vmrun-steps (AC-002, AC-007): three steps, step 2 holds no secret and no VM access
-	[[ ${VR_JOBS[*]:-} == vm-run ]] || add "$name" vmrun-steps "the only job must be vm-run, found: ${VR_JOBS[*]:-none}"
+	[[ ${VR_JOBS[*]:-} == gcp-vm-run ]] || add "$name" vmrun-steps "the only job must be gcp-vm-run, found: ${VR_JOBS[*]:-none}"
 	((VR_STEPS == 3)) || add "$name" vmrun-steps "expected 3 steps (checkout, Select scripts, Run the VM scripts), found $VR_STEPS"
 	[[ ${VR_STNAME[2]:-} == 'Select scripts' ]] || add "$name" vmrun-steps "step 2 must be named Select scripts"
 	[[ ${VR_STNAME[3]:-} == 'Run the VM scripts' ]] || add "$name" vmrun-steps "step 3 must be named Run the VM scripts"
@@ -2926,7 +2948,7 @@ check_vm_run() {
 		want_check+="$sep \$RUN_${x^^} == true"
 		sep=" ||"
 	done
-	want_check+=' ]] || { echo "vm-run: tick at least one script"; exit 1; }'
+	want_check+=' ]] || { echo "gcp-vm-run: tick at least one script"; exit 1; }'
 	[[ ${VR_STR[2]:-} == "$want_check"$'\n' ]] || add "$name" vmrun-steps "step 2 run must be exactly one line: $want_check"
 	[[ $VR_OPTS == '--user 1001' ]] || add "$name" vmrun-container "container options must be exactly --user 1001, found '$VR_OPTS'"
 
@@ -2944,11 +2966,26 @@ check_vm_run() {
 		add "$name" vmrun-token "secrets.BWS_ACCESS_TOKEN must appear once, as the env: entry of the dilu-env step (found $VR_TOKN, in step $VR_TOKSTEP)"
 	fi
 
-	# vmrun-runblock (AC-007, AC-012): the run step holds only the if line, the shared lines and fi
+	# vmrun-runblock (AC-007, AC-012, AC-014): the run step holds only the template lines of each input. The
+	# template table is keyed by input name, so a new script is a test edit by design (plan "tests/repo.sh changes").
+	#   runner:            vm-setup's runner lines (CI_RUN), as in 008
+	#   tailscale, feiyi:  the header-over-stdin block of plan.md, key list from the block's own `for` line,
+	#                      script file from the input name, remote timeout from the table below
 	want=()
 	for x in "${VR_INPUTS[@]}"; do
 		want+=("if [[ \$RUN_${x^^} == true ]]; then")
-		for e in "${CI_RUN[@]}"; do want+=("${e//scripts\/vm\/runner.sh/scripts/vm/$x.sh}"); done
+		case $x in
+		runner) for e in "${CI_RUN[@]}"; do want+=("$e"); done ;;
+		tailscale | feiyi)
+			case $x in tailscale) v=180 ;; *) v=480 ;; esac
+			want+=('hdr=""' "for k in ${VR_FORKEYS[$x]:-}; do" 'v=${!k:-}')
+			want+=('[[ $v != *[[:cntrl:]]* && ${#v} -le 4096 ]] || { echo "gcp-vm-run: $k holds a control character or is over 4096 characters"; exit 1; }')
+			want+=("[[ -z \$v ]] || hdr+=\$k=\$v\$'\\n'" done)
+			want+=("printf '%s\\n%s\\n' \"\$hdr\" \"\$(<scripts/gcp-vm/$x.sh)\" |")
+			want+=("dilu-gcp-ssh --command 'sudo timeout -k 45 $v bash -c '\\''set +x; exec 2>/dev/null; while IFS= read -r l && [[ -n \$l ]]; do export \"GCPVM_IN_\$l\"; done; s=\$(cat); [[ -n \$s ]] || exit 66; exec bash -c \"\$s\"'\\'''")
+			;;
+		*) add "$name" vmrun-runblock "input $x has no run block template: a new script needs a test edit" ;;
+		esac
 		want+=(fi)
 	done
 	for ((i = 0; i < ${#want[@]} || i < ${#VR_RUNLINES[@]}; i++)); do
@@ -2959,17 +2996,110 @@ check_vm_run() {
 	done
 
 	check_vm_drift "$name" "$cit" "$text"
+	check_vm_keys "$name"
+}
+
+# vr_script_reads: fills VR_READS[<script>] once with the space-joined names that scripts/gcp-vm/<script>.sh
+# reads as GCPVM_IN_<NAME> (spec 009 FR-011). A script that is not there yet reads nothing (vmrun-script and
+# T003/T004 report it).
+declare -gA VR_READS=()
+declare -g VR_READS_DONE=0
+vr_script_reads() {
+	local s x rest names
+	((VR_READS_DONE)) && return
+	VR_READS_DONE=1
+	for x in tailscale feiyi; do
+		names=""
+		if [[ -f scripts/gcp-vm/$x.sh ]]; then
+			rest=$(<"scripts/gcp-vm/$x.sh")
+			while [[ $rest =~ GCPVM_IN_([A-Z][A-Z0-9_]*)(.*) ]]; do
+				[[ " $names " == *" ${BASH_REMATCH[1]} "* ]] || names+="${names:+ }${BASH_REMATCH[1]}"
+				rest=${BASH_REMATCH[2]}
+			done
+		fi
+		VR_READS[$x]=$names
+	done
+}
+
+# check_vm_keys NAME: the key rules of spec 009 (AC-008, AC-009, FR-010, FR-011). Needs vr_parse and vr_ci_read
+# to have run on the same text.
+check_vm_keys() {
+	local name=$1 w x k want got dup seen l
+	local -a gw
+	vr_keys_line
+	got=${VR_KEYSLINE#DILU_KEYS: }
+	got=${got//\"/}
+	read -ra gw <<<"$got"
+	# vmrun-keys: DILU_KEYS is vm-setup's six keys, then exactly the 18 keys of FR-010, in order, no duplicate
+	want=${CI_KEYS#DILU_KEYS: }
+	want=${want//\"/}
+	want="$want $vr_keys_tail"
+	got=${gw[*]:-}
+	seen=" "
+	dup=""
+	for w in "${gw[@]}"; do
+		[[ $seen == *" $w "* ]] && dup+=" $w"
+		seen+="$w "
+	done
+	[[ -z $dup ]] || add "$name" vmrun-keys "DILU_KEYS holds a duplicate:$dup"
+	[[ $got == "$want" ]] || add "$name" vmrun-keys "DILU_KEYS must be exactly vm-setup's six keys then the FR-010 keys in order: want [$want] got [$got]"
+	# every forwarded key is listed, and the lists are the contract lists (hard-coded, so widening needs a test edit)
+	for x in tailscale feiyi; do
+		[[ -n ${VR_FORKEYS[$x]:-} ]] || { add "$name" vmrun-keys "the $x block has no 'for k in <keys>; do' line"; continue; }
+		for k in ${VR_FORKEYS[$x]}; do
+			[[ " $got " == *" $k "* ]] || add "$name" vmrun-keys "the $x block forwards $k, which is not in DILU_KEYS"
+		done
+	done
+	[[ ${VR_FORKEYS[tailscale]:-} == "$vr_keys_ts" ]] || add "$name" vmrun-keys "the tailscale block must forward exactly: $vr_keys_ts (got: ${VR_FORKEYS[tailscale]:-none})"
+	[[ ${VR_FORKEYS[feiyi]:-} == "$vr_keys_feiyi" ]] || add "$name" vmrun-keys "the feiyi block must forward exactly the 17 feiyi keys of FR-010, in order (got: ${VR_FORKEYS[feiyi]:-none})"
+	# each script reads only names in its block's list (FR-011: no second allowlist on the VM, so this is the pin)
+	vr_script_reads
+	for x in tailscale feiyi; do
+		for k in ${VR_READS[$x]:-}; do
+			[[ " ${VR_FORKEYS[$x]:-} " == *" $k "* ]] || add "$name" vmrun-keys "scripts/gcp-vm/$x.sh reads GCPVM_IN_$k, which the $x block does not forward"
+		done
+	done
+	# no --command string holds a key name (AC-009)
+	for l in "${VR_RUNLINES[@]}"; do
+		[[ $l == *--command* ]] || continue
+		for k in "${gw[@]}"; do
+			[[ $l != *"$k"* ]] || add "$name" vmrun-keys "a --command string names the key $k"
+		done
+	done
+}
+
+# check_runner_caps NAME TEXT: AC-010, FR-005, FR-006 on scripts/gcp-vm/runner.sh text.
+check_runner_caps() {
+	local name=$1 text=$2 f n=0 rest
+	for f in '--memory 160m --memory-swap 512m' '--cpu-shares 128 --oom-score-adj 1000'; do
+		[[ $text == *"$f"* ]] || add "$name" runner-caps "runner.sh lacks the runner container flags: $f"
+	done
+	[[ $text =~ CONFIG_REV=6([^0-9]|$) ]] || add "$name" runner-caps "runner.sh must set CONFIG_REV=6 (a flag changed, so the revision moves)"
+	rest=$text
+	while [[ $rest == *'--memory 256m'* ]]; do
+		((n++))
+		rest=${rest#*'--memory 256m'}
+	done
+	((n == 1)) || add "$name" runner-caps "--memory 256m must stay on the registration container only, found $n times"
+	[[ $text == *'640 + 160 + 80 = 880 MB of caps on a 1 GB VM'* ]] || add "$name" runner-caps "runner.sh must name the budget: 640 + 160 + 80 = 880 MB of caps on a 1 GB VM"
 }
 
 vr_ci_file=.github/workflows/ci.yml
 ci_text=$(<"$vr_ci_file")
+vr_runner=""
+[[ -f scripts/gcp-vm/runner.sh ]] && vr_runner=$(<scripts/gcp-vm/runner.sh)
+clear_state
 if [[ -f $vr_file ]]; then
 	vr=$(<"$vr_file")
-	clear_state
 	check_vm_run "$vr_file" "$vr" "$ci_text"
 else
 	vr=""
-	msgs=("FAIL $vr_file: [vm-run-workflow] the workflow does not exist yet (spec 008 T003)")
+	msgs=("FAIL $vr_file: [vm-run-workflow] the workflow does not exist yet (spec 009 T001 renames vm-run.yml, T008 edits it)")
+fi
+if [[ -n $vr_runner ]]; then
+	check_runner_caps scripts/gcp-vm/runner.sh "$vr_runner"
+else
+	msgs+=("FAIL scripts/gcp-vm/runner.sh: [runner-caps] the script does not exist yet (spec 009 T001 renames scripts/vm, T002 sets the caps)")
 fi
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
@@ -2997,11 +3127,11 @@ vr_mut() { # name tag old new  (replaces the first match in vr)
 	vr_fail "$1" "$2" "$t"
 }
 
-# The fixtures need the real file; until T003 lands the real-file rule above is the failing one.
+# The fixtures need the real file; until T008 lands the workflow the real-file rule above is the failing one.
 if [[ -n $vr ]]; then
-	vr_pass "vm-run.yml, the real file" "$vr"
-	vr_pass "vm-run.yml, CRLF line endings" "${vr//$'\n'/$'\r\n'}"
-	vr_pass "vm-run.yml, blank lines in the run step are ignored (spec 008 T002)" "${vr/"unset GH_RUNNER_PAT"/"unset GH_RUNNER_PAT"$'\n\n          \n'}"
+	vr_pass "gcp-vm-run.yml, the real file" "$vr"
+	vr_pass "gcp-vm-run.yml, CRLF line endings" "${vr//$'\n'/$'\r\n'}"
+	vr_pass "gcp-vm-run.yml, blank lines in the run step are ignored (spec 008 T002)" "${vr/"unset GH_RUNNER_PAT"/"unset GH_RUNNER_PAT"$'\n\n          \n'}"
 
 	# 1. trigger (AC-001)
 	for vr_k in push pull_request schedule workflow_call; do
@@ -3015,19 +3145,19 @@ if [[ -n $vr ]]; then
 		vr_mut "input name $vr_k" vmrun-input $'      runner:\n' "      $vr_k:"$'\n'
 	done
 	# 8. a path in the description (critic B1)
-	vr_mut "scripts/ path in the input description" vmrun-input "description: runner.sh (" "description: scripts/vm/runner.sh ("
+	vr_mut "scripts/ path in the input description" vmrun-input "description: runner.sh (" "description: scripts/gcp-vm/runner.sh ("
 	# 3. input without env line or if block
 	vr_foo=$'\n      foo:\n        description: foo.sh (an extra script)\n        type: boolean\n        default: false'
 	vr_mut "input with no env line, term or if block" vmrun-block "        default: false" "        default: false$vr_foo"
 	vr_mut "env line without an input" vmrun-block "      RUN_RUNNER: \${{ inputs.runner }}" $'      RUN_RUNNER: ${{ inputs.runner }}\n      RUN_FOO: ${{ inputs.runner }}'
 	vr_mut "env line for another input" vmrun-block 'RUN_RUNNER: ${{ inputs.runner }}' 'RUN_RUNNER: ${{ inputs.other }}'
-	vr_mut "if block without a step-2 term" vmrun-block '[[ $RUN_RUNNER == true ]] || {' '[[ $RUN_OTHER == true ]] || {'
+	vr_mut "if block without a step-2 term" vmrun-block '$RUN_RUNNER == true ]] || {' '$RUN_OTHER == true ]] || {'
 	vr_mut "if block for the wrong input" vmrun-block 'if [[ $RUN_RUNNER == true ]]; then' 'if [[ $RUN_OTHER == true ]]; then'
 	# 4. job guard (AC-003)
 	vr_mut "job if weakened with || true" vmrun-if "if: github.ref == 'refs/heads/main'" "if: github.ref == 'refs/heads/main' || true"
 	vr_mut "job if on another branch" vmrun-if "refs/heads/main'" "refs/heads/dev'"
 	vr_mut "job if removed" vmrun-if $'    if: github.ref == \'refs/heads/main\'\n' ""
-	# 5, perms, timeout, checkout, concurrency (AC-008, AC-014)
+	# 5, perms, timeout, checkout, concurrency (AC-007, AC-008, AC-014)
 	vr_mut "environment prod" vmrun-env "environment: vm" "environment: prod"
 	vr_mut "workflow permissions write" vmrun-perms "  contents: read" "  contents: write"
 	vr_mut "job permissions with an extra scope" vmrun-perms "      contents: read" $'      contents: read\n      issues: write'
@@ -3038,7 +3168,7 @@ if [[ -n $vr ]]; then
 	vr_mut "checkout by tag" vmrun-checkout "actions/checkout@" "actions/checkout@v4 #"
 	vr_mut "another concurrency group" vmrun-concurrency "group: vm-setup" "group: vm-other"
 	vr_mut "cancel-in-progress true" vmrun-concurrency "cancel-in-progress: false" "cancel-in-progress: true"
-	# steps (AC-002, AC-007)
+	# steps (AC-005, AC-007)
 	vr_mut "step 2 calls dilu-gcp-ssh" vmrun-steps 'exit 1; }' $'exit 1; }\n          dilu-gcp-ssh --help'
 	vr_mut "step 2 check no longer exits" vmrun-steps "== true ]] || {" "== true ]] && {"
 	vr_mut "step 2 shell loses -euo pipefail" vmrun-steps "shell: bash --noprofile --norc -euo pipefail {0}" "shell: bash --noprofile --norc {0}"
@@ -3048,34 +3178,77 @@ if [[ -n $vr ]]; then
 	vr_mut "step 3 continue-on-error" vmrun-steps $'      - name: Run the VM scripts\n' $'      - name: Run the VM scripts\n        continue-on-error: true\n'
 	vr_mut "step 3 if: false" vmrun-steps $'      - name: Run the VM scripts\n' $'      - name: Run the VM scripts\n        if: false\n'
 	vr_mut "job continue-on-error" vmrun-steps $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    continue-on-error: true\n'
-	vr_mut "step 2 check ORed with true" vmrun-steps '[[ $RUN_RUNNER == true ]] || {' '[[ $RUN_RUNNER == true || true == true ]] || {'
-	vr_mut "step 2 check led by true" vmrun-steps '[[ $RUN_RUNNER == true ]] || {' 'true || [[ $RUN_RUNNER == true ]] || {'
+	vr_mut "step 2 check ORed with true" vmrun-steps '$RUN_RUNNER == true ]] || {' '$RUN_RUNNER == true || true == true ]] || {'
+	vr_mut "step 2 check led by true" vmrun-steps '[[ $RUN_TAILSCALE == true ||' 'true || [[ $RUN_TAILSCALE == true ||'
 	vr_mut "container runs as another user" vmrun-container "options: --user 1001" "options: --user 0"
-	# token, expr, github files (AC-010)
-	vr_mut "second BWS_ACCESS_TOKEN use" vmrun-token $'    env:\n      RUN_RUNNER' $'    env:\n      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}\n      RUN_RUNNER'
+	# token, expr, github files (AC-009)
+	vr_mut "second BWS_ACCESS_TOKEN use" vmrun-token $'    env:\n      RUN_TAILSCALE' $'    env:\n      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}\n      RUN_TAILSCALE'
 	# 7. input expression inside a run block
 	vr_mut "inputs expression inside a run block" vmrun-expr 'exit 1; }' $'exit 1; }\n          echo "${{ inputs.runner }}"'
 	vr_mut "inputs expression on a step env line" vmrun-expr 'BWS_ACCESS_TOKEN: ${{' 'RUN_X: ${{ inputs.runner }}'$'\n          BWS_ACCESS_TOKEN: ${{'
 	vr_mut "GITHUB_ENV write" vmrun-github-file 'exit 1; }' $'exit 1; }\n          echo x >>"$GITHUB_ENV"'
 	vr_mut "set -x" vmrun-github-file 'exit 1; }' $'exit 1; }\n          set -x'
 	vr_mut "artifact upload" vmrun-github-file "      - name: Select scripts" $'      - uses: actions/upload-artifact@v4\n      - name: Select scripts'
-	# 6. scripts (AC-009)
-	vr_mut "setup.sh named in the run step" vmrun-script '$(<scripts/vm/runner.sh)' '$(<scripts/vm/setup.sh)'
-	vr_mut "boot.sh named in the run step" vmrun-script '$(<scripts/vm/runner.sh)' '$(<scripts/vm/boot.sh)'
-	vr_mut "a script that is not a file" vmrun-script '$(<scripts/vm/runner.sh)' '$(<scripts/vm/nothere.sh)'
+	# 6. scripts (AC-009, FR-013)
+	vr_mut "setup.sh named in the run step" vmrun-script '$(<scripts/gcp-vm/runner.sh)' '$(<scripts/gcp-vm/setup.sh)'
+	vr_mut "boot.sh named in the run step" vmrun-script '$(<scripts/gcp-vm/runner.sh)' '$(<scripts/gcp-vm/boot.sh)'
+	vr_mut "a script that is not a file" vmrun-script '$(<scripts/gcp-vm/runner.sh)' '$(<scripts/gcp-vm/nothere.sh)'
 	# 10. extra lines in the run block (AC-007, AC-012)
 	vr_mut "extra echo of a secret inside the if block" vmrun-runblock "unset GH_RUNNER_PAT" $'unset GH_RUNNER_PAT\n            echo "$GCP_SA_KEY"'
 	vr_mut "comment line inside the if block" vmrun-runblock "unset GH_RUNNER_PAT" $'unset GH_RUNNER_PAT\n            # harmless'
 	vr_mut "set +e inside the if block" vmrun-runblock "unset GH_RUNNER_PAT" $'unset GH_RUNNER_PAT\n            set +e'
 	vr_mut "|| true on the online line" vmrun-runblock "gh-runner-api.sh online" "gh-runner-api.sh online || true"
-	vr_mut "line after the if block" vmrun-runblock "          fi" $'          fi\n          echo done'
+	vr_mut "line after the first if block" vmrun-runblock "          fi" $'          fi\n          echo done'
 
-	# vmrun-drift (AC-012, AC-013, AC-015): fixture 9 and the keys, shell and ci.yml-side cases
+	# --- spec 009 fixtures 1 to 12 (plan "Test plan"); the numbers are the plan's -----------------------
+	# 1 (AC-004): inputs in the order feiyi, tailscale, runner
+	vr_t=${vr/$'      tailscale:\n'/$'      @swap:\n'}
+	vr_t=${vr_t/$'      feiyi:\n'/$'      tailscale:\n'}
+	vr_t=${vr_t/$'      @swap:\n'/$'      feiyi:\n'}
+	[[ $vr_t != "$vr" ]] || { echo "FAIL self-test: fixture 1 did not change the file (bad test)"; st_fail=1; }
+	vr_fail "fixture 1: inputs in the wrong order" vmrun-input "$vr_t"
+	# 2 (AC-004): the RUN_FEIYI env line is missing
+	vr_mut "fixture 2: RUN_FEIYI env line missing" vmrun-block $'      RUN_FEIYI: ${{ inputs.feiyi }}\n' ""
+	# 3 (AC-006): the tailscale and feiyi if blocks swapped
+	vr_t=${vr/'$RUN_TAILSCALE == true ]]; then'/'$RUN_@SWAP == true ]]; then'}
+	vr_t=${vr_t/'$RUN_FEIYI == true ]]; then'/'$RUN_TAILSCALE == true ]]; then'}
+	vr_t=${vr_t/'$RUN_@SWAP == true ]]; then'/'$RUN_FEIYI == true ]]; then'}
+	[[ $vr_t != "$vr" ]] || { echo "FAIL self-test: fixture 3 did not change the file (bad test)"; st_fail=1; }
+	vr_fail "fixture 3: the feiyi block runs before the tailscale block" vmrun-order "$vr_t"
+	# 4 (AC-009): an extra echo of the value in the tailscale block
+	vr_mut "fixture 4: echo \"\$v\" in the tailscale block" vmrun-runblock 'v=${!k:-}' $'v=${!k:-}\n          echo "$v"'
+	# 5 (AC-008): a forwarded key that is not in DILU_KEYS
+	vr_mut "fixture 5: a for-list key not in DILU_KEYS" vmrun-keys 'for k in TS_AUTHKEY' 'for k in TS_AUTHKEY TS_UNLISTED'
+	# 6 (AC-008): the six leading keys reordered
+	vr_mut "fixture 6: the six vm-setup keys reordered" vmrun-keys 'DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID' 'DILU_KEYS: "GCP_PROJECT_ID GCP_SA_KEY'
+	# 7 (AC-008): a duplicate in DILU_KEYS
+	vr_mut "fixture 7: a duplicate key" vmrun-keys 'FEIYI_BACKUP_PASSPHRASE"' 'FEIYI_BACKUP_PASSPHRASE TS_AUTHKEY"'
+	# 8 (AC-009): a key name inside a --command string
+	vr_mut "fixture 8: a key name in --command" vmrun-keys 'exit 66;' 'exit 66; : TS_AUTHKEY;'
+	# 9 (FR-012): the feiyi remote timeout changed
+	vr_mut "fixture 9: feiyi timeout -k 45 480 changed" vmrun-runblock 'timeout -k 45 480' 'timeout -k 45 900'
+	# 10 (AC-014): the control-character and size check removed from the tailscale block
+	vr_chk='[[ $v != *[[:cntrl:]]* && ${#v} -le 4096 ]] || { echo "gcp-vm-run: $k holds a control character or is over 4096 characters"; exit 1; }'
+	vr_mut "fixture 10: the control-character check removed" vmrun-runblock "$vr_chk" "true"
+	# 11 (AC-007): a renamed environment
+	vr_mut "fixture 11: environment: gcp-vm" vmrun-env "environment: vm" "environment: gcp-vm"
+	# 12 (FR-001): the guard message still says vm-run
+	vr_mut "fixture 12: guard message still vm-run:" vmrun-steps 'echo "gcp-vm-run: tick at least one script"' 'echo "vm-run: tick at least one script"'
+	# extra: the other inputs in the order, the hard-coded key lists, the timeout of the tailscale block
+	vr_mut "tailscale timeout changed" vmrun-runblock 'timeout -k 45 180' 'timeout -k 45 300'
+	vr_mut "the tailscale block drops -k 45" vmrun-runblock 'timeout -k 45 180' 'timeout 180'
+	vr_mut "DILU_KEYS loses a feiyi key" vmrun-keys ' FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN' ' FEIYI_BACKUP_TURSO_TOKEN'
+	vr_mut "the empty-script guard is dropped" vmrun-runblock '[[ -n $s ]] || exit 66; ' ''
+
+	# vmrun-drift (AC-012, AC-013, AC-015): the runner block against vm-setup, and the DILU_KEYS prefix
 	vr_mut "drift: one word changed in a shared line" vmrun-drift "gh-runner-api.sh online" "gh-runner-api.sh offline"
 	vr_mut "drift: mask line changed" vmrun-drift 'echo "::add-mask::$tok"' 'echo "::mask::$tok"'
 	vr_mut "drift: one shared line removed" vmrun-drift 'exit "$vrc"' ""
-	vr_mut "drift: DILU_KEYS differs" vmrun-drift 'GH_RUNNER_REPO"' 'GH_RUNNER_REPO EXTRA_KEY"'
-	vr_fail "drift: ci.yml copy changed, vm-run.yml not" vmrun-drift "$vr" "${ci_text/"gh-runner-api.sh online"/"gh-runner-api.sh status"}"
+	vr_mut "drift: one of the six leading keys changed" vmrun-drift 'GCP_ZONE GCP_VM_NAME' 'GCP_ZONE GCP_VM_NOME'
+	vr_mut "keys: an extra key between the six and the 009 keys" vmrun-keys 'GH_RUNNER_REPO TS_AUTHKEY' 'GH_RUNNER_REPO EXTRA_KEY TS_AUTHKEY'
+	vr_fail "drift: ci.yml copy changed, gcp-vm-run.yml not" vmrun-drift "$vr" "${ci_text/"gh-runner-api.sh online"/"gh-runner-api.sh status"}"
+	vr_fail "drift: ci.yml keys changed, gcp-vm-run.yml not" vmrun-drift "$vr" "${ci_text/'GH_RUNNER_REPO"'/'GH_RUNNER_REPO EXTRA_KEY"'}"
+	[[ ${ci_text/'GH_RUNNER_REPO"'/'GH_RUNNER_REPO EXTRA_KEY"'} != "$ci_text" ]] || { echo "FAIL self-test: the ci.yml keys fixture did not change the file (bad test)"; st_fail=1; }
 	vr_fail "drift: ci.yml holds no vm-setup" vmrun-drift "$vr" "name: ci"
 	vr_fail "concurrency: ci.yml group changed" vmrun-concurrency "$vr" "${ci_text/"group: vm-setup"/"group: vm-moved"}"
 	# the mask must precede the printf that sends the value over SSH (AC-013)
@@ -3086,9 +3259,11 @@ if [[ -n $vr ]]; then
 	vr_fail "drift: mask moved after the printf line" vmrun-drift "$vr_swap"
 	[[ $vr_swap != "$vr" ]] || { echo "FAIL self-test: mask fixture did not change the file (bad test)"; st_fail=1; }
 
-	# Properties: dropping any one shared line fails both the exact-lines and the drift rule (I3, I4).
+	# Properties over the real text.
 	vr_lines=()
 	while IFS= read -r vr_l; do vr_lines+=("$vr_l"); done <<<"$vr"
+
+	# I3, I4: dropping any one shared (runner) line fails both the exact-lines and the drift rule.
 	vr_ci_read "$ci_text"
 	for vr_s in "${CI_RUN[@]}"; do
 		vr_cut=""
@@ -3101,10 +3276,70 @@ if [[ -n $vr ]]; then
 			fi
 			vr_cut+=$vr_l$'\n'
 		done
-		((vr_hit)) || { echo "FAIL self-test: shared line not found in vm-run.yml: $vr_s"; st_fail=1; continue; }
+		((vr_hit)) || { echo "FAIL self-test: shared line not found in gcp-vm-run.yml: $vr_s"; st_fail=1; continue; }
 		vr_fail "dropped shared line ($vr_s) fails vmrun-runblock" vmrun-runblock "$vr_cut"
 		vr_fail "dropped shared line ($vr_s) fails vmrun-drift" vmrun-drift "$vr_cut"
 	done
+
+	# I4 over every block: dropping any one line of the run step (tailscale, feiyi or runner) fails vmrun-runblock.
+	vr_parse "$vr"
+	vr_runlines=("${VR_RUNLINES[@]}")
+	((${#vr_runlines[@]} >= 24)) || { echo "FAIL self-test: the run step has only ${#vr_runlines[@]} lines, want the three blocks"; st_fail=1; }
+	for vr_s in "${vr_runlines[@]}"; do
+		vr_cut=""
+		vr_hit=0
+		for vr_l in "${vr_lines[@]}"; do
+			vr_trim "$vr_l"
+			if ((!vr_hit)) && [[ $REPLY == "$vr_s" ]]; then
+				vr_hit=1
+				continue
+			fi
+			vr_cut+=$vr_l$'\n'
+		done
+		((vr_hit)) || { echo "FAIL self-test: run line not found in gcp-vm-run.yml: $vr_s"; st_fail=1; continue; }
+		vr_fail "dropped run line (${vr_s:0:40}) fails vmrun-runblock" vmrun-runblock "$vr_cut"
+	done
+
+	# I5: dropping any one name from DILU_KEYS fails vmrun-keys.
+	vr_parse "$vr"
+	vr_keys_line
+	vr_kl=$VR_KEYSLINE
+	vr_inner=${vr_kl#DILU_KEYS: \"}
+	vr_inner=${vr_inner%\"}
+	read -ra vr_w <<<"$vr_inner"
+	((${#vr_w[@]} == 24)) || { echo "FAIL self-test: DILU_KEYS of gcp-vm-run.yml has ${#vr_w[@]} names, want 24"; st_fail=1; }
+	for ((vr_i = 0; vr_i < ${#vr_w[@]}; vr_i++)); do
+		vr_nk=""
+		for ((vr_j = 0; vr_j < ${#vr_w[@]}; vr_j++)); do
+			((vr_j == vr_i)) && continue
+			vr_nk+="${vr_nk:+ }${vr_w[vr_j]}"
+		done
+		vr_t=${vr/"$vr_kl"/"DILU_KEYS: \"$vr_nk\""}
+		[[ $vr_t != "$vr" ]] || { echo "FAIL self-test: DILU_KEYS fixture did not change the file (bad test)"; st_fail=1; continue; }
+		vr_fail "dropping ${vr_w[vr_i]} from DILU_KEYS fails vmrun-keys" vmrun-keys "$vr_t"
+	done
+fi
+
+# runner caps (AC-010, FR-005, FR-006): the real file passes; one mutation each fails with [runner-caps]
+rc_msgs() { # text
+	clear_state
+	check_runner_caps fixture "$1"
+	joined
+}
+rc_fail() { # name old new
+	local t=${vr_runner/"$2"/"$3"} out
+	[[ $t != "$vr_runner" ]] || { echo "FAIL self-test: $1 mutation did not change runner.sh (bad test)"; st_fail=1; return; }
+	out=$(rc_msgs "$t")
+	[[ $out == *"[runner-caps]"* ]] || { echo "FAIL self-test: $1 should fail with [runner-caps], got: ${out:-nothing}"; st_fail=1; }
+}
+if [[ -n $vr_runner ]]; then
+	# fixture 13 and 14 of the plan live in tests/vm-runner.sh as well (argv and revision); here they pin the text
+	rc_fail "fixture 13: --memory 256m back on the runner" '--memory 160m' '--memory 256m'
+	rc_fail "fixture 14: CONFIG_REV=5" 'CONFIG_REV=6' 'CONFIG_REV=5'
+	rc_fail "runner oom score lowered" '--oom-score-adj 1000' '--oom-score-adj 500'
+	rc_fail "runner cpu shares raised" '--cpu-shares 128' '--cpu-shares 1024'
+	rc_fail "runner container swap ceiling changed" '--memory-swap 512m' '--memory-swap 1g'
+	rc_fail "registration container also at 160m" '--memory 256m' '--memory 160m'
 fi
 # vm-run END
 

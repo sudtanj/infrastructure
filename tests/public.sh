@@ -27,7 +27,7 @@ re_email='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
 allow_file='.github/workflows/ci.yml'
 # Firewall allow-list (specs/002-vm-gh-runner): the three RFC 1918 block literals, spelled in full
 # dotted form, only in the two VM scripts. A host address in those ranges still fails there.
-allow_block_files=(scripts/vm/runner.sh scripts/vm/boot.sh)
+allow_block_files=(scripts/gcp-vm/runner.sh scripts/gcp-vm/boot.sh)
 allow_blocks=("10"".0.0.0/8" "172"".16.0.0/12" "192"".168.0.0/16")
 re_mapping="^[[:space:]]*(-[[:space:]]+)?$uuid[[:space:]]*>[[:space:]]*(GCP_SA_KEY|GCP_PROJECT_ID|GCP_ZONE|GCP_VM_NAME)[[:space:]]*(#.*)?\$"
 
@@ -256,7 +256,7 @@ done
 # 002 firewall allow-list: AC-017, invariant I14. The blocks pass in the two VM scripts only.
 blk10=${allow_blocks[0]} blk172=${allow_blocks[1]} blk192=${allow_blocks[2]}
 rules_line="-i docker0 -d $blk10 -j REJECT"
-for vf in scripts/vm/runner.sh scripts/vm/boot.sh; do
+for vf in scripts/gcp-vm/runner.sh scripts/gcp-vm/boot.sh; do
 	expect "block 10 allowed in $vf" "$rules_line" "$vf" ""
 	expect "block 172.16 allowed in $vf" "-i docker0 -d $blk172 -j REJECT" "$vf" ""
 	expect "block 192.168 allowed in $vf" "-i docker0 -d $blk192 -j REJECT" "$vf" ""
@@ -272,7 +272,7 @@ for vf in scripts/vm/runner.sh scripts/vm/boot.sh; do
 	expect "bare network address fails in $vf" "-d ${blk10%/8}" "$vf" private-ip
 	expect "metadata address is clean in $vf" "-d 169.254.169.254 -j REJECT" "$vf" ""
 done
-for of in README.md scripts/vm/setup.sh tests/vm-runner.sh scripts/vm/runner.sh.bak scripts/ci/gh-runner-api.sh .github/workflows/ci.yml specs/002-vm-gh-runner/plan.md; do
+for of in README.md scripts/gcp-vm/setup.sh tests/vm-runner.sh scripts/gcp-vm/runner.sh.bak scripts/ci/gh-runner-api.sh .github/workflows/ci.yml specs/002-vm-gh-runner/plan.md; do
 	expect "block 10 fails in $of" "$rules_line" "$of" private-ip
 	expect "block 172.16 fails in $of" "-d $blk172" "$of" private-ip
 	expect "block 192.168 fails in $of" "-d $blk192" "$of" private-ip
@@ -286,9 +286,9 @@ hosts=("$p10" "$p172a" "$p192")
 for ((i = 0; i < 40; i++)); do
 	pre="$(rand_pad) " suf=" $(rand_pad)"
 	b=${allow_blocks[i % 3]}
-	expect "padded block allowed (iteration $i)" "$pre$b$suf" scripts/vm/boot.sh ""
+	expect "padded block allowed (iteration $i)" "$pre$b$suf" scripts/gcp-vm/boot.sh ""
 	expect "padded block refused elsewhere (iteration $i)" "$pre$b$suf" README.md private-ip
-	expect "padded host refused in runner.sh (iteration $i)" "$pre${hosts[i % 3]}$suf" scripts/vm/runner.sh private-ip
+	expect "padded host refused in runner.sh (iteration $i)" "$pre${hosts[i % 3]}$suf" scripts/gcp-vm/runner.sh private-ip
 done
 
 if ((st_fail)); then
