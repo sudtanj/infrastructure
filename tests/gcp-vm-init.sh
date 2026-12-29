@@ -873,7 +873,7 @@ if [[ -f $ts ]]; then
 	up_call=$(call_at 'tailscale up *--auth-key*')
 	[[ -n $up_call ]] || bad "no tailscale up call with --auth-key"
 	[[ $up_call == *--auth-key=file:* ]] || bad "the key must go as --auth-key=file:<path>: $up_call"
-	for p in --advertise-exit-node --accept-routes; do
+	for p in --advertise-exit-node --accept-routes --force-reauth; do
 		[[ $up_call == *"$p"* ]] || bad "tailscale up lacks $p"
 	done
 	[[ $(<"$stublog.keyfile") == "KEYFILE $s_ts?ephemeral=false&preauthorized=true" ]] || bad "the key file did not hold the key with the persistent suffix when up read it"

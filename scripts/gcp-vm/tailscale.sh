@@ -377,7 +377,8 @@ main() {
 		[[ $ts_key != tskey-client-* || $ts_key == *\?* ]] || ts_attrs='?ephemeral=false&preauthorized=true'
 		keyfile=/run/gcp-vm-tailscale.key.$$
 		printf '%s' "$ts_key$ts_attrs" >"$keyfile"
-		if up_out=$(tailscale up --auth-key=file:"$keyfile" --hostname="$hostname" --advertise-tags="$ts_tags" --accept-dns=true --accept-routes=true --advertise-exit-node=true --timeout=60s 2>&1); then up_rc=0; else up_rc=$?; fi
+		# --force-reauth: a node left with an expired key ignores --auth-key and waits for an interactive login.
+		if up_out=$(tailscale up --auth-key=file:"$keyfile" --hostname="$hostname" --advertise-tags="$ts_tags" --accept-dns=true --accept-routes=true --advertise-exit-node=true --force-reauth --timeout=60s 2>&1); then up_rc=0; else up_rc=$?; fi
 		rm -f "$keyfile"
 		keyfile=
 		if [[ -n $up_out ]]; then redact <<<"$up_out"; fi
