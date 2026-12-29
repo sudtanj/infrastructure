@@ -395,7 +395,7 @@ main() {
 		timeout 10 docker rm -f gh-runner-diag >/dev/null 2>&1 || true
 		meta_before=$(rule_packets GHR_FW 3)
 		host_before=$(rule_packets GHR_IN 1)
-		out=$(timeout 40 docker run --rm --name gh-runner-diag --init --memory 160m --pids-limit 64 --cap-drop ALL \
+		out=$(timeout -k 5 40 docker run --rm --name gh-runner-diag --init --memory 160m --pids-limit 64 --cap-drop ALL \
 			--security-opt no-new-privileges --ipc private --read-only --entrypoint bash "$image" -c "$script") || rc=$?
 		meta_after=$(rule_packets GHR_FW 3)
 		host_after=$(rule_packets GHR_IN 1)
@@ -457,7 +457,8 @@ main() {
 				[[ $line != *"$known"* ]] || say "log: $known"
 			done
 		done
-		diagnose_probe
+		# Late in the 900 s budget, roll back first and skip the diagnosis.
+		if ((SECONDS < 700)); then diagnose_probe; fi
 	}
 
 	step=isolation
