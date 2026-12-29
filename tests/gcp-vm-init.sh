@@ -19,12 +19,20 @@ cd "${0%/*}/.." || exit 1
 ts=scripts/gcp-vm/tailscale.sh
 fy=scripts/gcp-vm/feiyi.sh
 max_bytes=98304
-dir=${TMPDIR:-/tmp}
-[[ -d $dir && -w $dir ]] || dir=$PWD
-# A noexec temp dir makes [[ -x ]] false for the stand-in tailscaled of AC-030, so probe it.
-: >"$dir/.xprobe.$$" && chmod +x "$dir/.xprobe.$$" 2>/dev/null
-[[ -x $dir/.xprobe.$$ ]] || dir=$PWD
-rm -f "$dir/.xprobe.$$" "${TMPDIR:-/tmp}/.xprobe.$$"
+# A noexec dir makes [[ -x ]] false for the stand-in tailscaled of AC-030, so take the first dir that can exec.
+dir=
+for d in "${TMPDIR:-/tmp}" "$PWD" "${HOME:-/}" /var/tmp /dev/shm; do
+	[[ -d $d && -w $d ]] || continue
+	[[ -n $dir ]] || dir=$d
+	: >"$d/.xprobe.$$" && chmod +x "$d/.xprobe.$$" 2>/dev/null
+	if [[ -x $d/.xprobe.$$ ]]; then
+		dir=$d
+		rm -f "$d/.xprobe.$$"
+		break
+	fi
+	rm -f "$d/.xprobe.$$"
+done
+[[ -n $dir ]] || dir=$PWD
 id=gi.$$
 stublog=$dir/$id.stub
 errf=$dir/$id.err
