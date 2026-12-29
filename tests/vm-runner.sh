@@ -865,7 +865,7 @@ connect 192.0.2.7:443 failed"
 	[[ $rc == 0 ]] || bad "exit $rc: $out"
 	n_ins=0
 	for c in "${calls[@]}"; do [[ $c == iptables*' -A '* ]] && ((n_ins++)); done
-	((n_ins == 14)) || bad "want want 14 rules appended again, got $n_ins"
+	((n_ins == 14)) || bad "want 14 rules appended again, got $n_ins"
 	[[ $(count 'iptables* -F *') == 2 ]] || bad "want both chains flushed once, got $(count 'iptables* -F *')"
 	a=$(idx 'docker stop gh-runner*')
 	b=$(idx 'iptables* -F *')
