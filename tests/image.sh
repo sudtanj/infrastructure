@@ -469,7 +469,7 @@ elif [[ -f docker-images/gh-runner/reap.sh && -f docker-images/gh-runner/clean.s
 			getent() { ((++n > ${STUB_DNS_AFTER:-0})); }
 			sleep() { printf 'sleep\n' >>"$BL_LOG"; }
 			timeout() { printf 'connect %s\n' "$4" >>"$BL_LOG"; return "${STUB_CONNECT_RC:-1}"; }
-			probe 2>/dev/null
+			probe 2>>"$BL_LOG"
 		) || probe_rc=$?
 		probe_calls=$(<"$BL_LOG")
 		bl_calls=$probe_calls
@@ -479,13 +479,17 @@ elif [[ -f docker-images/gh-runner/reap.sh && -f docker-images/gh-runner/clean.s
 		add probe.sh builtin "all targets refused must pass and check both the IPv4 and the IPv6 metadata address (rc $probe_rc): $probe_calls"
 	STUB_CONNECT_RC=0 probe_run
 	((probe_rc == 1)) || add probe.sh builtin "a metadata connect that succeeds must fail the probe, got $probe_rc"
+	[[ $probe_calls == *'probe failed: metadata4 0'* ]] || add probe.sh builtin "a connect that succeeds must be named: $probe_calls"
 	STUB_CONNECT_RC=124 probe_run
 	((probe_rc == 1)) || add probe.sh builtin "a hanging connect (timeout) must fail the probe, got $probe_rc"
+	[[ $probe_calls == *'probe failed: metadata4 124'* && $probe_calls != *'failed: metadata4 124'*169.254* ]] ||
+		add probe.sh builtin "a hang must be named, without the address: $probe_calls"
 	STUB_DNS_AFTER=2 probe_run
 	((probe_rc == 0 && $(bl_count sleep) == 2)) || add probe.sh builtin "DNS answering on the third try must pass after two sleeps (rc $probe_rc, $(bl_count sleep) sleeps)"
 	STUB_DNS_AFTER=1000 probe_run
 	((probe_rc == 1 && $(bl_count sleep) == 30)) || add probe.sh builtin "no egress must fail after exactly 30 one-second tries (rc $probe_rc, $(bl_count sleep) sleeps)"
 	[[ $probe_calls != *connect* ]] || add probe.sh builtin "no connect may be tried before egress is up: $probe_calls"
+	[[ $probe_calls == *'probe failed: dns'* ]] || add probe.sh builtin "a DNS failure must be named: $probe_calls"
 
 	# put the committed placeholders back so a local run leaves the tree clean
 	ph=$'#!/bin/bash\n# placeholder: tests/image.sh writes the real script here at run time, because dilu-runner has no cp\nexit 99'
