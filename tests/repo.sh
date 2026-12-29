@@ -2898,6 +2898,7 @@ check_vm_drift() {
 check_vm_run() {
 	local name=$1 text=$2 cit=$3 f rest ln x e v i s unq
 	local ins="" envl="" terms="" ifs="" want_check sep
+	local cmode cenv cins
 	local -a want=()
 	vr_parse "$text"
 	for f in "${VR_FIND[@]}"; do
@@ -2926,6 +2927,17 @@ check_vm_run() {
 	[[ $ins == "tailscale feiyi runner" ]] || add "$name" vmrun-input "the inputs must be exactly tailscale feiyi runner, in that order, found [$ins]"
 
 	# vmrun-call (AC-006): the workflow_call inputs repeat the dispatch inputs, boolean and default false
+	# tailscale_update_only is a mode flag of the tailscale block, not a script: it is a workflow_call input only,
+	# pinned here and by its RUN_ env line below, and the other rules read the inputs without it.
+	cmode=0
+	cins=()
+	for x in "${VR_CINPUTS[@]}"; do
+		if [[ $x == tailscale_update_only ]]; then ((++cmode)); else cins+=("$x"); fi
+	done
+	((cmode == 1)) || add "$name" vmrun-call "workflow_call must hold the input tailscale_update_only once, found $cmode"
+	[[ ${VR_CTYPE[tailscale_update_only]:-} == boolean ]] || add "$name" vmrun-call "workflow_call input tailscale_update_only must be type: boolean, found '${VR_CTYPE[tailscale_update_only]:-}'"
+	[[ ${VR_CDEF[tailscale_update_only]:-} == false ]] || add "$name" vmrun-call "workflow_call input tailscale_update_only must default to false, found '${VR_CDEF[tailscale_update_only]:-}'"
+	VR_CINPUTS=("${cins[@]}")
 	[[ ${VR_CINPUTS[*]:-} == "$ins" ]] || add "$name" vmrun-call "the workflow_call inputs must be [$ins] in that order, found [${VR_CINPUTS[*]:-}]"
 	for x in "${VR_CINPUTS[@]}"; do
 		[[ ${VR_CTYPE[$x]:-} == boolean ]] || add "$name" vmrun-call "workflow_call input $x must be type: boolean, found '${VR_CTYPE[$x]:-}'"
@@ -2933,8 +2945,13 @@ check_vm_run() {
 	done
 
 	# vmrun-block (AC-004, AC-009): input, RUN_ env line, step-2 term and step-3 if line agree, in order
+	cenv=0
 	for e in "${VR_ENVS[@]}"; do
-		if [[ $e =~ ^RUN_([A-Z]+):[[:space:]]*(.*)$ ]]; then
+		if [[ $e =~ ^RUN_TAILSCALE_UPDATE_ONLY:[[:space:]]*(.*)$ ]]; then
+			((++cenv))
+			unwrap_expr "${BASH_REMATCH[1]}"
+			[[ $REPLY == inputs.tailscale_update_only ]] || add "$name" vmrun-block 'env line RUN_TAILSCALE_UPDATE_ONLY must be ${{ inputs.tailscale_update_only }}'
+		elif [[ $e =~ ^RUN_([A-Z]+):[[:space:]]*(.*)$ ]]; then
 			x=${BASH_REMATCH[1],,}
 			unwrap_expr "${BASH_REMATCH[2]}"
 			[[ $REPLY == "inputs.$x" ]] || add "$name" vmrun-block "env line RUN_${x^^} must be \${{ inputs.$x }}"
@@ -2943,6 +2960,7 @@ check_vm_run() {
 			add "$name" vmrun-block "job env may hold only RUN_<INPUT> lines, found: $e"
 		fi
 	done
+	((cenv == 1)) || add "$name" vmrun-block "job env must hold one RUN_TAILSCALE_UPDATE_ONLY line, found $cenv"
 	for x in "${VR_TERMS[@]}"; do terms+="${terms:+ }$x"; done
 	for x in "${VR_IFS[@]}"; do ifs+="${ifs:+ }$x"; done
 	vr_lists "$name" "env line" "$ins" "$envl"
@@ -3017,6 +3035,7 @@ check_vm_run() {
 			want+=('hdr=""' "for k in ${VR_FORKEYS[$x]:-}; do" 'v=${!k:-}')
 			want+=('[[ $v != *[[:cntrl:]]* && ${#v} -le 4096 ]] || { echo "gcp-vm-run: $k holds a control character or is over 4096 characters"; exit 1; }')
 			want+=("[[ -z \$v ]] || hdr+=\$k=\$v\$'\\n'" done)
+			[[ $x == tailscale ]] && want+=("[[ \$RUN_TAILSCALE_UPDATE_ONLY != true ]] || hdr+=\$'TAILSCALE_UPDATE_ONLY=1\\n'")
 			want+=("printf '%s\\n%s\\n' \"\$hdr\" \"\$(<scripts/gcp-vm/$x.sh)\" |")
 			want+=("dilu-gcp-ssh --command 'sudo timeout -k 45 $v bash -c '\\''set +x; exec 2>/dev/null; while IFS= read -r l && [[ -n \$l ]]; do export \"GCPVM_IN_\$l\"; done; s=\$(cat); [[ -n \$s ]] || exit 66; exec bash -c \"\$s\"'\\'''")
 			;;
@@ -3092,8 +3111,9 @@ check_vm_keys() {
 	# each script reads only names in its block's list (FR-011: no second allowlist on the VM, so this is the pin)
 	vr_script_reads
 	for x in tailscale feiyi; do
+		# TAILSCALE_UPDATE_ONLY is a mode flag the tailscale block adds itself, not a key from DILU_KEYS
 		for k in ${VR_READS[$x]:-}; do
-			[[ " ${VR_FORKEYS[$x]:-} " == *" $k "* ]] || add "$name" vmrun-keys "scripts/gcp-vm/$x.sh reads GCPVM_IN_$k, which the $x block does not forward"
+			[[ $k == TAILSCALE_UPDATE_ONLY || " ${VR_FORKEYS[$x]:-} " == *" $k "* ]] || add "$name" vmrun-keys "scripts/gcp-vm/$x.sh reads GCPVM_IN_$k, which the $x block does not forward"
 		done
 	done
 	# no --command string holds a key name (AC-009)
@@ -3283,6 +3303,18 @@ if [[ -n $vr ]]; then
 	vr_mut "DILU_KEYS loses a feiyi key" vmrun-keys ' FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN' ' FEIYI_BACKUP_TURSO_TOKEN'
 	vr_mut "the empty-script guard is dropped" vmrun-runblock '[[ -n $s ]] || exit 66; ' ''
 
+	# the update-only mode flag: a workflow_call input, one RUN_ env line, one header line in the tailscale block
+	vr_uo='[[ $RUN_TAILSCALE_UPDATE_ONLY != true ]] || hdr+=$'\''TAILSCALE_UPDATE_ONLY=1\n'\'
+	vr_ui=$'      tailscale_update_only:\n        type: boolean\n        default: false'
+	vr_mut "update-only input removed" vmrun-call "$vr_ui" ""
+	vr_mut "update-only input defaults to true" vmrun-call "$vr_ui" $'      tailscale_update_only:\n        type: boolean\n        default: true'
+	vr_mut "update-only input is a string" vmrun-call "$vr_ui" $'      tailscale_update_only:\n        type: string\n        default: false'
+	vr_mut "update-only env line removed" vmrun-block $'      RUN_TAILSCALE_UPDATE_ONLY: ${{ inputs.tailscale_update_only }}\n' ""
+	vr_mut "update-only env line reads another input" vmrun-block 'RUN_TAILSCALE_UPDATE_ONLY: ${{ inputs.tailscale_update_only }}' 'RUN_TAILSCALE_UPDATE_ONLY: ${{ inputs.runner }}'
+	vr_mut "update-only header line dropped" vmrun-runblock "$vr_uo" "true"
+	vr_mut "update-only header always sent" vmrun-runblock '$RUN_TAILSCALE_UPDATE_ONLY != true ]] || ' ""
+	vr_mut "update-only header sent as a key" vmrun-runblock "TAILSCALE_UPDATE_ONLY=1" "TAILSCALE_UPDATE_ONLY=true"
+
 	# vmrun-drift (AC-012, AC-013, AC-015): the runner block against vm-setup, and the DILU_KEYS prefix
 	vr_mut "drift: one word changed in a shared line" vmrun-drift "gh-runner-api.sh online" "gh-runner-api.sh offline"
 	vr_mut "drift: mask line changed" vmrun-drift 'echo "::add-mask::$tok"' 'echo "::mask::$tok"'
@@ -3392,7 +3424,7 @@ fi
 tsu_file=.github/workflows/gcp-vm-tailscale-update.yml
 tsu_cron='17 20 * * 6'
 tsu_uses=./.github/workflows/gcp-vm-run.yml
-tsu_with='tailscale: true|feiyi: false|runner: false|'
+tsu_with='tailscale: true|feiyi: false|runner: false|tailscale_update_only: true|'
 
 # check_tsu NAME TEXT: the tags are tsu-shape, tsu-trigger, tsu-cron, tsu-call and tsu-perms.
 check_tsu() {
@@ -3448,7 +3480,7 @@ check_tsu() {
 	[[ $n_cron == 1 && $cron == "$tsu_cron" ]] || add "$name" tsu-cron "the one cron must be '$tsu_cron', found $n_cron: '$cron'"
 	((njobs == 1)) || add "$name" tsu-call "the workflow needs exactly one job, found $njobs"
 	[[ $uses == "$tsu_uses" ]] || add "$name" tsu-call "the job must use $tsu_uses, found '$uses'"
-	[[ $with == "$tsu_with" ]] || add "$name" tsu-call "with: must be exactly tailscale: true, feiyi: false, runner: false, found '$with'"
+	[[ $with == "$tsu_with" ]] || add "$name" tsu-call "with: must be exactly tailscale: true, feiyi: false, runner: false, tailscale_update_only: true, found '$with'"
 	[[ $secrets == inherit ]] || add "$name" tsu-call "the job must set secrets: inherit (the caller passes the environment secret), found '$secrets'"
 	[[ -z $jother ]] || add "$name" tsu-call "the job may hold only permissions, uses, with and secrets, found:$jother"
 	[[ $wperm == 'contents: read|' ]] || add "$name" tsu-perms "workflow permissions must be contents: read only, found '$wperm'"
@@ -3506,6 +3538,8 @@ if [[ -n $tsu ]]; then
 	tsu_mut "tailscale off" tsu-call "tailscale: true" "tailscale: false"
 	tsu_mut "feiyi on" tsu-call "feiyi: false" "feiyi: true"
 	tsu_mut "runner on" tsu-call "runner: false" "runner: true"
+	tsu_mut "update-only off" tsu-call "tailscale_update_only: true" "tailscale_update_only: false"
+	tsu_mut "update-only line dropped" tsu-call $'      tailscale_update_only: true\n' ""
 	tsu_mut "a fourth with key" tsu-call "      runner: false" $'      runner: false\n      extra: true'
 	tsu_mut "feiyi line dropped" tsu-call $'      feiyi: false\n' ""
 	tsu_mut "another reusable workflow" tsu-call "uses: ./.github/workflows/gcp-vm-run.yml" "uses: ./.github/workflows/ci.yml"

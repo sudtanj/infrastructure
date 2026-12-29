@@ -26,6 +26,9 @@ on:
       runner:
         type: boolean
         default: false
+      tailscale_update_only:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,6 +48,7 @@ jobs:
       RUN_TAILSCALE: ${{ inputs.tailscale }}
       RUN_FEIYI: ${{ inputs.feiyi }}
       RUN_RUNNER: ${{ inputs.runner }}
+      RUN_TAILSCALE_UPDATE_ONLY: ${{ inputs.tailscale_update_only }}
     container:
       image: docker.io/sudtanj/dilu-runner@sha256:a4cb0ccbda5de17336bda986caa9cf18615404608c9de047e3b151a9a9cab16c
       options: --user 1001
@@ -71,6 +75,7 @@ jobs:
               [[ $v != *[[:cntrl:]]* && ${#v} -le 4096 ]] || { echo "gcp-vm-run: $k holds a control character or is over 4096 characters"; exit 1; }
               [[ -z $v ]] || hdr+=$k=$v$'\n'
             done
+            [[ $RUN_TAILSCALE_UPDATE_ONLY != true ]] || hdr+=$'TAILSCALE_UPDATE_ONLY=1\n'
             printf '%s\n%s\n' "$hdr" "$(<scripts/gcp-vm/tailscale.sh)" |
               dilu-gcp-ssh --command 'sudo timeout -k 45 180 bash -c '\''set +x; exec 2>/dev/null; while IFS= read -r l && [[ -n $l ]]; do export "GCPVM_IN_$l"; done; s=$(cat); [[ -n $s ]] || exit 66; exec bash -c "$s"'\'''
           fi

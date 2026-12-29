@@ -12,9 +12,11 @@ main() {
 	# Header values are copied out and unset before any child process starts, so no child sees a header name.
 	ts_key=${GCPVM_IN_TAILSCALE_OAUTH_CLIENT_SECRET:-}
 	ts_tags=${GCPVM_IN_TAILSCALE_TAGS:-}
+	update_only=${GCPVM_IN_TAILSCALE_UPDATE_ONLY:-}
 	unset "${!GCPVM_IN_@}"
 	[[ $ts_key != - ]] || ts_key=
 	[[ $ts_tags != - ]] || ts_tags=
+	[[ $update_only == 1 ]] || update_only=
 	exec 9>/run/gcp-vm-tailscale.lock || { echo "gcp-vm-tailscale: cannot open lock (run as root)"; exit 1; }
 	flock -n 9 || { echo "gcp-vm-tailscale: busy"; exit 75; }
 	# A SIGKILL skips the EXIT trap and leaves its key file behind.
@@ -24,7 +26,7 @@ main() {
 	{ IFS= read -r -N 1048577 _ <"$log"; } 2>/dev/null && : >"$log"
 	exec 3>&1 >>"$log" 2>&1
 	say() { printf 'gcp-vm-tailscale: %s\n' "$*" >&3 || true; }
-	step=start action=none updating=0 fail=0 bindir= keyfile= tgz= sj= state=
+	step=start action=none updating=0 prechecked=0 checked=0 fail=0 bindir= keyfile= tgz= sj= state=
 	set -euo pipefail
 	set -o errtrace
 
@@ -95,6 +97,43 @@ main() {
 		say "interrupted during $step"
 		exit 143
 	}
+	# read_installed sets installed (empty when there is no working binary) and fresh (a check ended well lately).
+	read_installed() {
+		installed=
+		if [[ -x $bindir/tailscaled ]]; then
+			installed=$(tailscale version 2>/dev/null) || installed=
+			installed=${installed%%$'\n'*}
+		fi
+		fresh=0
+		if [[ -n $installed && -r $stamp ]]; then
+			read -r last <"$stamp" || last=0
+			printf -v now '%(%s)T' -1
+			if [[ $last =~ ^[0-9]+$ ]] && ((now - last < check_minutes * 60)); then fresh=1; fi
+		fi
+	}
+	# check_latest reads the published version once and sets checked, action, latest and tgz_name.
+	check_latest() {
+		json=$(fetch -fsS -m 20 "$base/?mode=json") || json=
+		tgz_name=
+		latest=
+		if [[ $json =~ $re_tarball ]]; then
+			tgz_name=${BASH_REMATCH[1]}
+			latest=${BASH_REMATCH[2]}
+		fi
+		if [[ -n $tgz_name ]]; then
+			checked=1
+			if [[ -z $installed ]]; then
+				action=install
+			elif [[ $installed != "$latest" ]]; then
+				action=update
+			fi
+		elif [[ -n $installed ]]; then
+			warn "cannot determine the latest version; keeping the installed one"
+		else
+			say "binary failed: cannot determine the latest version"
+			exit 1
+		fi
+	}
 	trap on_exit EXIT
 	trap 'say "failed $step line $LINENO"' ERR
 	trap on_signal TERM HUP INT
@@ -118,6 +157,30 @@ main() {
 		fi
 	done
 	PATH=$bindir:$PATH
+	stamp=$bindir/.last-check
+
+	# Update-only runs read the version before any step that can change the host and stop when nothing is due.
+	if [[ -n $update_only ]]; then
+		step=version
+		read_installed
+		if [[ -n $installed ]]; then
+			if ((fresh)); then
+				say "update skipped: checked recently"
+				exit 0
+			fi
+			check_latest
+			prechecked=1
+			if ((!checked)); then
+				say "update skipped: cannot determine the latest version"
+				exit 0
+			fi
+			if [[ $action == none ]]; then
+				{ printf '%(%s)T\n' -1 >"$stamp"; } 2>/dev/null || true
+				say "update skipped: already latest"
+				exit 0
+			fi
+		fi
+	fi
 
 	# Nothing below changes the host until the node is logged in or a key is there to log it in.
 	step=precheck
@@ -184,41 +247,8 @@ main() {
 	fi
 
 	step=binary
-	stamp=$bindir/.last-check
-	installed=
-	if [[ -x $bindir/tailscaled ]]; then
-		installed=$(tailscale version 2>/dev/null) || installed=
-		installed=${installed%%$'\n'*}
-	fi
-	fresh=0
-	if [[ -n $installed && -r $stamp ]]; then
-		read -r last <"$stamp" || last=0
-		printf -v now '%(%s)T' -1
-		if [[ $last =~ ^[0-9]+$ ]] && ((now - last < check_minutes * 60)); then fresh=1; fi
-	fi
-	checked=0
-	if ((!fresh)); then
-		json=$(fetch -fsS -m 20 "$base/?mode=json") || json=
-		tgz_name=
-		latest=
-		if [[ $json =~ $re_tarball ]]; then
-			tgz_name=${BASH_REMATCH[1]}
-			latest=${BASH_REMATCH[2]}
-		fi
-		if [[ -n $tgz_name ]]; then
-			checked=1
-			if [[ -z $installed ]]; then
-				action=install
-			elif [[ $installed != "$latest" ]]; then
-				action=update
-			fi
-		elif [[ -n $installed ]]; then
-			warn "cannot determine the latest version; keeping the installed one"
-		else
-			say "binary failed: cannot determine the latest version"
-			exit 1
-		fi
-	fi
+	read_installed
+	if ((!fresh && !prechecked)); then check_latest; fi
 	# The stamp only saves a request, so a failed write is not an error. It is written after a check
 	# that ended well, never after a failed fetch or install.
 	if [[ $action == none ]]; then

@@ -167,9 +167,11 @@ Each script also keeps a log on the VM.
 The `gcp-vm-tailscale-update` workflow runs `tailscale.sh` every Sunday at 03:17 WIB (`17 20 * * 6`, Saturday
 20:17 UTC). It calls `gcp-vm-run` as a reusable workflow with only `tailscale` ticked, so it loads the four GCP
 keys and the two Tailscale keys and nothing else. It shares the `vm-setup` concurrency group: a scheduled run
-waits behind a deploy and never runs beside one. A node that is already current prints `binary unchanged` and
-`tailscaled` is not restarted. To run it now, open Actions, pick `gcp-vm-tailscale-update`, click Run workflow
-on `main`.
+waits behind a deploy and never runs beside one. The weekly run changes nothing on a VM that is already on the
+latest version: it reads the version, prints `update skipped: already latest` and exits, with no restart, no
+unit, sysctl or DNS write, and no `tailscale set` or `tailscale up`. If it cannot read the latest version it
+skips and exits 0. A manual `gcp-vm-run` with `tailscale` ticked still converges in full. To run the weekly
+check now, open Actions, pick `gcp-vm-tailscale-update`, click Run workflow on `main`.
 
 The caller sets `secrets: inherit` so the called job can read `BWS_ACCESS_TOKEN`. That token lives only in the
 `vm` environment, and GitHub's docs don't say whether `inherit` covers environment-only secrets. If a run fails
