@@ -518,8 +518,8 @@ fw_jump='-p tcp --dport 6768 -j GCPVM_FEIYI'
 if [[ -f $fy ]]; then
 	fyc=$(make_copy "$fy")
 
-	t AC-015 "PASEO_PASSWORD empty, '-', 23 characters: exit non-zero naming the key, no docker or iptables call (L2)"
-	for v in '' '-' "${s_pw:0:23}"; do
+	t AC-015 "PASEO_PASSWORD empty or '-': exit non-zero naming the key, no docker or iptables call (L2)"
+	for v in '' '-'; do
 		state_reset
 		fy_in
 		IN[PASEO_PASSWORD]=$v
@@ -529,12 +529,12 @@ if [[ -f $fy ]]; then
 		[[ $(idx 'docker*') == -1 && $(idx 'iptables*') == -1 ]] || bad "password '${v:0:5}': a docker or iptables call was made"
 		[[ $out != *"$s_pw"* ]] || bad "the password was printed"
 	done
-	t AC-015 "PASEO_PASSWORD of 24 characters passes the input step"
+	t AC-015 "PASEO_PASSWORD of one character passes the input step (no length rule)"
 	state_reset
 	fy_in
-	IN[PASEO_PASSWORD]=${s_pw:0:24}
+	IN[PASEO_PASSWORD]=${s_pw:0:1}
 	run_copy "$fyc"
-	((rc == 0)) || bad "24 characters: exit $rc: $out"
+	((rc == 0)) || bad "one character: exit $rc: $out"
 	t AC-015 "CODEX_API_KEY or GH_TOKEN empty or '-': exit non-zero naming it, no docker call"
 	for k in CODEX_API_KEY GH_TOKEN; do
 		for v in '' '-'; do
