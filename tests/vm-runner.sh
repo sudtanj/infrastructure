@@ -765,6 +765,31 @@ connect 192.0.2.7:443 failed"
 	[[ $rc != 0 && $(idx 'iptables* -F *') == -1 ]] || bad "an unanswered docker ps was read as stopped (rc $rc): $out"
 	unset STUB_MISSING STUB_STOP_FAIL STUB_PS_FAIL
 
+	t AC-026 "every docker run resolves through the metadata resolver, not the host's MagicDNS"
+	runs=0
+	# resolver_on_runs: counts the docker run calls of the last script run and fails any without the resolver
+	resolver_on_runs() {
+		for c in "${calls[@]}"; do
+			[[ $c == 'docker run '* ]] || continue
+			((runs++))
+			[[ $c == *' --dns 169.254.169.254 --dns-search . '* ]] || bad "a container without the metadata resolver: $c"
+		done
+	}
+	absent
+	STUB_EXEC_RC=1 run_copy "$text"
+	resolver_on_runs
+	present
+	RT= RR= run_copy "$text"
+	resolver_on_runs
+	((runs == 4)) || bad "want the register, runner, diagnosis and registration-check runs, saw $runs"
+	unset STUB_EXEC_RC
+
+	t AC-003 "a running container created before the resolver flag is replaced once"
+	present
+	STUB_LABEL=6 RT= RR= run_copy "$text"
+	[[ $rc == 0 && $(count 'docker run -d*--dns 169.254.169.254 --dns-search . *') == 1 && $(idx 'docker rename gh-runner gh-runner-old*') != -1 ]] ||
+		bad "the old container kept the host's resolver (rc $rc): $out"
+
 	t AC-004 "the flock stub answering 1: exit 75, 'vm-runner: busy', no docker call (I15)"
 	STUB_FLOCK_RC=1 run_copy "$text"
 	[[ $rc == 75 ]] || bad "exit $rc, want 75"
@@ -1013,7 +1038,7 @@ check_argv() {
 		' --cpus 1 ' ' --cpu-shares 128 ' ' --oom-score-adj 1000 ' ' --pids-limit ' ' --cap-drop ALL ' ' --security-opt no-new-privileges ' ' --read-only '
 		' --log-driver local ' ' --log-opt max-size=' ' --log-opt max-file=' ' -v gh-runner-state:/state:ro '
 		' -v gh-runner-work:/home/runner/_work ' ' --tmpfs /tmp:' ' --tmpfs /home/runner/_diag:' ' -e HOME=/home/runner/_work/_home '
-		' --label io.gh-runner.rev=' ' --stop-timeout 30 ' ' --ipc private ' ' --ulimit nofile=8192:8192 '
+		' --label io.gh-runner.rev=' ' --stop-timeout 30 ' ' --ipc private ' ' --ulimit nofile=8192:8192 ' ' --dns 169.254.169.254 --dns-search . '
 	)
 	for p in "${need[@]}"; do
 		[[ $a == *"$p"* ]] || { echo "FAIL $name: [argv] lacks:$p"; fail=1; }
@@ -1031,7 +1056,7 @@ check_argv() {
 	((n_v == 2)) || { echo "FAIL $name: [argv] want exactly two -v, found $n_v"; fail=1; }
 }
 
-good_argv="docker run -d --name gh-runner --init --restart unless-stopped --memory 160m --memory-swap 512m --cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
+good_argv="docker run -d --name gh-runner --dns 169.254.169.254 --dns-search . --init --restart unless-stopped --memory 160m --memory-swap 512m --cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
 argv_mut() { # name old new: the mutated argv must produce a message
 	local t=${good_argv/"$2"/"$3"} before=$fail
 	[[ $t == "$good_argv" ]] && { echo "FAIL self-test: $1 did not change the fixture"; fail=1; return; }
@@ -1086,13 +1111,13 @@ if [[ -f $runner ]]; then
 	if [[ -n $run_call ]]; then check_argv "$runner" "$run_call"; else bad "no docker run -d call for gh-runner"; fi
 	[[ $run_call == *"$img_ref"* ]] || bad "the run container does not use the pinned image reference"
 	[[ $run_call == *' --tmpfs /tmp:rw,exec,nosuid,size=32m '* ]] || bad "/tmp tmpfs must be size=32m: $run_call"
-	[[ $rev == 6 ]] || bad "CONFIG_REV is $rev, want 6 (spec 009 FR-006: the memory cap changed)"
+	[[ $rev == 7 ]] || bad "CONFIG_REV is $rev, want 7 (the containers gained --dns)"
 	[[ $run_call == *' --memory 160m --memory-swap 512m '* && $run_call == *' --cpu-shares 128 '* && $run_call == *' --oom-score-adj 1000 '* ]] || bad "AC-010: the runner container must have --memory 160m --memory-swap 512m --cpu-shares 128 --oom-score-adj 1000: $run_call"
-	# fixture 14: the revision check refuses CONFIG_REV=5 in the script text
-	[[ $runner_text =~ CONFIG_REV=6([^0-9]|$) ]] || bad "runner.sh must hold CONFIG_REV=6"
-	old_text=${runner_text/CONFIG_REV=6/CONFIG_REV=5}
-	[[ $old_text != "$runner_text" && ! $old_text =~ CONFIG_REV=6([^0-9]|$) ]] || bad "fixture 14: CONFIG_REV=5 should fail the revision check"
-	[[ $boot_rev_expected == 7 ]] || bad "BOOT_REV_EXPECTED is $boot_rev_expected, want 7"
+	# fixture 14: the revision check refuses CONFIG_REV=6 in the script text
+	[[ $runner_text =~ CONFIG_REV=7([^0-9]|$) ]] || bad "runner.sh must hold CONFIG_REV=7"
+	old_text=${runner_text/CONFIG_REV=7/CONFIG_REV=6}
+	[[ $old_text != "$runner_text" && ! $old_text =~ CONFIG_REV=7([^0-9]|$) ]] || bad "fixture 14: CONFIG_REV=6 should fail the revision check"
+	[[ $boot_rev_expected == 8 ]] || bad "BOOT_REV_EXPECTED is $boot_rev_expected, want 8"
 
 	t AC-026 "the fourteen rules have the same text in runner.sh and boot.sh"
 	for p in "${fw_all[@]}"; do
@@ -1138,7 +1163,7 @@ if [[ -f $boot ]]; then
 	trunc_check "$boot" "$btext"
 	barg=1
 	[[ $btext =~ BOOT_REV=([0-9]+) ]] && barg=${BASH_REMATCH[1]} || bad "boot.sh has no BOOT_REV=<n>"
-	[[ $barg == 7 ]] || bad "BOOT_REV is $barg, want 7"
+	[[ $barg == 8 ]] || bad "BOOT_REV is $barg, want 8"
 	[[ $barg == "$boot_rev_expected" ]] || bad "BOOT_REV $barg differs from BOOT_REV_EXPECTED $boot_rev_expected in runner.sh"
 	bcopy=$(make_copy "$boot")
 	boot_present() { export STUB_CONTAINER=1 STUB_RUNNING=false; }

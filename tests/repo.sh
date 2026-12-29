@@ -3134,7 +3134,7 @@ check_runner_caps() {
 	for f in '--memory 160m --memory-swap 512m' '--cpu-shares 128 --oom-score-adj 1000'; do
 		[[ $text == *"$f"* ]] || add "$name" runner-caps "runner.sh lacks the runner container flags: $f"
 	done
-	[[ $text =~ CONFIG_REV=6([^0-9]|$) ]] || add "$name" runner-caps "runner.sh must set CONFIG_REV=6 (a flag changed, so the revision moves)"
+	[[ $text =~ CONFIG_REV=7([^0-9]|$) ]] || add "$name" runner-caps "runner.sh must set CONFIG_REV=7 (a flag changed, so the revision moves)"
 	rest=$text
 	while [[ $rest == *'--memory 256m'* ]]; do
 		((n++))
@@ -3434,7 +3434,7 @@ rc_fail() { # name old new
 if [[ -n $vr_runner ]]; then
 	# fixture 13 and 14 of the plan live in tests/vm-runner.sh as well (argv and revision); here they pin the text
 	rc_fail "fixture 13: --memory 256m back on the runner" '--memory 160m' '--memory 256m'
-	rc_fail "fixture 14: CONFIG_REV=5" 'CONFIG_REV=6' 'CONFIG_REV=5'
+	rc_fail "fixture 14: CONFIG_REV=6" 'CONFIG_REV=7' 'CONFIG_REV=6'
 	rc_fail "runner oom score lowered" '--oom-score-adj 1000' '--oom-score-adj 500'
 	rc_fail "runner cpu shares raised" '--cpu-shares 128' '--cpu-shares 1024'
 	rc_fail "runner container swap ceiling changed" '--memory-swap 512m' '--memory-swap 1g'

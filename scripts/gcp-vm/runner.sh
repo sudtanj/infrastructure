@@ -59,7 +59,11 @@ main() {
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
 	# Memory caps: 640 + 160 + 80 = 880 MB of caps on a 1 GB VM (feiyi 640m, this runner 160m, tailscaled 80M).
 	local image="ghcr.io/sudtanj/gh-runner@sha256:bd41e87bc94edb93991d1bdf612530c629fbf393d0ce7696272d465f9604dd27"
-	local CONFIG_REV=6 BOOT_REV_EXPECTED=7
+	local CONFIG_REV=7 BOOT_REV_EXPECTED=8
+	# The host's resolver is MagicDNS (tailscale --accept-dns), which Docker would copy into each container and
+	# which the tailscale0 drop cuts off. The GCP metadata resolver is the one address the firewall lets DNS reach.
+	# --dns-search . keeps the host's search domains, the tailnet name among them, out of job containers.
+	local -a dns=(--dns 169.254.169.254 --dns-search .)
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
 	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition swap_mib=2048
 	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
@@ -327,7 +331,7 @@ main() {
 	local exists=0 running=false
 	running=$(timeout 60 docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) && exists=1
 	if [[ -z $token ]]; then
-		timeout 60 docker run --rm --entrypoint test -v "$state_vol:/state:ro" "$image" -f /state/.runner >/dev/null 2>&1 ||
+		timeout 60 docker run --rm "${dns[@]}" --entrypoint test -v "$state_vol:/state:ro" "$image" -f /state/.runner >/dev/null 2>&1 ||
 			{ say "not registered and no token"; exit 1; }
 		say "$step unchanged"
 	else
@@ -341,7 +345,7 @@ main() {
 		# Drop LD_LIBRARY_PATH when the pin moves to an image that calls Runner.Listener directly.
 		local rc=0
 		out=$(printf '%s\n%s\n' "$token" "$repo" |
-			timeout 60 docker run --rm -i --user 0 -e RUNNER_ALLOW_RUNASROOT=1 -e LD_LIBRARY_PATH=/no-libicu \
+			timeout 60 docker run --rm -i "${dns[@]}" --user 0 -e RUNNER_ALLOW_RUNASROOT=1 -e LD_LIBRARY_PATH=/no-libicu \
 				--cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges --memory 256m --pids-limit 128 \
 				-v "$state_vol:/state" "$image" register 2>&1) || rc=$?
 		if ((rc)); then
@@ -383,7 +387,7 @@ main() {
 			timeout 60 docker rename "$name" gh-runner-old
 			phase=2
 		fi
-		timeout 60 docker run -d --name "$name" --init --restart unless-stopped --memory 160m --memory-swap 512m \
+		timeout 60 docker run -d --name "$name" "${dns[@]}" --init --restart unless-stopped --memory 160m --memory-swap 512m \
 			--cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges \
 			--ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m \
 			--tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home \
@@ -442,7 +446,7 @@ main() {
 		meta_before=$(rule_packets GHR_FW 3)
 		host_before=$(rule_packets GHR_IN 1)
 		out_before=$(output_policy)
-		out=$(timeout -k 5 40 docker run --rm --name gh-runner-diag --init --memory 160m --pids-limit 64 --cap-drop ALL \
+		out=$(timeout -k 5 40 docker run --rm --name gh-runner-diag "${dns[@]}" --init --memory 160m --pids-limit 64 --cap-drop ALL \
 			--security-opt no-new-privileges --ipc private --read-only --entrypoint bash "$image" -c "$script") || rc=$?
 		meta_after=$(rule_packets GHR_FW 3)
 		host_after=$(rule_packets GHR_IN 1)
