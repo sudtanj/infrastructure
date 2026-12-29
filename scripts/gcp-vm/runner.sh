@@ -361,6 +361,63 @@ main() {
 		if ((phase == 2)); then restore_old; else timeout 45 docker stop "$name" >/dev/null || true; fi
 	}
 
+	# rule_packets CHAIN N: the packet count of the Nth rule of CHAIN, or nothing when it cannot be read.
+	rule_packets() {
+		local -a listing
+		local packets=""
+		mapfile -t listing < <(timeout 10 iptables -w -n -v -x -L "$1" 2>/dev/null || true)
+		read -r packets _ <<<"${listing[$2 + 1]:-}" || true
+		[[ ! $packets =~ ^[0-9]+$ ]] || echo "$packets"
+	}
+
+	# diagnose_probe: the pinned image's probe does not name the check that failed, so the same checks run
+	# one by one in a throwaway container with the runner's bridge, user and caps. Only a check name, an exit
+	# status (124 hung, 0 connected) and the growth of two reject counters are printed. The counters tell
+	# a refusal that was sent and lost from a connect that never reached the rule.
+	diagnose_probe() {
+		local script line rc=0 failed=0 meta_before host_before meta_after host_after
+		script='
+			. /opt/gh-runner/probe.sh
+			check() {
+				rc=0
+				timeout 1 bash -c ": </dev/tcp/$2/$3" 2>/dev/null || rc=$?
+				((rc == 1)) || echo "$1 $rc"
+			}
+			rc=0
+			timeout 10 getent hosts github.com >/dev/null || rc=$?
+			((rc == 0)) || echo "dns $rc"
+			check metadata4 169.254.169.254 80
+			check metadata6 fd20:ce::254 80
+			if gw=$(gateway_ip); then check gateway-ssh "$gw" 22; fi
+			echo done'
+		# The restarting container would add to the counters.
+		timeout 45 docker stop "$name" >/dev/null 2>&1 || true
+		timeout 10 docker rm -f gh-runner-diag >/dev/null 2>&1 || true
+		meta_before=$(rule_packets GHR_FW 3)
+		host_before=$(rule_packets GHR_IN 1)
+		out=$(timeout 40 docker run --rm --name gh-runner-diag --init --memory 160m --pids-limit 64 --cap-drop ALL \
+			--security-opt no-new-privileges --ipc private --read-only --entrypoint bash "$image" -c "$script") || rc=$?
+		meta_after=$(rule_packets GHR_FW 3)
+		host_after=$(rule_packets GHR_IN 1)
+		# A client killed by the timeout leaves its container behind.
+		timeout 10 docker rm -f gh-runner-diag >/dev/null 2>&1 || true
+		mapfile -t rows <<<"$out"
+		for line in "${rows[@]}"; do
+			if [[ $line =~ ^(dns|metadata4|metadata6|gateway-ssh)\ [0-9]{1,3}$ ]]; then
+				say "probe check failed: $line"
+				failed=1
+			fi
+		done
+		if [[ ${rows[-1]} != done ]]; then
+			say "probe check unreadable (exit $rc)"
+		elif ((!failed)); then
+			say "probe checks all passed"
+		fi
+		if [[ -n $meta_before && -n $meta_after && -n $host_before && -n $host_after ]]; then
+			say "probe reject packets: metadata $((meta_after - meta_before)), host $((host_after - host_before))"
+		fi
+	}
+
 	# report_container: the state of a container that failed a check, and which known messages its last log
 	# lines hold. The CI log is public and the listener traces the repository, job names and addresses, so
 	# only the matched text below is printed, never a log line.
@@ -368,6 +425,13 @@ main() {
 		local line known
 		local -a phrases=(
 			"vm-runner-image: metadata or host reachable, or firewall not ready"
+			"vm-runner-image: probe failed: dns"
+			"vm-runner-image: probe failed: metadata4 124"
+			"vm-runner-image: probe failed: metadata4 0"
+			"vm-runner-image: probe failed: metadata6 124"
+			"vm-runner-image: probe failed: metadata6 0"
+			"vm-runner-image: probe failed: gateway-ssh 124"
+			"vm-runner-image: probe failed: gateway-ssh 0"
 			"vm-runner-image: not registered"
 			"vm-runner-image: unknown mode"
 			"Connected to GitHub"
@@ -393,6 +457,7 @@ main() {
 				[[ $line != *"$known"* ]] || say "log: $known"
 			done
 		done
+		diagnose_probe
 	}
 
 	step=isolation

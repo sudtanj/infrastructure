@@ -63,6 +63,7 @@ docker() {
 			IFS= read -r -d '' in || :
 			rec "stdin ${in//$'\n'/ // }"
 		fi
+		[[ " $* " == *" --name gh-runner-diag "* ]] && { printf 1 >"$STUB_LOG.diag"; printf "%s\n" "${STUB_DIAG:-done}"; return "${STUB_DIAG_RC:-0}"; }
 		[[ -n ${STUB_FAIL_RUN:-} && " $* " == *" --name gh-runner "* ]] && return 1
 		[[ -n ${STUB_NO_REG:-} && " $* " == *" --entrypoint "* ]] && return 1
 		[[ -n ${STUB_FAIL_REG:-} && " $* " == *" register"* ]] && { printf "line%s\n" {1..20} >&2; printf "cause: %s %s\n" "$STUB_TOK" "$STUB_REPO" >&2; return 1; }
@@ -121,6 +122,12 @@ iptables() {
 	rec "iptables $*"
 	[[ -n ${STUB_NO_IPTABLES:-} ]] && return 127
 	[[ -n ${STUB_NO_CHAIN:-} ]] && return 1
+	if [[ -n ${STUB_PKTS:-} && " $* " == *" -v "* ]]; then
+		local k=4
+		[[ -s $STUB_LOG.diag ]] && k=7
+		printf "%s\n" "Chain x" "pkts bytes target" "$k 0 REJECT" "$k 0 REJECT" "$k 0 REJECT"
+		return 0
+	fi
 	local fixed=0 have=0
 	[[ -s $STUB_LOG.fw ]] && fixed=1
 	[[ -n ${STUB_RULES:-} ]] && have=1
@@ -246,6 +253,7 @@ run_copy() {
 	: >"$stublog.fw"
 	: >"$stublog.ren"
 	: >"$stublog.new"
+	: >"$stublog.diag"
 	: >"$runlog"
 	printf '%s\n' "$text" >"$copy"
 	out=$(PATH=/nonexistent BASH_ENV=$envf RUNNER_REG_TOKEN=${RT-$tok} RUNNER_REPO=${RR-$repo} "$BASH" "$copy" 2>&1 </dev/null)
@@ -549,6 +557,32 @@ connect 192.0.2.7:443 failed"
 	[[ $(idx 'timeout 10 docker inspect --format {{.State.Status}}*') != -1 ]] || bad "the state must be read under timeout 10"
 	STUB_LOGS_RC=1 STUB_EXEC_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
 	[[ $(count 'docker rm -f gh-runner') == 1 && $(count 'docker rename gh-runner-old gh-runner') == 1 ]] || bad "unreadable logs must not roll back twice: $out"
+
+	t AC-003 "a failed isolation check names the failing probe checks from a confined throwaway container"
+	STUB_LOGS="vm-runner-image: probe failed: gateway-ssh 124" STUB_DIAG=$'metadata4 0\ngateway-ssh 124\nnoise 192.0.2.7\ndone' \
+		STUB_EXEC_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
+	for p in 'probe check failed: metadata4 0' 'probe check failed: gateway-ssh 124' 'log: vm-runner-image: probe failed: gateway-ssh 124'; do
+		[[ $out == *"vm-runner: $p"* ]] || bad "missing '$p': $out"
+	done
+	[[ $out != *192.0.2.7* && $out != *'all passed'* && $out != *unreadable* ]] || bad "wrong diagnosis output: $out"
+	a=$(idx 'docker run --rm --name gh-runner-diag*')
+	diag_call=${calls[a]:-}
+	for p in '--cap-drop ALL' '--security-opt no-new-privileges' '--read-only' '--entrypoint bash' '--memory 160m'; do
+		[[ $diag_call == *"$p"* ]] || bad "the throwaway container lacks $p"
+	done
+	[[ $diag_call != *--network* && $diag_call != *--privileged* && $diag_call != *' -v '* ]] || bad "the throwaway container is not confined: $diag_call"
+	b=$(idx 'docker stop gh-runner')
+	((a >= 0 && b >= 0 && b < a)) || bad "the crash-looping container must be stopped before the checks (stop $b, run $a)"
+	[[ $(count 'docker rm -f gh-runner-diag') == 2 ]] || bad "the throwaway container must be cleared before and after"
+	STUB_EXEC_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $out == *'vm-runner: probe checks all passed'* ]] || bad "no all-passed line: $out"
+	[[ $out != *'reject packets'* ]] || bad "unreadable counters must print nothing: $out"
+	STUB_PKTS=1 STUB_EXEC_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $out == *'vm-runner: probe reject packets: metadata 3, host 3'* ]] || bad "counter growth missing: $out"
+	STUB_DIAG=junk STUB_DIAG_RC=124 STUB_EXEC_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $out == *'vm-runner: probe check unreadable (exit 124)'* && $out == *'restored previous container'* && $out != *junk* ]] ||
+		bad "a timed out diagnosis must be reported and still roll back: $out"
+	unset STUB_EXEC_RC
 
 	t AC-003 "a failed health check after a replacement rolls back the same way"
 	STUB_LOGS=$logs STUB_STATE="exited, exit 1, oom true, restarts 4" STUB_LABEL=0-old STUB_HEALTH_FAIL=1 RT= RR=$leaky run_copy "$text"
