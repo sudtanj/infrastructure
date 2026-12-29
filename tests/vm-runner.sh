@@ -50,6 +50,10 @@ fw_e="-i docker0 -d 172"".16.0.0/12 -j REJECT"
 fw_f="-i docker0 -d 192"".168.0.0/16 -j REJECT"
 fw_g="-i docker0 -m conntrack --ctstate NEW -j REJECT"
 fw_h="-i docker0 -d 100.64.0.0/10 -j REJECT"
+# the TCP twin of each reject, and the whole set in the order it must be appended: 12 in GHR_FW, 2 in GHR_IN
+rst() { local r=${1/ -m conntrack/ -p tcp -m conntrack}; [[ $r != "$1" ]] || r=${1/ -j REJECT/ -p tcp -j REJECT}; echo "$r --reject-with tcp-reset"; }
+fw_all=("$fw_a" "$fw_b")
+for p in "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_h" "$fw_g"; do fw_all+=("$(rst "$p")" "$p"); done
 
 # --- stubs: one file sourced by the child through BASH_ENV --------------------------------------
 IFS= read -r -d '' stubs <<'EOF'
@@ -101,6 +105,7 @@ docker() {
 		case "$*" in
 		*RestartPolicy*) echo "${STUB_POLICY:-unless-stopped 0}" ;;
 		*Labels*) echo "${STUB_LABEL:-$STUB_REV}" ;;
+		*State.Restarting*) echo "${STUB_RUNNING:-true} ${STUB_RESTARTING:-false}" ;;
 		*State.Running*) echo "${STUB_RUNNING:-true}" ;;
 		*Image*) echo "${STUB_CONTAINER_IMAGE:-$STUB_IMAGE_REF}" ;;
 		*) echo "${STUB_CONTAINER_IMAGE:-$STUB_IMAGE_REF} ${STUB_LABEL:-$STUB_REV} ${STUB_POLICY:-unless-stopped 0} ${STUB_RUNNING:-true}" ;;
@@ -125,7 +130,9 @@ iptables() {
 	if [[ -n ${STUB_PKTS:-} && " $* " == *" -v "* ]]; then
 		local k=4
 		[[ -s $STUB_LOG.diag ]] && k=7
-		printf "%s\n" "Chain x" "pkts bytes target" "$k 0 REJECT" "$k 0 REJECT" "$k 0 REJECT"
+		local head="Chain x"
+		[[ " $* " == *" OUTPUT "* ]] && head="Chain OUTPUT (policy DROP $k packets, 0 bytes)"
+		printf "%s\n" "$head" "pkts bytes target" "$k 0 REJECT" "$k 0 REJECT" "$k 0 REJECT"
 		return 0
 	fi
 	local fixed=0 have=0
@@ -340,7 +347,7 @@ if [[ -f $runner ]]; then
 	text=$(make_copy "$runner")
 	unset STUB_IMAGE STUB_VOLS STUB_CONTAINER STUB_RULES STUB_SWAP_ON STUB_BUSY STUB_DOCKER_DOWN STUB_NO_IPTABLES STUB_NO_CHAIN
 	unset STUB_FAIL_RUN STUB_FAIL_PULL STUB_NO_REG STUB_POLICY STUB_LABEL STUB_RUNNING STUB_CONTAINER_IMAGE STUB_MISSING
-	unset STUB_SWAPON_FAIL STUB_FALLOCATE_FAIL STUB_FLOCK_RC STUB_EXEC_RC STUB_PEAK STUB_SWAP_PEAK STUB_OOM STUB_MEM_RC STUB_SWAPOFF_RC STUB_SWAPOFF_NEW_RC STUB_DD_RC STUB_MKSWAP_RC STUB_NEW_BYTES STUB_SWAP_BYTES STUB_SWAP_NAME STUB_NO_DNS STUB_BOOT_REV STUB_FREED STUB_DF_KB
+	unset STUB_SWAPON_FAIL STUB_FALLOCATE_FAIL STUB_FLOCK_RC STUB_EXEC_RC STUB_PEAK STUB_SWAP_PEAK STUB_OOM STUB_MEM_RC STUB_SWAPOFF_RC STUB_SWAPOFF_NEW_RC STUB_DD_RC STUB_MKSWAP_RC STUB_NEW_BYTES STUB_SWAP_BYTES STUB_SWAP_NAME STUB_NO_DNS STUB_BOOT_REV STUB_RESTARTING STUB_FREED STUB_DF_KB
 	printf '20\n' >"$swappf"
 	meminfo() { printf "MemAvailable: %s kB\nSwapTotal: %s kB\nSwapFree: %s kB\n" "$1" "$2" "$3" >"$memf"; }
 	meminfo 500000 2097152 2097152
@@ -579,6 +586,7 @@ connect 192.0.2.7:443 failed"
 	[[ $out != *'reject packets'* ]] || bad "unreadable counters must print nothing: $out"
 	STUB_PKTS=1 STUB_EXEC_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
 	[[ $out == *'vm-runner: probe reject packets: metadata 3, host 3'* ]] || bad "counter growth missing: $out"
+	[[ $out == *'vm-runner: output policy DROP, dropped packets 3'* ]] || bad "OUTPUT policy drops missing: $out"
 	STUB_DIAG=junk STUB_DIAG_RC=124 STUB_EXEC_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
 	[[ $out == *'vm-runner: probe check unreadable (exit 124)'* && $out == *'restored previous container'* && $out != *junk* ]] ||
 		bad "a timed out diagnosis must be reported and still roll back: $out"
@@ -680,6 +688,13 @@ connect 192.0.2.7:443 failed"
 	a=$(idx 'flock -w 120 8')
 	b=$(idx 'iptables* -F *')
 	((b > a)) || bad "the rules were flushed before the lock was held (lock $a, flush $b)"
+
+	t AC-009 "firewall: a VM with the old chains (no TCP reset) is rebuilt, even while the container crash-loops"
+	present
+	STUB_MISSING="$(rst "$fw_c")" STUB_RESTARTING=true STUB_BUSY=1 RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out == *'firewall changed'* ]] || bad "old chains were not rebuilt (rc $rc): $out"
+	[[ $(count 'iptables* -F *') == 2 && $(idx 'docker stop gh-runner*') != -1 ]] || bad "want the crash loop stopped and both chains rebuilt"
+	unset STUB_RESTARTING
 
 	t AC-004 "the flock stub answering 1: exit 75, 'vm-runner: busy', no docker call (I15)"
 	STUB_FLOCK_RC=1 run_copy "$text"
@@ -825,18 +840,18 @@ connect 192.0.2.7:443 failed"
 	run_copy "$text"
 	[[ $out == *'sysctl unchanged'* ]] || bad "no 'sysctl unchanged' the second time"
 
-	t AC-009 "firewall: nothing present, eight rules appended in order into two chains, then one jump each at the top"
+	t AC-009 "firewall: nothing present, fourteen rules appended in order into two chains, then one jump each at the top"
 	absent
 	run_copy "$text"
-	want_rules=("$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_h" "$fw_g")
+	want_rules=("${fw_all[@]}")
 	ins_calls=()
 	for c in "${calls[@]}"; do [[ $c == iptables*' -A '* ]] && ins_calls+=("$c"); done
-	((${#ins_calls[@]} == 8)) || bad "want 8 iptables -A calls, got ${#ins_calls[@]}"
-	for ((i = 0; i < 8 && i < ${#ins_calls[@]}; i++)); do
+	((${#ins_calls[@]} == 14)) || bad "want 14 iptables -A calls, got ${#ins_calls[@]}"
+	for ((i = 0; i < 14 && i < ${#ins_calls[@]}; i++)); do
 		[[ ${ins_calls[i]} == *"${want_rules[i]}"* ]] || bad "rule $((i + 1)) text is '${ins_calls[i]}', want one holding '${want_rules[i]}'"
 	done
-	[[ ${ins_calls[7]:-} == *' GHR_IN '* ]] || bad "rule 8 goes to the GHR_IN chain"
-	for i in 0 1 2 3 4 5 6; do [[ ${ins_calls[i]:-} == *' GHR_FW '* ]] || bad "rule $((i + 1)) goes to the GHR_FW chain"; done
+	for i in 12 13; do [[ ${ins_calls[i]:-} == *' GHR_IN '* ]] || bad "rule $((i + 1)) goes to the GHR_IN chain"; done
+	for i in {0..11}; do [[ ${ins_calls[i]:-} == *' GHR_FW '* ]] || bad "rule $((i + 1)) goes to the GHR_FW chain"; done
 	a=$(idx 'iptables*-A *')
 	b=$(idx 'iptables* -I DOCKER-USER 1 -j GHR_FW*')
 	c=$(idx 'iptables* -I INPUT 1 -j GHR_IN*')
@@ -850,7 +865,7 @@ connect 192.0.2.7:443 failed"
 	[[ $rc == 0 ]] || bad "exit $rc: $out"
 	n_ins=0
 	for c in "${calls[@]}"; do [[ $c == iptables*' -A '* ]] && ((n_ins++)); done
-	((n_ins == 8)) || bad "want all 8 rules appended again, got $n_ins"
+	((n_ins == 14)) || bad "want want 14 rules appended again, got $n_ins"
 	[[ $(count 'iptables* -F *') == 2 ]] || bad "want both chains flushed once, got $(count 'iptables* -F *')"
 	a=$(idx 'docker stop gh-runner*')
 	b=$(idx 'iptables* -F *')
@@ -1008,10 +1023,10 @@ if [[ -f $runner ]]; then
 	[[ $runner_text =~ CONFIG_REV=6([^0-9]|$) ]] || bad "runner.sh must hold CONFIG_REV=6"
 	old_text=${runner_text/CONFIG_REV=6/CONFIG_REV=5}
 	[[ $old_text != "$runner_text" && ! $old_text =~ CONFIG_REV=6([^0-9]|$) ]] || bad "fixture 14: CONFIG_REV=5 should fail the revision check"
-	[[ $boot_rev_expected == 5 ]] || bad "BOOT_REV_EXPECTED is $boot_rev_expected, want 5"
+	[[ $boot_rev_expected == 6 ]] || bad "BOOT_REV_EXPECTED is $boot_rev_expected, want 6"
 
-	t AC-026 "the eight rules have the same text in runner.sh and boot.sh"
-	for p in "$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_h" "$fw_g"; do
+	t AC-026 "the fourteen rules have the same text in runner.sh and boot.sh"
+	for p in "${fw_all[@]}"; do
 		body=${p#-i docker0 }
 		[[ $runner_text == *"$body"* ]] || bad "runner.sh lacks the rule text: $body"
 		if [[ -f $boot ]]; then
@@ -1046,7 +1061,7 @@ if [[ -f $boot ]]; then
 	trunc_check "$boot" "$btext"
 	barg=1
 	[[ $btext =~ BOOT_REV=([0-9]+) ]] && barg=${BASH_REMATCH[1]} || bad "boot.sh has no BOOT_REV=<n>"
-	[[ $barg == 5 ]] || bad "BOOT_REV is $barg, want 5"
+	[[ $barg == 6 ]] || bad "BOOT_REV is $barg, want 6"
 	[[ $barg == "$boot_rev_expected" ]] || bad "BOOT_REV $barg differs from BOOT_REV_EXPECTED $boot_rev_expected in runner.sh"
 	bcopy=$(make_copy "$boot")
 	boot_present() { export STUB_CONTAINER=1 STUB_RUNNING=false; }
@@ -1065,8 +1080,8 @@ if [[ -f $boot ]]; then
 	((last_ins >= 0 && i_start > last_ins)) || bad "every iptables -I must precede docker start (last -I $last_ins, start $i_start)"
 	n_ins=0
 	for c in "${calls[@]}"; do [[ $c == iptables*' -A '* ]] && ((n_ins++)); done
-	((n_ins == 8)) || bad "want 8 rules appended, got $n_ins"
-	for p in "$fw_a" "$fw_b" "$fw_c" "$fw_d" "$fw_e" "$fw_f" "$fw_h" "$fw_g"; do
+	((n_ins == 14)) || bad "want 14 rules appended, got $n_ins"
+	for p in "${fw_all[@]}"; do
 		[[ $(joined_calls) == *"${p#-i docker0 }"* ]] || bad "boot.sh did not insert: $p"
 	done
 
