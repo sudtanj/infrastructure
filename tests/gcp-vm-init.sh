@@ -986,7 +986,8 @@ if [[ -f $ts ]]; then
 	chmod +x "$bd/tailscaled"
 	state_reset
 	IN=([TAILSCALE_UPDATE_ONLY]=1)
-	STUB_TS_VERSION=1.2.3 STUB_AUTHED=1 run_copy "$tsc"
+	export STUB_TS_VERSION=1.2.3
+	STUB_AUTHED=1 run_copy "$tsc"
 	((rc == 0)) || bad "update-only, latest installed: exit $rc: $out"
 	[[ $out == *'update skipped: already latest'* ]] || bad "update-only, latest installed: no skip line: $out"
 	for p in "${changers[@]}"; do
@@ -1000,14 +1001,16 @@ if [[ -f $ts ]]; then
 
 	state_reset
 	IN=([TAILSCALE_UPDATE_ONLY]=1)
-	STUB_TS_VERSION=1.2.3 STUB_AUTHED=1 STUB_CURL_FAIL=1 run_copy "$tsc"
+	export STUB_TS_VERSION=1.2.3 STUB_CURL_FAIL=1
+	STUB_AUTHED=1 run_copy "$tsc"
 	[[ $rc == 0 && $out == *'update skipped: checked recently'* ]] || bad "update-only, fresh stamp: want exit 0 and the 'checked recently' line, got $rc: $out"
 	[[ $(idx 'curl*') == -1 ]] || bad "update-only, fresh stamp: a request was made"
 
 	rm -f "$bd/.last-check"
 	state_reset
 	IN=([TAILSCALE_UPDATE_ONLY]=1)
-	STUB_TS_VERSION=1.2.3 STUB_AUTHED=1 STUB_CURL_FAIL=1 run_copy "$tsc"
+	export STUB_TS_VERSION=1.2.3 STUB_CURL_FAIL=1
+	STUB_AUTHED=1 run_copy "$tsc"
 	[[ $rc == 0 && $out == *'update skipped: cannot determine the latest version'* ]] || bad "update-only, pkgs unreachable: want exit 0 and the skip line, got $rc: $out"
 	for p in "${changers[@]}"; do
 		[[ $(idx "$p") == -1 ]] || bad "update-only, pkgs unreachable: a '$p' call ran"
@@ -1026,7 +1029,8 @@ if [[ -f $ts ]]; then
 	rm -f "$bd/.last-check"
 	state_reset
 	IN=()
-	STUB_TS_VERSION=1.2.3 STUB_AUTHED=1 run_copy "$tsc"
+	export STUB_TS_VERSION=1.2.3
+	STUB_AUTHED=1 run_copy "$tsc"
 	((rc == 0)) || bad "no flag, latest installed: exit $rc: $out"
 	[[ $out != *'update skipped'* ]] || bad "no flag: the skip line appeared: $out"
 	[[ $(idx 'tailscale set *') != -1 && $(idx 'sysctl*') != -1 ]] || bad "no flag, latest installed: the full converge did not run"
