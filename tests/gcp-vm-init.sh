@@ -40,14 +40,13 @@ bad() {
 s_pw=fakepaseopassword0123456789xyz
 s_codex=fakecodexkey0001
 s_gh=fakeghtoken0002
-s_ant=fakeanthropic0003
 s_turso=faketurso0004
 s_ts=tskey-client-FAKE0005-FAKESECRET
 s_tags=tag:gcpvm,tag:ci
 s_ghuser=fakeuser0006
 s_model=fake-model-0007
 s_url=http://codex.example.test:20129/v1
-secrets_all=("$s_pw" "$s_codex" "$s_gh" "$s_ant" "$s_turso" "$s_ts" "$s_ghuser")
+secrets_all=("$s_pw" "$s_codex" "$s_gh" "$s_turso" "$s_ts" "$s_ghuser")
 
 # --- stubs: one file sourced by the child through BASH_ENV ----------------------------------------
 IFS= read -r -d '' stubs <<'EOF'
@@ -552,7 +551,6 @@ if [[ -f $fy ]]; then
 	state_reset
 	fy_in
 	IN[GH_USERNAME]=$s_ghuser
-	IN[ANTHROPIC_API_KEY]=$s_ant
 	IN[CODEX_BASE_URL]=$s_url
 	IN[CODEX_MODEL]=$s_model
 	IN[PASEO_ZILONG_MCP_URL]=http://zilong.example.test:1/mcp
@@ -643,7 +641,6 @@ if [[ -f $fy ]]; then
 	[[ $(idx 'iptables*-I*') == -1 && $(idx 'iptables*-N*') == -1 ]] || bad "a converged run changed the firewall"
 	[[ $out == *'firewall unchanged'* ]] || bad "no 'firewall unchanged' line: $out"
 	t AC-013 "a changed secret recreates the container"
-	IN[ANTHROPIC_API_KEY]=$s_ant
 	run_copy "$fyc"
 	[[ $(count 'docker run*') == 1 && $out == *'container changed'* ]] || bad "a changed secret should replace the container once (runs $(count 'docker run*')): $out"
 	no_leak "changed secret"

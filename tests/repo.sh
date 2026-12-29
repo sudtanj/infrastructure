@@ -2618,7 +2618,7 @@ re_vr_script='scripts/gcp-vm/([A-Za-z0-9_-]+)\.sh(.*)'
 re_vr_for='^for k in ([A-Z][A-Z0-9_ ]*); do$'
 # the keys of the 009 contract (FR-010): the six vm-setup keys come from ci.yml, these follow in this order
 vr_keys_tailscale="TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS"
-vr_keys_feiyi="CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE"
+vr_keys_feiyi="CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE"
 vr_keys_runner="GH_RUNNER_PAT GH_RUNNER_REPO"
 # DILU_KEYS of gcp-vm-run.yml: the four GCP keys, then one group per script gated on its own input, in input order
 re_vr_keys='^"(GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME)'
@@ -3107,7 +3107,7 @@ check_vm_keys() {
 		done
 	done
 	[[ ${VR_FORKEYS[tailscale]:-} == "$vr_keys_tailscale" ]] || add "$name" vmrun-keys "the tailscale block must forward exactly: $vr_keys_tailscale (got: ${VR_FORKEYS[tailscale]:-none})"
-	[[ ${VR_FORKEYS[feiyi]:-} == "$vr_keys_feiyi" ]] || add "$name" vmrun-keys "the feiyi block must forward exactly the 17 feiyi keys of FR-010, in order (got: ${VR_FORKEYS[feiyi]:-none})"
+	[[ ${VR_FORKEYS[feiyi]:-} == "$vr_keys_feiyi" ]] || add "$name" vmrun-keys "the feiyi block must forward exactly the 16 feiyi keys of FR-010, in order (got: ${VR_FORKEYS[feiyi]:-none})"
 	# each script reads only names in its block's list (FR-011: no second allowlist on the VM, so this is the pin)
 	vr_script_reads
 	for x in tailscale feiyi; do
