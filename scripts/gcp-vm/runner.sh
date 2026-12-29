@@ -59,20 +59,27 @@ main() {
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
 	# Memory caps: 640 + 160 + 80 = 880 MB of caps on a 1 GB VM (feiyi 640m, this runner 160m, tailscaled 80M).
 	local image="ghcr.io/sudtanj/gh-runner@sha256:bd41e87bc94edb93991d1bdf612530c629fbf393d0ce7696272d465f9604dd27"
-	local CONFIG_REV=6 BOOT_REV_EXPECTED=5
+	local CONFIG_REV=6 BOOT_REV_EXPECTED=6
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
 	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition swap_mib=2048
 	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
 	# the order is checked with one line and a repair never leaves a half-applied set in front of traffic.
-	local -a chains=(GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_IN)
+	# TCP gets a reset first: on this host the default ICMP refusal never reaches the container, which then hangs.
+	local -a chains=(GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_IN GHR_IN)
 	local -a rules=(
 		"-i docker0 -d 169.254.169.254 -p udp --dport 53 -j ACCEPT"
 		"-i docker0 -d 169.254.169.254 -p tcp --dport 53 -j ACCEPT"
+		"-i docker0 -d 169.254.169.254 -p tcp -j REJECT --reject-with tcp-reset"
 		"-i docker0 -d 169.254.169.254 -j REJECT"
+		"-i docker0 -d 10.0.0.0/8 -p tcp -j REJECT --reject-with tcp-reset"
 		"-i docker0 -d 10.0.0.0/8 -j REJECT"
+		"-i docker0 -d 172.16.0.0/12 -p tcp -j REJECT --reject-with tcp-reset"
 		"-i docker0 -d 172.16.0.0/12 -j REJECT"
+		"-i docker0 -d 192.168.0.0/16 -p tcp -j REJECT --reject-with tcp-reset"
 		"-i docker0 -d 192.168.0.0/16 -j REJECT"
+		"-i docker0 -d 100.64.0.0/10 -p tcp -j REJECT --reject-with tcp-reset"
 		"-i docker0 -d 100.64.0.0/10 -j REJECT"
+		"-i docker0 -p tcp -m conntrack --ctstate NEW -j REJECT --reject-with tcp-reset"
 		"-i docker0 -m conntrack --ctstate NEW -j REJECT"
 	)
 	local i out avail rows changed peak swap_peak oom have
@@ -88,8 +95,9 @@ main() {
 	wait_idle() {
 		local state top
 		for ((i = 0; i < 48; i++)); do
-			state=$(timeout 60 docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) || return 0
-			[[ $state == true ]] || return 0
+			state=$(timeout 60 docker inspect --format '{{.State.Running}} {{.State.Restarting}}' "$name" 2>/dev/null) || return 0
+			# A crash loop has no job, and docker top fails on it.
+			[[ $state == true* && $state != *" true" ]] || return 0
 			if top=$(timeout 60 docker top "$name" 2>/dev/null) && [[ $top != *Runner.Worker* ]]; then return 0; fi
 			sleep 5 || true
 		done
@@ -370,12 +378,21 @@ main() {
 		[[ ! $packets =~ ^[0-9]+$ ]] || echo "$packets"
 	}
 
+	# output_policy: the policy of the OUTPUT chain, which every refusal leaves through, and its drop count.
+	output_policy() {
+		local -a listing
+		mapfile -t listing < <(timeout 10 iptables -w -n -v -x -L OUTPUT 2>/dev/null || true)
+		if [[ ${listing[0]:-} =~ ^Chain\ OUTPUT\ \(policy\ (ACCEPT|DROP)\ ([0-9]+)\ packets ]]; then
+			echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+		fi
+	}
+
 	# diagnose_probe: the pinned image's probe does not name the check that failed, so the same checks run
 	# one by one in a throwaway container with the runner's bridge, user and caps. Only a check name, an exit
 	# status (124 hung, 0 connected) and the growth of two reject counters are printed. The counters tell
 	# a refusal that was sent and lost from a connect that never reached the rule.
 	diagnose_probe() {
-		local script line rc=0 failed=0 meta_before host_before meta_after host_after
+		local script line rc=0 failed=0 meta_before host_before meta_after host_after out_before out_after
 		script='
 			. /opt/gh-runner/probe.sh
 			check() {
@@ -395,10 +412,12 @@ main() {
 		timeout 10 docker rm -f gh-runner-diag >/dev/null 2>&1 || true
 		meta_before=$(rule_packets GHR_FW 3)
 		host_before=$(rule_packets GHR_IN 1)
+		out_before=$(output_policy)
 		out=$(timeout -k 5 40 docker run --rm --name gh-runner-diag --init --memory 160m --pids-limit 64 --cap-drop ALL \
 			--security-opt no-new-privileges --ipc private --read-only --entrypoint bash "$image" -c "$script") || rc=$?
 		meta_after=$(rule_packets GHR_FW 3)
 		host_after=$(rule_packets GHR_IN 1)
+		out_after=$(output_policy)
 		# A client killed by the timeout leaves its container behind.
 		timeout 10 docker rm -f gh-runner-diag >/dev/null 2>&1 || true
 		mapfile -t rows <<<"$out"
@@ -415,6 +434,9 @@ main() {
 		fi
 		if [[ -n $meta_before && -n $meta_after && -n $host_before && -n $host_after ]]; then
 			say "probe reject packets: metadata $((meta_after - meta_before)), host $((host_after - host_before))"
+		fi
+		if [[ -n $out_before && -n $out_after ]]; then
+			say "output policy ${out_after% *}, dropped packets $((${out_after#* } - ${out_before#* }))"
 		fi
 	}
 

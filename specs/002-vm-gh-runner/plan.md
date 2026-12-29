@@ -230,22 +230,28 @@ The wrapper exports line 1 as `RUNNER_REG_TOKEN` and line 2 as `RUNNER_REPO`. Th
 
 ### Firewall rules (the same text in `runner.sh` and `boot.sh`)
 
-Eight rules, in this order at the top of their chains. DNS to the metadata resolver stays open; everything else on that address, the RFC 1918 ranges (VPC peers), the tailscale range 100.64.0.0/10 and the host's own listeners (sshd) are refused for traffic that comes from the default Docker bridge `docker0`. A container on another bridge is not covered, so the script passes no `--network` flag (N5).
+Fourteen rules, in this order at the top of their chains. Each reject has a TCP twin in front that answers with a reset, because on the VM the default ICMP refusal never reaches the container and the connect hangs. DNS to the metadata resolver stays open; everything else on that address, the RFC 1918 ranges (VPC peers), the tailscale range 100.64.0.0/10 and the host's own listeners (sshd) are refused for traffic that comes from the default Docker bridge `docker0`. A container on another bridge is not covered, so the script passes no `--network` flag (N5).
 
 | # | Chain | Rule |
 |---|-------|------|
 | 1 | `DOCKER-USER` | `-i docker0 -d 169.254.169.254 -p udp --dport 53 -j ACCEPT` |
 | 2 | `DOCKER-USER` | `-i docker0 -d 169.254.169.254 -p tcp --dport 53 -j ACCEPT` |
-| 3 | `DOCKER-USER` | `-i docker0 -d 169.254.169.254 -j REJECT` |
-| 4 | `DOCKER-USER` | `-i docker0 -d <RFC 1918 block 10/8> -j REJECT` |
-| 5 | `DOCKER-USER` | `-i docker0 -d <RFC 1918 block 172.16/12> -j REJECT` |
-| 6 | `DOCKER-USER` | `-i docker0 -d <RFC 1918 block 192.168/16> -j REJECT` |
-| 7 | `DOCKER-USER` | `-i docker0 -d 100.64.0.0/10 -j REJECT` (tailscale peers, CGNAT range) |
-| 8 | `INPUT` | `-i docker0 -m conntrack --ctstate NEW -j REJECT` |
+| 3 | `DOCKER-USER` | `-i docker0 -d 169.254.169.254 -p tcp -j REJECT --reject-with tcp-reset` |
+| 4 | `DOCKER-USER` | `-i docker0 -d 169.254.169.254 -j REJECT` |
+| 5 | `DOCKER-USER` | `-i docker0 -d <RFC 1918 block 10/8> -p tcp -j REJECT --reject-with tcp-reset` |
+| 6 | `DOCKER-USER` | `-i docker0 -d <RFC 1918 block 10/8> -j REJECT` |
+| 7 | `DOCKER-USER` | `-i docker0 -d <RFC 1918 block 172.16/12> -p tcp -j REJECT --reject-with tcp-reset` |
+| 8 | `DOCKER-USER` | `-i docker0 -d <RFC 1918 block 172.16/12> -j REJECT` |
+| 9 | `DOCKER-USER` | `-i docker0 -d <RFC 1918 block 192.168/16> -p tcp -j REJECT --reject-with tcp-reset` |
+| 10 | `DOCKER-USER` | `-i docker0 -d <RFC 1918 block 192.168/16> -j REJECT` |
+| 11 | `DOCKER-USER` | `-i docker0 -d 100.64.0.0/10 -p tcp -j REJECT --reject-with tcp-reset` |
+| 12 | `DOCKER-USER` | `-i docker0 -d 100.64.0.0/10 -j REJECT` (tailscale peers, CGNAT range) |
+| 13 | `INPUT` | `-i docker0 -p tcp -m conntrack --ctstate NEW -j REJECT --reject-with tcp-reset` |
+| 14 | `INPUT` | `-i docker0 -m conntrack --ctstate NEW -j REJECT` |
 
 The script writes the three blocks in full dotted form (`iptables` reads `10/8` as a different address). `tests/public.sh` flags any four-octet private address, including these, so step S1 gives it an exact allow-list for the three block literals in `scripts/vm/runner.sh` and `scripts/vm/boot.sh` only, with self-test fixtures that a host address in the same ranges still fails. The blocks are reserved ranges, not an address of the owner's network (Complexity Tracking row).
 
-A step checks each rule with `iptables -C`; if any is missing it deletes the ones present and inserts all eight in order (so a half-applied set cannot leave rule 3 before rule 1). U15 covers whether DNS from the container still works with rule 8 and rules 4 to 7 in place; the isolation step proves it each run.
+A step checks each rule with `iptables -C`; if any is missing it deletes the ones present and inserts all fourteen in order (so a half-applied set cannot leave a reject before the DNS accepts). U15 covers whether DNS from the container still works with the rejects and rules 13 and 14 in place; the isolation step proves it each run.
 
 ### `scripts/vm/runner.sh` steps
 
@@ -383,7 +389,7 @@ Order and parallelism: tests come before the code they check, inside every step.
 
 **Goal.** The VM script per the steps table, and the boot hook.
 **Files.** `tests/vm-runner.sh` first, then `scripts/vm/runner.sh`, then `scripts/vm/boot.sh`.
-**Acceptance.** AC-001 to AC-009 and AC-026, AC-027 (argv half). Structure checks adapted from `tests/vm-setup.sh` (wrapper, top level, lock, fd 3, `vm-runner:` prefix, ERR trap, no `set -x`, no `printenv`, truncated copies fail `bash -n`). Behaviour checks use the harness in "Test harness" above. Cases: an all-present run prints `unchanged` for every changing step and issues no `docker run`, `rm`, `stop`, `pull`, `volume create`, `iptables -I`, `swapon`, `mkswap`, `fallocate` or `dd` call; a first run issues each create once, in order; the stub `docker` records argv and stdin, so the test proves the token appears only on stdin and never in argv, environment or logs; Docker missing or not answering stops before any other call; bad token or repository values exit 2 with no stub call after `docker version`; the container argv has every flag of the plan and none of the forbidden ones (mutation fixtures, including any `--network` flag and a restart policy other than `unless-stopped`); a container whose `docker inspect` answer shows a different restart policy or label is replaced once, one with matching config is only started; registration uses root only in the one-shot container, with the stdin protocol; swap uses `fallocate` and retries with `dd`; a failing `swapon` prints `swap skipped` and the run ends `ok`; a missing firewall chain fails the run; the isolation step fails with the named check for each of uid 0, socket present, metadata not refused at once, DNS not resolving, a global IPv6 address, the IPv6 metadata address connecting; a replacement that fails after the old container stopped renames it back and starts it; a running job delays replacement, then exit 75; the `flock`-returns-1 stub exits 75 and prints `busy`; `vm-runner.log` over 1 MiB is truncated; the `boot` step warns on a rev mismatch and never fails; the eight rules appear in the same text in `runner.sh` and `boot.sh`; `boot.sh` (run from a copy with scratch paths and a small wait limit) prints `vm-boot: rev`, installs rules before any `docker start`, never starts the container and exits 0 when the chain never appears, and makes no network calls.
+**Acceptance.** AC-001 to AC-009 and AC-026, AC-027 (argv half). Structure checks adapted from `tests/vm-setup.sh` (wrapper, top level, lock, fd 3, `vm-runner:` prefix, ERR trap, no `set -x`, no `printenv`, truncated copies fail `bash -n`). Behaviour checks use the harness in "Test harness" above. Cases: an all-present run prints `unchanged` for every changing step and issues no `docker run`, `rm`, `stop`, `pull`, `volume create`, `iptables -I`, `swapon`, `mkswap`, `fallocate` or `dd` call; a first run issues each create once, in order; the stub `docker` records argv and stdin, so the test proves the token appears only on stdin and never in argv, environment or logs; Docker missing or not answering stops before any other call; bad token or repository values exit 2 with no stub call after `docker version`; the container argv has every flag of the plan and none of the forbidden ones (mutation fixtures, including any `--network` flag and a restart policy other than `unless-stopped`); a container whose `docker inspect` answer shows a different restart policy or label is replaced once, one with matching config is only started; registration uses root only in the one-shot container, with the stdin protocol; swap uses `fallocate` and retries with `dd`; a failing `swapon` prints `swap skipped` and the run ends `ok`; a missing firewall chain fails the run; the isolation step fails with the named check for each of uid 0, socket present, metadata not refused at once, DNS not resolving, a global IPv6 address, the IPv6 metadata address connecting; a replacement that fails after the old container stopped renames it back and starts it; a running job delays replacement, then exit 75; the `flock`-returns-1 stub exits 75 and prints `busy`; `vm-runner.log` over 1 MiB is truncated; the `boot` step warns on a rev mismatch and never fails; the fourteen rules appear in the same text in `runner.sh` and `boot.sh`; `boot.sh` (run from a copy with scratch paths and a small wait limit) prints `vm-boot: rev`, installs rules before any `docker start`, never starts the container and exits 0 when the chain never appears, and makes no network calls.
 **Constraints.** Bash 4 features only. No `curl`, `wget`, `printenv`. Image digest constant in the form `ghcr.io/sudtanj/gh-runner@sha256:<64 hex>` (the real digest from S7; fixtures use a dummy one). Tests use only builtins; the image has no `mktemp`, `rm`, `tee`. Long-lived children use `9>&-`. `docker stop`, `docker rm` and `docker run` for the runner container never run while a job is active (idle wait, then exit 75).
 
 ### S6. Owner setup (owner, no repository change)

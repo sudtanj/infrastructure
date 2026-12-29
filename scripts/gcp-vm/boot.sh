@@ -6,20 +6,27 @@
 # script re-applies both and then starts the runner container itself.
 # It makes no network call, never creates the swap file or the container, and always exits 0.
 # Bump BOOT_REV on every change; runner.sh compares it with the rev in the startup-script journal.
-BOOT_REV=5
+BOOT_REV=6
 main() {
 	echo "vm-boot: rev $BOOT_REV"
 	local swapfile=/mnt/stateful_partition/swapfile swappiness=/proc/sys/vm/swappiness wait_tries=60
 	# The same rules as runner.sh, in two dedicated chains reached by one jump each.
-	local -a chains=(GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_IN)
+	# TCP gets a reset first: on this host the default ICMP refusal never reaches the container, which then hangs.
+	local -a chains=(GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_FW GHR_IN GHR_IN)
 	local -a rules=(
 		"-i docker0 -d 169.254.169.254 -p udp --dport 53 -j ACCEPT"
 		"-i docker0 -d 169.254.169.254 -p tcp --dport 53 -j ACCEPT"
+		"-i docker0 -d 169.254.169.254 -p tcp -j REJECT --reject-with tcp-reset"
 		"-i docker0 -d 169.254.169.254 -j REJECT"
+		"-i docker0 -d 10.0.0.0/8 -p tcp -j REJECT --reject-with tcp-reset"
 		"-i docker0 -d 10.0.0.0/8 -j REJECT"
+		"-i docker0 -d 172.16.0.0/12 -p tcp -j REJECT --reject-with tcp-reset"
 		"-i docker0 -d 172.16.0.0/12 -j REJECT"
+		"-i docker0 -d 192.168.0.0/16 -p tcp -j REJECT --reject-with tcp-reset"
 		"-i docker0 -d 192.168.0.0/16 -j REJECT"
+		"-i docker0 -d 100.64.0.0/10 -p tcp -j REJECT --reject-with tcp-reset"
 		"-i docker0 -d 100.64.0.0/10 -j REJECT"
+		"-i docker0 -p tcp -m conntrack --ctstate NEW -j REJECT --reject-with tcp-reset"
 		"-i docker0 -m conntrack --ctstate NEW -j REJECT"
 	)
 	local i ready=0 rules_ok=0 running
