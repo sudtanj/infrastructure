@@ -990,6 +990,7 @@ if [[ -f $ts ]]; then
 	STUB_AUTHED=1 run_copy "$tsc"
 	((rc == 0)) || bad "update-only, latest installed: exit $rc: $out"
 	[[ $out == *'update skipped: already latest'* ]] || bad "update-only, latest installed: no skip line: $out"
+	echo "DIAG bd=$bd x=$([[ -x $bd/tailscaled ]] && echo y || echo n) $(ls -ld "$bd" "$bd/tailscaled" 2>&1) id=$(id -u) calls: $(joined_calls | head -12 | tr '\n' ';')"
 	for p in "${changers[@]}"; do
 		[[ $(idx "$p") == -1 ]] || bad "update-only, latest installed: a '$p' call ran: ${calls[$(idx "$p")]}"
 	done
