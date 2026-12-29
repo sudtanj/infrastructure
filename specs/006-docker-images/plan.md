@@ -15,7 +15,7 @@ Review status: the critic, security and devops reviews were merged by the coordi
 
 ## Technical Context
 
-**Execution Environment**: `ci.yml` runs tests in `docker.io/sudtanj/dilu-runner@sha256:a4cb0ccb...` (no git, no coreutils). Both image jobs run on `ubuntu-24.04` without a job container, because they need Docker (and `build` needs `git`). That is the constitution's image-job exception, rewritten in the amendment below.
+**Execution Environment**: `ci.yml` runs tests in `docker.io/sudtanj/dilu-runner@sha256:cd825a66...` (no git, no coreutils). Both image jobs run on `ubuntu-24.04` without a job container, because they need Docker (and `build` needs `git`). That is the constitution's image-job exception, rewritten in the amendment below.
 
 **Language**: bash. `detect-images.sh` is about 30 lines of builtins plus `git`, and testable with a stub `git` function.
 

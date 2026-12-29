@@ -101,7 +101,7 @@ jobs:
   deploy:
     runs-on: ubuntu-24.04
     container:
-      image: docker.io/sudtanj/dilu-runner@sha256:a4cb0ccbda5de17336bda986caa9cf18615404608c9de047e3b151a9a9cab16c
+      image: docker.io/sudtanj/dilu-runner@sha256:cd825a668a964ffe081a5daec0df149bde530d647ce4a617cfc715f00cbfdfc9
     steps:
       - run: scripts/deploy/run.sh
         shell: dilu-env bash --noprofile --norc -euo pipefail {0}
@@ -120,6 +120,8 @@ and a run in progress on `main` is never cancelled.
 The `gcp-vm-run` workflow runs chosen scripts from `scripts/gcp-vm/` without a push. It does not run `setup.sh`.
 Three scripts exist: `tailscale.sh` joins the VM to the tailnet, `feiyi.sh` runs the feiyi daemon in Docker,
 and `runner.sh` registers or repairs the self-hosted runner.
+
+The feiyi script needs `CODEX_API_KEY`, `GH_TOKEN` and `PASEO_PASSWORD` in Bitwarden. The other 14 feiyi keys are marked `?` in `DILU_KEYS` and may be missing there: `dilu-env` skips them and the script treats them as unset.
 
 1. Open Actions, pick `gcp-vm-run`, click Run workflow.
 2. Keep the ref on `main`. Any other ref shows a skipped job and loads no secret.
