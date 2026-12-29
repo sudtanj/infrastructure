@@ -4,8 +4,8 @@
 # Every container runs with --network none and, where the runner runs, the production layout: read-only
 # root, tmpfs for /tmp and _diag, a work tmpfs for HOME, the state volume mounted read-only. It proves
 # the tree and its permissions, the fail-closed run mode, the refusal paths, registration with the
-# production capability set (twice, with a fake config.sh), and both hooks against a fake workspace
-# and a stray process.
+# production capability set (twice with a fake listener, once failing, once real), and both hooks against a
+# fake workspace and a stray process.
 set -euo pipefail
 img=${1:?usage: smoke.sh <image>}
 # A Dependabot base-image bump may need these ceilings raised.
@@ -40,6 +40,7 @@ docker volume create "$state_vol" >/dev/null
 ' || fail "fake state volume"
 
 "${run[@]}" "${layout[@]}" -v "$state_vol:/state:ro" --entrypoint bash "$img" -c '
+	set -e
 	[[ $(id -u) == 10001 ]] || { echo "not uid 10001"; exit 1; }
 	{ ! command -v sudo && ! command -v docker; } >/dev/null || { echo "sudo or docker present"; exit 1; }
 	[[ ! -e /home/runner/.env && ! -e /home/runner/.path ]] || { echo ".env or .path present"; exit 1; }
@@ -50,7 +51,6 @@ docker volume create "$state_vol" >/dev/null
 	[[ -z $writable ]] || { echo "install tree writable: $writable"; exit 1; }
 	[[ ! -w /home/runner && ! -w /home/runner/externals ]] || { echo "/home/runner or externals writable"; exit 1; }
 	/home/runner/bin/Runner.Listener --version
-	/home/runner/config.sh --help >/dev/null
 	git --version
 ' || fail "tree, files and the listener under the read-only layout"
 
@@ -88,13 +88,14 @@ chmod 755 "$tmp/probe.sh" "$tmp/listener"
 ' || fail "start-up wipe"
 
 # Registration as production runs it: root with only CAP_CHOWN, twice into the same volume.
-printf '#!/bin/bash\nfor f in .runner .credentials .credentials_rsaparams; do printf "{}" >"$f"; done\n' >"$tmp/config.sh"
-chmod 755 "$tmp/config.sh"
+printf '#!/bin/bash\nfor f in .runner .credentials .credentials_rsaparams; do printf "{}" >"$f"; done\n' >"$tmp/listener"
+reg=("${run[@]}" -i --user 0 -e RUNNER_ALLOW_RUNASROOT=1 --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges
+	--memory 256m --pids-limit 128)
+input='FAKEREGTOKEN0123456789\nexample-owner/example-repo\n'
 docker volume create "$reg_vol" >/dev/null
 for n in 1 2; do
-	printf 'FAKEREGTOKEN0123456789\nexample-owner/example-repo\n' |
-		"${run[@]}" -i --user 0 -e RUNNER_ALLOW_RUNASROOT=1 --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges \
-			-v "$reg_vol:/state" -v "$tmp/config.sh:/home/runner/config.sh:ro" "$img" register >/dev/null ||
+	printf "$input" |
+		"${reg[@]}" -v "$reg_vol:/state" -v "$tmp/listener:/home/runner/bin/Runner.Listener:ro" "$img" register >/dev/null ||
 		fail "registration run $n"
 	"${run[@]}" -v "$reg_vol:/state:ro" --entrypoint bash "$img" -c '
 		for f in .runner .credentials .credentials_rsaparams; do
@@ -103,6 +104,18 @@ for n in 1 2; do
 		[[ $(ls -A /state | wc -l) == 3 ]] || { echo "unexpected files in /state"; exit 1; }
 	' || fail "registration run $n left wrong files"
 done
+
+# The real listener starts under those limits and, with no network, fails naming the host it could not reach.
+rc=0
+out=$(printf "$input" | "${reg[@]}" "$img" register 2>&1) || rc=$?
+((rc == 1)) && [[ $out == *api.github.com* ]] || fail "real registration without network gave $rc: $out"
+
+# A failure shows the listener's message without the token, the repository, URLs or opaque strings.
+printf '#!/bin/bash\necho "cause: $ACTIONS_RUNNER_INPUT_TOKEN $ACTIONS_RUNNER_INPUT_URL"\necho "at https://x.example/y id QQQQQQQQQQQQQQQQQQQQ" >&2\nexit 1\n' >"$tmp/listener"
+rc=0
+out=$(printf "$input" | "${reg[@]}" -v "$tmp/listener:/home/runner/bin/Runner.Listener:ro" "$img" register 2>&1) || rc=$?
+((rc == 1)) && [[ $out == *cause:* ]] || fail "a failed registration must exit 1 and show the cause, got $rc: $out"
+[[ $out != *FAKEREGTOKEN* && $out != *example-owner* && $out != *https:* && $out != *QQQQ* ]] || fail "registration diagnostics leaked: $out"
 
 "${run[@]}" --tmpfs /home/runner/_work:uid=10001,size=3g --entrypoint bash "$img" -c '
 	w=/home/runner/_work

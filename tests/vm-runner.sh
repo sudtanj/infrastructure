@@ -65,7 +65,7 @@ docker() {
 		fi
 		[[ -n ${STUB_FAIL_RUN:-} && " $* " == *" --name gh-runner "* ]] && return 1
 		[[ -n ${STUB_NO_REG:-} && " $* " == *" --entrypoint "* ]] && return 1
-		[[ -n ${STUB_FAIL_REG:-} && " $* " == *" register"* ]] && return 1
+		[[ -n ${STUB_FAIL_REG:-} && " $* " == *" register"* ]] && { printf "line%s\n" {1..20} >&2; printf "cause: %s %s\n" "$STUB_TOK" "$STUB_REPO" >&2; return 1; }
 		[[ " $* " == *" -d "* ]] && printf 1 >"$STUB_LOG.new"
 		return 0
 		;;
@@ -273,7 +273,7 @@ if [[ ! -f $boot ]]; then
 	bad "$boot does not exist yet (plan S5, task T020)"
 fi
 
-export STUB_LOG=$stublog STUB_SWAPFILE=$swapf
+export STUB_LOG=$stublog STUB_SWAPFILE=$swapf STUB_TOK=$tok STUB_REPO=$repo
 img_ref="ghcr.io/sudtanj/gh-runner@sha256:$dig"
 rev=1
 boot_rev_expected=1
@@ -414,7 +414,7 @@ if [[ -f $runner ]]; then
 	[[ $all != *RUNNER_REG_TOKEN* ]] || bad "the token is passed as an -e variable"
 	[[ $(idx 'docker run*register*') != -1 ]] || bad "no registration run"
 	reg_call=${calls[$(idx 'docker run*register*')]:-}
-	for p in '--rm' ' -i ' '--user 0' 'RUNNER_ALLOW_RUNASROOT=1' '--cap-drop ALL' '--cap-add CHOWN' '--security-opt no-new-privileges' '--memory 256m' '--pids-limit 128' 'gh-runner-state:/state' "$img_ref register"; do
+	for p in '--rm' ' -i ' '--user 0' 'RUNNER_ALLOW_RUNASROOT=1' 'LD_LIBRARY_PATH=/no-libicu' '--cap-drop ALL' '--cap-add CHOWN' '--security-opt no-new-privileges' '--memory 256m' '--pids-limit 128' 'gh-runner-state:/state' "$img_ref register"; do
 		[[ " $reg_call " == *"$p"* ]] || bad "registration argv lacks: $p"
 	done
 	t AC-027 "the run container has no root user and no RUNNER_ALLOW_RUNASROOT"
@@ -550,6 +550,9 @@ if [[ -f $runner ]]; then
 	STUB_FAIL_REG=1 run_copy "$text"
 	((rc != 0 && rc != 75)) || bad "exit $rc, want a failure"
 	[[ $out == *'registration failed'* && $out == *'restored previous container'* ]] || bad "messages missing: $out"
+	[[ $out == *'registration failed (exit 1)'* && $out == *'vm-runner: register: cause: [redacted] [redacted]'* ]] || bad "cause missing: $out"
+	[[ $out == *'register: line20'* && $out != *"register: line1"$'\n'* ]] || bad "want only the last 15 lines: $out"
+	[[ $out != *"$tok"* && $out != *"$repo"* ]] || bad "the token or repository reached fd 3: $out"
 	a=$(idx 'docker stop gh-runner*')
 	b=$(idx 'docker start gh-runner*')
 	((a >= 0 && b > a)) || bad "stop $a, start $b: the old container was not started after the failed registration"

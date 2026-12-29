@@ -299,10 +299,25 @@ main() {
 			phase=1
 			timeout 45 docker stop "$name" >/dev/null
 		fi
-		printf '%s\n%s\n' "$token" "$repo" |
-			timeout 60 docker run --rm -i --user 0 -e RUNNER_ALLOW_RUNASROOT=1 --cap-drop ALL --cap-add CHOWN \
-				--security-opt no-new-privileges --memory 256m --pids-limit 128 -v "$state_vol:/state" "$image" register >/dev/null 2>&1 ||
-			{ restore_old; say "registration failed"; exit 1; }
+		# The pinned image runs config.sh, which exits unless ldconfig output names libicu. The image has none and
+		# needs none (invariant globalization); ldconfig's "Can't stat /no-libicu" line passes that check.
+		# Drop LD_LIBRARY_PATH when the pin moves to an image that calls Runner.Listener directly.
+		local rc=0
+		out=$(printf '%s\n%s\n' "$token" "$repo" |
+			timeout 60 docker run --rm -i --user 0 -e RUNNER_ALLOW_RUNASROOT=1 -e LD_LIBRARY_PATH=/no-libicu \
+				--cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges --memory 256m --pids-limit 128 \
+				-v "$state_vol:/state" "$image" register 2>&1) || rc=$?
+		if ((rc)); then
+			restore_old
+			out=${out//"$token"/[redacted]}
+			out=${out//"$repo"/[redacted]}
+			mapfile -t rows <<<"$out"
+			for ((i = ${#rows[@]} > 15 ? ${#rows[@]} - 15 : 0; i < ${#rows[@]}; i++)); do
+				say "register: ${rows[i]:0:200}"
+			done
+			say "registration failed (exit $rc)"
+			exit 1
+		fi
 		say "$step changed"
 	fi
 	token=""
