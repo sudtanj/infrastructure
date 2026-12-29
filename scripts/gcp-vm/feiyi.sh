@@ -115,7 +115,7 @@ main() {
 	step=input
 	[[ -n $CODEX_API_KEY ]] || { say "failed input: CODEX_API_KEY is empty"; exit 2; }
 	[[ -n $GH_TOKEN ]] || { say "failed input: GH_TOKEN is empty"; exit 2; }
-	((${#PASEO_PASSWORD} >= 24)) || { say "failed input: PASEO_PASSWORD is empty or under 24 characters"; exit 2; }
+	[[ -n $PASEO_PASSWORD ]] || { say "failed input: PASEO_PASSWORD is empty"; exit 2; }
 	# CODEX_MODEL and CODEX_BASE_URL land in a TOML file, so no quote, backslash or control character.
 	for k in CODEX_BASE_URL CODEX_MODEL; do
 		v=${!k}
