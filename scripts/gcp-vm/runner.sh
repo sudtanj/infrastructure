@@ -361,7 +361,49 @@ main() {
 		if ((phase == 2)); then restore_old; else timeout 45 docker stop "$name" >/dev/null || true; fi
 	}
 
+	# report_container: the state of a container that failed a check, and which known messages its last log
+	# lines hold. The CI log is public and the listener traces the repository, job names and addresses, so
+	# only the matched text below is printed, never a log line.
+	report_container() {
+		local line known
+		local -a phrases=(
+			"vm-runner-image: metadata or host reachable, or firewall not ready"
+			"vm-runner-image: not registered"
+			"vm-runner-image: unknown mode"
+			"Connected to GitHub"
+			"Listening for Jobs"
+			"Runner listener exit"
+			"Runner connect error"
+			"A session for this runner already exists"
+			"registration has been deleted"
+			"Not configured"
+			"Unhandled exception"
+			"An error occurred"
+			"Access to the path"
+			"Read-only file system"
+			"No space left on device"
+			"Out of memory"
+		)
+		line=$(timeout 10 docker inspect --format '{{.State.Status}}, exit {{.State.ExitCode}}, oom {{.State.OOMKilled}}, restarts {{.RestartCount}}' "$name" 2>/dev/null) || line=unreadable
+		say "container state: $line"
+		# || true: errtrace runs the ERR trap, and its rollback, inside the substitution.
+		mapfile -t rows < <(timeout 10 docker logs --tail 40 "$name" 2>&1 || true)
+		for line in "${rows[@]}"; do
+			for known in "${phrases[@]}"; do
+				[[ $line != *"$known"* ]] || say "log: $known"
+			done
+		done
+	}
+
 	step=isolation
+	# The entrypoint probes and cleans before it starts the listener, and a container that goes down kills an
+	# exec without a word. A wait that runs out still checks, and a failure then reports the state.
+	# The bound is wall time: a slow daemon must not use up the step's outer timeout with no check made.
+	local wait_end=$((SECONDS + 90))
+	while ((SECONDS < wait_end)); do
+		out=$(timeout 10 docker top "$name" 2>/dev/null) && [[ $out == *Runner.Listener* ]] && break
+		sleep 2 || true
+	done
 	# Runs as the container user. Prints the failing check and exits 1.
 	local checks='
 		fail() { echo "$1"; exit 1; }
@@ -377,18 +419,26 @@ main() {
 		timeout 2 bash -c ": </dev/tcp/fd20:ce::254/80" 2>/dev/null && fail "ipv6 metadata address connects"
 		exit 0
 	'
-	out=$(timeout 60 docker exec "$name" bash -c "$checks" 2>&1) || { say "isolation failed: ${out:-no output}"; fail_container; exit 1; }
+	rc=0
+	out=$(timeout 60 docker exec "$name" bash -c "$checks" 2>&1) || rc=$?
+	if ((rc)); then
+		say "isolation failed (exit $rc): ${out:-no output}"
+		report_container
+		fail_container
+		exit 1
+	fi
 	say "$step unchanged"
 
 	step=health
 	if ((changed)); then sleep 20 || true; fi
 	if ! timeout 60 docker top "$name" >/dev/null 2>&1; then
-		out=$(timeout 60 docker logs --tail 20 "$name" 2>&1 || true)
+		out=$(timeout 10 docker logs --tail 20 "$name" 2>&1 || true)
 		case $out in
 		*metadata*) say "container not running (metadata)" ;;
 		*nauthorized* | *401* | *403*) say "container not running (auth)" ;;
 		*) say "container not running (other)" ;;
 		esac
+		report_container
 		fail_container
 		exit 1
 	fi
