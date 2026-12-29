@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: docker.io/sudtanj/dilu-runner@sha256:a4cb0ccbda5de17336bda986caa9cf18615404608c9de047e3b151a9a9cab16c
+      image: docker.io/sudtanj/dilu-runner@sha256:cd825a668a964ffe081a5daec0df149bde530d647ce4a617cfc715f00cbfdfc9
       # actions/checkout writes the workspace as the host runner user.
       options: --user 1001
     steps:
@@ -82,7 +82,7 @@ jobs:
     permissions:
       contents: read
     container:
-      image: docker.io/sudtanj/dilu-runner@sha256:a4cb0ccbda5de17336bda986caa9cf18615404608c9de047e3b151a9a9cab16c
+      image: docker.io/sudtanj/dilu-runner@sha256:cd825a668a964ffe081a5daec0df149bde530d647ce4a617cfc715f00cbfdfc9
       options: --user 1001
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

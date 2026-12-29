@@ -261,6 +261,8 @@ AC-003, AC-011, AC-012, AC-021 to AC-026 (the kernel, Docker and Tailscale parts
 - The runner's 160m cap is the owner's choice and a first guess from the reference peak. No `mem peak` line has been printed yet because `vm-setup` has been red (plan T000). US4 AC2 (a 300 MiB job finishes) is only tested after that baseline is green.
 - Whether the 2 GiB host swap exists is not verified: `vm-setup` has been red, so `runner.sh` may never have run on the VM. T000 records `swapon --show`; `feiyi.sh` treats "no swap" as a normal case (AC-026).
 
+**Note, 2026-12-29:** `dilu-env` now accepts `KEY?` in `DILU_KEYS` for a key that may be absent from Bitwarden. The feiyi group marks 14 keys that way. `CODEX_API_KEY`, `GH_TOKEN` and `PASEO_PASSWORD` stay required, as do the GCP and tailscale keys. This supersedes the placeholder `-` for unused feiyi keys; `feiyi.sh` still accepts `-` and an absent header alike. `tests/repo.sh` pins which keys carry the `?`.
+
 ## Open questions for the owner
 
 1. **Reboot persistence. Decided: option A.** `/etc` is lost on a COS reboot. feiyi returns through its Docker restart policy; the Tailscale unit, zram, the OOM values and the firewall chain stay gone until the next run by hand. `boot.sh` changes only its comments.

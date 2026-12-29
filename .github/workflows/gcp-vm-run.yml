@@ -50,7 +50,7 @@ jobs:
       RUN_RUNNER: ${{ inputs.runner }}
       RUN_TAILSCALE_UPDATE_ONLY: ${{ inputs.tailscale_update_only }}
     container:
-      image: docker.io/sudtanj/dilu-runner@sha256:a4cb0ccbda5de17336bda986caa9cf18615404608c9de047e3b151a9a9cab16c
+      image: docker.io/sudtanj/dilu-runner@sha256:cd825a668a964ffe081a5daec0df149bde530d647ce4a617cfc715f00cbfdfc9
       options: --user 1001
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,7 +66,7 @@ jobs:
         shell: dilu-env bash --noprofile --norc -euo pipefail {0}
         env:
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
-          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME${{ inputs.tailscale && ' TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS' || '' }}${{ inputs.feiyi && ' CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE' || '' }}${{ inputs.runner && ' GH_RUNNER_PAT GH_RUNNER_REPO' || '' }}"
+          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME${{ inputs.tailscale && ' TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS' || '' }}${{ inputs.feiyi && ' CODEX_BASE_URL? CODEX_API_KEY CODEX_MODEL? GH_TOKEN GH_USERNAME? GH_EMAIL? ANTHROPIC_API_KEY? ANTHROPIC_AUTH_TOKEN? ANTHROPIC_BASE_URL? ANTHROPIC_MODEL? CLAUDE_CODE_OAUTH_TOKEN? PASEO_PASSWORD PASEO_APP_BASE_URL? PASEO_ZILONG_MCP_URL? FEIYI_BACKUP_TURSO_URL? FEIYI_BACKUP_TURSO_TOKEN? FEIYI_BACKUP_PASSPHRASE?' || '' }}${{ inputs.runner && ' GH_RUNNER_PAT GH_RUNNER_REPO' || '' }}"
         run: |
           if [[ $RUN_TAILSCALE == true ]]; then
             hdr=""
