@@ -361,7 +361,31 @@ main() {
 		if ((phase == 2)); then restore_old; else timeout 45 docker stop "$name" >/dev/null || true; fi
 	}
 
+	# report_container: the state and last log lines of a container that failed a check. The listener traces
+	# to stdout and names the repository: it, URLs and long opaque strings (token shaped) are removed, and
+	# without a repository to remove only the entrypoint's own lines are shown.
+	report_container() {
+		local line secret='[^[:space:]]*://[^[:space:]]+|[A-Za-z0-9_=-]{20,}'
+		line=$(timeout 60 docker inspect --format '{{.State.Status}}, exit {{.State.ExitCode}}, oom {{.State.OOMKilled}}, restarts {{.RestartCount}}' "$name" 2>/dev/null) || line=unreadable
+		say "container state: $line"
+		# || true: errtrace runs the ERR trap, and its rollback, inside the substitution.
+		mapfile -t rows < <(timeout 60 docker logs --tail 10 "$name" 2>&1 || true)
+		for line in "${rows[@]}"; do
+			[[ -n $repo || $line == vm-runner-image:* ]] || continue
+			line=${line//"${repo%%/*}"/[redacted]}
+			line=${line//"${repo##*/}"/[redacted]}
+			while [[ $line =~ $secret ]]; do line=${line//"${BASH_REMATCH[0]}"/[redacted]}; done
+			say "log: ${line:0:200}"
+		done
+	}
+
 	step=isolation
+	# The entrypoint probes and cleans before it starts the listener, and a container that goes down kills an
+	# exec without a word. A wait that runs out still checks, and a failure then reports the state.
+	for ((i = 0; i < 45; i++)); do
+		out=$(timeout 60 docker top "$name" 2>/dev/null) && [[ $out == *Runner.Listener* ]] && break
+		sleep 2 || true
+	done
 	# Runs as the container user. Prints the failing check and exits 1.
 	local checks='
 		fail() { echo "$1"; exit 1; }
@@ -377,7 +401,14 @@ main() {
 		timeout 2 bash -c ": </dev/tcp/fd20:ce::254/80" 2>/dev/null && fail "ipv6 metadata address connects"
 		exit 0
 	'
-	out=$(timeout 60 docker exec "$name" bash -c "$checks" 2>&1) || { say "isolation failed: ${out:-no output}"; fail_container; exit 1; }
+	rc=0
+	out=$(timeout 60 docker exec "$name" bash -c "$checks" 2>&1) || rc=$?
+	if ((rc)); then
+		say "isolation failed (exit $rc): ${out:-no output}"
+		report_container
+		fail_container
+		exit 1
+	fi
 	say "$step unchanged"
 
 	step=health
@@ -389,6 +420,7 @@ main() {
 		*nauthorized* | *401* | *403*) say "container not running (auth)" ;;
 		*) say "container not running (other)" ;;
 		esac
+		report_container
 		fail_container
 		exit 1
 	fi

@@ -86,8 +86,12 @@ docker() {
 		;;
 	top)
 		[[ -n ${STUB_TOP_FAIL:-} || (-n ${STUB_HEALTH_FAIL:-} && -s $STUB_LOG.new) ]] && return 1
-		printf 'PID CMD\n1 Runner.Listener\n%s\n' "${STUB_BUSY:+2 Runner.Worker}" ;;
+		local n=0 cmd=Runner.Listener
+		[[ -s $STUB_LOG.n ]] && n=$(<"$STUB_LOG.n")
+		((n < ${STUB_SLOW_START:-0})) && cmd=entrypoint.sh
+		printf 'PID CMD\n1 %s\n%s\n' "$cmd" "${STUB_BUSY:+2 Runner.Worker}" ;;
 	inspect)
+		[[ "$*" == *State.Status* ]] && { echo "${STUB_STATE:-running, exit 0, oom false, restarts 0}"; return 0; }
 		local have_new=0 have_old=0
 		[[ -n ${STUB_CONTAINER:-} ]] && have_new=1
 		[[ -n ${STUB_OLD:-} ]] && have_old=1
@@ -109,7 +113,7 @@ docker() {
 		esac
 		return "${STUB_EXEC_RC:-0}"
 		;;
-	logs) echo "stub log line" ;;
+	logs) printf '%s\n' "${STUB_LOGS:-stub log line}"; return "${STUB_LOGS_RC:-0}" ;;
 	esac
 	return 0
 }
@@ -512,6 +516,31 @@ if [[ -f $runner ]]; then
 	((a >= 0 && b > a && c > b && d > c && e > d)) || bad "rollback order: rename $a run $b rm new $c rename back $d start $e"
 	[[ $(idx 'docker rm gh-runner-old*') == -1 ]] || bad "the old container was removed although isolation failed"
 	[[ $out == *'isolation failed'* && $out == *'restored previous container'* ]] || bad "messages missing: $out"
+
+	t AC-003 "the isolation checks wait for the listener, and the wait is bounded"
+	for want in 3:3 1000:45; do
+		STUB_SLOW_START=${want%:*} STUB_LABEL=0-old RT= RR= run_copy "$text"
+		a=$(idx 'docker exec gh-runner*')
+		n=0
+		for ((i = 0; i < a; i++)); do [[ ${calls[i]} == 'sleep 2' ]] && ((n++)); done
+		[[ $rc == 0 && $n == "${want#*:}" ]] || bad "listener after ${want%:*} waits: rc $rc, $n waits before the checks, want ${want#*:}"
+	done
+
+	t AC-003 "a failed isolation check reports exit code, container state and scrubbed log lines"
+	logs="vm-runner-image: metadata or host reachable, or firewall not ready
+listener for $repo at https://github.com/$repo
+dir /home/runner/_work/${repo##*/} token $tok"
+	STUB_LOGS=$logs STUB_STATE="restarting, exit 1, oom false, restarts 2" STUB_EXEC_RC=137 STUB_LABEL=0-old RT= run_copy "$text"
+	[[ $out == *'isolation failed (exit 137): no output'* ]] || bad "no exit code: $out"
+	[[ $out == *'vm-runner: container state: restarting, exit 1, oom false, restarts 2'* ]] || bad "no container state: $out"
+	[[ $out == *'vm-runner: log: vm-runner-image: metadata or host reachable'* && $out == *'vm-runner: log: listener for [redacted]/[redacted] at [redacted]'* ]] || bad "log lines missing: $out"
+	[[ $out != *"$tok"* && $out != *"${repo%%/*}"* && $out != *"${repo##*/}"* ]] || bad "the token or repository reached fd 3: $out"
+	a=$(idx 'docker logs*')
+	((a >= 0 && a < $(idx 'docker rm -f gh-runner'))) || bad "the logs were not read before the container was removed"
+	STUB_LOGS=$logs STUB_EXEC_RC=1 RT= RR= run_copy "$text"
+	[[ $out == *'log: vm-runner-image:'* && $out != *'log: listener'* && $out != *'log: dir'* ]] || bad "without a repository only the entrypoint's lines may be shown: $out"
+	STUB_LOGS_RC=1 STUB_EXEC_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
+	[[ $(count 'docker rm -f gh-runner') == 1 && $(count 'docker rename gh-runner-old gh-runner') == 1 ]] || bad "unreadable logs must not roll back twice: $out"
 
 	t AC-003 "a failed health check after a replacement rolls back the same way"
 	STUB_LABEL=0-old STUB_HEALTH_FAIL=1 RT= RR= run_copy "$text"
