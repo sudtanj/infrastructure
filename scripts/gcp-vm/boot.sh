@@ -9,6 +9,14 @@
 BOOT_REV=7
 main() {
 	echo "vm-boot: rev $BOOT_REV"
+	# tailscaled puts its ts-forward chain, which accepts -o tailscale0, on top of FORWARD again at every start.
+	# The mangle table is traversed before any filter chain, so this drop holds in either order. No REJECT there.
+	# It goes in before any wait, so a boot on which Docker never answers has it too. IPv6 is best effort.
+	local ts_drop="-i docker0 -o tailscale0 -j DROP"
+	# shellcheck disable=SC2086
+	iptables -w -t mangle -C FORWARD $ts_drop 2>/dev/null || iptables -w -t mangle -I FORWARD $ts_drop || true
+	# shellcheck disable=SC2086
+	ip6tables -w -t mangle -C FORWARD $ts_drop 2>/dev/null || ip6tables -w -t mangle -I FORWARD $ts_drop || true
 	local swapfile=/mnt/stateful_partition/swapfile swappiness=/proc/sys/vm/swappiness wait_tries=60
 	# The same rules as runner.sh, in two dedicated chains reached by one jump each.
 	# TCP gets a reset first: on this host the default ICMP refusal never reaches the container, which then hangs.
@@ -29,9 +37,6 @@ main() {
 		"-i docker0 -p tcp -m conntrack --ctstate NEW -j REJECT --reject-with tcp-reset"
 		"-i docker0 -m conntrack --ctstate NEW -j REJECT"
 	)
-	# tailscaled puts its ts-forward chain, which accepts -o tailscale0, on top of FORWARD again at every start.
-	# The mangle table is traversed before any filter chain, so this drop holds in either order. No REJECT there.
-	local ts_drop="-i docker0 -o tailscale0 -j DROP"
 	local i ready=0 rules_ok=0 running
 	local -a rows
 
@@ -57,6 +62,13 @@ main() {
 		done
 	}
 
+	# no_old_rules: true when the listing shows GHR_FW and GHR_IN absent or empty, so a rebuild flushes nothing.
+	no_old_rules() {
+		local listing
+		listing=$(iptables -w -S 2>/dev/null) || return 1
+		[[ $listing != *"-A GHR_"* ]]
+	}
+
 	for ((i = 0; i < wait_tries; i++)); do
 		if timeout 10 docker version >/dev/null 2>&1 && iptables -w -n -L DOCKER-USER >/dev/null 2>&1; then
 			ready=1
@@ -73,11 +85,10 @@ main() {
 		rules_ok=1
 		echo "vm-boot: rules present"
 	else
-		# shellcheck disable=SC2086
-		iptables -w -t mangle -C FORWARD $ts_drop 2>/dev/null || iptables -w -t mangle -I FORWARD $ts_drop || true
-		# A running container is stopped before the set is rebuilt, and started again below.
+		# A running container is stopped before the set is rebuilt, and started again below. With no old rules,
+		# as after a reboot, there is nothing to keep, so a failed stop does not hold back the install.
 		runner_down || timeout 45 docker stop gh-runner >/dev/null 2>&1 || true
-		if ! runner_down; then
+		if ! runner_down && ! no_old_rules; then
 			echo "vm-boot: the container is not confirmed stopped, the rules are left as they are"
 		else
 			# One rebuild at a time with runner.sh; whoever gets the lock second finds the set complete.

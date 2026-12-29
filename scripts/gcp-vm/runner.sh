@@ -228,45 +228,58 @@ main() {
 		done
 	}
 
+	# stop_exposed LINE: stops the runner when nothing confines it, even mid-job, says so if that fails, and fails.
+	stop_exposed() {
+		timeout 45 docker stop "$name" >/dev/null 2>&1 || true
+		runner_down || say "firewall: the runner container is not confirmed stopped"
+		say "$1"
+		exit 1
+	}
+
 	step=firewall
 	if ! iptables -w -n -L DOCKER-USER >/dev/null 2>&1; then
-		# Without the chain nothing confines the runner: stop it rather than leave it running.
-		timeout 45 docker stop "$name" >/dev/null 2>&1 || true
-		say "firewall: no DOCKER-USER chain"
-		exit 1
+		stop_exposed "firewall: no DOCKER-USER chain"
 	fi
+	# The IPv6 twin of the drop, best effort: the container has no IPv6 address, which the isolation step checks.
+	# shellcheck disable=SC2086
+	ip6tables -w -t mangle -C FORWARD $ts_drop 2>/dev/null || ip6tables -w -t mangle -I FORWARD $ts_drop || true
 	if fw_complete; then
 		say "$step unchanged"
 	else
-		# The drop only adds a restriction, so it goes in at once, even while the runner is busy.
+		# The drop only adds a restriction, so it goes in at once, even while the runner is busy. When it was all
+		# that was missing, the runner is left alone.
 		# shellcheck disable=SC2086
-		iptables -w -t mangle -C FORWARD $ts_drop 2>/dev/null || iptables -w -t mangle -I FORWARD $ts_drop
-		# No traffic from the runner while its rules are rebuilt: the container is stopped first and the
-		# container step starts it again once the set is complete.
-		if ! runner_down; then
-			wait_idle
-			timeout 45 docker stop "$name" >/dev/null 2>&1 || true
-			runner_down || { say "firewall: the runner container is not confirmed stopped, the rules are left as they are"; exit 1; }
-		fi
-		# One rebuild at a time with boot.sh; whoever gets the lock second finds the set complete.
-		exec 8>/run/ghr-fw.lock
-		flock -w 120 8 || { say "firewall: lock busy"; exit 1; }
+		iptables -w -t mangle -C FORWARD $ts_drop 2>/dev/null || iptables -w -t mangle -I FORWARD $ts_drop || true
+		# shellcheck disable=SC2086
+		iptables -w -t mangle -C FORWARD $ts_drop 2>/dev/null || stop_exposed "firewall: the tailscale drop could not be added"
 		if ! fw_complete; then
-			for i in GHR_FW GHR_IN; do
-				iptables -w -N "$i" 2>/dev/null || true
-				iptables -w -F "$i"
-			done
-			for i in "${!rules[@]}"; do
-				# shellcheck disable=SC2086
-				iptables -w -A "${chains[i]}" ${rules[i]}
-			done
-			for i in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
-				if iptables -w -C "${i%%:*}" -j "${i##*:}" 2>/dev/null; then iptables -w -D "${i%%:*}" -j "${i##*:}"; fi
-				iptables -w -I "${i%%:*}" 1 -j "${i##*:}"
-			done
+			# No traffic from the runner while its rules are rebuilt: the container is stopped first and the
+			# container step starts it again once the set is complete.
+			if ! runner_down; then
+				wait_idle
+				timeout 45 docker stop "$name" >/dev/null 2>&1 || true
+				runner_down || { say "firewall: the runner container is not confirmed stopped, the rules are left as they are"; exit 1; }
+			fi
+			# One rebuild at a time with boot.sh; whoever gets the lock second finds the set complete.
+			exec 8>/run/ghr-fw.lock
+			flock -w 120 8 || { say "firewall: lock busy"; exit 1; }
+			if ! fw_complete; then
+				for i in GHR_FW GHR_IN; do
+					iptables -w -N "$i" 2>/dev/null || true
+					iptables -w -F "$i"
+				done
+				for i in "${!rules[@]}"; do
+					# shellcheck disable=SC2086
+					iptables -w -A "${chains[i]}" ${rules[i]}
+				done
+				for i in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
+					if iptables -w -C "${i%%:*}" -j "${i##*:}" 2>/dev/null; then iptables -w -D "${i%%:*}" -j "${i##*:}"; fi
+					iptables -w -I "${i%%:*}" 1 -j "${i##*:}"
+				done
+			fi
+			exec 8>&-
+			fw_complete || stop_exposed "firewall: the rules are not in place after the repair"
 		fi
-		exec 8>&-
-		fw_complete || { say "firewall: the rules are not in place after the repair"; exit 1; }
 		say "$step changed"
 	fi
 

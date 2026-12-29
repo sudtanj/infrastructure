@@ -143,7 +143,7 @@ On GCE the metadata server answers on `169.254.169.254` and is also the VM's DNS
 
 **TCP reset.** A live run showed that the default ICMP refusal of rules 3 and 7 never reaches the container: the connect hung while the rule counted the packet. Each reject is therefore preceded by a `-p tcp` twin with `--reject-with tcp-reset`, fourteen rules in all. The cause of the lost ICMP is not known.
 
-**Applying them.** `runner.sh` and `boot.sh` carry the same text. Each rule is checked with `iptables -C`; if any is missing, the step deletes the present ones and inserts all fourteen in order, so a half-applied set cannot leave the reject rule above the accept rules. No flush happens unless Docker confirms the runner is stopped or absent.
+**Applying them.** `runner.sh` and `boot.sh` carry the same text. Each rule is checked with `iptables -C`; if any is missing, the step deletes the present ones and inserts all fourteen in order, so a half-applied set cannot leave the reject rule above the accept rules. Non-empty chains are not flushed unless Docker confirms the runner is stopped or absent.
 
 **Tailscale.** A fifteenth rule, `-i docker0 -o tailscale0 -j DROP` in the mangle `FORWARD` chain, does not depend on filter chain order: `tailscaled` re-inserts `ts-forward`, which accepts `-o tailscale0`, above `DOCKER-USER` at every start, and mangle is traversed first. Not yet verified on the VM.
 

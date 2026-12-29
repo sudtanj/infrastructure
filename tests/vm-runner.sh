@@ -130,6 +130,11 @@ docker() {
 	esac
 	return 0
 }
+ip6tables() {
+	rec "ip6tables $*"
+	[[ -z ${STUB_NO_IP6:-} ]] || return 127
+	[[ " $* " != *" -C "* ]]
+}
 iptables() {
 	rec "iptables $*"
 	[[ -n ${STUB_NO_IPTABLES:-} ]] && return 127
@@ -142,6 +147,18 @@ iptables() {
 		printf "%s\n" "$head" "pkts bytes target" "$k 0 REJECT" "$k 0 REJECT" "$k 0 REJECT"
 		return 0
 	fi
+	if [[ " $* " == *" -t mangle "* ]]; then
+		if [[ " $* " == *" -I "* ]]; then
+			[[ -z ${STUB_DROP_FAIL:-} ]] || return 1
+			printf 1 >"$STUB_LOG.ts"
+			return 0
+		fi
+		[[ -z ${STUB_DROP_FAIL:-} ]] || return 1
+		[[ -s $STUB_LOG.ts ]] && return 0
+		[[ -n ${STUB_RULES:-} || -s $STUB_LOG.fw ]] || return 1
+		[[ -z ${STUB_MISSING:-} || "$*" != *"$STUB_MISSING"* ]]
+		return
+	fi
 	local fixed=0 have=0
 	[[ -s $STUB_LOG.fw ]] && fixed=1
 	[[ -n ${STUB_RULES:-} ]] && have=1
@@ -149,6 +166,11 @@ iptables() {
 	[[ " $* " == *" -I "* && "$*" == *"-j GHR_"* ]] && printf 1 >"$STUB_LOG.fw"
 	case " $* " in
 	*" -S "*)
+		if [[ "$*" == "-w -S" ]]; then
+			[[ -z ${STUB_LIST_FAIL:-} ]] || return 1
+			((have)) && printf "%s\n" "-A GHR_FW -j REJECT"
+			return 0
+		fi
 		((have)) || return 0
 		case "$*" in
 		*DOCKER-USER*)
@@ -269,6 +291,7 @@ run_copy() {
 	: >"$stublog.new"
 	: >"$stublog.diag"
 	: >"$stublog.stopped"
+	: >"$stublog.ts"
 	: >"$runlog"
 	printf '%s\n' "$text" >"$copy"
 	out=$(PATH=/nonexistent BASH_ENV=$envf RUNNER_REG_TOKEN=${RT-$tok} RUNNER_REPO=${RR-$repo} "$BASH" "$copy" 2>&1 </dev/null)
@@ -355,7 +378,7 @@ if [[ -f $runner ]]; then
 	text=$(make_copy "$runner")
 	unset STUB_IMAGE STUB_VOLS STUB_CONTAINER STUB_RULES STUB_SWAP_ON STUB_BUSY STUB_DOCKER_DOWN STUB_NO_IPTABLES STUB_NO_CHAIN
 	unset STUB_FAIL_RUN STUB_FAIL_PULL STUB_NO_REG STUB_POLICY STUB_LABEL STUB_RUNNING STUB_CONTAINER_IMAGE STUB_MISSING
-	unset STUB_SWAPON_FAIL STUB_FALLOCATE_FAIL STUB_FLOCK_RC STUB_EXEC_RC STUB_PEAK STUB_SWAP_PEAK STUB_OOM STUB_MEM_RC STUB_SWAPOFF_RC STUB_SWAPOFF_NEW_RC STUB_DD_RC STUB_MKSWAP_RC STUB_NEW_BYTES STUB_SWAP_BYTES STUB_SWAP_NAME STUB_NO_DNS STUB_BOOT_REV STUB_STOP_FAIL STUB_PS_FAIL STUB_RESTARTING STUB_FREED STUB_DF_KB
+	unset STUB_SWAPON_FAIL STUB_FALLOCATE_FAIL STUB_FLOCK_RC STUB_EXEC_RC STUB_PEAK STUB_SWAP_PEAK STUB_OOM STUB_MEM_RC STUB_SWAPOFF_RC STUB_SWAPOFF_NEW_RC STUB_DD_RC STUB_MKSWAP_RC STUB_NEW_BYTES STUB_SWAP_BYTES STUB_SWAP_NAME STUB_NO_DNS STUB_BOOT_REV STUB_STOP_FAIL STUB_PS_FAIL STUB_DROP_FAIL STUB_LIST_FAIL STUB_NO_IP6 STUB_RESTARTING STUB_FREED STUB_DF_KB
 	printf '20\n' >"$swappf"
 	meminfo() { printf "MemAvailable: %s kB\nSwapTotal: %s kB\nSwapFree: %s kB\n" "$1" "$2" "$3" >"$memf"; }
 	meminfo 500000 2097152 2097152
@@ -594,7 +617,7 @@ connect 192.0.2.7:443 failed"
 	[[ $out != *'reject packets'* ]] || bad "unreadable counters must print nothing: $out"
 	STUB_PKTS=1 STUB_EXEC_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
 	[[ $out == *'vm-runner: probe reject packets: metadata 3, host 3'* ]] || bad "counter growth missing: $out"
-	[[ $out == *'vm-runner: output policy DROP, packets that reached it 3'* ]] || bad "OUTPUT policy drops missing: $out"
+	[[ $out == *'vm-runner: output policy DROP, packets that reached it 3'* ]] || bad "OUTPUT policy counter line missing: $out"
 	STUB_DIAG=junk STUB_DIAG_RC=124 STUB_EXEC_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
 	[[ $out == *'vm-runner: probe check unreadable (exit 124)'* && $out == *'restored previous container'* && $out != *junk* ]] ||
 		bad "a timed out diagnosis must be reported and still roll back: $out"
@@ -717,8 +740,23 @@ connect 192.0.2.7:443 failed"
 	STUB_MISSING="$ts" RT= RR= run_copy "$text"
 	[[ $rc == 0 && $out == *'firewall changed'* && $(idx "iptables -w -t mangle -I FORWARD $ts") != -1 ]] || bad "a missing drop was not re-added (rc $rc): $out"
 	STUB_MISSING="$ts" STUB_BUSY=1 RT= RR= run_copy "$text"
-	[[ $rc == 75 && $(idx "iptables -w -t mangle -I FORWARD $ts") != -1 && $(idx 'iptables* -F *') == -1 ]] ||
-		bad "a busy runner must still get the drop, with no flush (rc $rc)"
+	[[ $rc == 0 && $(idx 'docker stop*') == -1 && $(idx 'iptables* -F *') == -1 && $out == *'firewall changed'* ]] ||
+		bad "a missing drop alone must be added without stopping a busy runner (rc $rc): $out"
+	STUB_DROP_FAIL=1 STUB_BUSY=1 RT= RR= run_copy "$text"
+	[[ $rc != 0 && $rc != 75 && $(idx 'docker stop gh-runner') != -1 && $out == *'firewall: the tailscale drop could not be added'* ]] ||
+		bad "a drop that cannot be added must stop a busy runner and fail (rc $rc): $out"
+	[[ $out != *'not confirmed stopped'* && $(idx 'docker run -d*') == -1 ]] || bad "wrong lines or a container was started: $out"
+	STUB_DROP_FAIL=1 STUB_STOP_FAIL=1 RT= RR= run_copy "$text"
+	[[ $out == *'not confirmed stopped'*'tailscale drop could not be added'* ]] || bad "a failed stop was not reported: $out"
+	STUB_NO_CHAIN=1 STUB_STOP_FAIL=1 RT= RR= run_copy "$text"
+	[[ $rc != 0 && $out == *'not confirmed stopped'*'no DOCKER-USER chain'* ]] || bad "no chain and a failed stop (rc $rc): $out"
+	unset STUB_DROP_FAIL STUB_STOP_FAIL
+	t AC-026 "the IPv6 twin of the drop is added, and a host without ip6tables still converges"
+	RT= RR= run_copy "$text"
+	[[ $(idx "ip6tables -w -t mangle -I FORWARD $ts") != -1 ]] || bad "no ip6tables drop"
+	STUB_NO_IP6=1 RT= RR= run_copy "$text"
+	[[ $rc == 0 && $out == *'firewall unchanged'* ]] || bad "a missing ip6tables failed the run (rc $rc): $out"
+	unset STUB_NO_IP6
 
 	t AC-009 "firewall: nothing is flushed unless the runner is confirmed stopped or absent"
 	STUB_MISSING="$fw_c" STUB_STOP_FAIL=1 RT= RR= run_copy "$text"
@@ -1065,6 +1103,14 @@ if [[ -f $runner ]]; then
 		fi
 	done
 	[[ $runner_text != *'--dport 80'* ]] || bad "the first draft's port 80 rule is still there"
+	# block TEXT NAME: the body of the function NAME in a script
+	block() { local b=${1#*$'\n\t'"$2() {"$'\n'}; [[ $b != "$1" ]] && printf '%s' "${b%%$'\n\t}'*}"; }
+	if [[ -f $boot ]]; then
+		for p in runner_down fw_complete; do
+			a=$(block "$runner_text" "$p") && [[ -n $a && $a == "$(block "$(<"$boot")" "$p")" ]] || bad "$p differs between runner.sh and boot.sh"
+		done
+		[[ $runner_text =~ local\ ts_drop=\"[^\"]*\" ]] && [[ $(<"$boot") == *"${BASH_REMATCH[0]}"* ]] || bad "ts_drop differs between runner.sh and boot.sh"
+	fi
 
 	t AC-026 "isolation: the exec command holds the six checks and a failure fails the run naming the step"
 	for p in 'id -u' '/var/run/docker.sock' '/dev/tcp/169.254.169.254/80' 'getent hosts github.com' '/proc/net/if_inet6' '/dev/tcp/fd20:ce::254/80'; do
@@ -1146,14 +1192,34 @@ if [[ -f $boot ]]; then
 
 	t AC-021 "a failed stop or an unanswered docker keeps the rules and says the container may still run"
 	absent
+	export STUB_RULES=1 STUB_MISSING="$fw_c"
 	export STUB_CONTAINER=1
 	STUB_STOP_FAIL=1 run_copy "$bcopy"
 	[[ $rc == 0 && $(idx 'iptables* -F *') == -1 && $(idx 'docker start*') == -1 ]] || bad "flushed or started past a failed stop (rc $rc)"
 	[[ $out == *'not confirmed stopped, the rules are left as they are'* && $out == *'not confirmed stopped'* && $out != *'left stopped'* ]] || bad "wrong lines: $out"
 	STUB_PS_FAIL=1 run_copy "$bcopy"
 	[[ $(idx 'iptables* -F *') == -1 ]] || bad "an unanswered docker ps was read as stopped"
-	[[ $(idx 'iptables -w -t mangle -I FORWARD -i docker0 -o tailscale0 -j DROP') != -1 ]] || bad "boot.sh did not add the tailscale drop"
-	unset STUB_STOP_FAIL STUB_PS_FAIL
+	[[ $(idx 'iptables -w -t mangle -C FORWARD -i docker0 -o tailscale0 -j DROP') != -1 ]] || bad "boot.sh did not check the tailscale drop"
+	STUB_LIST_FAIL=1 STUB_STOP_FAIL=1 run_copy "$bcopy"
+	[[ $(idx 'iptables* -F *') == -1 ]] || bad "an unreadable rule listing was read as no rules"
+	unset STUB_STOP_FAIL STUB_PS_FAIL STUB_RULES STUB_MISSING
+
+	t AC-021 "a fresh boot installs the rules even when docker does not stop or answer: nothing to flush"
+	for p in STUB_STOP_FAIL STUB_PS_FAIL; do
+		absent
+		export STUB_CONTAINER=1 "$p=1"
+		run_copy "$bcopy"
+		[[ $rc == 0 && $(idx 'iptables* -I DOCKER-USER 1 -j GHR_FW') != -1 && $out == *'rules added'* ]] || bad "$p: rules not installed on a fresh boot: $out"
+		unset "$p"
+	done
+
+	t AC-021 "the tailscale drop is the first call, so a boot on which the chain never appears has it"
+	boot_present
+	STUB_NO_CHAIN=1 run_copy "$bcopy"
+	a=$(idx 'iptables -w -t mangle -I FORWARD -i docker0 -o tailscale0 -j DROP')
+	b=$(idx 'timeout 10 docker version*')
+	((a >= 0 && b > a)) || bad "the drop must be in before the first wait for Docker (drop $a, wait $b)"
+	unset STUB_NO_CHAIN
 
 	t AC-021 "a rebuild takes the firewall lock first"
 	absent
