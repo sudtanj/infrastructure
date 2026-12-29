@@ -59,7 +59,7 @@ main() {
 	# Values the script is pinned to. Bump CONFIG_REV whenever a container flag changes.
 	# Memory caps: 640 + 160 + 80 = 880 MB of caps on a 1 GB VM (feiyi 640m, this runner 160m, tailscaled 80M).
 	local image="ghcr.io/sudtanj/gh-runner@sha256:bd41e87bc94edb93991d1bdf612530c629fbf393d0ce7696272d465f9604dd27"
-	local CONFIG_REV=6 BOOT_REV_EXPECTED=6
+	local CONFIG_REV=6 BOOT_REV_EXPECTED=7
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
 	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition swap_mib=2048
 	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
@@ -82,6 +82,9 @@ main() {
 		"-i docker0 -p tcp -m conntrack --ctstate NEW -j REJECT --reject-with tcp-reset"
 		"-i docker0 -m conntrack --ctstate NEW -j REJECT"
 	)
+	# tailscaled puts its ts-forward chain, which accepts -o tailscale0, on top of FORWARD again at every start.
+	# The mangle table is traversed before any filter chain, so this drop holds in either order. No REJECT there.
+	local ts_drop="-i docker0 -o tailscale0 -j DROP"
 	local i out avail rows changed peak swap_peak oom have
 
 	# free_kb: free space of the stateful partition in KiB.
@@ -203,6 +206,13 @@ main() {
 		say "$step changed"
 	fi
 
+	# runner_down: true only when docker answers that the runner container is stopped or does not exist.
+	runner_down() {
+		local state
+		state=$(timeout 60 docker ps -a --filter name='^/gh-runner$' --format '{{.State}}' 2>/dev/null) || return 1
+		[[ -z $state || $state == created || $state == exited || $state == dead ]]
+	}
+
 	# fw_complete: every rule is in its chain, and each chain is the first rule of its parent chain.
 	fw_complete() {
 		local j
@@ -210,47 +220,66 @@ main() {
 			# shellcheck disable=SC2086
 			iptables -w -C "${chains[i]}" ${rules[i]} 2>/dev/null || return 1
 		done
+		# shellcheck disable=SC2086
+		iptables -w -t mangle -C FORWARD $ts_drop 2>/dev/null || return 1
 		for j in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
 			mapfile -t rows < <(iptables -w -S "${j%%:*}" 2>/dev/null)
 			[[ ${rows[1]:-} == "-A ${j%%:*} -j ${j##*:}" ]] || return 1
 		done
 	}
 
+	# stop_exposed LINE: stops the runner when nothing confines it, even mid-job, says so if that fails, and fails.
+	stop_exposed() {
+		timeout 45 docker stop "$name" >/dev/null 2>&1 || true
+		runner_down || say "firewall: the runner container is not confirmed stopped"
+		say "$1"
+		exit 1
+	}
+
 	step=firewall
 	if ! iptables -w -n -L DOCKER-USER >/dev/null 2>&1; then
-		# Without the chain nothing confines the runner: stop it rather than leave it running.
-		timeout 45 docker stop "$name" >/dev/null 2>&1 || true
-		say "firewall: no DOCKER-USER chain"
-		exit 1
+		stop_exposed "firewall: no DOCKER-USER chain"
 	fi
+	# The IPv6 twin of the drop, best effort: the container has no IPv6 address, which the isolation step checks.
+	# shellcheck disable=SC2086
+	ip6tables -w -t mangle -C FORWARD $ts_drop 2>/dev/null || ip6tables -w -t mangle -I FORWARD $ts_drop || true
 	if fw_complete; then
 		say "$step unchanged"
 	else
-		# No traffic from the runner while its rules are rebuilt: the container is stopped first and the
-		# container step starts it again once the set is complete.
-		if [[ $(timeout 60 docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
-			wait_idle
-			timeout 45 docker stop "$name" >/dev/null
-		fi
-		# One rebuild at a time with boot.sh; whoever gets the lock second finds the set complete.
-		exec 8>/run/ghr-fw.lock
-		flock -w 120 8 || { say "firewall: lock busy"; exit 1; }
+		# The drop only adds a restriction, so it goes in at once, even while the runner is busy. When it was all
+		# that was missing, the runner is left alone.
+		# shellcheck disable=SC2086
+		iptables -w -t mangle -C FORWARD $ts_drop 2>/dev/null || iptables -w -t mangle -I FORWARD $ts_drop || true
+		# shellcheck disable=SC2086
+		iptables -w -t mangle -C FORWARD $ts_drop 2>/dev/null || stop_exposed "firewall: the tailscale drop could not be added"
 		if ! fw_complete; then
-			for i in GHR_FW GHR_IN; do
-				iptables -w -N "$i" 2>/dev/null || true
-				iptables -w -F "$i"
-			done
-			for i in "${!rules[@]}"; do
-				# shellcheck disable=SC2086
-				iptables -w -A "${chains[i]}" ${rules[i]}
-			done
-			for i in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
-				if iptables -w -C "${i%%:*}" -j "${i##*:}" 2>/dev/null; then iptables -w -D "${i%%:*}" -j "${i##*:}"; fi
-				iptables -w -I "${i%%:*}" 1 -j "${i##*:}"
-			done
+			# No traffic from the runner while its rules are rebuilt: the container is stopped first and the
+			# container step starts it again once the set is complete.
+			if ! runner_down; then
+				wait_idle
+				timeout 45 docker stop "$name" >/dev/null 2>&1 || true
+				runner_down || { say "firewall: the runner container is not confirmed stopped, the rules are left as they are"; exit 1; }
+			fi
+			# One rebuild at a time with boot.sh; whoever gets the lock second finds the set complete.
+			exec 8>/run/ghr-fw.lock
+			flock -w 120 8 || { say "firewall: lock busy"; exit 1; }
+			if ! fw_complete; then
+				for i in GHR_FW GHR_IN; do
+					iptables -w -N "$i" 2>/dev/null || true
+					iptables -w -F "$i"
+				done
+				for i in "${!rules[@]}"; do
+					# shellcheck disable=SC2086
+					iptables -w -A "${chains[i]}" ${rules[i]}
+				done
+				for i in DOCKER-USER:GHR_FW INPUT:GHR_IN; do
+					if iptables -w -C "${i%%:*}" -j "${i##*:}" 2>/dev/null; then iptables -w -D "${i%%:*}" -j "${i##*:}"; fi
+					iptables -w -I "${i%%:*}" 1 -j "${i##*:}"
+				done
+			fi
+			exec 8>&-
+			fw_complete || stop_exposed "firewall: the rules are not in place after the repair"
 		fi
-		exec 8>&-
-		fw_complete || { say "firewall: the rules are not in place after the repair"; exit 1; }
 		say "$step changed"
 	fi
 
@@ -378,7 +407,7 @@ main() {
 		[[ ! $packets =~ ^[0-9]+$ ]] || echo "$packets"
 	}
 
-	# output_policy: the policy of the OUTPUT chain, which every refusal leaves through, and its drop count.
+	# output_policy: the policy of the OUTPUT chain, which every refusal leaves through, and how many packets reached it.
 	output_policy() {
 		local -a listing
 		mapfile -t listing < <(timeout 10 iptables -w -n -v -x -L OUTPUT 2>/dev/null || true)
@@ -436,7 +465,7 @@ main() {
 			say "probe reject packets: metadata $((meta_after - meta_before)), host $((host_after - host_before))"
 		fi
 		if [[ -n $out_before && -n $out_after ]]; then
-			say "output policy ${out_after% *}, dropped packets $((${out_after#* } - ${out_before#* }))"
+			say "output policy ${out_after% *}, packets that reached it $((${out_after#* } - ${out_before#* }))"
 		fi
 	}
 
