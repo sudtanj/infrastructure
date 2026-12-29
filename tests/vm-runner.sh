@@ -772,7 +772,7 @@ connect 192.0.2.7:443 failed"
 		for c in "${calls[@]}"; do
 			[[ $c == 'docker run '* ]] || continue
 			((runs++))
-			[[ $c == *' --dns 169.254.169.254 '* ]] || bad "a container without the metadata resolver: $c"
+			[[ $c == *' --dns 169.254.169.254 --dns-search . '* ]] || bad "a container without the metadata resolver: $c"
 		done
 	}
 	absent
@@ -787,7 +787,7 @@ connect 192.0.2.7:443 failed"
 	t AC-003 "a running container created before the resolver flag is replaced once"
 	present
 	STUB_LABEL=6 RT= RR= run_copy "$text"
-	[[ $rc == 0 && $(count 'docker run -d*--dns 169.254.169.254*') == 1 && $(idx 'docker rename gh-runner gh-runner-old*') != -1 ]] ||
+	[[ $rc == 0 && $(count 'docker run -d*--dns 169.254.169.254 --dns-search . *') == 1 && $(idx 'docker rename gh-runner gh-runner-old*') != -1 ]] ||
 		bad "the old container kept the host's resolver (rc $rc): $out"
 
 	t AC-004 "the flock stub answering 1: exit 75, 'vm-runner: busy', no docker call (I15)"
@@ -1038,7 +1038,7 @@ check_argv() {
 		' --cpus 1 ' ' --cpu-shares 128 ' ' --oom-score-adj 1000 ' ' --pids-limit ' ' --cap-drop ALL ' ' --security-opt no-new-privileges ' ' --read-only '
 		' --log-driver local ' ' --log-opt max-size=' ' --log-opt max-file=' ' -v gh-runner-state:/state:ro '
 		' -v gh-runner-work:/home/runner/_work ' ' --tmpfs /tmp:' ' --tmpfs /home/runner/_diag:' ' -e HOME=/home/runner/_work/_home '
-		' --label io.gh-runner.rev=' ' --stop-timeout 30 ' ' --ipc private ' ' --ulimit nofile=8192:8192 ' ' --dns 169.254.169.254 '
+		' --label io.gh-runner.rev=' ' --stop-timeout 30 ' ' --ipc private ' ' --ulimit nofile=8192:8192 ' ' --dns 169.254.169.254 --dns-search . '
 	)
 	for p in "${need[@]}"; do
 		[[ $a == *"$p"* ]] || { echo "FAIL $name: [argv] lacks:$p"; fail=1; }
@@ -1056,7 +1056,7 @@ check_argv() {
 	((n_v == 2)) || { echo "FAIL $name: [argv] want exactly two -v, found $n_v"; fail=1; }
 }
 
-good_argv="docker run -d --name gh-runner --dns 169.254.169.254 --init --restart unless-stopped --memory 160m --memory-swap 512m --cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
+good_argv="docker run -d --name gh-runner --dns 169.254.169.254 --dns-search . --init --restart unless-stopped --memory 160m --memory-swap 512m --cpus 1 --cpu-shares 128 --oom-score-adj 1000 --pids-limit 512 --ulimit nofile=8192:8192 --cap-drop ALL --security-opt no-new-privileges --ipc private --read-only --tmpfs /tmp:rw,exec,nosuid,size=32m --tmpfs /home/runner/_diag:rw,nosuid,size=16m,uid=10001 -e HOME=/home/runner/_work/_home --stop-timeout 30 --log-driver local --log-opt max-size=10m --log-opt max-file=3 -v gh-runner-state:/state:ro -v gh-runner-work:/home/runner/_work --label io.gh-runner.rev=1 $img_ref"
 argv_mut() { # name old new: the mutated argv must produce a message
 	local t=${good_argv/"$2"/"$3"} before=$fail
 	[[ $t == "$good_argv" ]] && { echo "FAIL self-test: $1 did not change the fixture"; fail=1; return; }

@@ -62,7 +62,8 @@ main() {
 	local CONFIG_REV=7 BOOT_REV_EXPECTED=8
 	# The host's resolver is MagicDNS (tailscale --accept-dns), which Docker would copy into each container and
 	# which the tailscale0 drop cuts off. The GCP metadata resolver is the one address the firewall lets DNS reach.
-	local -a dns=(--dns 169.254.169.254)
+	# --dns-search . keeps the host's search domains, the tailnet name among them, out of job containers.
+	local -a dns=(--dns 169.254.169.254 --dns-search .)
 	local name=gh-runner state_vol=gh-runner-state work_vol=gh-runner-work
 	local swapfile=/mnt/stateful_partition/swapfile stateful=/mnt/stateful_partition swap_mib=2048
 	# The rules live in two dedicated chains, each reached by one jump at the top of its parent chain, so
