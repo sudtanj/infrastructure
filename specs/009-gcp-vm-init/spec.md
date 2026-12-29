@@ -255,7 +255,7 @@ AC-003, AC-011, AC-012, AC-021 to AC-026 (the kernel, Docker and Tailscale parts
 ## Assumptions
 
 - The VM is the Container-Optimized OS free-tier VM `vm-setup` already manages: Docker present, host swap in `/mnt/stateful_partition`, root read-only, and the tools the reference scripts use (`awk`, `curl`, `ip`, `ss`, `free`, `nproc`, `systemctl`, `sudo`). The reference scripts already ran there. The engineer checks the tool list once on the VM before relying on it.
-- `dilu-env` fails closed on a missing key (exit 65, per its README), so every key in `DILU_KEYS` must exist in Bitwarden. No key is created empty: the owner gives each one a real value, or the placeholder `-` for an optional key that is unused. Both scripts treat a value of `-` as unset. The OAuth client secret stays set: a later run needs it again only if the node is logged out.
+- `dilu-env` fails closed on a missing key (exit 65, per its README), so every required key in `DILU_KEYS` must exist in Bitwarden (keys marked `?` are optional since 2026-12-29, see the note below). No key is created empty: the owner gives each one a real value, or the placeholder `-` for an optional key that is unused. Both scripts treat a value of `-` as unset. The OAuth client secret stays set: a later run needs it again only if the node is logged out.
 - The tags are policy, not a secret, but live in Bitwarden as `TAILSCALE_TAGS` so the repo names none.
 - `sudtanj/feiyi:latest` is public and pulls anonymously.
 - The runner's 160m cap is the owner's choice and a first guess from the reference peak. No `mem peak` line has been printed yet because `vm-setup` has been red (plan T000). US4 AC2 (a 300 MiB job finishes) is only tested after that baseline is green.
@@ -287,7 +287,7 @@ Before merge:
 
 0. Get one green push `vm-setup` run (it has been red; plan T000).
 1. Check that the GitHub environment `vm` has deployment branches limited to exactly `main` and holds `BWS_ACCESS_TOKEN`. Paste the gate proofs of quickstart 1 into the pull request.
-2. In Bitwarden, create the 19 keys of FR-010 that do not exist yet, each with a non-empty value: a real value, or `-` for an optional key you do not use (the scripts treat `-` as unset). `PASEO_PASSWORD` needs 24 characters or more. There is no pre-merge dispatch to test this; the first live dispatch is the test.
+2. In Bitwarden, create the required keys of FR-010 that do not exist yet (optional `?` keys may stay absent, see the note below), each with a non-empty value: a real value, or `-` for an optional key you do not use (the scripts treat `-` as unset). `PASEO_PASSWORD` needs 24 characters or more. There is no pre-merge dispatch to test this; the first live dispatch is the test.
 3. Take a copy of the two feiyi volumes on the VM (state, logins).
 4. Merge. `vm-setup` runs in `vm` and recreates the runner at 160m.
 
