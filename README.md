@@ -171,12 +171,16 @@ waits behind a deploy and never runs beside one. A node that is already current 
 `tailscaled` is not restarted. To run it now, open Actions, pick `gcp-vm-tailscale-update`, click Run workflow
 on `main`.
 
-The caller sets `secrets: inherit`. GitHub does not let a called workflow read an environment secret on its
-own, even when the called job declares `environment: vm`; the caller has to pass it.
+The caller sets `secrets: inherit` so the called job can read `BWS_ACCESS_TOKEN`. That token lives only in the
+`vm` environment, and GitHub's docs don't say whether `inherit` covers environment-only secrets. If a run fails
+at `dilu-env` with an empty token, add a repository-level copy of `BWS_ACCESS_TOKEN`.
 
 - A failed scheduled run emails the person who last changed the cron line. That email is the alert; there is no other.
-- GitHub disables scheduled workflows in a public repository after 60 days without repository activity. If the
-  weekly run stops appearing, open the Actions tab and enable the workflow again, or push any commit.
+- The `vm-setup` group holds one running and one pending job. If a second job queues while the Sunday run is
+  pending, GitHub cancels the Sunday run and that week is skipped. The next week's run catches up.
+- Dispatching it from a branch other than `main` skips the VM job and shows green without doing anything.
+- GitHub disables scheduled workflows in a public repository after 60 days without repository activity. A commit
+  only prevents that. Once disabled, open the Actions tab and enable the workflow again.
 
 Memory budget on the 1 GB VM (about 950 MiB usable):
 
