@@ -3383,7 +3383,9 @@ if [[ -n $vr ]]; then
 	vr_kl=$VR_KEYSLINE
 	vr_key_groups || { echo "FAIL self-test: DILU_KEYS of gcp-vm-run.yml does not parse"; st_fail=1; }
 	vr_w=() vr_raw=()
-	for vr_k in $VR_KBASE ${VR_KG[tailscale]:-} ${VR_KG[feiyi]:-} ${VR_KG[runner]:-}; do
+	# read -ra, not an unquoted expansion: nullglob would expand the ? of a marked key away
+	read -ra vr_all <<<"$VR_KBASE ${VR_KG[tailscale]:-} ${VR_KG[feiyi]:-} ${VR_KG[runner]:-}"
+	for vr_k in "${vr_all[@]}"; do
 		vr_raw+=("$vr_k"); vr_k=${vr_k//\?/}
 		[[ " ${vr_w[*]:-} " == *" $vr_k "* ]] || vr_w+=("$vr_k")
 	done
@@ -3398,7 +3400,8 @@ if [[ -n $vr ]]; then
 
 	# feiyi keys: exactly CODEX_API_KEY, GH_TOKEN and PASEO_PASSWORD are required; flipping any one fails vmrun-keys
 	vr_opt=() vr_req=()
-	for vr_k in ${VR_KG[feiyi]:-}; do
+	read -ra vr_fk <<<"${VR_KG[feiyi]:-}"
+	for vr_k in "${vr_fk[@]}"; do
 		if [[ $vr_k == *'?' ]]; then vr_opt+=("${vr_k%'?'}"); else vr_req+=("$vr_k"); fi
 	done
 	[[ ${vr_req[*]:-} == "CODEX_API_KEY GH_TOKEN PASEO_PASSWORD" ]] || { echo "FAIL self-test: the required feiyi keys must be exactly CODEX_API_KEY GH_TOKEN PASEO_PASSWORD, got: ${vr_req[*]:-none}"; st_fail=1; }
