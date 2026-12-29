@@ -9,7 +9,7 @@ Nothing here was run. Steps marked "owner" need the owner's accounts. Run the VM
 ## One-time setup
 
 1. **PAT (owner).** GitHub, Settings, Developer settings, Fine-grained personal access tokens, Generate new token. Resource owner: your personal account. Repository access: only `<owner>/<repo>`. Repository permissions: Administration, Read and write (Metadata read is added by default). Nothing else. Expiry: 90 days; put the expiry date in the Bitwarden note next to the secret and in a calendar. Copy it once. The PAT can delete the runner repository, flip its visibility and add collaborators, which is why it is short-lived and limited to one repository.
-2. **Bitwarden (owner).** Add two secrets: `GH_RUNNER_PAT` (the token) and `GH_RUNNER_REPO` (`<owner>/<repo>`). Give the CI machine account read access to both. Keep the PAT in its own Bitwarden project if you can. Do not write either value anywhere else.
+2. **Bitwarden (owner).** Add two secrets: `GH_TOKEN` (the token; the feiyi container reads the same key) and `GH_RUNNER_REPO` (`<owner>/<repo>`). Give the CI machine account read access to both. Do not write either value anywhere else.
 3. **VM checks (owner), before the script is written (U1, U2, U3, U4, U15, U-J, U-L).**
    - `command -v docker iptables swapon mkswap fallocate dd flock timeout journalctl` prints every path. Missing `swapon`, `mkswap` or `fallocate` only turns swap off.
    - `sudo iptables -S DOCKER-USER` prints `-N DOCKER-USER` (the chain exists). If it does not, stop: the firewall design needs rework. Add a rule, run `sudo systemctl restart docker`, and check with `sudo iptables -C` that the rule survived (U2b). Note which `iptables` binary Docker uses.
@@ -58,10 +58,10 @@ Each check names the acceptance criterion it proves.
 ## Rotation runbook (PAT)
 
 1. Create a new fine-grained PAT as in step 1.
-2. In Bitwarden, replace the value of `GH_RUNNER_PAT` and update the expiry note.
-3. Re-run the latest `vm-setup` job on `main`. It passes and prints `unchanged`.
+2. In Bitwarden, replace the value of `GH_TOKEN` and update the expiry note.
+3. Re-run the latest `vm-setup` job on `main`. It passes and prints `unchanged`. Then run `gcp-vm-run` with `feiyi` ticked so the feiyi container gets the new token too.
 4. Revoke the old PAT in GitHub.
-5. Confirm a new run still passes. A runner already online keeps taking jobs during all of this; the PAT is used only by CI. An expired PAT makes both the deploy job and the weekly scheduled run fail with the PAT message.
+5. Confirm a new run still passes. A runner already online keeps taking jobs during all of this; CI and the feiyi container use the PAT. An expired PAT makes both the deploy job and the weekly scheduled run fail with the PAT message.
 6. Check that the weekly schedule is still enabled (setup step 14); rotation day is a good reminder.
 
 ## Forced re-registration (stale or broken runner)

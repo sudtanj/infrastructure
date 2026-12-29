@@ -359,13 +359,13 @@ re_keys=$'(^|\n)[[:space:]]*DILU_KEYS:[[:space:]]+"([^"\n]*)"[[:space:]]*(\n|$)'
 re_loop='(^|[[:space:];&|(])(for|while|until|sleep)([[:space:];|&)]|$)'
 want_cmd="dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c \"\$(cat)\"' < scripts/gcp-vm/setup.sh"
 
-re_word_secret='(^|[^A-Za-z0-9_])(tok|pat|GH_RUNNER_PAT)([^A-Za-z0-9_]|$)'
-re_pat_copy='(^|[[:space:];])pat="?\$\{?GH_RUNNER_PAT\}?"?([[:space:];]|$)'
-re_pat_unset='(^|[[:space:];])unset[[:space:]]+([A-Za-z_]+[[:space:]]+)*GH_RUNNER_PAT([[:space:];]|$)'
-re_pat_export='(export|declare[[:space:]]+-x|typeset[[:space:]]+-x)[[:space:]]+([A-Za-z_]+=[^[:space:]]*[[:space:]]+)*GH_RUNNER_PAT'
+re_word_secret='(^|[^A-Za-z0-9_])(tok|pat|GH_TOKEN|GH_RUNNER_PAT)([^A-Za-z0-9_]|$)'
+re_pat_copy='(^|[[:space:];])pat="?\$\{?GH_TOKEN\}?"?([[:space:];]|$)'
+re_pat_unset='(^|[[:space:];])unset[[:space:]]+([A-Za-z_]+[[:space:]]+)*GH_TOKEN([[:space:];]|$)'
+re_pat_export='(export|declare[[:space:]]+-x|typeset[[:space:]]+-x)[[:space:]]+([A-Za-z_]+=[^[:space:]]*[[:space:]]+)*(GH_TOKEN|GH_RUNNER_PAT)'
 re_pat_per_command='GH_RUNNER_PAT="?\$\{?pat\}?"?[[:space:]]+scripts/ci/gh-runner-api\.sh'
 re_print='(^|[[:space:];&|(])(echo|printf)([[:space:]]|$)'
-re_print_pat='\$\{?pat\}?([^A-Za-z0-9_]|$)|GH_RUNNER_PAT'
+re_print_pat='\$\{?pat\}?([^A-Za-z0-9_]|$)|GH_TOKEN|GH_RUNNER_PAT'
 re_print_tok='\$\{?tok\}?([^A-Za-z0-9_]|$)'
 re_vrc27='vrc[[:space:]]*==[[:space:]]*27'
 want_second=(
@@ -410,11 +410,11 @@ check_run_block() {
 			((ssh++))
 			((first_ssh < 0)) && first_ssh=$i || { ((second_ssh < 0)) && second_ssh=$i; }
 			rest=${t#*dilu-gcp-ssh}
-			[[ $rest =~ $re_word_secret ]] && add "$name" command-secret "tok, pat and GH_RUNNER_PAT must not appear inside a --command string"
+			[[ $rest =~ $re_word_secret ]] && add "$name" command-secret "tok, pat, GH_TOKEN and GH_RUNNER_PAT must not appear inside a --command string"
 		fi
 		[[ $t =~ $re_pat_copy ]] && ((copy_ln < 0)) && copy_ln=$i
 		[[ $t =~ $re_pat_unset ]] && ((unset_ln < 0)) && unset_ln=$i
-		[[ $t =~ $re_pat_export ]] && add "$name" pat-export "GH_RUNNER_PAT must not be exported again"
+		[[ $t =~ $re_pat_export ]] && add "$name" pat-export "GH_TOKEN and GH_RUNNER_PAT must not be exported again"
 		[[ $t == *'::add-mask::'* ]] && ((mask_ln < 0)) && mask_ln=$i
 		[[ $t == *'scripts/gcp-vm/runner.sh'* ]] && stream_ln=$i
 		if [[ $t == *'scripts/ci/gh-runner-api.sh token'* ]]; then
@@ -454,7 +454,7 @@ check_run_block() {
 		fi
 	fi
 	if ((copy_ln < 0 || unset_ln < 0 || copy_ln > unset_ln || unset_ln > first_ssh)); then
-		add "$name" pat-unset "the PAT is copied (pat=\$GH_RUNNER_PAT) and unset before the first dilu-gcp-ssh"
+		add "$name" pat-unset "the PAT is copied (pat=\$GH_TOKEN) and unset before the first dilu-gcp-ssh"
 	fi
 	if ((token_ln < 0 || token_ln > first_ssh)); then
 		add "$name" token-first "the helper token call must come before the first dilu-gcp-ssh"
@@ -485,8 +485,8 @@ check_job() {
 	if [[ $code =~ $re_keys ]]; then
 		read -r -a keys <<<"${BASH_REMATCH[2]//,/ }"
 		for k in "${keys[@]}"; do seen[$k]=1; done
-		if ((${#keys[@]} != 6 || ${#seen[@]} != 6)) || [[ -z ${seen[GCP_SA_KEY]:-} || -z ${seen[GCP_PROJECT_ID]:-} || -z ${seen[GCP_ZONE]:-} || -z ${seen[GCP_VM_NAME]:-} || -z ${seen[GH_RUNNER_PAT]:-} || -z ${seen[GH_RUNNER_REPO]:-} ]]; then
-			add "$name" keys "DILU_KEYS must name exactly GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_RUNNER_PAT GH_RUNNER_REPO"
+		if ((${#keys[@]} != 6 || ${#seen[@]} != 6)) || [[ -z ${seen[GCP_SA_KEY]:-} || -z ${seen[GCP_PROJECT_ID]:-} || -z ${seen[GCP_ZONE]:-} || -z ${seen[GCP_VM_NAME]:-} || -z ${seen[GH_TOKEN]:-} || -z ${seen[GH_RUNNER_REPO]:-} ]]; then
+			add "$name" keys "DILU_KEYS must name exactly GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_TOKEN GH_RUNNER_REPO"
 		fi
 	else
 		add "$name" keys "the step needs a quoted DILU_KEYS naming the six keys"
@@ -751,9 +751,9 @@ IFS= read -r -d '' good_job <<'EOF'
       - name: Run the VM script
         shell: dilu-env bash --noprofile --norc -euo pipefail {0}
         env:
-          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_RUNNER_PAT GH_RUNNER_REPO"
+          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_TOKEN GH_RUNNER_REPO"
         run: |
-          pat=$GH_RUNNER_PAT; unset GH_RUNNER_PAT
+          pat=$GH_TOKEN; unset GH_TOKEN
           vrc=0; tok=$(GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh token) || vrc=$?
           ((vrc == 0 || vrc == 27)) || exit "$vrc"
           [[ -z $tok ]] || echo "::add-mask::$tok"
@@ -788,12 +788,13 @@ job_bad "shell without -u" shell "-euo pipefail" "-eo pipefail"
 job_bad "shell loads the profile" shell " --noprofile --norc" ""
 job_bad "no shell line" shell "        shell: dilu-env bash --noprofile --norc -euo pipefail {0}
 " ""
-all_keys='GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_RUNNER_PAT GH_RUNNER_REPO'
+all_keys='GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_TOKEN GH_RUNNER_REPO'
 job_bad "no DILU_KEYS" keys "          DILU_KEYS: \"$all_keys\"
 " ""
 job_bad "DILU_KEYS missing the repository key" keys " GH_RUNNER_REPO\"" "\""
-job_bad "DILU_KEYS missing the PAT key" keys " GH_RUNNER_PAT" ""
-job_bad "DILU_KEYS still the four GCP keys" keys " GH_RUNNER_PAT GH_RUNNER_REPO\"" "\""
+job_bad "DILU_KEYS missing the PAT key" keys " GH_TOKEN" ""
+job_bad "DILU_KEYS still the four GCP keys" keys " GH_TOKEN GH_RUNNER_REPO\"" "\""
+job_bad "DILU_KEYS with the old PAT key" keys " GH_TOKEN " " GH_RUNNER_PAT "
 job_bad "DILU_KEYS with a seventh key" keys "GH_RUNNER_REPO\"" "GH_RUNNER_REPO EXTRA\""
 job_bad "DILU_KEYS with a repeated key" keys "GCP_ZONE GCP_VM_NAME" "GCP_ZONE GCP_ZONE"
 job_bad "DILU_KEYS names another key" keys "GCP_ZONE GCP_VM_NAME" "GCP_ZONE OTHER_KEY"
@@ -818,14 +819,16 @@ job_bad "runner.sh not streamed" command2 "scripts/gcp-vm/runner.sh" "scripts/gc
 job_bad "stream order: repository first" command2 '"$tok" "$GH_RUNNER_REPO"' '"$GH_RUNNER_REPO" "$tok"'
 job_bad "stream without the token" command2 '"$tok" "$GH_RUNNER_REPO"' '"$GH_RUNNER_REPO"'
 job_bad "stream not piped into the second call" command2 '"$(<scripts/gcp-vm/runner.sh)" |' '"$(<scripts/gcp-vm/runner.sh)"'
-job_bad "PAT not copied before the unset" pat-unset 'pat=$GH_RUNNER_PAT; ' ""
-job_bad "PAT never unset" pat-unset '; unset GH_RUNNER_PAT' ""
-job_bad "PAT unset after the first session" pat-unset 'pat=$GH_RUNNER_PAT; unset GH_RUNNER_PAT
-' 'pat=$GH_RUNNER_PAT
+job_bad "PAT not copied before the unset" pat-unset 'pat=$GH_TOKEN; ' ""
+job_bad "PAT never unset" pat-unset '; unset GH_TOKEN' ""
+job_bad "PAT unset after the first session" pat-unset 'pat=$GH_TOKEN; unset GH_TOKEN
+' 'pat=$GH_TOKEN
 '
-job_bad "PAT unset moved to the end" pat-unset '          pat=$GH_RUNNER_PAT; unset GH_RUNNER_PAT
+job_bad "PAT unset moved to the end" pat-unset '          pat=$GH_TOKEN; unset GH_TOKEN
 ' ""
 job_bad "PAT exported again" pat-export "exit \"\$vrc\"" "export GH_RUNNER_PAT=\$pat
+          exit \"\$vrc\""
+job_bad "PAT key exported again" pat-export "exit \"\$vrc\"" "export GH_TOKEN=\$pat
           exit \"\$vrc\""
 job_bad "helper token call without the per-command PAT" pat-pass 'tok=$(GH_RUNNER_PAT=$pat scripts' 'tok=$(scripts'
 job_bad "helper online call without the per-command PAT" pat-pass 'GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh online' 'scripts/ci/gh-runner-api.sh online'
@@ -859,12 +862,15 @@ job_bad "final exit missing" exit-last '          exit "$vrc"' '          true'
 job_bad "token in the first command string" command-secret "840 bash -c" "840 \$tok bash -c"
 job_bad "tok in the second command string" command-secret "export RUNNER_REG_TOKEN=\$t" "export RUNNER_REG_TOKEN=\$tok"
 job_bad "PAT name in the second command string" command-secret "exec bash -c" "GH_RUNNER_PAT=x exec bash -c"
+job_bad "PAT key name in the second command string" command-secret "exec bash -c" "GH_TOKEN=x exec bash -c"
 job_bad "pat in a command string" command-secret "set +x;" "set +x; echo \$pat;"
 job_bad "echo of the token" tok-print '          exit "$vrc"' '          echo "$tok"
           exit "$vrc"'
 job_bad "echo of the PAT" pat-print '          exit "$vrc"' '          echo "$pat"
           exit "$vrc"'
 job_bad "printf of the PAT variable" pat-print '          exit "$vrc"' '          printf "%s" "$GH_RUNNER_PAT"
+          exit "$vrc"'
+job_bad "printf of the PAT key" pat-print '          exit "$vrc"' '          printf "%s" "$GH_TOKEN"
           exit "$vrc"'
 job_ok "a comment between statements of the run block" "${good_job/'          exit "$vrc"'/'          # keep going
           exit "$vrc"'}"

@@ -25,11 +25,13 @@ a 160 MiB memory limit, no capabilities, a read-only root and no Docker socket. 
 session in `vm-setup` streams `scripts/gcp-vm/runner.sh`. Before that session, `scripts/ci/gh-runner-api.sh`
 checks that the runner repository is private and is not this one, asks GitHub whether the runner
 is online, and fetches a one-hour registration token only when it is not. After the session it
-polls until the runner shows `online`. The PAT stays in Bitwarden and in the CI step; the VM only
-ever sees the one-hour token, on stdin.
+polls until the runner shows `online`. The CI step reads the PAT from Bitwarden and uses it for the
+registration calls; the runner gets only the one-hour token, on stdin.
 
-- Bitwarden keys: `GH_RUNNER_PAT` (fine-grained PAT, Administration read and write on the runner
-  repository, 90 days) and `GH_RUNNER_REPO` (`<owner>/<repo>`).
+- Bitwarden keys: `GH_TOKEN` (fine-grained PAT with Administration read and write on the
+  `GH_RUNNER_REPO` repository, 90 days) and `GH_RUNNER_REPO` (`<owner>/<repo>`). The feiyi container
+  holds the same token, so agents there have admin rights on that repository; the owner accepted this
+  on 2026-12-29.
 - Target it with `runs-on: [self-hosted, e2micro]` and a `timeout-minutes` of 20 or less.
 - The runner yields to the feiyi daemon on the same VM: `--cpu-shares 128` loses CPU contention and
   `--oom-score-adj 1000` makes it the first victim of a host OOM. `runner.sh` prints the container's
@@ -154,7 +156,7 @@ A run loads only the keys of the scripts you tick, so a missing key of an untick
 Bitwarden keys, names only, by script:
 
 - always, for the SSH step: `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE`, `GCP_VM_NAME`.
-- `runner.sh`: `GH_RUNNER_PAT`, `GH_RUNNER_REPO`.
+- `runner.sh`: `GH_TOKEN`, `GH_RUNNER_REPO`.
 - `tailscale.sh`: `TAILSCALE_OAUTH_CLIENT_SECRET`, `TAILSCALE_TAGS`.
 - `feiyi.sh`: `CODEX_BASE_URL`, `CODEX_API_KEY`, `CODEX_MODEL`, `GH_TOKEN`, `GH_USERNAME`, `GH_EMAIL`,
   `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`,
@@ -216,7 +218,7 @@ The owner sets these in the repository settings; the tests cannot read them:
 - Environment `vm`: deployment branches limited to exactly `main`, with `BWS_ACCESS_TOKEN` as its only secret.
 - No repository-level Actions secret.
 - Ruleset on `main`: pull request required, `test` check required, no bypass, no force push or deletion.
-- `GH_RUNNER_PAT` scoped to the runner repository with Administration only. The service account has IAP SSH rights only.
+- `GH_TOKEN` has Administration read and write on the `GH_RUNNER_REPO` repository. The service account has IAP SSH rights only.
 
 ## Layout
 

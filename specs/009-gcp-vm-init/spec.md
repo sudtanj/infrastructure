@@ -296,3 +296,7 @@ After merge:
 5. No environment cleanup: the environment keeps its name `vm`.
 6. Dispatch `gcp-vm-run` from `main` with `tailscale`, then with `feiyi`, then all three, and read the checks in the quickstart.
 7. Look at `/etc` on the VM once to confirm the reboot limitation (quickstart 9).
+
+## Note 2026-12-29
+
+The owner decided that the runner registration takes its PAT from the Bitwarden key `GH_TOKEN`, the one feiyi already uses, in place of `GH_RUNNER_PAT`. The token needs Administration read and write on the `GH_RUNNER_REPO` repository. The feiyi container holds it too, so agents there have admin rights on that repository; the owner accepted this.
