@@ -377,12 +377,30 @@ main() {
 		[[ $ts_key != tskey-client-* || $ts_key == *\?* ]] || ts_attrs='?ephemeral=false&preauthorized=true'
 		keyfile=/run/gcp-vm-tailscale.key.$$
 		printf '%s' "$ts_key$ts_attrs" >"$keyfile"
-		if up_out=$(tailscale up --auth-key=file:"$keyfile" --hostname="$hostname" --advertise-tags="$ts_tags" --accept-dns=true --accept-routes=true --advertise-exit-node=true --timeout=60s 2>&1); then up_rc=0; else up_rc=$?; fi
+		# --force-reauth: a node left with an expired key ignores --auth-key and waits for an interactive login.
+		if up_out=$(tailscale up --auth-key=file:"$keyfile" --hostname="$hostname" --advertise-tags="$ts_tags" --accept-dns=true --accept-routes=true --advertise-exit-node=true --force-reauth --timeout=60s 2>&1); then up_rc=0; else up_rc=$?; fi
 		rm -f "$keyfile"
 		keyfile=
 		if [[ -n $up_out ]]; then redact <<<"$up_out"; fi
 		if ((up_rc != 0)); then
-			say "auth failed: tailscale up exited non-zero"
+			# fd 3 gets a fixed reason class, never the raw output (it can name the tailnet).
+			refresh_status
+			up_lc=${up_out,,}
+			if [[ $up_lc == *"not permitted"* || $up_lc == *"requested tags"* || $up_lc == *"invalid tag"* ]]; then
+				say "auth failed: tags refused, the OAuth client must own TAILSCALE_TAGS"
+			elif [[ $up_lc == *unauthorized* || $up_lc == *"invalid key"* || $up_lc == *"api key"* || $up_lc == *oauth* || $up_lc == *"key expired"* ]]; then
+				say "auth failed: the control plane refused the key or OAuth client"
+			elif [[ $up_lc == *tailscaled.sock* || $up_lc == *"local tailscaled"* || $up_lc == *"dial unix"* ]]; then
+				say "auth failed: tailscaled stopped answering during tailscale up"
+			elif [[ $up_lc == *"no such host"* || $up_lc == *"connection refused"* || $up_lc == *"network is unreachable"* || $up_lc == *"i/o timeout"* || $up_lc == *"dial tcp"* ]]; then
+				say "auth failed: control plane unreachable from the VM"
+			elif [[ $state == NeedsMachineAuth ]]; then
+				say "auth failed: the node waits for device approval in the admin console"
+			elif [[ $up_lc == *timeout* ]]; then
+				say "auth failed: tailscale up timed out before Running"
+			else
+				say "auth failed: tailscale up exited non-zero, see /var/log/gcp-vm-tailscale.log on the VM"
+			fi
 			exit 1
 		fi
 		say "$step changed"

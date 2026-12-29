@@ -138,11 +138,12 @@ tailscale() {
 		for a in "$@"; do
 			[[ $a == --auth-key=file:* ]] && printf 'KEYFILE %s\n' "$(<"${a#--auth-key=file:}")" >>"$STUB_LOG.keyfile"
 		done
+		[[ -z ${STUB_UP_FAIL:-} ]] || { echo "$STUB_UP_FAIL"; return 1; }
 		printf 1 >"$STUB_LOG.authed"
 		;;
 	*"ip -4"* | *"ip"*) authed && echo 100.64.0.9 || return 1 ;;
 	*"status --json"* | *"status"*)
-		if authed; then echo '{"BackendState":"Running","Self":{"Online":true}}'; else echo '{"BackendState":"NeedsLogin"}'; fi
+		if authed; then echo '{"BackendState":"Running","Self":{"Online":true}}'; else echo "{\"BackendState\":\"${STUB_STATE:-NeedsLogin}\"}"; fi
 		;;
 	esac
 	return 0
@@ -872,7 +873,7 @@ if [[ -f $ts ]]; then
 	up_call=$(call_at 'tailscale up *--auth-key*')
 	[[ -n $up_call ]] || bad "no tailscale up call with --auth-key"
 	[[ $up_call == *--auth-key=file:* ]] || bad "the key must go as --auth-key=file:<path>: $up_call"
-	for p in --advertise-exit-node --accept-routes; do
+	for p in --advertise-exit-node --accept-routes --force-reauth; do
 		[[ $up_call == *"$p"* ]] || bad "tailscale up lacks $p"
 	done
 	[[ $(<"$stublog.keyfile") == "KEYFILE $s_ts?ephemeral=false&preauthorized=true" ]] || bad "the key file did not hold the key with the persistent suffix when up read it"
@@ -970,6 +971,25 @@ if [[ -f $ts ]]; then
 	((rc != 0)) || bad "exit 0 although up lacks file: support"
 	[[ $(<"$stublog.keyfile") != *KEYFILE* ]] || bad "up ran without file: support"
 	no_leak "no file: support"
+
+	t AC-021b "up fails: fd 3 names a fixed reason class, never the raw output"
+	for c in "requested tags [tag:x] are invalid or not permitted|NeedsLogin|tags refused" \
+		"backend error: invalid key: unable to validate API key|NeedsLogin|refused the key or OAuth client" \
+		"401 Unauthorized|NeedsLogin|refused the key or OAuth client" \
+		"failed to connect to local tailscaled; dial unix /run/tailscale/tailscaled.sock: connect: connection refused|NeedsLogin|tailscaled stopped answering" \
+		"dial tcp: lookup controlplane.tailscale.com: no such host|NeedsLogin|control plane unreachable" \
+		"timeout waiting for Tailscale service to enter a Running state|NeedsMachineAuth|waits for device approval" \
+		"timeout waiting for Tailscale service to enter a Running state|NeedsLogin|timed out before Running" \
+		"odd failure on secret-tailnet.ts.net|NeedsLogin|exited non-zero, see"; do
+		IFS='|' read -r c_out c_state c_why <<<"$c"
+		state_reset
+		ts_in
+		STUB_UP_FAIL=$c_out STUB_STATE=$c_state run_copy "$tsc"
+		((rc != 0)) || bad "up failed but exit 0 ($c_why)"
+		[[ $out == *"auth failed: "*"$c_why"* ]] || bad "no reason '$c_why' in: $out"
+		[[ $out != *"$c_out"* && $out != *ts.net* ]] || bad "raw up output reached fd 3: $out"
+		no_leak "up failure: $c_why"
+	done
 
 	t AC-021 "sha256 mismatch: exit non-zero, tar never runs"
 	state_reset
