@@ -131,7 +131,7 @@ systemctl() {
 tailscale() {
 	rec "tailscale $*"
 	case "$*" in
-	*"version"*) echo 0.0.1 ;;
+	*"version"*) echo "${STUB_TS_VERSION:-0.0.1}" ;;
 	*"up --help"* | *"up -h"*) [[ -n ${STUB_NO_FILE_FORM:-} ]] && echo "usage: tailscale up --auth-key=KEY" || echo "usage: tailscale up --auth-key=KEY|file:PATH" ;;
 	*"up "*)
 		local a
@@ -375,7 +375,7 @@ only_status() { # label script
 state_reset() {
 	local f
 	for f in n clock labels legrm legstopped legstarted fcont nofeiyi imgrm envcopy envseen fw chain chainnew fw6 chain6 chainnew6 keyfile authed; do : >"$stublog.$f"; done
-	unset STUB_LEGACY STUB_FEIYI STUB_RUN_FAIL STUB_RUN_LEAK STUB_RUN_EXITS STUB_PORT_BUSY STUB_PULL_HANG STUB_PULL_FAIL STUB_TERM_ON_RUN STUB_FW_FAIL STUB_DOCKER_DOWN STUB_RESTARTS STUB_SWAP_ON STUB_AUTHED STUB_NO_FILE_FORM STUB_SHA_BAD STUB_CURL_FAIL STUB_TSD_DOWN STUB_EXEC_RC STUB_FLOCK_RC STUB_TAR_RC STUB_NO_ZRAM STUB_PEER_FAIL STUB_V6 STUB_FW6_FAIL
+	unset STUB_LEGACY STUB_FEIYI STUB_RUN_FAIL STUB_RUN_LEAK STUB_RUN_EXITS STUB_PORT_BUSY STUB_PULL_HANG STUB_PULL_FAIL STUB_TERM_ON_RUN STUB_FW_FAIL STUB_DOCKER_DOWN STUB_RESTARTS STUB_SWAP_ON STUB_AUTHED STUB_NO_FILE_FORM STUB_SHA_BAD STUB_CURL_FAIL STUB_TSD_DOWN STUB_EXEC_RC STUB_FLOCK_RC STUB_TAR_RC STUB_NO_ZRAM STUB_PEER_FAIL STUB_V6 STUB_FW6_FAIL STUB_TS_VERSION
 	IN=()
 }
 # fy_in: the minimal valid feiyi header
@@ -963,6 +963,69 @@ if [[ -f $ts ]]; then
 		[[ ${calls[i]} != "tailscale set"*--accept-routes* || ${calls[i]} == *--accept-routes=false* ]] || bad "tailscale set must not turn --accept-routes on (bare, =true or =1): ${calls[i]}"
 	done
 	[[ $(idx 'tailscale up *--auth-key*') == -1 ]] || bad "an authenticated node was logged in again"
+
+	t AC-030 "update-only: the latest version installed changes nothing and says so; an older one updates; no flag converges in full"
+	bd=$dir/$id.lib-tailscale-bin
+	changers=('systemctl*restart*' 'systemctl*stop*' 'systemctl*enable*' 'systemctl*daemon-reload*' 'tailscale set*' 'tailscale up*' 'sysctl*' 'mount*' 'mkdir*' 'tar*' 'mv*')
+	rm -rf "$bd"
+	rm -f "$dir/$id".unit-* "$dir/$id".sysctl-*
+	mkdir "$bd"
+	: >"$bd/tailscaled"
+	chmod +x "$bd/tailscaled"
+	state_reset
+	IN=([TAILSCALE_UPDATE_ONLY]=1)
+	STUB_TS_VERSION=1.2.3 STUB_AUTHED=1 run_copy "$tsc"
+	((rc == 0)) || bad "update-only, latest installed: exit $rc: $out"
+	[[ $out == *'update skipped: already latest'* ]] || bad "update-only, latest installed: no skip line: $out"
+	for p in "${changers[@]}"; do
+		[[ $(idx "$p") == -1 ]] || bad "update-only, latest installed: a '$p' call ran: ${calls[$(idx "$p")]}"
+	done
+	[[ $(count 'curl*mode=json*') == 1 ]] || bad "update-only, latest installed: the version JSON was fetched $(count 'curl*mode=json*') times"
+	compgen -G "$dir/$id.unit-*" >/dev/null && bad "update-only, latest installed: a unit file was written"
+	compgen -G "$dir/$id.sysctl-*" >/dev/null && bad "update-only, latest installed: a sysctl file was written"
+	no_leak "update-only latest"
+	only_status "update-only latest" tailscale
+
+	state_reset
+	IN=([TAILSCALE_UPDATE_ONLY]=1)
+	STUB_TS_VERSION=1.2.3 STUB_AUTHED=1 STUB_CURL_FAIL=1 run_copy "$tsc"
+	[[ $rc == 0 && $out == *'update skipped: checked recently'* ]] || bad "update-only, fresh stamp: want exit 0 and the 'checked recently' line, got $rc: $out"
+	[[ $(idx 'curl*') == -1 ]] || bad "update-only, fresh stamp: a request was made"
+
+	rm -f "$bd/.last-check"
+	state_reset
+	IN=([TAILSCALE_UPDATE_ONLY]=1)
+	STUB_TS_VERSION=1.2.3 STUB_AUTHED=1 STUB_CURL_FAIL=1 run_copy "$tsc"
+	[[ $rc == 0 && $out == *'update skipped: cannot determine the latest version'* ]] || bad "update-only, pkgs unreachable: want exit 0 and the skip line, got $rc: $out"
+	for p in "${changers[@]}"; do
+		[[ $(idx "$p") == -1 ]] || bad "update-only, pkgs unreachable: a '$p' call ran"
+	done
+
+	rm -f "$bd/.last-check"
+	state_reset
+	IN=([TAILSCALE_UPDATE_ONLY]=1)
+	STUB_AUTHED=1 run_copy "$tsc"
+	((rc == 0)) || bad "update-only, older version: exit $rc: $out"
+	[[ $out != *'update skipped'* ]] || bad "update-only, older version: skipped: $out"
+	[[ $(idx 'tar*') != -1 && $(idx 'systemctl*stop*') != -1 ]] || bad "update-only, older version: the update did not run"
+	[[ $(count 'curl*mode=json*') == 1 ]] || bad "update-only, older version: the version JSON was fetched $(count 'curl*mode=json*') times"
+	[[ $(idx 'tailscale set *') != -1 ]] || bad "update-only, older version: the full converge did not follow the update"
+
+	rm -f "$bd/.last-check"
+	state_reset
+	IN=()
+	STUB_TS_VERSION=1.2.3 STUB_AUTHED=1 run_copy "$tsc"
+	((rc == 0)) || bad "no flag, latest installed: exit $rc: $out"
+	[[ $out != *'update skipped'* ]] || bad "no flag: the skip line appeared: $out"
+	[[ $(idx 'tailscale set *') != -1 && $(idx 'sysctl*') != -1 ]] || bad "no flag, latest installed: the full converge did not run"
+
+	rm -rf "$bd"
+	state_reset
+	IN=([TAILSCALE_UPDATE_ONLY]=1)
+	STUB_AUTHED=1 run_copy "$tsc"
+	((rc == 0)) || bad "update-only, not installed: exit $rc: $out"
+	[[ $out != *'update skipped'* && $(idx 'tailscale set *') != -1 ]] || bad "update-only, not installed: the full converge did not run"
+	rm -rf "$bd"
 
 	t AC-021 "up without file: support fails closed, the key never goes on a command line"
 	state_reset

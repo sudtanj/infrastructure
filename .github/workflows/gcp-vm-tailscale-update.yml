@@ -17,4 +17,5 @@ jobs:
       tailscale: true
       feiyi: false
       runner: false
+      tailscale_update_only: true
     secrets: inherit
