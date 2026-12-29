@@ -93,9 +93,9 @@ jobs:
         shell: dilu-env bash --noprofile --norc -euo pipefail {0}
         env:
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
-          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_RUNNER_PAT GH_RUNNER_REPO"
+          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_TOKEN GH_RUNNER_REPO"
         run: |
-          pat=$GH_RUNNER_PAT; unset GH_RUNNER_PAT
+          pat=$GH_TOKEN; unset GH_TOKEN
           vrc=0; tok=$(GH_RUNNER_PAT=$pat scripts/ci/gh-runner-api.sh token) || vrc=$?
           ((vrc == 0 || vrc == 27)) || exit "$vrc"
           [[ -z $tok ]] || echo "::add-mask::$tok"

@@ -1144,7 +1144,7 @@ jobs:
         shell: dilu-env bash --noprofile --norc -euo pipefail {0}
         env:
           BWS_ACCESS_TOKEN: \${{ secrets.BWS_ACCESS_TOKEN }}
-          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_RUNNER_PAT GH_RUNNER_REPO"
+          DILU_KEYS: "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME GH_TOKEN GH_RUNNER_REPO"
         run: dilu-gcp-ssh --command 'sudo timeout -k 10 840 bash -c "\$(cat)"' < scripts/gcp-vm/setup.sh
 EOF
 base+=$'\n'
@@ -2621,7 +2621,7 @@ vr_keys_tailscale="TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS"
 vr_keys_feiyi="CODEX_BASE_URL CODEX_API_KEY CODEX_MODEL GH_TOKEN GH_USERNAME GH_EMAIL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_MODEL CLAUDE_CODE_OAUTH_TOKEN PASEO_PASSWORD PASEO_APP_BASE_URL PASEO_ZILONG_MCP_URL FEIYI_BACKUP_TURSO_URL FEIYI_BACKUP_TURSO_TOKEN FEIYI_BACKUP_PASSPHRASE"
 # the same list as it appears in DILU_KEYS: the 14 non-essential keys end in ?, the three the script needs do not
 vr_keys_feiyi_dilu="CODEX_BASE_URL? CODEX_API_KEY CODEX_MODEL? GH_TOKEN GH_USERNAME? GH_EMAIL? ANTHROPIC_API_KEY? ANTHROPIC_AUTH_TOKEN? ANTHROPIC_BASE_URL? ANTHROPIC_MODEL? CLAUDE_CODE_OAUTH_TOKEN? PASEO_PASSWORD PASEO_APP_BASE_URL? PASEO_ZILONG_MCP_URL? FEIYI_BACKUP_TURSO_URL? FEIYI_BACKUP_TURSO_TOKEN? FEIYI_BACKUP_PASSPHRASE?"
-vr_keys_runner="GH_RUNNER_PAT GH_RUNNER_REPO"
+vr_keys_runner="GH_TOKEN GH_RUNNER_REPO"
 # DILU_KEYS of gcp-vm-run.yml: the four GCP keys, then one group per script gated on its own input, in input order
 re_vr_keys='^"(GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME)'
 for vr_x in tailscale feiyi runner; do
@@ -3191,7 +3191,7 @@ vr_mut() { # name tag old new  (replaces the first match in vr)
 if [[ -n $vr ]]; then
 	vr_pass "gcp-vm-run.yml, the real file" "$vr"
 	vr_pass "gcp-vm-run.yml, CRLF line endings" "${vr//$'\n'/$'\r\n'}"
-	vr_pass "gcp-vm-run.yml, blank lines in the run step are ignored (spec 008 T002)" "${vr/"unset GH_RUNNER_PAT"/"unset GH_RUNNER_PAT"$'\n\n          \n'}"
+	vr_pass "gcp-vm-run.yml, blank lines in the run step are ignored (spec 008 T002)" "${vr/"unset GH_TOKEN"/"unset GH_TOKEN"$'\n\n          \n'}"
 
 	# 1. trigger (AC-001)
 	for vr_k in push pull_request schedule; do
@@ -3254,9 +3254,9 @@ if [[ -n $vr ]]; then
 	vr_mut "boot.sh named in the run step" vmrun-script '$(<scripts/gcp-vm/runner.sh)' '$(<scripts/gcp-vm/boot.sh)'
 	vr_mut "a script that is not a file" vmrun-script '$(<scripts/gcp-vm/runner.sh)' '$(<scripts/gcp-vm/nothere.sh)'
 	# 10. extra lines in the run block (AC-007, AC-012)
-	vr_mut "extra echo of a secret inside the if block" vmrun-runblock "unset GH_RUNNER_PAT" $'unset GH_RUNNER_PAT\n            echo "$GCP_SA_KEY"'
-	vr_mut "comment line inside the if block" vmrun-runblock "unset GH_RUNNER_PAT" $'unset GH_RUNNER_PAT\n            # harmless'
-	vr_mut "set +e inside the if block" vmrun-runblock "unset GH_RUNNER_PAT" $'unset GH_RUNNER_PAT\n            set +e'
+	vr_mut "extra echo of a secret inside the if block" vmrun-runblock "unset GH_TOKEN" $'unset GH_TOKEN\n            echo "$GCP_SA_KEY"'
+	vr_mut "comment line inside the if block" vmrun-runblock "unset GH_TOKEN" $'unset GH_TOKEN\n            # harmless'
+	vr_mut "set +e inside the if block" vmrun-runblock "unset GH_TOKEN" $'unset GH_TOKEN\n            set +e'
 	vr_mut "|| true on the online line" vmrun-runblock "gh-runner-api.sh online" "gh-runner-api.sh online || true"
 	vr_mut "line after the first if block" vmrun-runblock "          fi" $'          fi\n          echo done'
 
@@ -3322,6 +3322,7 @@ if [[ -n $vr ]]; then
 	vr_mut "drift: mask line changed" vmrun-drift 'echo "::add-mask::$tok"' 'echo "::mask::$tok"'
 	vr_mut "drift: one shared line removed" vmrun-drift 'exit "$vrc"' ""
 	vr_mut "drift: one of the six leading keys changed" vmrun-drift 'GCP_ZONE GCP_VM_NAME' 'GCP_ZONE GCP_VM_NOME'
+	vr_mut "keys: the runner group without GH_TOKEN, which the feiyi group also holds" vmrun-keys "' GH_TOKEN GH_RUNNER_REPO'" "' GH_RUNNER_REPO'"
 	vr_mut "keys: an extra key in the runner group" vmrun-keys "GH_RUNNER_REPO' ||" "GH_RUNNER_REPO EXTRA_KEY' ||"
 	vr_fail "drift: ci.yml copy changed, gcp-vm-run.yml not" vmrun-drift "$vr" "${ci_text/"gh-runner-api.sh online"/"gh-runner-api.sh status"}"
 	vr_fail "drift: ci.yml keys changed, gcp-vm-run.yml not" vmrun-drift "$vr" "${ci_text/'GH_RUNNER_REPO"'/'GH_RUNNER_REPO EXTRA_KEY"'}"
@@ -3389,7 +3390,7 @@ if [[ -n $vr ]]; then
 		vr_raw+=("$vr_k"); vr_k=${vr_k//\?/}
 		[[ " ${vr_w[*]:-} " == *" $vr_k "* ]] || vr_w+=("$vr_k")
 	done
-	((${#vr_w[@]} == 25)) || { echo "FAIL self-test: DILU_KEYS of gcp-vm-run.yml has ${#vr_w[@]} distinct names, want 25"; st_fail=1; }
+	((${#vr_w[@]} == 24)) || { echo "FAIL self-test: DILU_KEYS of gcp-vm-run.yml has ${#vr_w[@]} distinct names, want 24"; st_fail=1; }
 	for vr_k in "${vr_raw[@]}"; do
 		vr_nk=${vr_kl/" $vr_k"/}
 		[[ $vr_nk != "$vr_kl" ]] || vr_nk=${vr_kl/"$vr_k"/}
