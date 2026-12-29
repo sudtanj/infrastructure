@@ -25,7 +25,15 @@ register() {
 	cd "$runner_dir"
 	rm -f .runner .credentials .credentials_rsaparams
 	export ACTIONS_RUNNER_INPUT_TOKEN=$token ACTIONS_RUNNER_INPUT_URL=https://github.com/$repo
-	./config.sh --unattended --name gce-e2micro --labels e2micro --work _work --replace --disableupdate >/dev/null 2>&1 || {
+	# Not config.sh: it requires libicu, which invariant globalization does not use, and otherwise only runs this.
+	# Trace logging is off so that a failure ends with the listener's own message.
+	local out
+	out=$(ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT= ./bin/Runner.Listener configure --unattended --name gce-e2micro \
+		--labels e2micro --work _work --replace --disableupdate 2>&1) || {
+		# The CI log is public and the runner repository private: drop the token, repository, URLs and long opaque strings.
+		out=${out//"$token"/[redacted]}
+		out=${out//"$repo"/[redacted]}
+		tail -n 15 <<<"$out" | sed -E 's#https?://[^[:space:]]+#[url]#g; s#[A-Za-z0-9_=-]{20,}#[redacted]#g' >&2
 		echo "vm-runner-image: registration failed" >&2
 		exit 1
 	}
