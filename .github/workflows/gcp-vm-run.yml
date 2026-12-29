@@ -15,6 +15,17 @@ on:
         description: runner.sh (register or repair the self-hosted runner)
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      tailscale:
+        type: boolean
+        default: false
+      feiyi:
+        type: boolean
+        default: false
+      runner:
+        type: boolean
+        default: false
 
 permissions:
   contents: read

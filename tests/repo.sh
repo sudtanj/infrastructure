@@ -2670,10 +2670,10 @@ vr_ci_read() {
 # vr_parse TEXT: reads vm-run.yml line by line into VR_* globals and VR_FIND findings.
 vr_parse() {
 	local l t ind n=0 top="" jobk="" cur_on="" cur_in="" in_run=0 is_run kv v k rest f blk="" x
-	VR_FIND=() VR_ON=() VR_INPUTS=() VR_JOBS=() VR_ENVS=() VR_STT=() VR_STR=() VR_STSH=() VR_STNAME=()
+	VR_FIND=() VR_ON=() VR_INPUTS=() VR_CINPUTS=() VR_JOBS=() VR_ENVS=() VR_STT=() VR_STR=() VR_STSH=() VR_STNAME=()
 	VR_IFS=() VR_TERMS=() VR_RUNLINES=()
-	unset VR_TYPE VR_DEF VR_DESC VR_BLKNAMED VR_FORKEYS
-	declare -gA VR_TYPE=() VR_DEF=() VR_DESC=() VR_BLKNAMED=() VR_FORKEYS=()
+	unset VR_TYPE VR_DEF VR_DESC VR_BLKNAMED VR_FORKEYS VR_CTYPE VR_CDEF
+	declare -gA VR_TYPE=() VR_DEF=() VR_DESC=() VR_BLKNAMED=() VR_FORKEYS=() VR_CTYPE=() VR_CDEF=()
 	VR_OPTS="" VR_IF="" VR_ENV="" VR_TIMEOUT="" VR_GROUP="" VR_CANCEL="" VR_WPERM="" VR_JPERM="" VR_STEPS=0
 	VR_TOKN=0 VR_TOKSTEP=0 VR_TOKLINE=""
 	while IFS= read -r l || [[ -n $l ]]; do
@@ -2750,6 +2750,11 @@ vr_parse() {
 			elif ((ind == 6)) && [[ $cur_on == workflow_dispatch && $t =~ ^([A-Za-z0-9_-]+):$ ]]; then
 				cur_in=${BASH_REMATCH[1]}
 				VR_INPUTS+=("$cur_in")
+			elif ((ind == 6)) && [[ $cur_on == workflow_call && $t =~ ^([A-Za-z0-9_-]+):$ ]]; then
+				cur_in=${BASH_REMATCH[1]}
+				VR_CINPUTS+=("$cur_in")
+			elif ((ind == 8)) && [[ $cur_on == workflow_call && -n $cur_in && $t =~ ^(type|default):[[:space:]]*(.*)$ ]]; then
+				if [[ ${BASH_REMATCH[1]} == type ]]; then VR_CTYPE[$cur_in]=${BASH_REMATCH[2]}; else VR_CDEF[$cur_in]=${BASH_REMATCH[2]}; fi
 			elif ((ind == 8)) && [[ -n $cur_in && $t =~ ^(type|default|description):[[:space:]]*(.*)$ ]]; then
 				k=${BASH_REMATCH[1]}
 				v=${BASH_REMATCH[2]}
@@ -2902,8 +2907,8 @@ check_vm_run() {
 	vr_ci_read "$cit"
 
 	# vmrun-trigger (AC-001)
-	if ((${#VR_ON[@]} != 1)) || [[ ${VR_ON[0]:-} != workflow_dispatch ]]; then
-		add "$name" vmrun-trigger "the only trigger must be workflow_dispatch, found: ${VR_ON[*]:-none}"
+	if [[ ${VR_ON[*]:-} != "workflow_dispatch workflow_call" ]]; then
+		add "$name" vmrun-trigger "the triggers must be exactly workflow_dispatch then workflow_call, found: ${VR_ON[*]:-none}"
 	fi
 
 	# vmrun-input (AC-009, AC-010)
@@ -2919,6 +2924,13 @@ check_vm_run() {
 	done
 	# AC-004: the inputs are exactly these three, in this order (the run order is the textual order)
 	[[ $ins == "tailscale feiyi runner" ]] || add "$name" vmrun-input "the inputs must be exactly tailscale feiyi runner, in that order, found [$ins]"
+
+	# vmrun-call (AC-006): the workflow_call inputs repeat the dispatch inputs, boolean and default false
+	[[ ${VR_CINPUTS[*]:-} == "$ins" ]] || add "$name" vmrun-call "the workflow_call inputs must be [$ins] in that order, found [${VR_CINPUTS[*]:-}]"
+	for x in "${VR_CINPUTS[@]}"; do
+		[[ ${VR_CTYPE[$x]:-} == boolean ]] || add "$name" vmrun-call "workflow_call input $x must be type: boolean, found '${VR_CTYPE[$x]:-}'"
+		[[ ${VR_CDEF[$x]:-} == false ]] || add "$name" vmrun-call "workflow_call input $x must default to false, found '${VR_CDEF[$x]:-}'"
+	done
 
 	# vmrun-block (AC-004, AC-009): input, RUN_ env line, step-2 term and step-3 if line agree, in order
 	for e in "${VR_ENVS[@]}"; do
@@ -3160,7 +3172,7 @@ if [[ -n $vr ]]; then
 	vr_pass "gcp-vm-run.yml, blank lines in the run step are ignored (spec 008 T002)" "${vr/"unset GH_RUNNER_PAT"/"unset GH_RUNNER_PAT"$'\n\n          \n'}"
 
 	# 1. trigger (AC-001)
-	for vr_k in push pull_request schedule workflow_call; do
+	for vr_k in push pull_request schedule; do
 		vr_mut "$vr_k trigger added" vmrun-trigger $'\non:\n' $'\non:\n'"  $vr_k:"$'\n'
 	done
 	vr_mut "inline on: with a second trigger" vmrun-trigger $'\non:\n' $'\non: [workflow_dispatch, push]\n'
@@ -3372,6 +3384,165 @@ if [[ -n $vr_runner ]]; then
 	rc_fail "registration container also at 160m" '--memory 256m' '--memory 160m'
 fi
 # vm-run END
+
+# --- spec 010: rules for .github/workflows/gcp-vm-tailscale-update.yml ---
+# tsu BEGIN
+# Text checks on the frozen caller of specs/010-tailscale-auto-update/plan.md "Interfaces": indents 2/4/6,
+# no flow maps, no anchors. They catch accidental drift, like the vm-run rules above.
+tsu_file=.github/workflows/gcp-vm-tailscale-update.yml
+tsu_cron='17 20 * * 6'
+tsu_uses=./.github/workflows/gcp-vm-run.yml
+tsu_with='tailscale: true|feiyi: false|runner: false|'
+
+# check_tsu NAME TEXT: the tags are tsu-shape, tsu-trigger, tsu-cron, tsu-call and tsu-perms.
+check_tsu() {
+	local name=$1 l t ind top="" tops="" on_keys="" on_extra="" n_cron=0 cron="" wperm="" jperm=""
+	local njobs=0 jobk="" uses="" with="" secrets="" jother=""
+	while IFS= read -r l || [[ -n $l ]]; do
+		l=${l%$'\r'}
+		[[ $l =~ ^[[:space:]]*(#.*)?$ ]] && continue
+		ind=${l%%[! ]*}
+		ind=${#ind}
+		vr_trim "$l"
+		t=$REPLY
+		if ((ind == 0)); then
+			top=${t%%:*}
+			tops+=" $top"
+			continue
+		fi
+		case $top in
+		on)
+			if ((ind == 2)); then
+				on_keys+=" ${t%%:*}"
+			elif [[ $t =~ $re_cron ]]; then
+				((n_cron++))
+				cron=${BASH_REMATCH[1]}
+			else
+				on_extra+=" [$t]"
+			fi
+			;;
+		permissions) ((ind == 2)) && wperm+=$t'|' ;;
+		jobs)
+			if ((ind == 2)); then
+				((njobs++))
+			elif ((ind == 4)); then
+				jobk=${t%%:*}
+				vr_trim "${t#*:}"
+				case $jobk in
+				uses) uses=$REPLY ;;
+				secrets) secrets=$REPLY ;;
+				permissions | with) ;;
+				*) jother+=" $jobk" ;;
+				esac
+			elif ((ind == 6)); then
+				case $jobk in
+				permissions) jperm+=$t'|' ;;
+				with) with+=$t'|' ;;
+				esac
+			fi
+			;;
+		esac
+	done <<<"$2"
+	[[ $tops == " name on permissions jobs" ]] || add "$name" tsu-shape "the top-level keys must be name, on, permissions, jobs, found:$tops"
+	[[ $on_keys == " schedule workflow_dispatch" && -z $on_extra ]] || add "$name" tsu-trigger "on: must hold schedule and workflow_dispatch only, with no inputs, found:$on_keys$on_extra"
+	[[ $n_cron == 1 && $cron == "$tsu_cron" ]] || add "$name" tsu-cron "the one cron must be '$tsu_cron', found $n_cron: '$cron'"
+	((njobs == 1)) || add "$name" tsu-call "the workflow needs exactly one job, found $njobs"
+	[[ $uses == "$tsu_uses" ]] || add "$name" tsu-call "the job must use $tsu_uses, found '$uses'"
+	[[ $with == "$tsu_with" ]] || add "$name" tsu-call "with: must be exactly tailscale: true, feiyi: false, runner: false, found '$with'"
+	[[ $secrets == inherit ]] || add "$name" tsu-call "the job must set secrets: inherit (the caller passes the environment secret), found '$secrets'"
+	[[ -z $jother ]] || add "$name" tsu-call "the job may hold only permissions, uses, with and secrets, found:$jother"
+	[[ $wperm == 'contents: read|' ]] || add "$name" tsu-perms "workflow permissions must be contents: read only, found '$wperm'"
+	[[ $jperm == 'contents: read|' ]] || add "$name" tsu-perms "job permissions must be contents: read only, found '$jperm'"
+}
+
+clear_state
+if [[ -f $tsu_file ]]; then
+	tsu=$(<"$tsu_file")
+	check_tsu "$tsu_file" "$tsu"
+else
+	tsu=""
+	msgs=("FAIL $tsu_file: [tsu-file] the workflow does not exist yet (spec 010 T003)")
+fi
+if ((${#msgs[@]})); then
+	printf '%s\n' "${msgs[@]}"
+	fail=1
+fi
+
+tsu_msgs() { # text
+	clear_state
+	check_tsu fixture "$1"
+	joined
+}
+tsu_mut() { # name tag old new  (replaces the first match in tsu)
+	local t=${tsu/"$3"/"$4"} out
+	[[ $t != "$tsu" ]] || { echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"; st_fail=1; return; }
+	out=$(tsu_msgs "$t")
+	[[ $out == *"[$2]"* ]] || { echo "FAIL self-test: $1 should fail with [$2], got: ${out:-nothing}"; st_fail=1; }
+}
+tsu_pass() { # name text
+	local out
+	out=$(tsu_msgs "$2")
+	[[ -z ${out//$'\n'/} ]] || { echo "FAIL self-test: $1 should pass but got: $out"; st_fail=1; }
+}
+if [[ -n $tsu ]]; then
+	tsu_pass "gcp-vm-tailscale-update.yml, the real file" "$tsu"
+	tsu_pass "gcp-vm-tailscale-update.yml, CRLF line endings" "${tsu//$'\n'/$'\r\n'}"
+	tsu_pass "gcp-vm-tailscale-update.yml, a comment line is ignored" "${tsu/"  workflow_dispatch:"/"  # manual start
+  workflow_dispatch:"}"
+	# triggers (AC-001)
+	tsu_mut "push trigger added" tsu-trigger "  workflow_dispatch:" $'  push:\n  workflow_dispatch:'
+	tsu_mut "pull_request trigger added" tsu-trigger "  workflow_dispatch:" $'  pull_request:\n  workflow_dispatch:'
+	tsu_mut "workflow_dispatch removed" tsu-trigger $'  workflow_dispatch:\n' ""
+	tsu_mut "workflow_dispatch with an input" tsu-trigger "  workflow_dispatch:" $'  workflow_dispatch:\n    inputs:\n      feiyi:\n        type: boolean'
+	tsu_mut "schedule removed" tsu-trigger $'  schedule:\n    - cron: \'17 20 * * 6\'\n' ""
+	# cron (AC-002)
+	tsu_mut "second cron" tsu-cron "    - cron: '17 20 * * 6'" $'    - cron: \'17 20 * * 6\'\n    - cron: \'17 21 * * 0\''
+	tsu_mut "cron without a line" tsu-cron $'    - cron: \'17 20 * * 6\'\n' ""
+	tsu_mut "cron on another weekday" tsu-cron "'17 20 * * 6'" "'17 20 * * 0'"
+	tsu_mut "cron at another hour" tsu-cron "'17 20 * * 6'" "'17 21 * * 6'"
+	tsu_mut "cron at another minute" tsu-cron "'17 20 * * 6'" "'18 20 * * 6'"
+	tsu_mut "cron every day" tsu-cron "'17 20 * * 6'" "'17 20 * * *'"
+	# the call (AC-003, AC-004)
+	tsu_mut "tailscale off" tsu-call "tailscale: true" "tailscale: false"
+	tsu_mut "feiyi on" tsu-call "feiyi: false" "feiyi: true"
+	tsu_mut "runner on" tsu-call "runner: false" "runner: true"
+	tsu_mut "a fourth with key" tsu-call "      runner: false" $'      runner: false\n      extra: true'
+	tsu_mut "feiyi line dropped" tsu-call $'      feiyi: false\n' ""
+	tsu_mut "another reusable workflow" tsu-call "uses: ./.github/workflows/gcp-vm-run.yml" "uses: ./.github/workflows/ci.yml"
+	tsu_mut "secrets dropped" tsu-call $'\n    secrets: inherit' ""
+	tsu_mut "secrets passed by name" tsu-call "    secrets: inherit" $'    secrets:\n      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}'
+	tsu_mut "environment on the calling job" tsu-call "    uses:" $'    environment: vm\n    uses:'
+	tsu_mut "a second job" tsu-call "    secrets: inherit" $'    secrets: inherit\n  other:\n    uses: ./.github/workflows/gcp-vm-run.yml'
+	tsu_mut "top-level env" tsu-shape $'\njobs:' $'\nenv:\n  A: b\n\njobs:'
+	tsu_mut "workflow permissions removed" tsu-shape $'permissions:\n  contents: read\n\n' ""
+	# permissions (AC-005)
+	tsu_mut "workflow permissions write" tsu-perms "  contents: read" "  contents: write"
+	tsu_mut "workflow permissions with an extra scope" tsu-perms "  contents: read" $'  contents: read\n  issues: write'
+	tsu_mut "job permissions write" tsu-perms "      contents: read" "      contents: write"
+	tsu_mut "job permissions with an extra scope" tsu-perms "      contents: read" $'      contents: read\n      issues: write'
+	tsu_mut "job permissions removed" tsu-perms $'    permissions:\n      contents: read\n' ""
+
+	# the called workflow (AC-006, AC-007)
+	if [[ -n $vr ]]; then
+		vr_mut "workflow_call removed" vmrun-trigger $'  workflow_call:\n    inputs:\n      tailscale:\n        type: boolean\n        default: false\n      feiyi:\n        type: boolean\n        default: false\n      runner:\n        type: boolean\n        default: false\n' ""
+		vr_mut "call input runner missing" vmrun-call $'      runner:\n        type: boolean\n        default: false\n' ""
+		vr_mut "call input with an extra name" vmrun-call $'      runner:\n        type: boolean\n        default: false\n' $'      runner:\n        type: boolean\n        default: false\n      foo:\n        type: boolean\n        default: false\n'
+		vr_mut "call inputs in another order" vmrun-call $'      tailscale:\n        type: boolean\n        default: false\n      feiyi:\n' $'      feiyi:\n        type: boolean\n        default: false\n      tailscale:\n'
+		vr_mut "call input defaults to true" vmrun-call $'      feiyi:\n        type: boolean\n        default: false' $'      feiyi:\n        type: boolean\n        default: true'
+		vr_mut "call input is a string" vmrun-call $'      tailscale:\n        type: boolean\n' $'      tailscale:\n        type: string\n'
+		# a tailscale-only call loads exactly the six keys of the brief (AC-007)
+		vr_parse "$vr"
+		vr_keys_line
+		if vr_key_groups; then
+			[[ "$VR_KBASE ${VR_KG[tailscale]}" == "GCP_SA_KEY GCP_PROJECT_ID GCP_ZONE GCP_VM_NAME TAILSCALE_OAUTH_CLIENT_SECRET TAILSCALE_TAGS" ]] ||
+				{ echo "FAIL self-test: a tailscale-only run must load exactly six keys, got: $VR_KBASE ${VR_KG[tailscale]}"; st_fail=1; }
+		else
+			echo "FAIL self-test: DILU_KEYS of gcp-vm-run.yml does not parse"
+			st_fail=1
+		fi
+	fi
+fi
+# tsu END
 
 ((st_fail)) && fail=1
 if ((!fail)); then

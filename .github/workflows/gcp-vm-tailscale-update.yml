@@ -1,0 +1,20 @@
+name: gcp-vm-tailscale-update
+
+on:
+  schedule:
+    - cron: '17 20 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/gcp-vm-run.yml
+    with:
+      tailscale: true
+      feiyi: false
+      runner: false
+    secrets: inherit

@@ -138,15 +138,15 @@ After a VM reboot, run `tailscale` and `feiyi` again. The port 6768 firewall rul
 only its password protects it. The GCP VPC ingress rules still block traffic from outside, so the exposure is
 limited to the VPC.
 
-To add a script, edit four places in `.github/workflows/gcp-vm-run.yml`:
+To add a script, edit five places in `.github/workflows/gcp-vm-run.yml`:
 
-- an input, boolean with default false, named in lowercase letters (`foo` runs `scripts/gcp-vm/foo.sh`);
+- an input under `workflow_dispatch`, boolean with default false, named in lowercase letters (`foo` runs `scripts/gcp-vm/foo.sh`), and the same input under `workflow_call`;
 - a job-level `RUN_FOO: ${{ inputs.foo }}` line;
 - a `|| $RUN_FOO == true` term in the `Select scripts` check;
 - an `if [[ $RUN_FOO == true ]]; then ... fi` block in `Run the VM scripts`.
 
 Add the script's Bitwarden key names to `DILU_KEYS` in the same file as well. `tests/repo.sh` keeps the
-four places and the key list in step. Review each new script: it runs as root on the VM.
+five places and the key list in step. Review each new script: it runs as root on the VM.
 
 A run loads only the keys of the scripts you tick, so a missing key of an unticked script cannot fail it.
 Bitwarden keys, names only, by script:
@@ -161,6 +161,26 @@ Bitwarden keys, names only, by script:
 
 Step output goes to Grafana Cloud Loki, labelled with the run id. The Actions page shows only the exit status.
 Each script also keeps a log on the VM.
+
+### Weekly Tailscale update (feature `010-tailscale-auto-update`)
+
+The `gcp-vm-tailscale-update` workflow runs `tailscale.sh` every Sunday at 03:17 WIB (`17 20 * * 6`, Saturday
+20:17 UTC). It calls `gcp-vm-run` as a reusable workflow with only `tailscale` ticked, so it loads the four GCP
+keys and the two Tailscale keys and nothing else. It shares the `vm-setup` concurrency group: a scheduled run
+waits behind a deploy and never runs beside one. A node that is already current prints `binary unchanged` and
+`tailscaled` is not restarted. To run it now, open Actions, pick `gcp-vm-tailscale-update`, click Run workflow
+on `main`.
+
+The caller sets `secrets: inherit` so the called job can read `BWS_ACCESS_TOKEN`. That token lives only in the
+`vm` environment, and GitHub's docs don't say whether `inherit` covers environment-only secrets. If a run fails
+at `dilu-env` with an empty token, add a repository-level copy of `BWS_ACCESS_TOKEN`.
+
+- A failed scheduled run emails the person who last changed the cron line. That email is the alert; there is no other.
+- The `vm-setup` group holds one running and one pending job. If a second job queues while the Sunday run is
+  pending, GitHub cancels the Sunday run and that week is skipped. The next week's run catches up.
+- Dispatching it from a branch other than `main` skips the VM job and shows green without doing anything.
+- GitHub disables scheduled workflows in a public repository after 60 days without repository activity. A commit
+  only prevents that. Once disabled, open the Actions tab and enable the workflow again.
 
 Memory budget on the 1 GB VM (about 950 MiB usable):
 
@@ -198,7 +218,8 @@ The owner sets these in the repository settings; the tests cannot read them:
 
 - `.github/workflows/ci.yml`: syntax-checks every `*.sh`, runs `tests/*.sh` inside dilu-runner and,
   on `main`, runs the `vm-setup` job.
-- `.github/workflows/gcp-vm-run.yml`: manual dispatch of chosen `scripts/gcp-vm/` scripts, `main` only.
+- `.github/workflows/gcp-vm-run.yml`: manual dispatch (or a call from another workflow) of chosen `scripts/gcp-vm/` scripts, `main` only.
+- `.github/workflows/gcp-vm-tailscale-update.yml`: weekly schedule and manual dispatch; calls `gcp-vm-run` with `tailscale` only.
 - `tests/repo.sh`: fails if a workflow job is not pinned to the same dilu-runner digest, if a
   workflow reads any secret other than `BWS_ACCESS_TOKEN`, or if `vm-setup` drops its guards
   (environment, `main` only, `needs: test`, read-only permissions, 20 minute limit). These rules
