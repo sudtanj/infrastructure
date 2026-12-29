@@ -21,6 +21,10 @@ fy=scripts/gcp-vm/feiyi.sh
 max_bytes=98304
 dir=${TMPDIR:-/tmp}
 [[ -d $dir && -w $dir ]] || dir=$PWD
+# A noexec temp dir makes [[ -x ]] false for the stand-in tailscaled of AC-030, so probe it.
+: >"$dir/.xprobe.$$" && chmod +x "$dir/.xprobe.$$" 2>/dev/null
+[[ -x $dir/.xprobe.$$ ]] || dir=$PWD
+rm -f "$dir/.xprobe.$$" "${TMPDIR:-/tmp}/.xprobe.$$"
 id=gi.$$
 stublog=$dir/$id.stub
 errf=$dir/$id.err
