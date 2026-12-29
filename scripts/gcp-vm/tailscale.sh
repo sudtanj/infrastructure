@@ -389,6 +389,8 @@ main() {
 				say "auth failed: tags refused, the OAuth client must own TAILSCALE_TAGS"
 			elif [[ $up_lc == *unauthorized* || $up_lc == *"invalid key"* || $up_lc == *"api key"* || $up_lc == *oauth* || $up_lc == *"key expired"* ]]; then
 				say "auth failed: the control plane refused the key or OAuth client"
+			elif [[ $up_lc == *tailscaled.sock* || $up_lc == *"local tailscaled"* || $up_lc == *"dial unix"* ]]; then
+				say "auth failed: tailscaled stopped answering during tailscale up"
 			elif [[ $up_lc == *"no such host"* || $up_lc == *"connection refused"* || $up_lc == *"network is unreachable"* || $up_lc == *"i/o timeout"* || $up_lc == *"dial tcp"* ]]; then
 				say "auth failed: control plane unreachable from the VM"
 			elif [[ $state == NeedsMachineAuth ]]; then

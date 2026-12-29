@@ -972,9 +972,11 @@ if [[ -f $ts ]]; then
 	[[ $(<"$stublog.keyfile") != *KEYFILE* ]] || bad "up ran without file: support"
 	no_leak "no file: support"
 
-	t AC-021 "up fails: fd 3 names a fixed reason class, never the raw output"
+	t AC-021b "up fails: fd 3 names a fixed reason class, never the raw output"
 	for c in "requested tags [tag:x] are invalid or not permitted|NeedsLogin|tags refused" \
 		"backend error: invalid key: unable to validate API key|NeedsLogin|refused the key or OAuth client" \
+		"401 Unauthorized|NeedsLogin|refused the key or OAuth client" \
+		"failed to connect to local tailscaled; dial unix /run/tailscale/tailscaled.sock: connect: connection refused|NeedsLogin|tailscaled stopped answering" \
 		"dial tcp: lookup controlplane.tailscale.com: no such host|NeedsLogin|control plane unreachable" \
 		"timeout waiting for Tailscale service to enter a Running state|NeedsMachineAuth|waits for device approval" \
 		"timeout waiting for Tailscale service to enter a Running state|NeedsLogin|timed out before Running" \
