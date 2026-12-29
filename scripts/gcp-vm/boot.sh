@@ -6,7 +6,7 @@
 # script re-applies both and then starts the runner container itself.
 # It makes no network call, never creates the swap file or the container, and always exits 0.
 # Bump BOOT_REV on every change; runner.sh compares it with the rev in the startup-script journal.
-BOOT_REV=7
+BOOT_REV=8
 main() {
 	echo "vm-boot: rev $BOOT_REV"
 	# tailscaled puts its ts-forward chain, which accepts -o tailscale0, on top of FORWARD again at every start.
