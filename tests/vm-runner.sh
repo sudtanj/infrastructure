@@ -155,7 +155,7 @@ dd() { rec "dd $*"; return "${STUB_DD_RC:-0}"; }
 journalctl() { rec "journalctl $*"; case "$*" in *vacuum*) echo "Vacuuming done, freed ${STUB_FREED:-0B} of archived journals" ;; *) [[ -n ${STUB_BOOT_REV:-} ]] && echo "vm-boot: rev $STUB_BOOT_REV" ;; esac; return 0; }
 flock() { rec "flock $*"; return "${STUB_FLOCK_RC:-0}"; }
 timeout() { rec "timeout $*"; [[ $1 == -k ]] && shift 2; shift; "$@"; }
-sleep() { rec "sleep $*"; local n=0; [[ -f $STUB_LOG.n ]] && n=$(<"$STUB_LOG.n"); ((n++)); printf '%s' "$n" >"$STUB_LOG.n"; ((n > 600)) && kill -9 $$; return 0; }
+sleep() { rec "sleep $*"; SECONDS=$((SECONDS + $1)); local n=0; [[ -f $STUB_LOG.n ]] && n=$(<"$STUB_LOG.n"); ((n++)); printf '%s' "$n" >"$STUB_LOG.n"; ((n > 600)) && kill -9 $$; return 0; }
 df() { rec "df $*"; printf 'Filesystem 1K-blocks Used Available Use%% Mounted\nx 1 1 %s 1%% /\n' "${STUB_DF_KB:-20000000}"; }
 chmod() { rec "chmod $*"; }
 mkdir() { rec "mkdir $*"; }
@@ -517,36 +517,48 @@ if [[ -f $runner ]]; then
 	[[ $(idx 'docker rm gh-runner-old*') == -1 ]] || bad "the old container was removed although isolation failed"
 	[[ $out == *'isolation failed'* && $out == *'restored previous container'* ]] || bad "messages missing: $out"
 
-	t AC-003 "the isolation checks wait for the listener, and the wait is bounded"
-	for want in 3:3 1000:45; do
-		STUB_SLOW_START=${want%:*} STUB_LABEL=0-old RT= RR= run_copy "$text"
-		a=$(idx 'docker exec gh-runner*')
-		n=0
-		for ((i = 0; i < a; i++)); do [[ ${calls[i]} == 'sleep 2' ]] && ((n++)); done
-		[[ $rc == 0 && $n == "${want#*:}" ]] || bad "listener after ${want%:*} waits: rc $rc, $n waits before the checks, want ${want#*:}"
-	done
+	t AC-003 "the isolation checks wait for the listener, and the wait is bounded by time"
+	STUB_SLOW_START=3 STUB_LABEL=0-old RT= RR= run_copy "$text"
+	a=$(idx 'docker exec gh-runner*')
+	n=0
+	for ((i = 0; i < a; i++)); do [[ ${calls[i]} == 'sleep 2' ]] && ((n++)); done
+	[[ $rc == 0 && $n == 3 ]] || bad "listener after 3 waits: rc $rc, $n waits before the checks"
+	STUB_SLOW_START=1000 STUB_LABEL=0-old RT= RR= run_copy "$text"
+	a=$(idx 'docker exec gh-runner*')
+	n=0
+	for ((i = 0; i < a; i++)); do [[ ${calls[i]} == 'sleep 2' ]] && ((n++)); done
+	((rc == 0 && n >= 40 && n <= 45)) || bad "a listener that never starts: rc $rc, $n waits of 2 s, want about 90 s"
+	[[ $(idx 'timeout 10 docker top gh-runner') != -1 ]] || bad "the wait's docker top must run under timeout 10"
 
-	t AC-003 "a failed isolation check reports exit code, container state and scrubbed log lines"
+	t AC-003 "a failed isolation check reports exit code, container state and only known log messages"
+	leaky=example-owner/example-owner-repo
 	logs="vm-runner-image: metadata or host reachable, or firewall not ready
-listener for $repo at https://github.com/$repo
-dir /home/runner/_work/${repo##*/} token $tok"
-	STUB_LOGS=$logs STUB_STATE="restarting, exit 1, oom false, restarts 2" STUB_EXEC_RC=137 STUB_LABEL=0-old RT= run_copy "$text"
+2030-01-01 00:00:00Z: Listening for Jobs at https://github.com/$leaky
+2030-01-01 00:00:00Z: Running job: secret-deploy
+dir /home/runner/_work/${leaky##*/} token $tok
+connect 192.0.2.7:443 failed"
+	STUB_LOGS=$logs STUB_STATE="restarting, exit 1, oom false, restarts 2" STUB_EXEC_RC=137 STUB_LABEL=0-old RT= RR=$leaky run_copy "$text"
 	[[ $out == *'isolation failed (exit 137): no output'* ]] || bad "no exit code: $out"
 	[[ $out == *'vm-runner: container state: restarting, exit 1, oom false, restarts 2'* ]] || bad "no container state: $out"
-	[[ $out == *'vm-runner: log: vm-runner-image: metadata or host reachable'* && $out == *'vm-runner: log: listener for [redacted]/[redacted] at [redacted]'* ]] || bad "log lines missing: $out"
-	[[ $out != *"$tok"* && $out != *"${repo%%/*}"* && $out != *"${repo##*/}"* ]] || bad "the token or repository reached fd 3: $out"
-	a=$(idx 'docker logs*')
-	((a >= 0 && a < $(idx 'docker rm -f gh-runner'))) || bad "the logs were not read before the container was removed"
-	STUB_LOGS=$logs STUB_EXEC_RC=1 RT= RR= run_copy "$text"
-	[[ $out == *'log: vm-runner-image:'* && $out != *'log: listener'* && $out != *'log: dir'* ]] || bad "without a repository only the entrypoint's lines may be shown: $out"
+	[[ $out == *'vm-runner: log: vm-runner-image: metadata or host reachable'* && $out == *'vm-runner: log: Listening for Jobs'$'\n'* ]] || bad "log lines missing: $out"
+	for p in -repo example-owner "$tok" secret-deploy 192.0.2.7 github.com; do
+		[[ $out != *"$p"* ]] || bad "log content reached fd 3 ($p): $out"
+	done
+	a=$(idx 'timeout 10 docker logs*')
+	((a >= 0 && a < $(idx 'docker rm -f gh-runner'))) || bad "the logs must be read under timeout 10, before the container is removed"
+	[[ $(idx 'timeout 10 docker inspect --format {{.State.Status}}*') != -1 ]] || bad "the state must be read under timeout 10"
 	STUB_LOGS_RC=1 STUB_EXEC_RC=1 STUB_LABEL=0-old RT= RR= run_copy "$text"
 	[[ $(count 'docker rm -f gh-runner') == 1 && $(count 'docker rename gh-runner-old gh-runner') == 1 ]] || bad "unreadable logs must not roll back twice: $out"
 
 	t AC-003 "a failed health check after a replacement rolls back the same way"
-	STUB_LABEL=0-old STUB_HEALTH_FAIL=1 RT= RR= run_copy "$text"
+	STUB_LOGS=$logs STUB_STATE="exited, exit 1, oom true, restarts 4" STUB_LABEL=0-old STUB_HEALTH_FAIL=1 RT= RR=$leaky run_copy "$text"
 	((rc != 0 && rc != 75)) || bad "exit $rc, want a failure"
 	[[ $(idx 'docker rename gh-runner-old gh-runner*') != -1 && $(idx 'docker rm gh-runner-old*') == -1 ]] || bad "health failure did not restore the old container"
 	[[ $out == *'container not running'* && $out == *'restored previous container'* ]] || bad "messages missing: $out"
+	[[ $out == *'vm-runner: container state: exited, exit 1, oom true, restarts 4'* && $out == *'vm-runner: log: Listening for Jobs'* ]] || bad "the health failure did not report state and logs: $out"
+	for p in -repo example-owner secret-deploy 192.0.2.7; do
+		[[ $out != *"$p"* ]] || bad "log content reached fd 3 on a health failure ($p): $out"
+	done
 
 	t AC-003 "the old container is removed only after isolation and health passed"
 	STUB_LABEL=0-old RT= RR= run_copy "$text"

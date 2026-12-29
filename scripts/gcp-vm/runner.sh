@@ -361,29 +361,47 @@ main() {
 		if ((phase == 2)); then restore_old; else timeout 45 docker stop "$name" >/dev/null || true; fi
 	}
 
-	# report_container: the state and last log lines of a container that failed a check. The listener traces
-	# to stdout and names the repository: it, URLs and long opaque strings (token shaped) are removed, and
-	# without a repository to remove only the entrypoint's own lines are shown.
+	# report_container: the state of a container that failed a check, and which known messages its last log
+	# lines hold. The CI log is public and the listener traces the repository, job names and addresses, so
+	# only the matched text below is printed, never a log line.
 	report_container() {
-		local line secret='[^[:space:]]*://[^[:space:]]+|[A-Za-z0-9_=-]{20,}'
-		line=$(timeout 60 docker inspect --format '{{.State.Status}}, exit {{.State.ExitCode}}, oom {{.State.OOMKilled}}, restarts {{.RestartCount}}' "$name" 2>/dev/null) || line=unreadable
+		local line known
+		local -a phrases=(
+			"vm-runner-image: metadata or host reachable, or firewall not ready"
+			"vm-runner-image: not registered"
+			"vm-runner-image: unknown mode"
+			"Connected to GitHub"
+			"Listening for Jobs"
+			"Runner listener exit"
+			"Runner connect error"
+			"A session for this runner already exists"
+			"registration has been deleted"
+			"Not configured"
+			"Unhandled exception"
+			"An error occurred"
+			"Access to the path"
+			"Read-only file system"
+			"No space left on device"
+			"Out of memory"
+		)
+		line=$(timeout 10 docker inspect --format '{{.State.Status}}, exit {{.State.ExitCode}}, oom {{.State.OOMKilled}}, restarts {{.RestartCount}}' "$name" 2>/dev/null) || line=unreadable
 		say "container state: $line"
 		# || true: errtrace runs the ERR trap, and its rollback, inside the substitution.
-		mapfile -t rows < <(timeout 60 docker logs --tail 10 "$name" 2>&1 || true)
+		mapfile -t rows < <(timeout 10 docker logs --tail 40 "$name" 2>&1 || true)
 		for line in "${rows[@]}"; do
-			[[ -n $repo || $line == vm-runner-image:* ]] || continue
-			line=${line//"${repo%%/*}"/[redacted]}
-			line=${line//"${repo##*/}"/[redacted]}
-			while [[ $line =~ $secret ]]; do line=${line//"${BASH_REMATCH[0]}"/[redacted]}; done
-			say "log: ${line:0:200}"
+			for known in "${phrases[@]}"; do
+				[[ $line != *"$known"* ]] || say "log: $known"
+			done
 		done
 	}
 
 	step=isolation
 	# The entrypoint probes and cleans before it starts the listener, and a container that goes down kills an
 	# exec without a word. A wait that runs out still checks, and a failure then reports the state.
-	for ((i = 0; i < 45; i++)); do
-		out=$(timeout 60 docker top "$name" 2>/dev/null) && [[ $out == *Runner.Listener* ]] && break
+	# The bound is wall time: a slow daemon must not use up the step's outer timeout with no check made.
+	local wait_end=$((SECONDS + 90))
+	while ((SECONDS < wait_end)); do
+		out=$(timeout 10 docker top "$name" 2>/dev/null) && [[ $out == *Runner.Listener* ]] && break
 		sleep 2 || true
 	done
 	# Runs as the container user. Prints the failing check and exits 1.
@@ -414,7 +432,7 @@ main() {
 	step=health
 	if ((changed)); then sleep 20 || true; fi
 	if ! timeout 60 docker top "$name" >/dev/null 2>&1; then
-		out=$(timeout 60 docker logs --tail 20 "$name" 2>&1 || true)
+		out=$(timeout 10 docker logs --tail 20 "$name" 2>&1 || true)
 		case $out in
 		*metadata*) say "container not running (metadata)" ;;
 		*nauthorized* | *401* | *403*) say "container not running (auth)" ;;
