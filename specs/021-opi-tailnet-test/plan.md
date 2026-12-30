@@ -124,12 +124,12 @@ Constitution (MAJOR, 1.5.0 to 2.0.0):
 `tests/repo.sh` rules (tags in brackets). "The workflow" is `.github/workflows/opi-health.yml`:
 
 1. `[tailnet-name]`: walk `.github`, `scripts` and `actions` (when present) recursively with `walk_tailnet`, hidden files included. A file other than the workflow whose lowercased text holds `dilu_tailnet` or `tailnet_bws_access_token` fails. A symlink, below a root or as a root, fails with `[tailnet-symlink]` and is not followed.
-2. `[tailnet-env]`: in every workflow, each non-comment line outside block scalars that holds `environment` (any case) must be `environment: vm` or `environment: docker-hub` (trailing comment allowed). The workflow may also use `environment: tailnet`. Every other form fails, block, flow, quoted and expression forms included.
+2. `[tailnet-env]`: in every workflow, each non-comment line, block scalars included, that holds `environment` (any case) must be `environment: vm` or `environment: docker-hub` (trailing comment allowed). The workflow may also use `environment: tailnet`. Every other form fails, block, flow, quoted and expression forms included.
 3. `[secrets]`: replace the `re_secret` loop (lines 618-624). Per non-comment line, block scalars included: remove the exact text `secrets.BWS_ACCESS_TOKEN` when no word character follows it; in the workflow also `secrets.TAILNET_BWS_ACCESS_TOKEN`; in `gcp-vm-tailscale-update.yml` also a line that is only `secrets: inherit`. If the lowercased rest still holds `secrets` as a word, fail. This rejects `secrets: inherit` elsewhere, `secrets[...]`, `toJSON(secrets)` and any case variant. The one `inherit` exception exists because `check_tsu` requires it.
 4. `[job-uses]`: a job-level `uses:` must be `./.github/workflows/gcp-vm-run.yml`.
 5. `[golden]`: when the workflow exists, `tests/golden/opi-health.yml` must exist and match. Read each file with `mapfile -d ''` (`$(<file)` drops trailing newlines), then in both strings replace the first match of `actions/checkout@[0-9a-f]{40} # v[0-9]+(\.[0-9]+)*` with a fixed word and compare exactly. Dependabot bumps that line in the workflow only; `sha-pin` still checks its form. An absent workflow passes, with or without the golden file.
 6. `[old-image]`: the workflow must not contain `cd825a668a96`, the digest from before dilu's tailnet join.
-7. `[yaml-escape]`: in every YAML file that `walk_tailnet` reads, the workflow included, a `\x`, `\u` or `\U` escape or a trailing `\` outside block scalars fails, comment lines included.
+7. `[yaml-escape]`: in every YAML file that `walk_tailnet` reads, the workflow included, a `\x`, `\u` or `\U` escape or a trailing `\` on any line fails, block scalars and comment lines included.
 8. `[local-uses]`: a step-level `uses: ./` fails, as does a `uses:` whose value is not on the same line.
 9. `[golden-script]`: when `scripts/opi/health.sh` exists, `tests/golden/health.sh` must exist and match byte for byte (`check_golden_script`).
 
