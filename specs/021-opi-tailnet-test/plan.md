@@ -14,6 +14,8 @@ A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runne
 | B | The `dilu-runner` digest bump and a `dilu-ssh` presence check | dilu publishes the join and `dilu-ssh` |
 | C | `opi-health.yml`, its golden copy, job tests and the README section | A and B merged, owner setup done |
 
+`scripts/opi/health.sh` is pinned by `tests/golden/health.sh` through `check_golden_script`. A PR C change to `health.sh`, like any later one, updates the golden copy in the same PR.
+
 ## Technical Context
 
 **Execution Environment**: `dilu-runner` by digest. The new job runs with `--user 0 --cap-add=NET_ADMIN --device=/dev/net/tun`. No coreutils in the image.
@@ -46,7 +48,7 @@ A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runne
 
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
-| Guard | Name allow-list plus a golden copy: the three tailnet names may appear only in `opi-health.yml`, which must equal `tests/golden/opi-health.yml` byte for byte | Per-rule YAML checks: a line parser cannot cover every YAML form, and each gap is a bypass |
+| Guard | Name allow-list plus golden copies: only `opi-health.yml` may literally name the tailnet switch, token or environment. It must equal `tests/golden/opi-health.yml` apart from the checkout ref, and `health.sh` must equal `tests/golden/health.sh` | Per-rule YAML checks: a line parser cannot cover every YAML form, and each gap is a bypass |
 | Job logic | Inline `run:` block. Tests extract it from the golden file and run it with a stubbed `dilu-ssh` | A second script such as `scripts/opi/run.sh`: the spec allows one script, and the block would still need guarding |
 | Tests read the golden file | So that a rollback can delete the workflow and stay green | Reading the workflow |
 | Field patterns | Written twice, in `health.sh` and the job block; one test feeds the script's output through the block | A shared file that would have to be sent or parsed |
@@ -64,6 +66,8 @@ A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runne
 | `.specify/templates/plan-template.md` | Gate II row | A |
 | `tests/repo.sh` | Guard, fixtures, constitution version check | A |
 | `scripts/opi/health.sh` | New, mode 644 | A |
+| `tests/golden/health.sh` | New: the pinned copy of `health.sh`; changes with it | A |
+| `tests/fixtures/opi-escape/`, `tests/fixtures/opi-symlink/` | New: guard fixtures | A |
 | `tests/opi-health.sh` | New: script cases in A, job cases in C | A, C |
 | `CLAUDE.md`, `README.md` | Secrets rule and `scripts/opi/` | A |
 | `.github/workflows/{ci,gcp-vm-run,docker-images}.yml`, `README.md` | Digest; `dilu-ssh` check in `ci.yml` | B |
@@ -110,8 +114,8 @@ Order: steps 1 and 2 in parallel (PR A), step 3 (PR B, blocked on dilu), then st
 **Goal**: nothing but the reviewed `opi-health.yml` can name the tailnet. **Files**: `.specify/memory/constitution.md`, `.specify/templates/plan-template.md`, `tests/repo.sh`, `README.md`, `CLAUDE.md`. Read spec FR-013 to FR-016 and `tests/repo.sh` lines 1-53, 562-1006 and 1092-1197. The file is over 3,500 lines; do not read it whole.
 
 Constitution (MAJOR, 1.5.0 to 2.0.0):
-- Principle II becomes "CI Secrets": CI holds `BWS_ACCESS_TOKEN`, plus `TAILNET_BWS_ACCESS_TOKEN` for a separate read-only machine account, stored only as a secret of the `tailnet` environment. Only the joined job may read it. The environment has a custom branch policy of `main` only. Reason: any pull request from the same repository can use a repository secret. Keep the other bullets.
-- Principle I gains: the only job that may join the tailnet is the one in `.github/workflows/opi-health.yml`, which must equal `tests/golden/opi-health.yml`; changing it means changing both in one reviewed pull request; the check proves they match and review judges the content. A joined step keeps Loki shipping on; workflow text holds no tailnet name or address; a self-hosted runner's repository never gets the token.
+- Principle II becomes "CI Secrets": CI holds exactly two secrets, `BWS_ACCESS_TOKEN` and `TAILNET_BWS_ACCESS_TOKEN`, the second for a separate read-only machine account, stored only as a secret of the `tailnet` environment. Only the joined job may read it. The environment has a custom branch policy of `main` only and a required reviewer. Reason: any pull request from the same repository can use a repository secret. Keep the other bullets.
+- Principle I gains: the only job that may join the tailnet is the one in `.github/workflows/opi-health.yml`, which must equal `tests/golden/opi-health.yml`; `scripts/opi/health.sh` must equal `tests/golden/health.sh`; changing either means changing it and its golden copy in one reviewed pull request. `tests/repo.sh` checks that each pair matches and that no file under `.github`, `scripts` or `actions` literally names the tailnet switch or its token, except `opi-health.yml`; review judges the content. A text check cannot stop names built at runtime, so review and the `main`-only environment are the real controls. A joined step keeps Loki shipping on; workflow text holds no tailnet name or address; a self-hosted runner's repository never gets the token.
 
 `plan-template.md`: the gate row reads "II. Only the CI secrets Principle II names".
 
@@ -119,20 +123,25 @@ Constitution (MAJOR, 1.5.0 to 2.0.0):
 
 `tests/repo.sh` rules (tags in brackets). "The workflow" is `.github/workflows/opi-health.yml`:
 
-1. `[tailnet-name]`: walk `.github`, `scripts` and `actions` (when present) recursively with `shopt -s nullglob dotglob`, skipping symlinks, as `walk` in `tests/public.sh` does, except the workflow. A file whose lowercased text holds `dilu_tailnet` or `tailnet_bws_access_token` fails.
+1. `[tailnet-name]`: walk `.github`, `scripts` and `actions` (when present) recursively with `walk_tailnet`, hidden files included. A file other than the workflow whose lowercased text holds `dilu_tailnet` or `tailnet_bws_access_token` fails. A symlink, below a root or as a root, fails with `[tailnet-symlink]` and is not followed.
 2. `[tailnet-env]`: in every workflow, each non-comment line outside block scalars that holds `environment` (any case) must be `environment: vm` or `environment: docker-hub` (trailing comment allowed). The workflow may also use `environment: tailnet`. Every other form fails, block, flow, quoted and expression forms included.
 3. `[secrets]`: replace the `re_secret` loop (lines 618-624). Per non-comment line, block scalars included: remove the exact text `secrets.BWS_ACCESS_TOKEN` when no word character follows it; in the workflow also `secrets.TAILNET_BWS_ACCESS_TOKEN`; in `gcp-vm-tailscale-update.yml` also a line that is only `secrets: inherit`. If the lowercased rest still holds `secrets` as a word, fail. This rejects `secrets: inherit` elsewhere, `secrets[...]`, `toJSON(secrets)` and any case variant. The one `inherit` exception exists because `check_tsu` requires it.
 4. `[job-uses]`: a job-level `uses:` must be `./.github/workflows/gcp-vm-run.yml`.
 5. `[golden]`: when the workflow exists, `tests/golden/opi-health.yml` must exist and match. Read each file with `mapfile -d ''` (`$(<file)` drops trailing newlines), then in both strings replace the first match of `actions/checkout@[0-9a-f]{40} # v[0-9]+(\.[0-9]+)*` with a fixed word and compare exactly. Dependabot bumps that line in the workflow only; `sha-pin` still checks its form. An absent workflow passes, with or without the golden file.
 6. `[old-image]`: the workflow must not contain `cd825a668a96`, the digest from before dilu's tailnet join.
+7. `[yaml-escape]`: in every YAML file that `walk_tailnet` reads, the workflow included, a `\x`, `\u` or `\U` escape or a trailing `\` outside block scalars fails, comment lines included.
+8. `[local-uses]`: a step-level `uses: ./` fails, as does a `uses:` whose value is not on the same line.
+9. `[golden-script]`: when `scripts/opi/health.sh` exists, `tests/golden/health.sh` must exist and match byte for byte (`check_golden_script`).
 
-Put the logic in small functions that take strings, so fixtures can call them without files: `dilu-runner` has no `mkdir` or `rm`. The golden function takes both texts and whether each file exists. Fixtures, in the style of `base` and `mutate`: each name in upper, lower and mixed case in a workflow, a script and an action file, and in a comment; `environment: tailnet`, `"tailnet"`, block `name: tailnet`, flow map, `${{ 'tailnet' }}`, all outside the workflow; `secrets.OTHER`, `SECRETS.OTHER`, `secrets['X']`, `toJSON(secrets)`, `secrets: inherit` in another file; a job-level `uses:` of another path; golden equal (pass), another checkout SHA and version (pass), a checkout tag instead of a SHA (fail), one byte changed elsewhere, extra trailing newline, golden missing, workflow absent (pass); the old digest. All existing fixtures and real files still pass. Change `**Version**: 1.5.0` (line 1067) to `**Version**: 2.0.0`, add `TAILNET_BWS_ACCESS_TOKEN` to that list, and fix the header comment and the final `ok repo:` message that name only one secret.
+Both loops over `.github/workflows` run with `shopt -s dotglob`.
+
+Put the logic in small functions that take strings, so fixtures can call them without files: `dilu-runner` has no `mkdir` or `rm`. The golden function takes both texts and whether each file exists. Fixtures, in the style of `base` and `mutate`: each name in upper, lower and mixed case in a workflow, a script and an action file, and in a comment; `environment: tailnet`, `"tailnet"`, block `name: tailnet`, flow map, `${{ 'tailnet' }}`, all outside the workflow; `secrets.OTHER`, `SECRETS.OTHER`, `secrets['X']`, `toJSON(secrets)`, `secrets: inherit` in another file; a job-level `uses:` of another path; golden equal (pass), another checkout SHA and version (pass), a checkout tag instead of a SHA (fail), one byte changed elsewhere, extra trailing newline, golden missing, workflow absent (pass); the old digest; symlinks and YAML escapes (`tests/fixtures/opi-symlink`, `opi-escape`); local `uses:`; a `health.sh` that differs from its golden copy. All existing fixtures and real files still pass. Change `**Version**: 1.5.0` (line 1067) to `**Version**: 2.0.0`, add `TAILNET_BWS_ACCESS_TOKEN` to that list, and fix the header comment and the final `ok repo:` message that name only one secret.
 
 **Acceptance**: AC-013, AC-014. CI green.
 
 ### Step 2 (PR A): health script and its tests
 
-**Goal**: a read-only script that prints the six field lines. **Files**: `scripts/opi/health.sh`, `tests/opi-health.sh`. Read `scripts/gcp-vm/tailscale.sh` (header and `main`) and `tests/gcp-vm-init.sh` (stub technique). The field table is the contract. The script must not contain the tailnet names rule 1 bans.
+**Goal**: a read-only script that prints the six field lines. **Files**: `scripts/opi/health.sh`, `tests/golden/health.sh` (identical copy), `tests/opi-health.sh`. Read `scripts/gcp-vm/tailscale.sh` (header and `main`) and `tests/gcp-vm-init.sh` (stub technique). The field table is the contract. The script must not contain the tailnet names rule 1 bans.
 
 `health.sh`:
 - Only comments, `main()` and `main </dev/null` at the top level, so a truncated copy is a syntax error and no child reads the script from stdin.
@@ -166,7 +175,7 @@ wget -S -O /dev/null --header "Authorization: Bearer $t" \
 
 ### Step 4 (PR C): workflow, golden file and job tests
 
-**Goal**: the dispatchable check. **Files**: `.github/workflows/opi-health.yml`, `tests/golden/opi-health.yml`, `tests/opi-health.sh`. Write the file below once and copy it byte for byte. `<NEW_DILU_DIGEST>` is the digest PR B pinned. Copy the cleanup `run:` text from the published dilu README and confirm it matches this one; confirm the `dilu-ssh` flags and exit codes there too.
+**Goal**: the dispatchable check. `health.sh` is pinned by `tests/golden/health.sh`: if this PR edits it, update the golden copy in the same PR. **Files**: `.github/workflows/opi-health.yml`, `tests/golden/opi-health.yml`, `tests/opi-health.sh`. Write the file below once and copy it byte for byte. `<NEW_DILU_DIGEST>` is the digest PR B pinned. Copy the cleanup `run:` text from the published dilu README and confirm it matches this one; confirm the `dilu-ssh` flags and exit codes there too.
 
 ```yaml
 name: opi-health
@@ -305,7 +314,7 @@ Golden assertions, each an exact whole line in the golden file: the `if:` line; 
 
 **Files**: `README.md` and the constitution's tool list (add `dilu-ssh`; no version bump).
 
-README: an `opi-health` section with what it reports (and that `unavailable` means unknown), how to run it and approve it (first with `probe` ticked), where to read the output (Loki, by the run id the console prints), the whole owner setup from the spec including the host prerequisites, exit codes (1 check failed; `dilu-ssh` 124, 200 to 207), how to change the workflow (both files in one pull request), revocation from the dilu README, the rollback runbook below, and the spec's risks.
+README: an `opi-health` section with what it reports (and that `unavailable` means unknown), how to run it and approve it (first with `probe` ticked), where to read the output (Loki, by the run id the console prints), the whole owner setup from the spec including the host prerequisites, exit codes (1 check failed; `dilu-ssh` 124, 200 to 207), how to change the workflow or `health.sh` (the file and its golden copy in one pull request; `check_golden_script` fails a `health.sh` edit without `tests/golden/health.sh`), revocation from the dilu README, the rollback runbook below, and the spec's risks.
 
 **Acceptance**: FR-018, AC-015.
 
@@ -396,6 +405,7 @@ Finding IDs and subjects as the lead relayed them; the lead confirmed this list 
 | Devops B1: delivery | Three green pull requests (PR A, B, C); the placeholder digest is gone |
 | Devops B2: a rollback to an old image would export the OAuth secret and join nothing | First line of the job block fails when the secret is visible, with a test; `[old-image]` rejects `cd825a668a96`; the runbook deletes the workflow with any pin below the floor |
 | Devops B3 and security S2, S3, S4, S5: guard | Removed by construction: the guard no longer parses joined jobs. Names are allow-listed to one file, and that file must equal a reviewed golden copy. Remaining trust: review of the golden diff, and the `main`-only environment |
+| **OWNER-ACCEPTED RISK**: any same-repository pull request can read `TAILSCALE_OAUTH_CLIENT_SECRET` through `BWS_ACCESS_TOKEN` | The owner chose to keep reusing it. See Open risks |
 | Security B1: Bitwarden project scoping | Owner setup item 3: `OPI_*` readable only by the tailnet account, the OAuth secret apart from `GCP_SA_KEY` |
 | Security B2: `docker-hub` environment has no branch policy | Owner setup item 4 and rollout step 1: limit it to `main`. It predates this feature |
 | Security S1: approval of a joined run | Owner setup item 4: the owner is required reviewer of `tailnet`; SC-001 is measured from approval |
@@ -422,7 +432,8 @@ Two departures from the relayed instructions:
 
 - Neither the join nor `dilu-ssh` is released. A change there changes PR C's golden file.
 - The job cannot check that Loki shipping is on: the command never sees the `DILU_LOKI_*` keys. If the tailnet account cannot read all three, the fields are printed in the public console. Owner setup and the `probe` dispatch are the controls, and both are manual.
+- **OWNER-ACCEPTED RISK**: the owner chose to keep reusing `TAILSCALE_OAUTH_CLIENT_SECRET`. Any same-repository pull request can read it through the repository-wide `BWS_ACCESS_TOKEN`, join as `tag:ci` and reach the Pi's `tcp:22`, where it could try passwords. It would not get the `OPI_*` values. Mitigations: the owner is the sole collaborator, the Pi account has a long, unique password, and the account is dedicated and unprivileged. Docker access for that account equals root and would remove the last one.
 - Accepted: a one-word lowercase host name used as a kernel release suffix passes the pattern, because it looks like a platform tag. It is acceptable while Loki shipping is on, which the owner setup requires.
 - `tailscale status` inside a `tailscale` container may not find its socket; the field then reads `unavailable`. Not checked on the device.
 - With Loki shipping on, the fields reach Loki and not the console.
-- A branch can edit the workflow, the golden file and the guard together. Review and the environment policy are the controls.
+- A branch can edit the workflow, `health.sh`, their golden copies and the guard together. Review and the environment policy are the controls.

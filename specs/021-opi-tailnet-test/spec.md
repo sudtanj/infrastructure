@@ -95,7 +95,7 @@ A later edit that would give an unsafe job the tailnet fails `tests/repo.sh` bef
 **Acceptance Scenarios**:
 
 1. **Given** the workflow differs from its golden copy by one byte, **When** the tests run, **Then** they fail.
-2. **Given** another workflow, script or action names `DILU_TAILNET` or the `tailnet` environment, **When** the tests run, **Then** they fail.
+2. **Given** another workflow, script or action literally names `DILU_TAILNET` or the `tailnet` environment, **When** the tests run, **Then** they fail.
 3. **Given** a job outside that workflow reads `TAILNET_BWS_ACCESS_TOKEN`, **When** the tests run, **Then** they fail.
 
 ---
@@ -154,16 +154,22 @@ A later edit that would give an unsafe job the tailnet fails `tests/repo.sh` bef
 
 **Rules and guard**
 
-- **FR-013**: The constitution MUST move to 2.0.0. Principle II becomes: CI holds `BWS_ACCESS_TOKEN`, plus `TAILNET_BWS_ACCESS_TOKEN` as a secret of the `tailnet` environment only, for a separate read-only machine account. Only the joined job may read it, and the environment has a custom branch policy of `main` only. The amendment states the reason: any pull request from the same repository can use a repository secret.
-- **FR-014**: Principle I MUST gain the rule of FR-016, plus the parts a text check cannot enforce: the `tailnet` environment deploys from `main` only; a joined step keeps Loki shipping on; workflow text holds no tailnet name or address; the self-hosted runner's repository never gets the token.
+- **FR-013**: The constitution MUST move to 2.0.0. Principle II becomes: CI holds exactly two secrets, `BWS_ACCESS_TOKEN` and `TAILNET_BWS_ACCESS_TOKEN`, the second as a secret of the `tailnet` environment only, for a separate read-only machine account. Only the joined job may read it, and the environment has a custom branch policy of `main` only and a required reviewer. The amendment states the reason: any pull request from the same repository can use a repository secret.
+- **FR-014**: Principle I MUST gain the rule of FR-016, plus the parts a text check cannot enforce: `scripts/opi/health.sh` equals `tests/golden/health.sh`, changed with it in one reviewed pull request; the `tailnet` environment deploys from `main` only; a joined step keeps Loki shipping on; workflow text holds no tailnet name or address; the self-hosted runner's repository never gets the token.
 - **FR-015**: `tests/repo.sh` MUST match secret expressions without regard to case and fail any use of `secrets` other than `secrets.BWS_ACCESS_TOKEN`, `secrets.TAILNET_BWS_ACCESS_TOKEN` in `opi-health.yml`, and the existing `secrets: inherit` in `gcp-vm-tailscale-update.yml`.
 - **FR-016**: `tests/repo.sh` MUST fail, and name the rule, when:
-  1. a file under `.github`, `scripts` or `actions` other than `opi-health.yml` holds `DILU_TAILNET` or `TAILNET_BWS_ACCESS_TOKEN`, in any case;
+  1. a file under `.github`, `scripts` or `actions` other than `opi-health.yml` literally names `DILU_TAILNET` or `TAILNET_BWS_ACCESS_TOKEN`, in any case;
   2. a workflow declares an environment in any form other than `environment: vm`, `environment: docker-hub` or, in `opi-health.yml` only, `environment: tailnet`;
   3. a job-level `uses:` is not `./.github/workflows/gcp-vm-run.yml`;
   4. `opi-health.yml` exists and differs from `tests/golden/opi-health.yml` in anything but the SHA and version comment of the `actions/checkout` line;
-  5. `opi-health.yml` pins the pre-join digest that starts `cd825a668a96`.
-- **FR-017**: The golden copy proves only that the two files match. FR-002 and FR-003 are judged by review of the golden file, and the constitution MUST say so.
+  5. `opi-health.yml` pins the pre-join digest that starts `cd825a668a96`;
+  6. a file or directory under `.github`, `scripts` or `actions`, or one of those three, is a symlink. The walk fails on it and does not follow it;
+  7. a YAML file under those directories has a `\x`, `\u` or `\U` escape, or a trailing `\`, outside block scalars;
+  8. a step uses a local action (`uses: ./`);
+  9. `scripts/opi/health.sh` exists and differs from `tests/golden/health.sh` in any byte (`check_golden_script`). Every `health.sh` edit MUST update the golden copy in the same pull request.
+
+  The workflow loops run with `dotglob`, so a dot-named workflow is checked too.
+- **FR-017**: A golden copy proves only that the two files match. FR-002, FR-003 and FR-008 are judged by review of the golden files, and the constitution MUST say so. It MUST also say that a text check cannot stop names built at runtime, so review and the `main`-only environment are the real controls.
 - **FR-018**: The README MUST cover what the check reports, how to run it, where to read the output, the owner setup, the revocation steps from the dilu README, the rollback rule (in one commit, delete `opi-health.yml` and remove the `dilu-ssh` presence check from `ci.yml` with any pin older than the first image with the tailnet join) and the risks below. No tracked file or commit MAY hold an address, tailnet name, account or other identifier.
 
 ### Key Entities
@@ -243,7 +249,8 @@ Do all of this, and dilu's own owner setup, before the workflow merges. The `doc
 
 - **The secret reaches further than the ACL.** The reused OAuth client can create devices with each tag it holds, including the GCP VM's. A leak from this job therefore reaches what those tags reach.
 - **The job runs as root** to get TUN mode. Code in it can read the token and the key. One job, no installs and one third-party action limit this.
-- **The tests are text checks.** A branch can edit the workflow, the golden file and the guard together. Review and the `main`-only environment policy are the controls.
+- **The tests are text checks.** A branch can edit the workflow, `health.sh`, their golden copies and the guard together. Review and the `main`-only environment policy are the controls.
+- **OWNER-ACCEPTED RISK: the OAuth secret is readable from pull requests.** The owner chose to keep reusing `TAILSCALE_OAUTH_CLIENT_SECRET`. Any pull request from this repository can read it through the repository-wide `BWS_ACCESS_TOKEN`, join as `tag:ci` and reach the Pi's `tcp:22`, where it could try passwords. It would not get the `OPI_*` values. Mitigations: the owner is the sole collaborator, the Pi account has a long, unique password, and the account is dedicated and unprivileged. Docker access for that account (owner setup item 2) equals root and would remove the last one.
 - **Password SSH** gives CI whatever the account can do. Read-only is a property of the script, not of the account.
 - **The new image reaches the GCP jobs** through the shared digest. A fault in it breaks them too; re-pin the previous digest, after following dilu's rollback order.
 - **`dilu-ssh` is not released.** A change there changes this spec.
