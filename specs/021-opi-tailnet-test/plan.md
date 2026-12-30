@@ -167,7 +167,7 @@ permissions:
 jobs:
   opi-health:
     if: github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: tailnet
     timeout-minutes: 5
     permissions:
@@ -354,16 +354,19 @@ Rollback:
 
 ## Assessments
 
-Findings as the lead relayed them. Findings not listed here did not reach this plan.
+Finding IDs and subjects as the lead relayed them; the lead confirmed this list is complete.
 
 | Finding | Resolution |
 |---|---|
+| Devops B1: delivery | Three green pull requests (PR A, B, C); the placeholder digest is gone |
 | Devops B2: a rollback to an old image would export the OAuth secret and join nothing | First line of the job block fails when the secret is visible, with a test; `[old-image]` rejects `cd825a668a96`; the runbook deletes the workflow with any pin below the floor |
-| Devops B3 and security S2, S3, S4, S5 (guard) | Removed by construction: the guard no longer parses joined jobs. Names are allow-listed to one file, and that file must equal a reviewed golden copy. Remaining trust: review of the golden diff, and the `main`-only environment |
-| Security: host identity in userspace mode (tailscale's SOCKS dials non-peer addresses outside the tunnel) | Pin required; `dilu-ssh` refuses to run without it; the job also fails on `ALL_PROXY` |
-| Security S6, S8 and nits (`health.sh` and the job) | Narrower kernel suffix with address, MAC and host name cases; bounded read that keeps the exit status; `[[ -v pat[$k] ]]`; password moved to a local and unset; `ALL_PROXY` fails; spec states `unavailable` is unknown; `scripts/opi/` added to `CLAUDE.md` |
-| Devops and security: owner setup | Added to spec "Owner setup": separate Bitwarden projects, custom `main`-only policy and required reviewer, `docker-hub` policy, ACL backup, grants and tests, dedicated account, pin, Loki line, device removal |
-| Devops and security: delivery | Three green pull requests; the placeholder digest is gone |
+| Devops B3 and security S2, S3, S4, S5: guard | Removed by construction: the guard no longer parses joined jobs. Names are allow-listed to one file, and that file must equal a reviewed golden copy. Remaining trust: review of the golden diff, and the `main`-only environment |
+| Security B1: Bitwarden project scoping | Owner setup item 3: `OPI_*` readable only by the tailnet account, the OAuth secret apart from `GCP_SA_KEY` |
+| Security B2: `docker-hub` environment has no branch policy | Owner setup item 4 and rollout step 1: limit it to `main`. It predates this feature |
+| Security S1: approval of a joined run | Owner setup item 4: the owner is required reviewer of `tailnet`; SC-001 is measured from approval |
+| Security S7: host identity, since tailscale's SOCKS proxy dials non-peer addresses outside the tunnel | Pin required; `dilu-ssh` refuses to run without it; the job also fails on `ALL_PROXY` |
+| Security S6, S8 and nits: `health.sh` and the job | Narrower kernel suffix with address, MAC and host name cases; bounded read that keeps the exit status; `[[ -v pat[$k] ]]`; password moved to a local and unset; `ALL_PROXY` fails; spec states `unavailable` is unknown; `scripts/opi/` added to `CLAUDE.md` |
+| Devops and security: rest of owner setup | Spec "Owner setup": custom `main`-only policy, ACL backup, grants and tests, dedicated account, Loki line, device removal |
 | Constitution | Only the joined job may read the token; the environment has a custom `main`-only policy |
 
 Two departures from the relayed instructions:
@@ -382,7 +385,7 @@ Two departures from the relayed instructions:
 ## Open risks
 
 - Neither the join nor `dilu-ssh` is released. A change there changes PR C's golden file.
-- A one-word lowercase host name used as a kernel release suffix would pass the pattern; it looks like a platform tag.
+- Accepted: a one-word lowercase host name used as a kernel release suffix passes the pattern, because it looks like a platform tag. Acceptable because Loki shipping is required, so the fields go to Loki and not the public console.
 - `tailscale status` inside a `tailscale` container may not find its socket; the field then reads `unavailable`. Not checked on the device.
 - With Loki keys set, the fields reach Loki and not the console.
 - A branch can edit the workflow, the golden file and the guard together. Review and the environment policy are the controls.
