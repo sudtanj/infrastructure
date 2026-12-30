@@ -164,7 +164,7 @@ A later edit that would give an unsafe job the tailnet fails `tests/repo.sh` bef
   4. `opi-health.yml` exists and differs from `tests/golden/opi-health.yml` in anything but the SHA and version comment of the `actions/checkout` line;
   5. `opi-health.yml` pins the pre-join digest that starts `cd825a668a96`;
   6. a file or directory under `.github`, `scripts` or `actions`, or one of those three, is a symlink. The walk fails on it and does not follow it;
-  7. a YAML file under those directories has a `\x`, `\u` or `\U` escape, or a trailing `\`, outside block scalars;
+  7. a YAML file under those directories has a `\x`, `\u` or `\U` escape, or a trailing `\`, on any line, block scalars included;
   8. a step uses a local action (`uses: ./`);
   9. `scripts/opi/health.sh` exists and differs from `tests/golden/health.sh` in any byte (`check_golden_script`). Every `health.sh` edit MUST update the golden copy in the same pull request.
 

@@ -22,7 +22,11 @@ re_block='^[[:space:]]*(-[[:space:]]+)?([A-Za-z0-9_.-]+):[[:space:]]*[|>][-+0-9]
 re_secrets_word='(^|[^a-z0-9_])secrets($|[^a-z0-9_])'
 re_inherit='^[[:space:]]*secrets:[[:space:]]+inherit[[:space:]]*$'
 re_job_uses='^[[:space:]]*["'\'']?uses["'\'']?[[:space:]]*:[[:space:]]*(.*)$'
-re_local_uses='uses["'\'']?[[:space:]]*:[[:space:]]*(["'\'']?\./|(#.*)?$)'
+# a uses key must be one of two plain forms: a SHA-pinned action, or the one reusable workflow call
+re_uses_key='(^|[^A-Za-z0-9_-])uses["'\'']?[[:space:]]*:'
+re_uses_pinned='^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_./-]+@[0-9a-f]{40}([[:space:]]+#.*)?[[:space:]]*$'
+re_uses_call='^[[:space:]]*uses:[[:space:]]+\./\.github/workflows/gcp-vm-run\.yml([[:space:]]+#.*)?[[:space:]]*$'
+re_explicit_key='^[[:space:]]*(-[[:space:]]+)*\?([[:space:]]|$)'
 re_yaml_escape='\\[xuU]|\\[[:space:]]*$'
 opi_wf_path=.github/workflows/opi-health.yml
 opi_golden=tests/golden/opi-health.yml
@@ -574,22 +578,18 @@ check_tailnet_name() {
 		[[ $text == *"$w"* ]] && add "$1" tailnet-name "only $opi_wf_path may name ${w^^}"
 	done
 }
-# check_yaml_escapes PATH TEXT: outside block scalars, no \x, \u or \U escape and no trailing \ continuation,
-# either of which can spell a banned name the text checks do not see. Comment lines are read too: inside a
-# multi-line quoted scalar a line that starts with # is content.
+# check_yaml_escapes PATH TEXT: on every line, no \x, \u or \U escape and no trailing \ continuation,
+# either of which can spell a banned name the text checks do not see; no character YAML reads as a line break
+# but this script does not; no explicit ? key. Block scalars and comment lines are read too: a line parser
+# cannot tell a real block header or comment from the inside of a multi-line quoted scalar.
 check_yaml_escapes() {
-	local l lead n=0 blk=-1
+	local l n=0
 	while IFS= read -r l || [[ -n $l ]]; do
 		((n++))
 		l=${l%$'\r'}
-		[[ $l =~ ^[[:space:]]*$ ]] && continue
-		lead=${l%%[! ]*}
-		((blk >= 0 && ${#lead} > blk)) && continue
-		blk=-1
-		if [[ $l =~ $re_block ]]; then
-			blk=${#lead}
-			[[ ${BASH_REMATCH[1]} == -* ]] && blk=$((blk + 2))
-		fi
+		[[ $l == *$'\r'* || $l == *$'\xc2\x85'* || $l == *$'\xe2\x80\xa8'* || $l == *$'\xe2\x80\xa9'* ]] &&
+			add "$1:$n" yaml "no CR inside a line and no U+0085, U+2028 or U+2029"
+		[[ $l =~ $re_explicit_key ]] && add "$1:$n" yaml "explicit ? keys are not readable by this check"
 		[[ $l =~ $re_yaml_escape ]] && add "$1:$n" yaml-escape "write it out: no \\x, \\u or \\U escape and no trailing \\"
 	done <<<"$2"
 }
@@ -653,6 +653,10 @@ check_golden_script() {
 		add "$1" golden-script "$2 does not exist"
 		return
 	fi
+	# read_exact drops NUL bytes; read -d '' succeeds only when it finds one
+	for script in "$1" "$2"; do
+		IFS= read -r -d '' <"$script" && add "$1" golden-script "$script holds a NUL byte"
+	done
 	read_exact "$1"
 	script=$REPLY
 	read_exact "$2"
@@ -701,7 +705,8 @@ scan_workflow() {
 		fi
 		[[ $name == "$opi_wf_path" && $line == *cd825a668a96* ]] &&
 			add "$name:$n" old-image "this dilu-runner digest predates the tailnet join"
-		[[ $line =~ ^[[:space:]]*# ]] && continue
+		# inside a block scalar a # line is content, and GitHub expands ${{ }} there
+		[[ $line =~ ^[[:space:]]*# ]] && ((!in_blk)) && continue
 
 		# text rules, inside block scalars too
 		[[ $line == *id-token* ]] && add "$name:$n" id-token "no id-token permission is allowed"
@@ -760,11 +765,7 @@ scan_workflow() {
 			((is_fv)) && add "$name:$n" fv-run-expr "no \${{ }} inside a run: block of the checker workflow (FR-006)"
 			((is_ci)) && [[ $job == scope ]] && add "$name:$n" scope-run-expr "no \${{ }} inside a run: block of the scope job"
 		fi
-		if ((in_blk)); then
-			[[ -n $job ]] && f_stext[$job:$steps_n]+=$line$'\n'
-			continue
-		fi
-
+		# environment: and uses: run before the block skip: a block header can be faked inside a quoted scalar
 		# environment: only these exact forms, so no other spelling can name the tailnet environment
 		if [[ ${line,,} == *environment* ]]; then
 			v=${line#"$lead"}
@@ -773,6 +774,16 @@ scan_workflow() {
 			[[ $v == 'environment: vm' || $v == 'environment: docker-hub' ||
 				($name == "$opi_wf_path" && $v == 'environment: tailnet') ]] ||
 				add "$name:$n" tailnet-env "write environment: vm or docker-hub (tailnet only in $opi_wf_path)"
+		fi
+
+		# a local action is code no rule here reads, and a value on another line is not read either
+		if [[ $line =~ $re_uses_key && ! $line =~ $re_uses_pinned && ! $line =~ $re_uses_call ]]; then
+			add "$name:$n" local-uses "write uses: owner/repo@<40 hex> on one line; no local action (uses: ./)"
+		fi
+
+		if ((in_blk)); then
+			[[ -n $job && ! $line =~ ^[[:space:]]*# ]] && f_stext[$job:$steps_n]+=$line$'\n'
+			continue
 		fi
 
 		# YAML forms the parser cannot read: fail closed
@@ -946,9 +957,9 @@ scan_workflow() {
 				in_perm=0
 			fi
 		fi
-		# a local action is code no rule here reads; only a job-level call is checked, below
-		if [[ $line =~ $re_local_uses ]] && ! { ((indent == jkey)) && [[ $line =~ $re_job_uses ]]; }; then
-			add "$name:$n" local-uses "no step may use a local action (uses: ./), and uses: takes its value on the same line"
+		# the reusable workflow call is a job key, never a step's
+		if ((indent != jkey)) && [[ $line =~ $re_uses_call ]]; then
+			add "$name:$n" local-uses "no step may use a local action (uses: ./)"
 		fi
 		if ((indent == jkey)); then
 			if [[ $line =~ $re_job_uses ]]; then
@@ -3796,7 +3807,7 @@ jobs:
           BWS_ACCESS_TOKEN: \${{ secrets.TAILNET_BWS_ACCESS_TOKEN }}
           DILU_TAILNET: "1"
         run: |
-          echo "opi-health: checking the environment"
+          echo "opi-health: checking the Pi"
 EOF
 scan_as "the joined workflow" "$opi_wf_path" "" "$opi_wf"
 
@@ -3812,7 +3823,7 @@ swap "environment: vm with a comment" fixture "" "$base" "$env_line" "$env_line 
 swap "environment: docker-hub passes [tailnet-env]" fixture vm-env "$base" "$env_line" "    environment: docker-hub"
 [[ "$(joined)" != *"[tailnet-env]"* ]] || opi_fail "environment: docker-hub must not raise [tailnet-env]"
 swap "the word environment in a comment" fixture "" "$base" "$env_line" "    # environment: tailnet"$'\n'"$env_line"
-swap "the word environment in a block scalar" fixture "" "$base" 'for t in tests/*.sh; do' 'echo "environment: tailnet"; for t in tests/*.sh; do'
+swap "the word environment in a block scalar" fixture tailnet-env "$base" 'for t in tests/*.sh; do' 'echo "environment: tailnet"; for t in tests/*.sh; do'
 for f in .github/workflows/opi-health.yaml .github/workflows/x-opi-health.yml .github/workflows/ci.yml; do
 	clear_state
 	scan_workflow "$f" <<<"$opi_wf"
@@ -3997,7 +4008,7 @@ for f in .github/workflows/other.yml actions/x/action.yml; do
 	done
 	clear_state
 	check_yaml_escapes "$f" $'  - run: |\n      printf "\\x44" \\\n\n        x\n  - name: y'
-	opi_expect "escapes inside a block scalar in $f" ""
+	opi_expect "escapes inside a block scalar in $f" yaml-escape
 done
 clear_state
 walk_tailnet tests/fixtures/opi-escape
@@ -4008,6 +4019,55 @@ for v in tests/fixtures/opi-symlink tests/fixtures/opi-symlink/link; do
 	clear_state
 	walk_tailnet "$v"
 	opi_expect "symlink $v" tailnet-symlink
+done
+
+# line breaks only YAML sees, which would hide a key behind a comment
+for v in $'# x\r    environment: tailnet' $'# x\xc2\x85    environment: tailnet' $'# x\xe2\x80\xa8    environment: tailnet' \
+	$'# x\xe2\x80\xa9    environment: tailnet'; do
+	clear_state
+	check_yaml_escapes x.yml "$v"
+	opi_expect "a hidden line break ${v@Q}" yaml
+done
+clear_state
+check_yaml_escapes x.yml $'a: 1\r\nb: 2\r'
+opi_expect "CRLF endings in YAML" ""
+
+# a uses key whose value or colon the line checks cannot read
+for v in $'- uses : >-\n          ./tools/x' $'- "uses": >-\n          ./tools/x' $'- \'uses\' : |-\n          ./tools/x' \
+	'- uses: "actions/checkout@'"$sha"'"' "- uses: ./x@$sha"; do
+	swap "[local-uses] $v" fixture local-uses "$base" "      - name: Tests" "      $v"$'\n'"      - name: Tests"
+done
+for v in $'  - ? uses\n    : ./actions/x' $'? a\n: b' $'  -\t?\n'; do
+	clear_state
+	check_yaml_escapes x.yml "$v"
+	opi_expect "explicit key ${v@Q}" yaml
+done
+
+# a block header faked inside a quoted scalar
+fake=$'    env:\n      A: "\n   y: |\n      "\n'
+swap "environment: after a fake block header" fixture tailnet-env "$base" "$env_line" "$fake    environment: tailnet"
+swap "uses: after a fake block header" fixture local-uses "$base" "$env_line" "$env_line"$'\n'"$fake      - uses : ./tools/x"
+clear_state
+check_yaml_escapes x.yml $'env:\n  A: "\n   y: |\n      "\n    B: "DILU_TAIL\\x4eET"'
+opi_expect "an escape after a fake block header" yaml-escape
+
+# GitHub expands ${{ }} on a # line of a run: block
+swap "secrets in a comment inside a run block" fixture secrets "$base" 'for t in tests/*.sh; do' \
+	'# ${{ secrets.OTHER }}'$'\n''          for t in tests/*.sh; do'
+
+clear_state
+check_golden_script tests/fixtures/opi-nul/script tests/fixtures/opi-nul/golden
+opi_expect "a script with an appended NUL" golden-script
+clear_state
+check_golden_script tests/fixtures/opi-nul/golden tests/fixtures/opi-nul/golden
+opi_expect "a script without NUL" ""
+
+# dot-named files are walked
+for v in .github/workflows/.x.yml scripts/.hidden; do
+	clear_state
+	walk_tailnet "tests/fixtures/opi-dot/${v%%/*}"
+	opi_expect "a hidden file $v" tailnet-name
+	[[ "$(joined)" == *"tests/fixtures/opi-dot/$v"* ]] || opi_fail "walk_tailnet must read $v"
 done
 
 # the guard must run on the real files, before the messages are printed
