@@ -26,7 +26,7 @@ re_job_uses='^[[:space:]]*["'\'']?uses["'\'']?[[:space:]]*:[[:space:]]*(.*)$'
 re_uses_key='(^|[^A-Za-z0-9_-])uses["'\'']?[[:space:]]*:'
 re_uses_pinned='^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_./-]+@[0-9a-f]{40}([[:space:]]+#.*)?[[:space:]]*$'
 re_uses_call='^[[:space:]]*uses:[[:space:]]+\./\.github/workflows/gcp-vm-run\.yml([[:space:]]+#.*)?[[:space:]]*$'
-re_explicit_key='^[[:space:]]*(-[[:space:]]+)*\?([[:space:]]|$)'
+re_explicit_key='(^|[{[,])[[:space:]]*(-[[:space:]]+)*\?([[:space:]]|$)'
 re_yaml_escape='\\[xuU]|\\[[:space:]]*$'
 opi_wf_path=.github/workflows/opi-health.yml
 opi_golden=tests/golden/opi-health.yml
@@ -678,7 +678,7 @@ scan_workflow() {
 	local top_key="" conc_group="" conc_cancel=""
 	local is_img=0 in_on=0 on_ind=-1 on_key="" in_branches=0 wf_pr=0 wf_dispatch=0
 	local push_main=0 push_other=0 n_cron=0 cron_bad=0 in_ck=0 ck_ok=0 in_runs_on=0
-	local step_uses="" cron
+	local step_uses="" cron skip
 	local secret_re='secrets\.(BWS_ACCESS_TOKEN)([^A-Za-z0-9_]|$)'
 	[[ $name == "$opi_wf_path" ]] && secret_re='secrets\.(BWS_ACCESS_TOKEN|TAILNET_BWS_ACCESS_TOKEN)([^A-Za-z0-9_]|$)'
 	# 007: is_fv is the checker workflow, is_ci the ci workflow, pr_paths and push_paths the paths: filters
@@ -705,8 +705,24 @@ scan_workflow() {
 		fi
 		[[ $name == "$opi_wf_path" && $line == *cd825a668a96* ]] &&
 			add "$name:$n" old-image "this dilu-runner digest predates the tailnet join"
-		# inside a block scalar a # line is content, and GitHub expands ${{ }} there
-		[[ $line =~ ^[[:space:]]*# ]] && ((!in_blk)) && continue
+		# a # line is content inside a block scalar, and may be the tail of a multi-line quoted string
+		skip=0
+		if [[ $line =~ ^[[:space:]]*# ]] && ((!in_blk)); then
+			[[ $line == *[\"\']* && ${line,,} =~ (environment|secrets|uses) ]] || skip=1
+		fi
+
+		# GitHub expands ${{ }} on a # line of a quoted string too, so this runs before the skip
+		if ((!skip)) || [[ $line == *'${{'* ]]; then
+			rest=$line
+			while [[ $rest =~ $secret_re ]]; do
+				rest=${rest/"${BASH_REMATCH[0]}"/"${BASH_REMATCH[2]}"}
+			done
+			# check_tsu requires inherit in the weekly caller
+			[[ $name == "$tsu_path" && $rest =~ $re_inherit ]] && rest=""
+			[[ ${rest,,} =~ $re_secrets_word ]] &&
+				add "$name:$n" secrets "only secrets.BWS_ACCESS_TOKEN, and secrets.TAILNET_BWS_ACCESS_TOKEN in $opi_wf_path, may be read"
+		fi
+		((skip)) && continue
 
 		# text rules, inside block scalars too
 		[[ $line == *id-token* ]] && add "$name:$n" id-token "no id-token permission is allowed"
@@ -726,14 +742,6 @@ scan_workflow() {
 		shopt -s nocasematch
 		if [[ $line =~ $re_strict ]]; then add "$name:$n" host-key "host key checking must stay on"; fi
 		shopt -u nocasematch
-		rest=$line
-		while [[ $rest =~ $secret_re ]]; do
-			rest=${rest/"${BASH_REMATCH[0]}"/"${BASH_REMATCH[2]}"}
-		done
-		# check_tsu requires inherit in the weekly caller
-		[[ $name == "$tsu_path" && $rest =~ $re_inherit ]] && rest=""
-		[[ ${rest,,} =~ $re_secrets_word ]] &&
-			add "$name:$n" secrets "only secrets.BWS_ACCESS_TOKEN, and secrets.TAILNET_BWS_ACCESS_TOKEN in $opi_wf_path, may be read"
 		if ((is_img)); then
 			[[ $line == *cache-from* || $line == *cache-to* || $line == *type=gha* ]] &&
 				add "$name:$n" cache "image jobs use no build cache"
@@ -4037,7 +4045,8 @@ for v in $'- uses : >-\n          ./tools/x' $'- "uses": >-\n          ./tools/x
 	'- uses: "actions/checkout@'"$sha"'"' "- uses: ./x@$sha"; do
 	swap "[local-uses] $v" fixture local-uses "$base" "      - name: Tests" "      $v"$'\n'"      - name: Tests"
 done
-for v in $'  - ? uses\n    : ./actions/x' $'? a\n: b' $'  -\t?\n'; do
+for v in $'  - ? uses\n    : ./actions/x' $'? a\n: b' $'  -\t?\n' $'  - {? uses\n    : ./tools/x}' \
+	$'  a:\n    {? uses\n    : o/r/.github/workflows/w.yml@'"$sha}" '[a, ? b]'; do
 	clear_state
 	check_yaml_escapes x.yml "$v"
 	opi_expect "explicit key ${v@Q}" yaml
@@ -4054,6 +4063,27 @@ opi_expect "an escape after a fake block header" yaml-escape
 # GitHub expands ${{ }} on a # line of a run: block
 swap "secrets in a comment inside a run block" fixture secrets "$base" 'for t in tests/*.sh; do' \
 	'# ${{ secrets.OTHER }}'$'\n''          for t in tests/*.sh; do'
+
+swap "secrets on a # line of a quoted string" fixture secrets "$base" "$env_line" \
+	"$env_line"$'\n''    env:'$'\n''      A: "x'$'\n''      # ${{ toJSON(secrets) }}'$'\n''      "'
+
+# a # line that closes a quoted string is not a comment: the keys after the quote are read
+IFS= read -r -d '' tail_wf <<'EOF'
+name: x
+
+on:
+  workflow_dispatch:
+
+jobs:
+  a:
+    { name: "x
+      #", environment: tailnet,
+      runs-on: ubuntu-24.04, steps: [ { run: env, env: { A: "y
+      #", B: "${{ toJSON(secrets) }}" } } ] }
+EOF
+for tag in tailnet-env secrets; do
+	scan_as "keys after a quote closed on a # line" fixture "$tag" "$tail_wf"
+done
 
 clear_state
 check_golden_script tests/fixtures/opi-nul/script tests/fixtures/opi-nul/golden
