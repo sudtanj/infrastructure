@@ -50,7 +50,9 @@ docker() {
 	rec "docker $*"
 	case "$*" in
 	"ps -q") answer psq ;;
-	"ps -aq") answer psaq ;;
+	"ps -aq")
+		if [[ -n ${S_count-} ]]; then eval "printf 'c%.0s\\n' {1..$S_count}"; else answer psaq; fi
+		;;
 	"exec tailscale tailscale status --json --peers=false") answer tsc ;;
 	*) return 1 ;;
 	esac
@@ -338,6 +340,15 @@ only containers
 is tailscale 'state Running online yes'
 allow_calls
 
+# the only docker output that can break the containers pattern is a count of more than five digits
+for n in 99999 100000; do
+	t "$n containers"
+	reset
+	S_psq= S_count=$n
+	run
+	if ((n == 99999)); then is containers "running 0 total 99999"; else only containers; fi
+done
+
 t "tailscale only in the container"
 reset
 STUB_MISSING=tailscale
@@ -468,11 +479,16 @@ done
 t "static read-only"
 re_sudo='(^|[^A-Za-z0-9_-])sudo($|[^A-Za-z0-9_-])'
 re_redir='>>?[|]?[[:space:]]*([^=&>|[:space:];)]+)'
+re_path='(^|[[:space:];&|(`])/(usr/)?(local/)?s?bin/'
+re_dup='>&[[:space:]]*[^0-9[:space:]-]'
 n=0
 for l in "${L[@]}"; do
 	((n++))
 	[[ $l =~ ^[[:space:]]*# ]] && continue
 	[[ $l =~ $re_sudo ]] && bad "line $n uses sudo"
+	# a command named by path never reaches the stubs, so the call log cannot see it
+	[[ $l =~ $re_path ]] && bad "line $n runs a command by path"
+	[[ $l =~ $re_dup ]] && bad "line $n redirects with >& to a file"
 	# arithmetic comparisons are not redirections
 	while [[ $l =~ \(\([^()]*\)\) ]]; do l=${l/"${BASH_REMATCH[0]}"/}; done
 	while [[ $l =~ $re_redir ]]; do
