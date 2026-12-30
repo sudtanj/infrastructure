@@ -1,7 +1,8 @@
 #!/usr/bin/bash
 # Enforces constitution Principles I and II on .github/workflows, plus the rules the vm-setup job
 # lives under (specs/001-ci-vm-iap): every job runs in one pinned dilu-runner digest; the only CI
-# secret a workflow reads is BWS_ACCESS_TOKEN; no id-token, no vars., no weakened host key checking.
+# secrets a workflow reads are BWS_ACCESS_TOKEN and, in opi-health.yml only, TAILNET_BWS_ACCESS_TOKEN;
+# no id-token, no vars., no weakened host key checking, no other way onto the tailnet (spec 021).
 # These rules guard against mistakes in the merged file, not against a malicious PR that edits
 # this test.
 # ponytail: line-based YAML matching by job name; switch to a real parser if workflows outgrow one
@@ -18,7 +19,18 @@ vm_jobs=0
 hex64='[0-9a-f]{64}'
 re_dilu="^docker\\.io/sudtanj/dilu-runner@sha256:$hex64\$"
 re_block='^[[:space:]]*(-[[:space:]]+)?([A-Za-z0-9_.-]+):[[:space:]]*[|>][-+0-9]*[[:space:]]*(#.*)?$'
-re_secret='secrets\.([A-Za-z0-9_]+)'
+re_secrets_word='(^|[^a-z0-9_])secrets($|[^a-z0-9_])'
+re_inherit='^[[:space:]]*secrets:[[:space:]]+inherit[[:space:]]*$'
+re_job_uses='^[[:space:]]*["'\'']?uses["'\'']?[[:space:]]*:[[:space:]]*(.*)$'
+# a uses key must be one of two plain forms: a SHA-pinned action, or the one reusable workflow call
+re_uses_key='(^|[^A-Za-z0-9_-])uses["'\'']?[[:space:]]*:'
+re_uses_pinned='^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_./-]+@[0-9a-f]{40}([[:space:]]+#.*)?[[:space:]]*$'
+re_uses_call='^[[:space:]]*uses:[[:space:]]+\./\.github/workflows/gcp-vm-run\.yml([[:space:]]+#.*)?[[:space:]]*$'
+re_explicit_key='(^|[{[,])[[:space:]]*(-[[:space:]]+)*\?([[:space:]]|$)'
+re_yaml_escape='\\[xuU]|\\[[:space:]]*$'
+opi_wf_path=.github/workflows/opi-health.yml
+opi_golden=tests/golden/opi-health.yml
+tsu_path=.github/workflows/gcp-vm-tailscale-update.yml
 re_token_line='^[[:space:]]+BWS_ACCESS_TOKEN:[[:space:]]+\$\{\{[[:space:]]*secrets\.BWS_ACCESS_TOKEN[[:space:]]*\}\}[[:space:]]*(#.*)?$'
 re_checkout_step='^[[:space:]]*-[[:space:]]+uses:[[:space:]]+actions/checkout@[0-9a-f]{40}([[:space:]]|$)'
 re_dilu_shell='^[[:space:]]*(-[[:space:]]+)?shell:[[:space:]]+dilu-env[[:space:]]'
@@ -557,6 +569,100 @@ feiyi_smoke_rules() {
 	[[ $text == *'--version'* && $text == *sha256sum* && $text == *'--help'* && $text == *'sh -n'* ]] || add "$name" feiyi-smoke-text "smoke checks both --version outputs, the feiyi sha256sum, feiyi --help and sh -n of the scripts"
 }
 
+# --- spec 021: only the reviewed opi-health workflow may join the tailnet ------------------------------------
+# check_tailnet_name PATH TEXT: no other file may name the tailnet switch or its token, in any case.
+check_tailnet_name() {
+	[[ $1 == "$opi_wf_path" ]] && return
+	local text=${2,,} w
+	for w in dilu_tailnet tailnet_bws_access_token; do
+		[[ $text == *"$w"* ]] && add "$1" tailnet-name "only $opi_wf_path may name ${w^^}"
+	done
+}
+# check_yaml_escapes PATH TEXT: on every line, no \x, \u or \U escape and no trailing \ continuation,
+# either of which can spell a banned name the text checks do not see; no character YAML reads as a line break
+# but this script does not; no explicit ? key. Block scalars and comment lines are read too: a line parser
+# cannot tell a real block header or comment from the inside of a multi-line quoted scalar.
+check_yaml_escapes() {
+	local l n=0
+	while IFS= read -r l || [[ -n $l ]]; do
+		((n++))
+		l=${l%$'\r'}
+		[[ $l == *$'\r'* || $l == *$'\xc2\x85'* || $l == *$'\xe2\x80\xa8'* || $l == *$'\xe2\x80\xa9'* ]] &&
+			add "$1:$n" yaml "no CR inside a line and no U+0085, U+2028 or U+2029"
+		[[ $l =~ $re_explicit_key ]] && add "$1:$n" yaml "explicit ? keys are not readable by this check"
+		[[ $l =~ $re_yaml_escape ]] && add "$1:$n" yaml-escape "write it out: no \\x, \\u or \\U escape and no trailing \\"
+	done <<<"$2"
+}
+# walk_tailnet DIR...: check_tailnet_name on every file below each DIR, hidden ones included, and
+# check_yaml_escapes on the YAML ones. A symlink fails: what it points to is not walked.
+walk_tailnet() {
+	local d p
+	for d; do
+		for p in "$d" "$d"/* "$d"/.[!.]* "$d"/..?*; do
+			if [[ -L $p ]]; then
+				add "$p" tailnet-symlink "no symlinks under .github, scripts or actions"
+			elif [[ $p == "$d" ]]; then
+				continue
+			elif [[ -d $p ]]; then
+				walk_tailnet "$p"
+			elif [[ -f $p ]]; then
+				read_exact "$p"
+				check_tailnet_name "$p" "$REPLY"
+				[[ $p != *.yml && $p != *.yaml ]] || check_yaml_escapes "$p" "$REPLY"
+			fi
+		done
+	done
+}
+# read_exact PATH: REPLY is the whole file; $(<file) would drop its trailing newlines.
+read_exact() {
+	local -a parts=()
+	mapfile -d '' parts <"$1"
+	printf -v REPLY '%s' "${parts[@]}"
+}
+# check_golden WORKFLOW GOLDEN HAVE_WORKFLOW HAVE_GOLDEN: the two texts must match, except for the SHA and
+# version of the first checkout, which Dependabot bumps in the workflow only.
+check_golden() {
+	local wf=$1 gold=$2 re='actions/checkout@[0-9a-f]{40} # v[0-9]+(\.[0-9]+)*'
+	(($3)) || return 0
+	if ((!$4)); then
+		add "$opi_wf_path" golden "$opi_golden does not exist"
+		return
+	fi
+	[[ $wf =~ $re ]] && wf=${wf/"${BASH_REMATCH[0]}"/CHECKOUT}
+	[[ $gold =~ $re ]] && gold=${gold/"${BASH_REMATCH[0]}"/CHECKOUT}
+	[[ $wf == "$gold" ]] || add "$opi_wf_path" golden "differs from $opi_golden; change both in one reviewed pull request"
+}
+# check_golden_files WORKFLOW_PATH GOLDEN_PATH
+check_golden_files() {
+	local wf="" gold="" have_wf=0 have_gold=0
+	if [[ -f $1 ]]; then
+		read_exact "$1"
+		wf=$REPLY have_wf=1
+	fi
+	if [[ -f $2 ]]; then
+		read_exact "$2"
+		gold=$REPLY have_gold=1
+	fi
+	check_golden "$wf" "$gold" "$have_wf" "$have_gold"
+}
+# check_golden_script SCRIPT GOLDEN: the script sent to the device matches its golden copy byte for byte.
+check_golden_script() {
+	local script
+	[[ -f $1 ]] || return 0
+	if [[ ! -f $2 ]]; then
+		add "$1" golden-script "$2 does not exist"
+		return
+	fi
+	# read_exact drops NUL bytes; read -d '' succeeds only when it finds one
+	for script in "$1" "$2"; do
+		IFS= read -r -d '' <"$script" && add "$1" golden-script "$script holds a NUL byte"
+	done
+	read_exact "$1"
+	script=$REPLY
+	read_exact "$2"
+	[[ $script == "$REPLY" ]] || add "$1" golden-script "differs from $2; change both in one reviewed pull request"
+}
+
 # scan_workflow NAME: reads a workflow on stdin and appends findings to msgs and dilu digests to
 # dilu_digests.
 scan_workflow() {
@@ -572,7 +678,9 @@ scan_workflow() {
 	local top_key="" conc_group="" conc_cancel=""
 	local is_img=0 in_on=0 on_ind=-1 on_key="" in_branches=0 wf_pr=0 wf_dispatch=0
 	local push_main=0 push_other=0 n_cron=0 cron_bad=0 in_ck=0 ck_ok=0 in_runs_on=0
-	local step_uses="" cron
+	local step_uses="" cron skip
+	local secret_re='secrets\.(BWS_ACCESS_TOKEN)([^A-Za-z0-9_]|$)'
+	[[ $name == "$opi_wf_path" ]] && secret_re='secrets\.(BWS_ACCESS_TOKEN|TAILNET_BWS_ACCESS_TOKEN)([^A-Za-z0-9_]|$)'
 	# 007: is_fv is the checker workflow, is_ci the ci workflow, pr_paths and push_paths the paths: filters
 	local is_fv=0 is_ci=0 pr_paths=0 push_paths=0 push_inputs=0 vline fulltext=""
 	[[ $name == "$image_workflow" ]] && is_img=1
@@ -595,7 +703,26 @@ scan_workflow() {
 		if ((blk >= 0)); then
 			if ((indent > blk)); then in_blk=1; else blk=-1; blk_run=0; fi
 		fi
-		[[ $line =~ ^[[:space:]]*# ]] && continue
+		[[ $name == "$opi_wf_path" && $line == *cd825a668a96* ]] &&
+			add "$name:$n" old-image "this dilu-runner digest predates the tailnet join"
+		# a # line is content inside a block scalar, and may be the tail of a multi-line quoted string
+		skip=0
+		if [[ $line =~ ^[[:space:]]*# ]] && ((!in_blk)); then
+			[[ $line == *[\"\']* && ${line,,} =~ (environment|secrets|uses) ]] || skip=1
+		fi
+
+		# GitHub expands ${{ }} on a # line of a quoted string too, so this runs before the skip
+		if ((!skip)) || [[ $line == *'${{'* ]]; then
+			rest=$line
+			while [[ $rest =~ $secret_re ]]; do
+				rest=${rest/"${BASH_REMATCH[0]}"/"${BASH_REMATCH[2]}"}
+			done
+			# check_tsu requires inherit in the weekly caller
+			[[ $name == "$tsu_path" && $rest =~ $re_inherit ]] && rest=""
+			[[ ${rest,,} =~ $re_secrets_word ]] &&
+				add "$name:$n" secrets "only secrets.BWS_ACCESS_TOKEN, and secrets.TAILNET_BWS_ACCESS_TOKEN in $opi_wf_path, may be read"
+		fi
+		((skip)) && continue
 
 		# text rules, inside block scalars too
 		[[ $line == *id-token* ]] && add "$name:$n" id-token "no id-token permission is allowed"
@@ -615,13 +742,6 @@ scan_workflow() {
 		shopt -s nocasematch
 		if [[ $line =~ $re_strict ]]; then add "$name:$n" host-key "host key checking must stay on"; fi
 		shopt -u nocasematch
-		rest=$line
-		while [[ $rest =~ $re_secret ]]; do
-			if [[ ${BASH_REMATCH[1]} != BWS_ACCESS_TOKEN ]]; then
-				add "$name:$n" secrets "reads secrets.${BASH_REMATCH[1]}; only BWS_ACCESS_TOKEN may live on CI"
-			fi
-			rest=${rest#*"${BASH_REMATCH[0]}"}
-		done
 		if ((is_img)); then
 			[[ $line == *cache-from* || $line == *cache-to* || $line == *type=gha* ]] &&
 				add "$name:$n" cache "image jobs use no build cache"
@@ -653,8 +773,24 @@ scan_workflow() {
 			((is_fv)) && add "$name:$n" fv-run-expr "no \${{ }} inside a run: block of the checker workflow (FR-006)"
 			((is_ci)) && [[ $job == scope ]] && add "$name:$n" scope-run-expr "no \${{ }} inside a run: block of the scope job"
 		fi
+		# environment: and uses: run before the block skip: a block header can be faked inside a quoted scalar
+		# environment: only these exact forms, so no other spelling can name the tailnet environment
+		if [[ ${line,,} == *environment* ]]; then
+			v=${line#"$lead"}
+			v=${v%%[[:space:]]#*}
+			v=${v%"${v##*[![:space:]]}"}
+			[[ $v == 'environment: vm' || $v == 'environment: docker-hub' ||
+				($name == "$opi_wf_path" && $v == 'environment: tailnet') ]] ||
+				add "$name:$n" tailnet-env "write environment: vm or docker-hub (tailnet only in $opi_wf_path)"
+		fi
+
+		# a local action is code no rule here reads, and a value on another line is not read either
+		if [[ $line =~ $re_uses_key && ! $line =~ $re_uses_pinned && ! $line =~ $re_uses_call ]]; then
+			add "$name:$n" local-uses "write uses: owner/repo@<40 hex> on one line; no local action (uses: ./)"
+		fi
+
 		if ((in_blk)); then
-			[[ -n $job ]] && f_stext[$job:$steps_n]+=$line$'\n'
+			[[ -n $job && ! $line =~ ^[[:space:]]*# ]] && f_stext[$job:$steps_n]+=$line$'\n'
 			continue
 		fi
 
@@ -829,7 +965,18 @@ scan_workflow() {
 				in_perm=0
 			fi
 		fi
+		# the reusable workflow call is a job key, never a step's
+		if ((indent != jkey)) && [[ $line =~ $re_uses_call ]]; then
+			add "$name:$n" local-uses "no step may use a local action (uses: ./)"
+		fi
 		if ((indent == jkey)); then
+			if [[ $line =~ $re_job_uses ]]; then
+				v=${BASH_REMATCH[1]}
+				v=${v%%[[:space:]]#*}
+				v=${v%"${v##*[![:space:]]}"}
+				[[ $v == ./.github/workflows/gcp-vm-run.yml ]] ||
+					add "$name:$n" job-uses "a job may call only ./.github/workflows/gcp-vm-run.yml"
+			fi
 			if [[ $line =~ ^[[:space:]]*permissions:[[:space:]]*(#.*)?$ ]]; then
 				in_perm=1
 			elif [[ $line =~ ^[[:space:]]*permissions: ]]; then
@@ -1007,9 +1154,12 @@ clear_state() {
 
 fail=0
 jobs=0
+# dotglob: GitHub runs a dot-named workflow too
+shopt -s dotglob
 for f in .github/workflows/*.yml .github/workflows/*.yaml; do
 	scan_workflow "$f" <"$f"
 done
+shopt -u dotglob
 cross_check
 [[ -f $image_workflow ]] || msgs+=("FAIL $image_workflow: [image-workflow] the image workflow does not exist yet (spec 006 T008)")
 if [[ -f $login_script ]]; then
@@ -1060,18 +1210,24 @@ if [[ -f $feiyi_dir/.dockerignore ]]; then
 		any_line "^$f\$" "$(<"$feiyi_dir/.dockerignore")" || msgs+=("FAIL $feiyi_dir/.dockerignore: [feiyi-files] must list $f")
 	done
 fi
-# FR-012: the constitution and the docs carry the amendment
+# FR-012 and spec 021 FR-013, FR-014, FR-017: the constitution and the docs carry the amendments
 constitution=.specify/memory/constitution.md
 if [[ -f $constitution ]]; then
 	ctext=$(<"$constitution")
-	for f in '**Version**: 1.5.0' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions'; do
-		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 1.5.0 amendment must mention: $f (007 T017)")
+	for f in '**Version**: 2.0.0' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
+		'TAILNET_BWS_ACCESS_TOKEN' '.github/workflows/opi-health.yml' 'tests/golden/opi-health.yml' 'Loki'; do
+		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 2.0.0 amendment must mention: $f (021 FR-013, FR-014)")
 	done
 fi
+[[ $(<.specify/templates/plan-template.md) == *'Only the CI secrets Principle II names'* ]] ||
+	msgs+=("FAIL .specify/templates/plan-template.md: [constitution] gate II must read: Only the CI secrets Principle II names (021 step 1)")
 for f in README.md CLAUDE.md; do
 	[[ -f $f && $(<"$f") == *feiyi* ]] || msgs+=("FAIL $f: [docs] must describe the feiyi image and its checker (007 T018)")
+	[[ -f $f && $(<"$f") == *TAILNET_BWS_ACCESS_TOKEN* ]] || msgs+=("FAIL $f: [docs] must state the two-secret rule (021 step 1)")
 done
+[[ $(<CLAUDE.md) == *scripts/opi/* ]] || msgs+=("FAIL CLAUDE.md: [docs] must name scripts/opi/ (021 step 1)")
 # A workflow that runs a repo script by path (not via bash or <) needs its exec bit, or the step exits 126.
+shopt -s dotglob
 for f in .github/workflows/*.yml .github/workflows/*.yaml; do
 	while IFS= read -r line; do
 		while [[ $line =~ (^|.)(scripts/[A-Za-z0-9_./-]+\.sh)(.*) ]]; do
@@ -1083,6 +1239,11 @@ for f in .github/workflows/*.yml .github/workflows/*.yaml; do
 		done
 	done <"$f"
 done
+shopt -u dotglob
+# spec 021: nothing but the reviewed workflow names the tailnet, and it equals its golden copy
+walk_tailnet .github scripts actions
+check_golden_files .github/workflows/opi-health.yml tests/golden/opi-health.yml
+check_golden_script scripts/opi/health.sh tests/golden/health.sh
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
 	fail=1
@@ -3603,8 +3764,353 @@ if [[ -n $tsu ]]; then
 fi
 # tsu END
 
+# --- spec 021: the tailnet consumer guard (FR-015, FR-016; AC-013, AC-014; plan step 1) ---
+# opi BEGIN
+opi_fail() { echo "FAIL self-test: $*"; st_fail=1; }
+# opi_expect NAME TAG: msgs must hold [TAG]; an empty TAG means no message at all.
+opi_expect() {
+	if [[ -z $2 ]]; then
+		((${#msgs[@]} == 0)) || opi_fail "$1 should pass but got: ${msgs[*]}"
+	else
+		[[ "$(joined)" == *"[$2]"* ]] || opi_fail "$1 should fail with [$2], got: ${msgs[*]:-nothing}"
+	fi
+}
+# scan_as NAME FILE TAG TEXT
+scan_as() {
+	clear_state
+	scan_workflow "$2" <<<"$4"
+	opi_expect "$1" "$3"
+}
+# swap NAME FILE TAG TEXT OLD NEW: scan_as on TEXT with the first OLD replaced.
+swap() {
+	local t=${4/"$5"/"$6"}
+	[[ $t != "$4" ]] || { opi_fail "$1 mutation did not change the fixture (bad test)"; return; }
+	scan_as "$1" "$2" "$3" "$t"
+}
+
+IFS= read -r -d '' opi_wf <<EOF
+name: opi-health
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  opi-health:
+    runs-on: ubuntu-24.04
+    environment: tailnet
+    timeout-minutes: 5
+    container:
+      image: docker.io/sudtanj/dilu-runner@sha256:$d1
+      options: --user 0
+    steps:
+      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the Orange Pi
+        shell: dilu-env bash --noprofile --norc -euo pipefail {0}
+        env:
+          BWS_ACCESS_TOKEN: \${{ secrets.TAILNET_BWS_ACCESS_TOKEN }}
+          DILU_TAILNET: "1"
+        run: |
+          echo "opi-health: checking the Pi"
+EOF
+scan_as "the joined workflow" "$opi_wf_path" "" "$opi_wf"
+
+# [tailnet-env]: the base fixture's vm-setup line is rewritten in each form.
+env_line="    environment: vm"
+for v in 'environment: tailnet' 'environment: "tailnet"' "environment: 'tailnet'" $'environment:\n      name: tailnet' \
+	'environment: {name: tailnet}' "environment: \${{ 'tailnet' }}" 'environment: Tailnet' 'ENVIRONMENT: tailnet' \
+	'"environment": tailnet' 'environment : tailnet' 'environment: production' $'environment:\n      name: vm' \
+	'environment: "vm"' 'environment: VM' 'environment: vm-2' 'environment: docker-hub2' 'environment: ${{ inputs.env }}'; do
+	swap "[tailnet-env] $v in another workflow" fixture tailnet-env "$base" "$env_line" "    $v"
+done
+swap "environment: vm with a comment" fixture "" "$base" "$env_line" "$env_line # the VM"
+swap "environment: docker-hub passes [tailnet-env]" fixture vm-env "$base" "$env_line" "    environment: docker-hub"
+[[ "$(joined)" != *"[tailnet-env]"* ]] || opi_fail "environment: docker-hub must not raise [tailnet-env]"
+swap "the word environment in a comment" fixture "" "$base" "$env_line" "    # environment: tailnet"$'\n'"$env_line"
+swap "the word environment in a block scalar" fixture tailnet-env "$base" 'for t in tests/*.sh; do' 'echo "environment: tailnet"; for t in tests/*.sh; do'
+for f in .github/workflows/opi-health.yaml .github/workflows/x-opi-health.yml .github/workflows/ci.yml; do
+	clear_state
+	scan_workflow "$f" <<<"$opi_wf"
+	[[ "$(joined)" == *"[tailnet-env]"* ]] || opi_fail "environment: tailnet in $f should fail with [tailnet-env]"
+	[[ "$(joined)" == *"[secrets]"* ]] || opi_fail "the tailnet token in $f should fail with [secrets]"
+done
+swap "environment: tailnet with a comment" "$opi_wf_path" "" "$opi_wf" "environment: tailnet" "environment: tailnet # main only"
+for v in 'environment: "tailnet"' $'environment:\n      name: tailnet' 'environment: {name: tailnet}' \
+	"environment: \${{ 'tailnet' }}" 'environment: prod'; do
+	swap "[tailnet-env] $v in the joined workflow" "$opi_wf_path" tailnet-env "$opi_wf" "environment: tailnet" "$v"
+done
+
+# [secrets] (AC-014)
+allowed='secrets.BWS_ACCESS_TOKEN }}'
+for v in 'secrets.OTHER }}' 'SECRETS.OTHER }}' "secrets['X'] }}" 'Secrets.BWS_ACCESS_TOKEN }}' 'secrets.bws_access_token }}' \
+	'secrets.BWS_ACCESS_TOKEN_2 }}' 'secrets.BWS_ACCESS_TOKENX }}' 'secrets.TAILNET_BWS_ACCESS_TOKEN }}' \
+	'secrets.BWS_ACCESS_TOKEN }}${{ secrets.OTHER }}' 'toJSON(secrets) }}' 'toJson( SECRETS ) }}' "secrets[format('{0}', 'X')] }}"; do
+	swap "[secrets] $v" fixture secrets "$base" "$allowed" "$v"
+done
+swap "allowed token without spaces" fixture "" "$base" '${{ secrets.BWS_ACCESS_TOKEN }}' '${{secrets.BWS_ACCESS_TOKEN}}'
+swap "toJSON(secrets) in a block scalar" fixture secrets "$base" 'for t in tests/*.sh; do' 'echo "${{ toJSON(secrets) }}"; for t in tests/*.sh; do'
+swap "secrets[] in a block scalar" fixture secrets "$base" 'for t in tests/*.sh; do' "echo \"\${{ secrets['X'] }}\"; for t in tests/*.sh; do"
+swap "secrets in a comment" fixture "" "$base" "$env_line" "$env_line"$'\n'"    # secrets: inherit, toJSON(secrets)"
+for v in 'secrets.OTHER }}' "secrets['X'] }}" 'toJSON(secrets) }}' 'secrets.TAILNET_BWS_ACCESS_TOKEN_OLD }}'; do
+	swap "[secrets] $v in the joined workflow" "$opi_wf_path" secrets "$opi_wf" 'secrets.TAILNET_BWS_ACCESS_TOKEN }}' "$v"
+done
+swap "the VM token in the joined workflow passes [secrets]" "$opi_wf_path" "" "$opi_wf" 'secrets.TAILNET_BWS_ACCESS_TOKEN' 'secrets.BWS_ACCESS_TOKEN'
+swap "secrets: inherit in the joined workflow" "$opi_wf_path" secrets "$opi_wf" "    environment: tailnet" $'    environment: tailnet\n    secrets: inherit'
+
+IFS= read -r -d '' call_wf <<'EOF'
+name: caller
+
+on:
+  workflow_dispatch:
+
+jobs:
+  update:
+    uses: ./.github/workflows/gcp-vm-run.yml
+    secrets: inherit
+EOF
+scan_as "secrets: inherit in the update caller" "$tsu_path" "" "$call_wf"
+scan_as "secrets: inherit in another file" .github/workflows/other.yml secrets "$call_wf"
+scan_as "secrets: inherit in a near-miss name" .github/workflows/x-gcp-vm-tailscale-update.yml secrets "$call_wf"
+swap "another secret in the update caller" "$tsu_path" secrets "$call_wf" "secrets: inherit" 'secrets:
+      X: ${{ secrets.OTHER }}'
+swap "the tailnet token in the update caller" "$tsu_path" secrets "$call_wf" "secrets: inherit" 'secrets:
+      X: ${{ secrets.TAILNET_BWS_ACCESS_TOKEN }}'
+swap "inherit with more on the line" "$tsu_path" secrets "$call_wf" "secrets: inherit" "secrets: inherit-all"
+
+# [job-uses]
+call_uses=./.github/workflows/gcp-vm-run.yml
+swap "job-level uses with a comment" "$tsu_path" "" "$call_wf" "$call_uses" "$call_uses # the VM"
+for v in ./.github/workflows/ci.yml "$opi_wf_path" "./$opi_wf_path" ./.github/workflows/gcp-vm-run.yaml \
+	"octo/repo/.github/workflows/gcp-vm-run.yml@$sha" "$call_uses@main"; do
+	swap "[job-uses] $v" "$tsu_path" job-uses "$call_wf" "$call_uses" "$v"
+done
+
+# [old-image]: the pre-join digest is banned in the joined workflow only; the others still pin it until PR B.
+old=cd825a668a96$(printf 'a%.0s' {1..52})
+scan_as "old digest in the joined workflow" "$opi_wf_path" old-image "${opi_wf/"$d1"/"$old"}"
+scan_as "old digest elsewhere" fixture "" "${base//"$d1"/"$old"}"
+
+# [tailnet-name]: each name in three cases, in a workflow, a script and an action file, bare and in a comment
+for word in DILU_TAILNET TAILNET_BWS_ACCESS_TOKEN; do
+	mixed=${word,,}
+	mixed=${mixed^}
+	for v in "$word" "${word,,}" "$mixed"; do
+		for f in .github/workflows/other.yml scripts/gcp-vm/x.sh actions/x/action.yml; do
+			for text in "x: $v" $'a\n# uses '"$v"$' here\nb'; do
+				clear_state
+				check_tailnet_name "$f" "$text"
+				opi_expect "$v in $f" tailnet-name
+				[[ "$(joined)" == *"$f"* ]] || opi_fail "[tailnet-name] must name the file $f"
+			done
+		done
+	done
+done
+for f in .github/workflows/opi-health.yaml .github/workflows/x-opi-health.yml scripts/opi-health.yml scripts/opi/health.sh; do
+	clear_state
+	check_tailnet_name "$f" "DILU_TAILNET=1"
+	opi_expect "the switch in $f" tailnet-name
+done
+clear_state
+check_tailnet_name "$opi_wf_path" "$opi_wf"
+opi_expect "the joined workflow may name both" ""
+clear_state
+check_tailnet_name scripts/x.sh $'environment: tailnet\nTAILSCALE_OAUTH_CLIENT_SECRET TAILNET_BWS DILU_TAIL_NET'
+opi_expect "near-miss names" ""
+clear_state
+check_tailnet_name scripts/x.sh ""
+opi_expect "an empty file" ""
+
+# the walk: recursion, shown on the spec folder, which names the switch; absent roots are skipped
+clear_state
+walk_tailnet specs
+[[ "$(joined)" == *"specs/021-opi-tailnet-test/plan.md"* ]] || opi_fail "walk_tailnet must reach nested files, got: ${msgs[*]:-nothing}"
+clear_state
+walk_tailnet no-such-dir scripts/ci
+opi_expect "a missing root and a clean one" ""
+
+read_exact <(printf 'a\n\n')
+[[ $REPLY == $'a\n\n' ]] || opi_fail "read_exact must keep trailing newlines"
+read_exact <(printf 'a')
+[[ $REPLY == a ]] || opi_fail "read_exact must not add a newline"
+
+# [golden]
+golden() { # name tag workflow golden have_wf have_golden
+	clear_state
+	check_golden "$3" "$4" "$5" "$6"
+	opi_expect "$1" "$2"
+}
+ref="actions/checkout@$sha # v7.0.1"
+sha2=$(printf '2%.0s' {1..40})
+with_ref() { REPLY=${opi_wf/"$ref"/"$1"}; }
+golden "equal texts" "" "$opi_wf" "$opi_wf" 1 1
+for v in "actions/checkout@$sha2 # v7.0.1" "actions/checkout@$sha # v8" "actions/checkout@$sha2 # v8.1.0"; do
+	with_ref "$v"
+	golden "checkout bumped to ${v##*# }" "" "$REPLY" "$opi_wf" 1 1
+done
+for v in "actions/checkout@v7 # v7.0.1" "actions/checkout@v7.0.1" "actions/checkout@${sha:0:39} # v7.0.1" \
+	"actions/checkout@$sha" "actions/checkout@$sha # main" "actions/other@$sha # v7.0.1" "$ref extra"; do
+	with_ref "$v"
+	golden "checkout line: $v" golden "$REPLY" "$opi_wf" 1 1
+done
+golden "one byte changed elsewhere" golden "${opi_wf/timeout-minutes: 5/timeout-minutes: 6}" "$opi_wf" 1 1
+golden "extra trailing newline" golden "$opi_wf"$'\n' "$opi_wf" 1 1
+golden "missing trailing newline" golden "${opi_wf%$'\n'}" "$opi_wf" 1 1
+golden "CRLF endings" golden "${opi_wf//$'\n'/$'\r\n'}" "$opi_wf" 1 1
+two="$opi_wf      - uses: $ref"$'\n'
+golden "only the first checkout may differ" golden "${two%"$ref"*}actions/checkout@$sha2 # v7.0.1"$'\n' "$two" 1 1
+golden "golden file missing" golden "$opi_wf" "" 1 0
+golden "golden file missing, both texts empty" golden "" "" 1 0
+golden "workflow absent, golden present" "" "" "$opi_wf" 0 1
+golden "workflow and golden absent" "" "" "" 0 0
+
+# plan invariant 7: no one-byte change outside the checkout ref survives
+head=${opi_wf%%"$ref"*}
+for ((i = 0; i < ${#opi_wf}; i++)); do
+	((i >= ${#head} && i < ${#head} + ${#ref})) && continue
+	for t in "${opi_wf:0:i}${opi_wf:i+1}" "${opi_wf:0:i}~${opi_wf:i+1}"; do
+		clear_state
+		check_golden "$t" "$opi_wf" 1 1
+		((${#msgs[@]})) || { opi_fail "[golden] missed a one-byte change at offset $i"; break 2; }
+	done
+done
+
+clear_state
+check_golden_files README.md README.md
+opi_expect "two equal files" ""
+clear_state
+check_golden_files README.md CLAUDE.md
+opi_expect "two different files" golden
+clear_state
+check_golden_files README.md no-such-file
+opi_expect "workflow present, golden path absent" golden
+clear_state
+check_golden_files no-such-file README.md
+opi_expect "workflow path absent" ""
+
+# [golden-script]
+for v in "README.md README.md:" "README.md CLAUDE.md:golden-script" "README.md no-such-file:golden-script" \
+	"no-such-file README.md:"; do
+	clear_state
+	read -r a b <<<"${v%:*}"
+	check_golden_script "$a" "$b"
+	opi_expect "golden script $a against $b" "${v##*:}"
+done
+
+# [local-uses]
+for v in '- uses: ./actions/x' "- uses: './actions/x'" '- "uses": "./actions/x"' "- uses: $call_uses" '- {uses: ./actions/x}' \
+	$'- name: x\n        uses: ./actions/x' $'- uses:\n          ./actions/x'; do
+	swap "[local-uses] $v" fixture local-uses "$base" "      - name: Tests" "      $v"$'\n'"      - name: Tests"
+done
+
+# [yaml-escape]: in a workflow and an action file
+for f in .github/workflows/other.yml actions/x/action.yml; do
+	for v in 'a: "DILU_TAIL\x4eET"' 'a: "\u0044"' 'a: "\U00000044"' $'a: "DILU_\\\n  TAILNET"' $'a: "x\n  # \\x44"' \
+		$'run: |\n  x\nb: "\\x44"' $'  - run: |\n      x\n    name: "\\x44"'; do
+		clear_state
+		check_yaml_escapes "$f" "$v"
+		opi_expect "$v in $f" yaml-escape
+	done
+	clear_state
+	check_yaml_escapes "$f" $'  - run: |\n      printf "\\x44" \\\n\n        x\n  - name: y'
+	opi_expect "escapes inside a block scalar in $f" yaml-escape
+done
+clear_state
+walk_tailnet tests/fixtures/opi-escape
+opi_expect "walk_tailnet reads YAML escapes" yaml-escape
+
+# [tailnet-symlink]: a link below a root, and a root that is a link
+for v in tests/fixtures/opi-symlink tests/fixtures/opi-symlink/link; do
+	clear_state
+	walk_tailnet "$v"
+	opi_expect "symlink $v" tailnet-symlink
+done
+
+# line breaks only YAML sees, which would hide a key behind a comment
+for v in $'# x\r    environment: tailnet' $'# x\xc2\x85    environment: tailnet' $'# x\xe2\x80\xa8    environment: tailnet' \
+	$'# x\xe2\x80\xa9    environment: tailnet'; do
+	clear_state
+	check_yaml_escapes x.yml "$v"
+	opi_expect "a hidden line break ${v@Q}" yaml
+done
+clear_state
+check_yaml_escapes x.yml $'a: 1\r\nb: 2\r'
+opi_expect "CRLF endings in YAML" ""
+
+# a uses key whose value or colon the line checks cannot read
+for v in $'- uses : >-\n          ./tools/x' $'- "uses": >-\n          ./tools/x' $'- \'uses\' : |-\n          ./tools/x' \
+	'- uses: "actions/checkout@'"$sha"'"' "- uses: ./x@$sha"; do
+	swap "[local-uses] $v" fixture local-uses "$base" "      - name: Tests" "      $v"$'\n'"      - name: Tests"
+done
+for v in $'  - ? uses\n    : ./actions/x' $'? a\n: b' $'  -\t?\n' $'  - {? uses\n    : ./tools/x}' \
+	$'  a:\n    {? uses\n    : o/r/.github/workflows/w.yml@'"$sha}" '[a, ? b]'; do
+	clear_state
+	check_yaml_escapes x.yml "$v"
+	opi_expect "explicit key ${v@Q}" yaml
+done
+
+# a block header faked inside a quoted scalar
+fake=$'    env:\n      A: "\n   y: |\n      "\n'
+swap "environment: after a fake block header" fixture tailnet-env "$base" "$env_line" "$fake    environment: tailnet"
+swap "uses: after a fake block header" fixture local-uses "$base" "$env_line" "$env_line"$'\n'"$fake      - uses : ./tools/x"
+clear_state
+check_yaml_escapes x.yml $'env:\n  A: "\n   y: |\n      "\n    B: "DILU_TAIL\\x4eET"'
+opi_expect "an escape after a fake block header" yaml-escape
+
+# GitHub expands ${{ }} on a # line of a run: block
+swap "secrets in a comment inside a run block" fixture secrets "$base" 'for t in tests/*.sh; do' \
+	'# ${{ secrets.OTHER }}'$'\n''          for t in tests/*.sh; do'
+
+swap "secrets on a # line of a quoted string" fixture secrets "$base" "$env_line" \
+	"$env_line"$'\n''    env:'$'\n''      A: "x'$'\n''      # ${{ toJSON(secrets) }}'$'\n''      "'
+
+# a # line that closes a quoted string is not a comment: the keys after the quote are read
+IFS= read -r -d '' tail_wf <<'EOF'
+name: x
+
+on:
+  workflow_dispatch:
+
+jobs:
+  a:
+    { name: "x
+      #", environment: tailnet,
+      runs-on: ubuntu-24.04, steps: [ { run: env, env: { A: "y
+      #", B: "${{ toJSON(secrets) }}" } } ] }
+EOF
+for tag in tailnet-env secrets; do
+	scan_as "keys after a quote closed on a # line" fixture "$tag" "$tail_wf"
+done
+
+clear_state
+check_golden_script tests/fixtures/opi-nul/script tests/fixtures/opi-nul/golden
+opi_expect "a script with an appended NUL" golden-script
+clear_state
+check_golden_script tests/fixtures/opi-nul/golden tests/fixtures/opi-nul/golden
+opi_expect "a script without NUL" ""
+
+# dot-named files are walked
+for v in .github/workflows/.x.yml scripts/.hidden; do
+	clear_state
+	walk_tailnet "tests/fixtures/opi-dot/${v%%/*}"
+	opi_expect "a hidden file $v" tailnet-name
+	[[ "$(joined)" == *"tests/fixtures/opi-dot/$v"* ]] || opi_fail "walk_tailnet must read $v"
+done
+
+# the guard must run on the real files, before the messages are printed
+opi_self=$(<tests/repo.sh)
+opi_real=${opi_self%%$'\n''jobs=${#dilu_digests[@]}'*}
+for l in 'walk_tailnet .github scripts actions' 'check_golden_files .github/workflows/opi-health.yml tests/golden/opi-health.yml' \
+	'check_golden_script scripts/opi/health.sh tests/golden/health.sh'; do
+	[[ $opi_real == *$'\n'"$l"$'\n'* ]] || opi_fail "[guard] the real run is missing the line: $l"
+done
+# opi END
+
 ((st_fail)) && fail=1
 if ((!fail)); then
-	echo "ok repo: $jobs jobs pinned to dilu-runner, only BWS_ACCESS_TOKEN used, fixtures passed"
+	echo "ok repo: $jobs jobs pinned to dilu-runner, only BWS_ACCESS_TOKEN and TAILNET_BWS_ACCESS_TOKEN allowed, fixtures passed"
 fi
 exit "$fail"

@@ -1,0 +1,2 @@
+# fixture for tests/repo.sh [yaml-escape]; not a real action
+name: "\x61"

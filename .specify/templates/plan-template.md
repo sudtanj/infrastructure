@@ -48,7 +48,7 @@ bash 5.3, `bws`, `dilu-env`; no coreutils, no package manager, no network tools,
 | Gate | Result |
 |------|--------|
 | I. Runs in dilu-runner by digest | |
-| II. Only `BWS_ACCESS_TOKEN` on CI | |
+| II. Only the CI secrets Principle II names | |
 | III. Nothing private in public logs; a job without `dilu-env` masks what it loads | |
 | IV. Simplicity: every extra piece has a Complexity Tracking row | |
 | V. Every acceptance criterion has a test; `tests/repo.sh` and `tests/public.sh` stay green | |
