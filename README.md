@@ -230,10 +230,11 @@ The owner sets these in the repository settings; the tests cannot read them:
 - `.github/workflows/gcp-vm-run.yml`: manual dispatch (or a call from another workflow) of chosen `scripts/gcp-vm/` scripts, `main` only.
 - `.github/workflows/gcp-vm-tailscale-update.yml`: weekly schedule and manual dispatch; calls `gcp-vm-run` with `tailscale` only.
 - `tests/repo.sh`: fails if a workflow job is not pinned to the same dilu-runner digest, if a
-  workflow reads a secret the constitution does not name, if anything but
-  `.github/workflows/opi-health.yml` names the tailnet, or if `vm-setup` drops its guards
-  (environment, `main` only, `needs: test`, read-only permissions, 20 minute limit). These rules
-  catch mistakes in the merged file, not a pull request that edits the tests.
+  workflow reads a secret the constitution does not name, if any other workflow, script or action names
+  the switch or token reserved for `opi-health.yml`, if `scripts/opi/health.sh` differs from
+  `tests/golden/health.sh`, or if `vm-setup` drops its guards (environment, `main` only, `needs: test`,
+  read-only permissions, 20 minute limit). These rules catch mistakes in the merged file, not a pull
+  request that edits the tests.
 - `tests/public.sh`: fails if a tracked file holds a key, token, private IP, personal email or
   stray UUID. It prints file, line and rule, never the matched text.
 - `tests/gcp-vm-init.sh`: runs `tailscale.sh` and `feiyi.sh` against stubs.
@@ -241,7 +242,7 @@ The owner sets these in the repository settings; the tests cannot read them:
   a stub `gcloud`.
 - `scripts/opi/health.sh`: a read-only health check for an Orange Pi, run on the device with its own tools.
   It prints one line each for kernel, uptime, root disk, memory, containers and Tailscale state.
-  `tests/opi-health.sh` runs it against stubs.
+  `tests/opi-health.sh` runs it against stubs. A change to it needs the same change in `tests/golden/health.sh`.
 - `scripts/gcp-vm/setup.sh`: the idempotent presetup the `vm-setup` job streams to the VM over IAP SSH.
 - `scripts/gcp-vm/tailscale.sh` and `scripts/gcp-vm/feiyi.sh`: run by `gcp-vm-run` only. The first joins the VM to the tailnet, the second runs the feiyi daemon in Docker.
 - `scripts/gcp-vm/runner.sh`: the second stream. Swap, firewall rules, image pull, registration and the

@@ -18,11 +18,17 @@ promise of support or stable interfaces.
 - A step that needs secrets MUST load them through `dilu-env`, list the keys it needs in
   `DILU_KEYS`, and set `BWS_ACCESS_TOKEN` on that step only, never on the job.
 - Moving to a new dilu-runner digest is one change that updates every pin together.
-- The only job that may join the tailnet is the one in `.github/workflows/opi-health.yml`, which MUST
-  equal `tests/golden/opi-health.yml`. Changing it means changing both files in one reviewed pull request.
-  `tests/repo.sh` proves that the two match and that no other workflow, script or action names the tailnet
-  switch or its token; review judges the content of the golden file. A joined step keeps Loki shipping on,
-  workflow text holds no tailnet name or address, and a self-hosted runner's repository never gets the token.
+- The only CI job container that may join the tailnet is the one in `.github/workflows/opi-health.yml`,
+  which MUST equal `tests/golden/opi-health.yml`. The script it sends to the device, `scripts/opi/health.sh`,
+  MUST equal `tests/golden/health.sh`. Changing either means changing it and its golden copy in one reviewed
+  pull request. `tests/repo.sh` checks that each pair matches and that no file under `.github`, `scripts` or
+  `actions` literally names the tailnet switch or its token, except `opi-health.yml`; review judges the
+  content of the golden files. A text check cannot stop names built at runtime, so review and the `main`-only
+  environment are the real controls. A joined step keeps Loki shipping on, workflow text holds no tailnet name
+  or address, and a self-hosted runner's repository never gets the token.
+- A workflow declares an environment only as `environment: vm`, `environment: docker-hub` or, in
+  `opi-health.yml` alone, `environment: tailnet`, and the only job-level `uses:` allowed is
+  `./.github/workflows/gcp-vm-run.yml`.
 - Exception: the jobs of `.github/workflows/docker-images.yml` (`build` and `publish`) run without a job
   container, on a GitHub-hosted runner, because dilu-runner has no Docker daemon or git. Every action is
   pinned by commit SHA, every checkout sets `persist-credentials: false`, permissions are `contents: read`
@@ -44,12 +50,12 @@ audited place, whichever CI vendor runs it.
 
 ### II. CI Secrets
 
-- The CI vendor holds `BWS_ACCESS_TOKEN`, the access token of a Bitwarden Secrets Manager machine
-  account, and `TAILNET_BWS_ACCESS_TOKEN`, the token of a second, read-only machine account for the
-  tailnet. Every other secret and setting comes from Bitwarden at run time, by key.
+- The CI vendor holds exactly two secrets: `BWS_ACCESS_TOKEN`, the access token of a Bitwarden Secrets
+  Manager machine account, and `TAILNET_BWS_ACCESS_TOKEN`, the token of a second, read-only machine
+  account for the tailnet. Every other secret and setting comes from Bitwarden at run time, by key.
 - `TAILNET_BWS_ACCESS_TOKEN` MUST be stored only as a secret of the `tailnet` environment, whose custom
-  branch policy lists `main` only. Only the joined job (Principle I) may read it. The reason: any pull
-  request from the same repository can use a repository secret.
+  branch policy lists `main` only and which has a required reviewer. Only the joined job (Principle I) may
+  read it. The reason: any pull request from the same repository can use a repository secret.
 - Each pipeline MUST use its own machine account, read-only and scoped to the secrets the job
   needs.
 - A secret MUST NOT be committed in any file, including examples, fixtures and specs. Docs name

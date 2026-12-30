@@ -22,6 +22,8 @@ re_block='^[[:space:]]*(-[[:space:]]+)?([A-Za-z0-9_.-]+):[[:space:]]*[|>][-+0-9]
 re_secrets_word='(^|[^a-z0-9_])secrets($|[^a-z0-9_])'
 re_inherit='^[[:space:]]*secrets:[[:space:]]+inherit[[:space:]]*$'
 re_job_uses='^[[:space:]]*["'\'']?uses["'\'']?[[:space:]]*:[[:space:]]*(.*)$'
+re_local_uses='uses["'\'']?[[:space:]]*:[[:space:]]*(["'\'']?\./|(#.*)?$)'
+re_yaml_escape='\\[xuU]|\\[[:space:]]*$'
 opi_wf_path=.github/workflows/opi-health.yml
 opi_golden=tests/golden/opi-health.yml
 tsu_path=.github/workflows/gcp-vm-tailscale-update.yml
@@ -572,17 +574,41 @@ check_tailnet_name() {
 		[[ $text == *"$w"* ]] && add "$1" tailnet-name "only $opi_wf_path may name ${w^^}"
 	done
 }
-# walk_tailnet DIR...: check_tailnet_name on every file below each DIR, hidden ones included, symlinks skipped.
+# check_yaml_escapes PATH TEXT: outside block scalars, no \x, \u or \U escape and no trailing \ continuation,
+# either of which can spell a banned name the text checks do not see. Comment lines are read too: inside a
+# multi-line quoted scalar a line that starts with # is content.
+check_yaml_escapes() {
+	local l lead n=0 blk=-1
+	while IFS= read -r l || [[ -n $l ]]; do
+		((n++))
+		l=${l%$'\r'}
+		[[ $l =~ ^[[:space:]]*$ ]] && continue
+		lead=${l%%[! ]*}
+		((blk >= 0 && ${#lead} > blk)) && continue
+		blk=-1
+		if [[ $l =~ $re_block ]]; then
+			blk=${#lead}
+			[[ ${BASH_REMATCH[1]} == -* ]] && blk=$((blk + 2))
+		fi
+		[[ $l =~ $re_yaml_escape ]] && add "$1:$n" yaml-escape "write it out: no \\x, \\u or \\U escape and no trailing \\"
+	done <<<"$2"
+}
+# walk_tailnet DIR...: check_tailnet_name on every file below each DIR, hidden ones included, and
+# check_yaml_escapes on the YAML ones. A symlink fails: what it points to is not walked.
 walk_tailnet() {
 	local d p
 	for d; do
-		for p in "$d"/* "$d"/.[!.]* "$d"/..?*; do
-			[[ -L $p ]] && continue
-			if [[ -d $p ]]; then
+		for p in "$d" "$d"/* "$d"/.[!.]* "$d"/..?*; do
+			if [[ -L $p ]]; then
+				add "$p" tailnet-symlink "no symlinks under .github, scripts or actions"
+			elif [[ $p == "$d" ]]; then
+				continue
+			elif [[ -d $p ]]; then
 				walk_tailnet "$p"
 			elif [[ -f $p ]]; then
 				read_exact "$p"
 				check_tailnet_name "$p" "$REPLY"
+				[[ $p != *.yml && $p != *.yaml ]] || check_yaml_escapes "$p" "$REPLY"
 			fi
 		done
 	done
@@ -618,6 +644,19 @@ check_golden_files() {
 		gold=$REPLY have_gold=1
 	fi
 	check_golden "$wf" "$gold" "$have_wf" "$have_gold"
+}
+# check_golden_script SCRIPT GOLDEN: the script sent to the device matches its golden copy byte for byte.
+check_golden_script() {
+	local script
+	[[ -f $1 ]] || return 0
+	if [[ ! -f $2 ]]; then
+		add "$1" golden-script "$2 does not exist"
+		return
+	fi
+	read_exact "$1"
+	script=$REPLY
+	read_exact "$2"
+	[[ $script == "$REPLY" ]] || add "$1" golden-script "differs from $2; change both in one reviewed pull request"
 }
 
 # scan_workflow NAME: reads a workflow on stdin and appends findings to msgs and dilu digests to
@@ -907,6 +946,10 @@ scan_workflow() {
 				in_perm=0
 			fi
 		fi
+		# a local action is code no rule here reads; only a job-level call is checked, below
+		if [[ $line =~ $re_local_uses ]] && ! { ((indent == jkey)) && [[ $line =~ $re_job_uses ]]; }; then
+			add "$name:$n" local-uses "no step may use a local action (uses: ./), and uses: takes its value on the same line"
+		fi
 		if ((indent == jkey)); then
 			if [[ $line =~ $re_job_uses ]]; then
 				v=${BASH_REMATCH[1]}
@@ -1092,9 +1135,12 @@ clear_state() {
 
 fail=0
 jobs=0
+# dotglob: GitHub runs a dot-named workflow too
+shopt -s dotglob
 for f in .github/workflows/*.yml .github/workflows/*.yaml; do
 	scan_workflow "$f" <"$f"
 done
+shopt -u dotglob
 cross_check
 [[ -f $image_workflow ]] || msgs+=("FAIL $image_workflow: [image-workflow] the image workflow does not exist yet (spec 006 T008)")
 if [[ -f $login_script ]]; then
@@ -1162,6 +1208,7 @@ for f in README.md CLAUDE.md; do
 done
 [[ $(<CLAUDE.md) == *scripts/opi/* ]] || msgs+=("FAIL CLAUDE.md: [docs] must name scripts/opi/ (021 step 1)")
 # A workflow that runs a repo script by path (not via bash or <) needs its exec bit, or the step exits 126.
+shopt -s dotglob
 for f in .github/workflows/*.yml .github/workflows/*.yaml; do
 	while IFS= read -r line; do
 		while [[ $line =~ (^|.)(scripts/[A-Za-z0-9_./-]+\.sh)(.*) ]]; do
@@ -1173,9 +1220,11 @@ for f in .github/workflows/*.yml .github/workflows/*.yaml; do
 		done
 	done <"$f"
 done
+shopt -u dotglob
 # spec 021: nothing but the reviewed workflow names the tailnet, and it equals its golden copy
 walk_tailnet .github scripts actions
 check_golden_files .github/workflows/opi-health.yml tests/golden/opi-health.yml
+check_golden_script scripts/opi/health.sh tests/golden/health.sh
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
 	fail=1
@@ -3698,18 +3747,6 @@ fi
 
 # --- spec 021: the tailnet consumer guard (FR-015, FR-016; AC-013, AC-014; plan step 1) ---
 # opi BEGIN
-# Interface the fixtures below call. Rules [tailnet-env], [secrets], [job-uses] and [old-image] live in
-# scan_workflow, keyed on NAME. The rest:
-#   check_tailnet_name PATH TEXT              [tailnet-name], except for PATH $opi_wf_path
-#   walk_tailnet DIR...                       check_tailnet_name on every file below each DIR that exists
-#   read_exact PATH                           REPLY = the whole file, trailing newlines kept
-#   check_golden WF GOLDEN HAVE_WF HAVE_GOLD  [golden]; the last two are 1 or 0
-#   check_golden_files WF_PATH GOLDEN_PATH    reads both with read_exact and calls check_golden
-# The real run calls, above the jobs= line:
-#   walk_tailnet .github scripts actions
-#   check_golden_files .github/workflows/opi-health.yml tests/golden/opi-health.yml
-opi_wf_path=.github/workflows/opi-health.yml
-tsu_path=.github/workflows/gcp-vm-tailscale-update.yml
 opi_fail() { echo "FAIL self-test: $*"; st_fail=1; }
 # opi_expect NAME TAG: msgs must hold [TAG]; an empty TAG means no message at all.
 opi_expect() {
@@ -3838,115 +3875,146 @@ old=cd825a668a96$(printf 'a%.0s' {1..52})
 scan_as "old digest in the joined workflow" "$opi_wf_path" old-image "${opi_wf/"$d1"/"$old"}"
 scan_as "old digest elsewhere" fixture "" "${base//"$d1"/"$old"}"
 
-opi_missing=0
-for fn in check_tailnet_name walk_tailnet read_exact check_golden check_golden_files; do
-	declare -F "$fn" >/dev/null || { opi_fail "[guard] function $fn is not implemented"; opi_missing=1; }
-done
-
-if ((!opi_missing)); then
-	# [tailnet-name]: each name in three cases, in a workflow, a script and an action file, bare and in a comment
-	for word in DILU_TAILNET TAILNET_BWS_ACCESS_TOKEN; do
-		mixed=${word:0:4}${word:4}
-		mixed=${mixed,,}
-		mixed=${mixed^}
-		for v in "$word" "${word,,}" "$mixed"; do
-			for f in .github/workflows/other.yml scripts/gcp-vm/x.sh actions/x/action.yml; do
-				for text in "x: $v" $'a\n# uses '"$v"$' here\nb'; do
-					clear_state
-					check_tailnet_name "$f" "$text"
-					opi_expect "$v in $f" tailnet-name
-					[[ "$(joined)" == *"$f"* ]] || opi_fail "[tailnet-name] must name the file $f"
-				done
+# [tailnet-name]: each name in three cases, in a workflow, a script and an action file, bare and in a comment
+for word in DILU_TAILNET TAILNET_BWS_ACCESS_TOKEN; do
+	mixed=${word,,}
+	mixed=${mixed^}
+	for v in "$word" "${word,,}" "$mixed"; do
+		for f in .github/workflows/other.yml scripts/gcp-vm/x.sh actions/x/action.yml; do
+			for text in "x: $v" $'a\n# uses '"$v"$' here\nb'; do
+				clear_state
+				check_tailnet_name "$f" "$text"
+				opi_expect "$v in $f" tailnet-name
+				[[ "$(joined)" == *"$f"* ]] || opi_fail "[tailnet-name] must name the file $f"
 			done
 		done
 	done
-	for f in .github/workflows/opi-health.yaml .github/workflows/x-opi-health.yml scripts/opi-health.yml scripts/opi/health.sh; do
+done
+for f in .github/workflows/opi-health.yaml .github/workflows/x-opi-health.yml scripts/opi-health.yml scripts/opi/health.sh; do
+	clear_state
+	check_tailnet_name "$f" "DILU_TAILNET=1"
+	opi_expect "the switch in $f" tailnet-name
+done
+clear_state
+check_tailnet_name "$opi_wf_path" "$opi_wf"
+opi_expect "the joined workflow may name both" ""
+clear_state
+check_tailnet_name scripts/x.sh $'environment: tailnet\nTAILSCALE_OAUTH_CLIENT_SECRET TAILNET_BWS DILU_TAIL_NET'
+opi_expect "near-miss names" ""
+clear_state
+check_tailnet_name scripts/x.sh ""
+opi_expect "an empty file" ""
+
+# the walk: recursion, shown on the spec folder, which names the switch; absent roots are skipped
+clear_state
+walk_tailnet specs
+[[ "$(joined)" == *"specs/021-opi-tailnet-test/plan.md"* ]] || opi_fail "walk_tailnet must reach nested files, got: ${msgs[*]:-nothing}"
+clear_state
+walk_tailnet no-such-dir scripts/ci
+opi_expect "a missing root and a clean one" ""
+
+read_exact <(printf 'a\n\n')
+[[ $REPLY == $'a\n\n' ]] || opi_fail "read_exact must keep trailing newlines"
+read_exact <(printf 'a')
+[[ $REPLY == a ]] || opi_fail "read_exact must not add a newline"
+
+# [golden]
+golden() { # name tag workflow golden have_wf have_golden
+	clear_state
+	check_golden "$3" "$4" "$5" "$6"
+	opi_expect "$1" "$2"
+}
+ref="actions/checkout@$sha # v7.0.1"
+sha2=$(printf '2%.0s' {1..40})
+with_ref() { REPLY=${opi_wf/"$ref"/"$1"}; }
+golden "equal texts" "" "$opi_wf" "$opi_wf" 1 1
+for v in "actions/checkout@$sha2 # v7.0.1" "actions/checkout@$sha # v8" "actions/checkout@$sha2 # v8.1.0"; do
+	with_ref "$v"
+	golden "checkout bumped to ${v##*# }" "" "$REPLY" "$opi_wf" 1 1
+done
+for v in "actions/checkout@v7 # v7.0.1" "actions/checkout@v7.0.1" "actions/checkout@${sha:0:39} # v7.0.1" \
+	"actions/checkout@$sha" "actions/checkout@$sha # main" "actions/other@$sha # v7.0.1" "$ref extra"; do
+	with_ref "$v"
+	golden "checkout line: $v" golden "$REPLY" "$opi_wf" 1 1
+done
+golden "one byte changed elsewhere" golden "${opi_wf/timeout-minutes: 5/timeout-minutes: 6}" "$opi_wf" 1 1
+golden "extra trailing newline" golden "$opi_wf"$'\n' "$opi_wf" 1 1
+golden "missing trailing newline" golden "${opi_wf%$'\n'}" "$opi_wf" 1 1
+golden "CRLF endings" golden "${opi_wf//$'\n'/$'\r\n'}" "$opi_wf" 1 1
+two="$opi_wf      - uses: $ref"$'\n'
+golden "only the first checkout may differ" golden "${two%"$ref"*}actions/checkout@$sha2 # v7.0.1"$'\n' "$two" 1 1
+golden "golden file missing" golden "$opi_wf" "" 1 0
+golden "golden file missing, both texts empty" golden "" "" 1 0
+golden "workflow absent, golden present" "" "" "$opi_wf" 0 1
+golden "workflow and golden absent" "" "" "" 0 0
+
+# plan invariant 7: no one-byte change outside the checkout ref survives
+head=${opi_wf%%"$ref"*}
+for ((i = 0; i < ${#opi_wf}; i++)); do
+	((i >= ${#head} && i < ${#head} + ${#ref})) && continue
+	for t in "${opi_wf:0:i}${opi_wf:i+1}" "${opi_wf:0:i}~${opi_wf:i+1}"; do
 		clear_state
-		check_tailnet_name "$f" "DILU_TAILNET=1"
-		opi_expect "the switch in $f" tailnet-name
+		check_golden "$t" "$opi_wf" 1 1
+		((${#msgs[@]})) || { opi_fail "[golden] missed a one-byte change at offset $i"; break 2; }
 	done
-	clear_state
-	check_tailnet_name "$opi_wf_path" "$opi_wf"
-	opi_expect "the joined workflow may name both" ""
-	clear_state
-	check_tailnet_name scripts/x.sh $'environment: tailnet\nTAILSCALE_OAUTH_CLIENT_SECRET TAILNET_BWS DILU_TAIL_NET'
-	opi_expect "near-miss names" ""
-	clear_state
-	check_tailnet_name scripts/x.sh ""
-	opi_expect "an empty file" ""
+done
 
-	# the walk: recursion, shown on the spec folder, which names the switch; absent roots are skipped
-	clear_state
-	walk_tailnet specs
-	[[ "$(joined)" == *"specs/021-opi-tailnet-test/plan.md"* ]] || opi_fail "walk_tailnet must reach nested files, got: ${msgs[*]:-nothing}"
-	clear_state
-	walk_tailnet no-such-dir scripts/ci
-	opi_expect "a missing root and a clean one" ""
+clear_state
+check_golden_files README.md README.md
+opi_expect "two equal files" ""
+clear_state
+check_golden_files README.md CLAUDE.md
+opi_expect "two different files" golden
+clear_state
+check_golden_files README.md no-such-file
+opi_expect "workflow present, golden path absent" golden
+clear_state
+check_golden_files no-such-file README.md
+opi_expect "workflow path absent" ""
 
-	read_exact <(printf 'a\n\n')
-	[[ $REPLY == $'a\n\n' ]] || opi_fail "read_exact must keep trailing newlines"
-	read_exact <(printf 'a')
-	[[ $REPLY == a ]] || opi_fail "read_exact must not add a newline"
+# [golden-script]
+for v in "README.md README.md:" "README.md CLAUDE.md:golden-script" "README.md no-such-file:golden-script" \
+	"no-such-file README.md:"; do
+	clear_state
+	read -r a b <<<"${v%:*}"
+	check_golden_script "$a" "$b"
+	opi_expect "golden script $a against $b" "${v##*:}"
+done
 
-	# [golden]
-	golden() { # name tag workflow golden have_wf have_golden
+# [local-uses]
+for v in '- uses: ./actions/x' "- uses: './actions/x'" '- "uses": "./actions/x"' "- uses: $call_uses" '- {uses: ./actions/x}' \
+	$'- name: x\n        uses: ./actions/x' $'- uses:\n          ./actions/x'; do
+	swap "[local-uses] $v" fixture local-uses "$base" "      - name: Tests" "      $v"$'\n'"      - name: Tests"
+done
+
+# [yaml-escape]: in a workflow and an action file
+for f in .github/workflows/other.yml actions/x/action.yml; do
+	for v in 'a: "DILU_TAIL\x4eET"' 'a: "\u0044"' 'a: "\U00000044"' $'a: "DILU_\\\n  TAILNET"' $'a: "x\n  # \\x44"' \
+		$'run: |\n  x\nb: "\\x44"' $'  - run: |\n      x\n    name: "\\x44"'; do
 		clear_state
-		check_golden "$3" "$4" "$5" "$6"
-		opi_expect "$1" "$2"
-	}
-	ref="actions/checkout@$sha # v7.0.1"
-	sha2=$(printf '2%.0s' {1..40})
-	with_ref() { REPLY=${opi_wf/"$ref"/"$1"}; }
-	golden "equal texts" "" "$opi_wf" "$opi_wf" 1 1
-	for v in "actions/checkout@$sha2 # v7.0.1" "actions/checkout@$sha # v8" "actions/checkout@$sha2 # v8.1.0"; do
-		with_ref "$v"
-		golden "checkout bumped to ${v##*# }" "" "$REPLY" "$opi_wf" 1 1
+		check_yaml_escapes "$f" "$v"
+		opi_expect "$v in $f" yaml-escape
 	done
-	for v in "actions/checkout@v7 # v7.0.1" "actions/checkout@v7.0.1" "actions/checkout@${sha:0:39} # v7.0.1" \
-		"actions/checkout@$sha" "actions/checkout@$sha # main" "actions/other@$sha # v7.0.1" "$ref extra"; do
-		with_ref "$v"
-		golden "checkout line: $v" golden "$REPLY" "$opi_wf" 1 1
-	done
-	golden "one byte changed elsewhere" golden "${opi_wf/timeout-minutes: 5/timeout-minutes: 6}" "$opi_wf" 1 1
-	golden "extra trailing newline" golden "$opi_wf"$'\n' "$opi_wf" 1 1
-	golden "missing trailing newline" golden "${opi_wf%$'\n'}" "$opi_wf" 1 1
-	golden "CRLF endings" golden "${opi_wf//$'\n'/$'\r\n'}" "$opi_wf" 1 1
-	two="$opi_wf      - uses: $ref"$'\n'
-	golden "only the first checkout may differ" golden "${two%"$ref"*}actions/checkout@$sha2 # v7.0.1"$'\n' "$two" 1 1
-	golden "golden file missing" golden "$opi_wf" "" 1 0
-	golden "golden file missing, both texts empty" golden "" "" 1 0
-	golden "workflow absent, golden present" "" "" "$opi_wf" 0 1
-	golden "workflow and golden absent" "" "" "" 0 0
+	clear_state
+	check_yaml_escapes "$f" $'  - run: |\n      printf "\\x44" \\\n\n        x\n  - name: y'
+	opi_expect "escapes inside a block scalar in $f" ""
+done
+clear_state
+walk_tailnet tests/fixtures/opi-escape
+opi_expect "walk_tailnet reads YAML escapes" yaml-escape
 
-	# plan invariant 7: no one-byte change outside the checkout ref survives
-	head=${opi_wf%%"$ref"*}
-	for ((i = 0; i < ${#opi_wf}; i++)); do
-		((i >= ${#head} && i < ${#head} + ${#ref})) && continue
-		for t in "${opi_wf:0:i}${opi_wf:i+1}" "${opi_wf:0:i}~${opi_wf:i+1}"; do
-			clear_state
-			check_golden "$t" "$opi_wf" 1 1
-			((${#msgs[@]})) || { opi_fail "[golden] missed a one-byte change at offset $i"; break 2; }
-		done
-	done
-
+# [tailnet-symlink]: a link below a root, and a root that is a link
+for v in tests/fixtures/opi-symlink tests/fixtures/opi-symlink/link; do
 	clear_state
-	check_golden_files README.md README.md
-	opi_expect "two equal files" ""
-	clear_state
-	check_golden_files README.md CLAUDE.md
-	opi_expect "two different files" golden
-	clear_state
-	check_golden_files README.md no-such-file
-	opi_expect "workflow present, golden path absent" golden
-	clear_state
-	check_golden_files no-such-file README.md
-	opi_expect "workflow path absent" ""
-fi
+	walk_tailnet "$v"
+	opi_expect "symlink $v" tailnet-symlink
+done
 
 # the guard must run on the real files, before the messages are printed
 opi_self=$(<tests/repo.sh)
 opi_real=${opi_self%%$'\n''jobs=${#dilu_digests[@]}'*}
-for l in 'walk_tailnet .github scripts actions' 'check_golden_files .github/workflows/opi-health.yml tests/golden/opi-health.yml'; do
+for l in 'walk_tailnet .github scripts actions' 'check_golden_files .github/workflows/opi-health.yml tests/golden/opi-health.yml' \
+	'check_golden_script scripts/opi/health.sh tests/golden/health.sh'; do
 	[[ $opi_real == *$'\n'"$l"$'\n'* ]] || opi_fail "[guard] the real run is missing the line: $l"
 done
 # opi END
