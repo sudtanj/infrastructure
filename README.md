@@ -94,7 +94,10 @@ Runbook:
   test waits for the next release; a feiyi hash mismatch heals on the next run.
 - To roll an image back, revert the `versions.env` and `tags` change.
 
-CI holds one secret, `BWS_ACCESS_TOKEN`, a Bitwarden machine-account token. A step that needs
+CI holds two secrets, both Bitwarden machine-account tokens: `BWS_ACCESS_TOKEN`, and
+`TAILNET_BWS_ACCESS_TOKEN` for a separate read-only account. The second is a secret of the `tailnet`
+environment only, which deploys from `main` only, because any pull request from this repository can use a
+repository secret. Only the one job allowed to join the tailnet may read it. A step that needs
 secrets runs through `dilu-env`, which loads the keys listed in `DILU_KEYS` from Bitwarden,
 masks their values in the log, and keeps the token away from your command:
 
@@ -227,7 +230,8 @@ The owner sets these in the repository settings; the tests cannot read them:
 - `.github/workflows/gcp-vm-run.yml`: manual dispatch (or a call from another workflow) of chosen `scripts/gcp-vm/` scripts, `main` only.
 - `.github/workflows/gcp-vm-tailscale-update.yml`: weekly schedule and manual dispatch; calls `gcp-vm-run` with `tailscale` only.
 - `tests/repo.sh`: fails if a workflow job is not pinned to the same dilu-runner digest, if a
-  workflow reads any secret other than `BWS_ACCESS_TOKEN`, or if `vm-setup` drops its guards
+  workflow reads a secret the constitution does not name, if anything but
+  `.github/workflows/opi-health.yml` names the tailnet, or if `vm-setup` drops its guards
   (environment, `main` only, `needs: test`, read-only permissions, 20 minute limit). These rules
   catch mistakes in the merged file, not a pull request that edits the tests.
 - `tests/public.sh`: fails if a tracked file holds a key, token, private IP, personal email or
@@ -235,6 +239,9 @@ The owner sets these in the repository settings; the tests cannot read them:
 - `tests/gcp-vm-init.sh`: runs `tailscale.sh` and `feiyi.sh` against stubs.
 - `tests/vm-setup.sh` and `tests/bootstrap.sh`: check the VM script, and run the bootstrap against
   a stub `gcloud`.
+- `scripts/opi/health.sh`: a read-only health check for an Orange Pi, run on the device with its own tools.
+  It prints one line each for kernel, uptime, root disk, memory, containers and Tailscale state.
+  `tests/opi-health.sh` runs it against stubs.
 - `scripts/gcp-vm/setup.sh`: the idempotent presetup the `vm-setup` job streams to the VM over IAP SSH.
 - `scripts/gcp-vm/tailscale.sh` and `scripts/gcp-vm/feiyi.sh`: run by `gcp-vm-run` only. The first joins the VM to the tailnet, the second runs the feiyi daemon in Docker.
 - `scripts/gcp-vm/runner.sh`: the second stream. Swap, firewall rules, image pull, registration and the

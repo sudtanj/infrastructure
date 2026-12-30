@@ -1,7 +1,8 @@
 #!/usr/bin/bash
 # Enforces constitution Principles I and II on .github/workflows, plus the rules the vm-setup job
 # lives under (specs/001-ci-vm-iap): every job runs in one pinned dilu-runner digest; the only CI
-# secret a workflow reads is BWS_ACCESS_TOKEN; no id-token, no vars., no weakened host key checking.
+# secrets a workflow reads are BWS_ACCESS_TOKEN and, in opi-health.yml only, TAILNET_BWS_ACCESS_TOKEN;
+# no id-token, no vars., no weakened host key checking, no other way onto the tailnet (spec 021).
 # These rules guard against mistakes in the merged file, not against a malicious PR that edits
 # this test.
 # ponytail: line-based YAML matching by job name; switch to a real parser if workflows outgrow one
@@ -18,7 +19,12 @@ vm_jobs=0
 hex64='[0-9a-f]{64}'
 re_dilu="^docker\\.io/sudtanj/dilu-runner@sha256:$hex64\$"
 re_block='^[[:space:]]*(-[[:space:]]+)?([A-Za-z0-9_.-]+):[[:space:]]*[|>][-+0-9]*[[:space:]]*(#.*)?$'
-re_secret='secrets\.([A-Za-z0-9_]+)'
+re_secrets_word='(^|[^a-z0-9_])secrets($|[^a-z0-9_])'
+re_inherit='^[[:space:]]*secrets:[[:space:]]+inherit[[:space:]]*$'
+re_job_uses='^[[:space:]]*["'\'']?uses["'\'']?[[:space:]]*:[[:space:]]*(.*)$'
+opi_wf_path=.github/workflows/opi-health.yml
+opi_golden=tests/golden/opi-health.yml
+tsu_path=.github/workflows/gcp-vm-tailscale-update.yml
 re_token_line='^[[:space:]]+BWS_ACCESS_TOKEN:[[:space:]]+\$\{\{[[:space:]]*secrets\.BWS_ACCESS_TOKEN[[:space:]]*\}\}[[:space:]]*(#.*)?$'
 re_checkout_step='^[[:space:]]*-[[:space:]]+uses:[[:space:]]+actions/checkout@[0-9a-f]{40}([[:space:]]|$)'
 re_dilu_shell='^[[:space:]]*(-[[:space:]]+)?shell:[[:space:]]+dilu-env[[:space:]]'
@@ -557,6 +563,63 @@ feiyi_smoke_rules() {
 	[[ $text == *'--version'* && $text == *sha256sum* && $text == *'--help'* && $text == *'sh -n'* ]] || add "$name" feiyi-smoke-text "smoke checks both --version outputs, the feiyi sha256sum, feiyi --help and sh -n of the scripts"
 }
 
+# --- spec 021: only the reviewed opi-health workflow may join the tailnet ------------------------------------
+# check_tailnet_name PATH TEXT: no other file may name the tailnet switch or its token, in any case.
+check_tailnet_name() {
+	[[ $1 == "$opi_wf_path" ]] && return
+	local text=${2,,} w
+	for w in dilu_tailnet tailnet_bws_access_token; do
+		[[ $text == *"$w"* ]] && add "$1" tailnet-name "only $opi_wf_path may name ${w^^}"
+	done
+}
+# walk_tailnet DIR...: check_tailnet_name on every file below each DIR, hidden ones included, symlinks skipped.
+walk_tailnet() {
+	local d p
+	for d; do
+		for p in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+			[[ -L $p ]] && continue
+			if [[ -d $p ]]; then
+				walk_tailnet "$p"
+			elif [[ -f $p ]]; then
+				read_exact "$p"
+				check_tailnet_name "$p" "$REPLY"
+			fi
+		done
+	done
+}
+# read_exact PATH: REPLY is the whole file; $(<file) would drop its trailing newlines.
+read_exact() {
+	local -a parts=()
+	mapfile -d '' parts <"$1"
+	printf -v REPLY '%s' "${parts[@]}"
+}
+# check_golden WORKFLOW GOLDEN HAVE_WORKFLOW HAVE_GOLDEN: the two texts must match, except for the SHA and
+# version of the first checkout, which Dependabot bumps in the workflow only.
+check_golden() {
+	local wf=$1 gold=$2 re='actions/checkout@[0-9a-f]{40} # v[0-9]+(\.[0-9]+)*'
+	(($3)) || return 0
+	if ((!$4)); then
+		add "$opi_wf_path" golden "$opi_golden does not exist"
+		return
+	fi
+	[[ $wf =~ $re ]] && wf=${wf/"${BASH_REMATCH[0]}"/CHECKOUT}
+	[[ $gold =~ $re ]] && gold=${gold/"${BASH_REMATCH[0]}"/CHECKOUT}
+	[[ $wf == "$gold" ]] || add "$opi_wf_path" golden "differs from $opi_golden; change both in one reviewed pull request"
+}
+# check_golden_files WORKFLOW_PATH GOLDEN_PATH
+check_golden_files() {
+	local wf="" gold="" have_wf=0 have_gold=0
+	if [[ -f $1 ]]; then
+		read_exact "$1"
+		wf=$REPLY have_wf=1
+	fi
+	if [[ -f $2 ]]; then
+		read_exact "$2"
+		gold=$REPLY have_gold=1
+	fi
+	check_golden "$wf" "$gold" "$have_wf" "$have_gold"
+}
+
 # scan_workflow NAME: reads a workflow on stdin and appends findings to msgs and dilu digests to
 # dilu_digests.
 scan_workflow() {
@@ -573,6 +636,8 @@ scan_workflow() {
 	local is_img=0 in_on=0 on_ind=-1 on_key="" in_branches=0 wf_pr=0 wf_dispatch=0
 	local push_main=0 push_other=0 n_cron=0 cron_bad=0 in_ck=0 ck_ok=0 in_runs_on=0
 	local step_uses="" cron
+	local secret_re='secrets\.(BWS_ACCESS_TOKEN)([^A-Za-z0-9_]|$)'
+	[[ $name == "$opi_wf_path" ]] && secret_re='secrets\.(BWS_ACCESS_TOKEN|TAILNET_BWS_ACCESS_TOKEN)([^A-Za-z0-9_]|$)'
 	# 007: is_fv is the checker workflow, is_ci the ci workflow, pr_paths and push_paths the paths: filters
 	local is_fv=0 is_ci=0 pr_paths=0 push_paths=0 push_inputs=0 vline fulltext=""
 	[[ $name == "$image_workflow" ]] && is_img=1
@@ -595,6 +660,8 @@ scan_workflow() {
 		if ((blk >= 0)); then
 			if ((indent > blk)); then in_blk=1; else blk=-1; blk_run=0; fi
 		fi
+		[[ $name == "$opi_wf_path" && $line == *cd825a668a96* ]] &&
+			add "$name:$n" old-image "this dilu-runner digest predates the tailnet join"
 		[[ $line =~ ^[[:space:]]*# ]] && continue
 
 		# text rules, inside block scalars too
@@ -616,12 +683,13 @@ scan_workflow() {
 		if [[ $line =~ $re_strict ]]; then add "$name:$n" host-key "host key checking must stay on"; fi
 		shopt -u nocasematch
 		rest=$line
-		while [[ $rest =~ $re_secret ]]; do
-			if [[ ${BASH_REMATCH[1]} != BWS_ACCESS_TOKEN ]]; then
-				add "$name:$n" secrets "reads secrets.${BASH_REMATCH[1]}; only BWS_ACCESS_TOKEN may live on CI"
-			fi
-			rest=${rest#*"${BASH_REMATCH[0]}"}
+		while [[ $rest =~ $secret_re ]]; do
+			rest=${rest/"${BASH_REMATCH[0]}"/"${BASH_REMATCH[2]}"}
 		done
+		# check_tsu requires inherit in the weekly caller
+		[[ $name == "$tsu_path" && $rest =~ $re_inherit ]] && rest=""
+		[[ ${rest,,} =~ $re_secrets_word ]] &&
+			add "$name:$n" secrets "only secrets.BWS_ACCESS_TOKEN, and secrets.TAILNET_BWS_ACCESS_TOKEN in $opi_wf_path, may be read"
 		if ((is_img)); then
 			[[ $line == *cache-from* || $line == *cache-to* || $line == *type=gha* ]] &&
 				add "$name:$n" cache "image jobs use no build cache"
@@ -656,6 +724,16 @@ scan_workflow() {
 		if ((in_blk)); then
 			[[ -n $job ]] && f_stext[$job:$steps_n]+=$line$'\n'
 			continue
+		fi
+
+		# environment: only these exact forms, so no other spelling can name the tailnet environment
+		if [[ ${line,,} == *environment* ]]; then
+			v=${line#"$lead"}
+			v=${v%%[[:space:]]#*}
+			v=${v%"${v##*[![:space:]]}"}
+			[[ $v == 'environment: vm' || $v == 'environment: docker-hub' ||
+				($name == "$opi_wf_path" && $v == 'environment: tailnet') ]] ||
+				add "$name:$n" tailnet-env "write environment: vm or docker-hub (tailnet only in $opi_wf_path)"
 		fi
 
 		# YAML forms the parser cannot read: fail closed
@@ -830,6 +908,13 @@ scan_workflow() {
 			fi
 		fi
 		if ((indent == jkey)); then
+			if [[ $line =~ $re_job_uses ]]; then
+				v=${BASH_REMATCH[1]}
+				v=${v%%[[:space:]]#*}
+				v=${v%"${v##*[![:space:]]}"}
+				[[ $v == ./.github/workflows/gcp-vm-run.yml ]] ||
+					add "$name:$n" job-uses "a job may call only ./.github/workflows/gcp-vm-run.yml"
+			fi
 			if [[ $line =~ ^[[:space:]]*permissions:[[:space:]]*(#.*)?$ ]]; then
 				in_perm=1
 			elif [[ $line =~ ^[[:space:]]*permissions: ]]; then
@@ -1088,6 +1173,9 @@ for f in .github/workflows/*.yml .github/workflows/*.yaml; do
 		done
 	done <"$f"
 done
+# spec 021: nothing but the reviewed workflow names the tailnet, and it equals its golden copy
+walk_tailnet .github scripts actions
+check_golden_files .github/workflows/opi-health.yml tests/golden/opi-health.yml
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
 	fail=1
@@ -3865,6 +3953,6 @@ done
 
 ((st_fail)) && fail=1
 if ((!fail)); then
-	echo "ok repo: $jobs jobs pinned to dilu-runner, only BWS_ACCESS_TOKEN used, fixtures passed"
+	echo "ok repo: $jobs jobs pinned to dilu-runner, only BWS_ACCESS_TOKEN and TAILNET_BWS_ACCESS_TOKEN allowed, fixtures passed"
 fi
 exit "$fail"

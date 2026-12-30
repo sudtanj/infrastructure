@@ -18,6 +18,11 @@ promise of support or stable interfaces.
 - A step that needs secrets MUST load them through `dilu-env`, list the keys it needs in
   `DILU_KEYS`, and set `BWS_ACCESS_TOKEN` on that step only, never on the job.
 - Moving to a new dilu-runner digest is one change that updates every pin together.
+- The only job that may join the tailnet is the one in `.github/workflows/opi-health.yml`, which MUST
+  equal `tests/golden/opi-health.yml`. Changing it means changing both files in one reviewed pull request.
+  `tests/repo.sh` proves that the two match and that no other workflow, script or action names the tailnet
+  switch or its token; review judges the content of the golden file. A joined step keeps Loki shipping on,
+  workflow text holds no tailnet name or address, and a self-hosted runner's repository never gets the token.
 - Exception: the jobs of `.github/workflows/docker-images.yml` (`build` and `publish`) run without a job
   container, on a GitHub-hosted runner, because dilu-runner has no Docker daemon or git. Every action is
   pinned by commit SHA, every checkout sets `persist-credentials: false`, permissions are `contents: read`
@@ -37,18 +42,21 @@ promise of support or stable interfaces.
 Rationale: one small, known image makes every job reproducible and keeps secret handling in one
 audited place, whichever CI vendor runs it.
 
-### II. One CI Secret
+### II. CI Secrets
 
-- The CI vendor holds exactly one secret: `BWS_ACCESS_TOKEN`, the access token of a Bitwarden
-  Secrets Manager machine account. Every other secret and setting comes from Bitwarden at run
-  time, by key.
+- The CI vendor holds `BWS_ACCESS_TOKEN`, the access token of a Bitwarden Secrets Manager machine
+  account, and `TAILNET_BWS_ACCESS_TOKEN`, the token of a second, read-only machine account for the
+  tailnet. Every other secret and setting comes from Bitwarden at run time, by key.
+- `TAILNET_BWS_ACCESS_TOKEN` MUST be stored only as a secret of the `tailnet` environment, whose custom
+  branch policy lists `main` only. Only the joined job (Principle I) may read it. The reason: any pull
+  request from the same repository can use a repository secret.
 - Each pipeline MUST use its own machine account, read-only and scoped to the secrets the job
   needs.
 - A secret MUST NOT be committed in any file, including examples, fixtures and specs. Docs name
   a secret by its Bitwarden key, never by value.
 
-Rationale: a public repo can show its whole setup only if every value lives outside it, and one
-token means one value to rotate and audit.
+Rationale: a public repo can show its whole setup only if every value lives outside it, and each CI
+token means one more value to rotate and audit.
 
 ### III. Nothing Private in Public Logs
 
@@ -136,4 +144,4 @@ every push.
   Complexity Tracking entry blocks merge.
 - Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 1.5.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-27
+**Version**: 2.0.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-30
