@@ -22,13 +22,13 @@ A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runne
 
 **Secrets**: `TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?`, plus the `DILU_LOKI_*` keys that `dilu-env` reads itself.
 
-**Primary Dependencies**: `dilu-ssh` (dilu `docs/plans/dilu-ssh/plan.md`, commit `ea5a864`) and the `DILU_TAILNET` join (dilu pull request 8). Neither is released.
+**Primary Dependencies**: `dilu-ssh` (dilu `docs/plans/dilu-ssh/plan.md`, commit `41b6eac`) and the `DILU_TAILNET` join (dilu pull request 8). Neither is released.
 
 **Storage**: none. **Testing**: `tests/opi-health.sh` (new) and `tests/repo.sh`, run by `ci.yml`.
 
 **Target Platform**: GitHub Actions; the device is Linux with bash.
 
-**Constraints**: job limit 5 minutes, device script limit 60 s, `dilu-ssh` connect 10 s and handshake 15 s, one login attempt.
+**Constraints**: job limit 5 minutes, device script limit 60 s, `dilu-ssh` connect 10 s per attempt and 30 s in total, handshake 15 s, one login attempt. Worst case inside the job: join 60 s, connect 30 s, handshake 15 s, session setup 15 s, script 65 s, about 3 minutes, which leaves about 2 minutes of the 5 for the image pull, checkout, secret load, Loki flush, logout and cleanup. The approval wait does not count. 5 minutes stays.
 
 ## Constitution Check
 
@@ -52,6 +52,8 @@ A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runne
 | Field patterns | Written twice, in `health.sh` and the job block; one test feeds the script's output through the block | A shared file that would have to be sent or parsed |
 | Host key | Required: `OPI_SSH_HOST_KEY` mapped to `DILU_SSH_HOST_KEY` | No pin: in userspace mode tailscale's SOCKS proxy dials a non-peer address outside the tunnel, and the revised `dilu-ssh` refuses to run without one |
 | Password input | Assignment prefix on the `dilu-ssh` call; `dilu-env` does not load `DILU_*` names from Bitwarden | A `--password-env` flag: rejected by dilu |
+| First dispatch | A boolean input `probe` runs `true` on the Pi instead of the script, so the owner can see whether the console shows the fields' route (Loki only) before any field exists | A written manual check alone: the first dispatch would already print the fields if the Loki keys were unreadable |
+| Checkout bumps | `[golden]` ignores the SHA and version comment on the one `actions/checkout` line; `sha-pin` still requires a 40-character SHA | Byte for byte on that line: every Dependabot bump would be red |
 | Device script limit | `timeout -k 5 60 bash -s`, plus `timeout 10` on each `docker` and `tailscale` call | Outer limit only: one hung Docker daemon would lose every field |
 
 ## Project Structure
@@ -66,7 +68,7 @@ A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runne
 | `CLAUDE.md`, `README.md` | Secrets rule and `scripts/opi/` | A |
 | `.github/workflows/{ci,gcp-vm-run,docker-images}.yml`, `README.md` | Digest; `dilu-ssh` check in `ci.yml` | B |
 | `.github/workflows/opi-health.yml`, `tests/golden/opi-health.yml` | New, identical | C |
-| `README.md`, `CLAUDE.md`, constitution tool list | `opi-health` section, `dilu-ssh` in the image tools | C |
+| `README.md`, constitution tool list | `opi-health` section, `dilu-ssh` in the image tools | C |
 
 No `research.md`, `data-model.md`, `contracts/` or `quickstart.md`: there is no stored data, the contracts are below and the README holds the live steps.
 
@@ -93,7 +95,9 @@ The `\|` above is Markdown escaping; the code uses `|`. `containers` uses `docke
 DILU_SSH_PASSWORD=... DILU_SSH_HOST_KEY=... dilu-ssh --host IP [--port P] --user U --command CMD < script
 ```
 
-Both variables are required; the pin is one `authorized_keys` line. Exit: 0 to 199 is the remote status; 200 usage (also a missing pin), 201 auth, 202 hostkey, 203 tunnel, 204 ssh, 205 status (also a remote 200 to 255), 206 lost, 207 internal. A run is a result only on exit 0 to 199 with no `dilu-ssh: error[` or `dilu-ssh: interrupted` line. The job is green only on exit 0, which is stricter, so it does not read stderr. `health.sh` itself exits 0 (dilu asks for 0 to 63); the wrapping `timeout` gives 124 or 137, which count as failures.
+Both variables are required; the pin is one `authorized_keys` line. Exit: 0 to 199 is the remote status; 200 usage (also a missing pin), 201 auth, 202 hostkey, 203 tunnel, 204 ssh, 205 status (also a remote 200 to 255), 206 lost, 207 internal. Each connect attempt has 10 s and is retried 2 s apart for up to 30 s. A run is a result only on exit 0 to 63 with no `dilu-ssh: error[` or `dilu-ssh: interrupted` line. The job is green only on exit 0, which is stricter. `health.sh` exits 0; the wrapping `timeout` gives 124 or 137, which count as failures. The step needs `--user 0 --cap-add=NET_ADMIN --device=/dev/net/tun` (TUN; dilu's default example is proxy mode, which this job rejects).
+
+Host prerequisites on the Pi: Tailscale SSH off (or `sshd` on another port), `PasswordAuthentication yes`, and a distinctive non-root user name, because `dilu-env` masks values of 4 characters or more and a common name would mangle tool lines.
 
 ## Steps and briefs
 
@@ -111,28 +115,28 @@ Constitution (MAJOR, 1.5.0 to 2.0.0):
 
 `plan-template.md`: the gate row reads "II. Only the CI secrets Principle II names".
 
-`README.md` and `CLAUDE.md`: state the two-secret rule where they say CI holds one. Do not say a workflow exists.
+`README.md` and `CLAUDE.md`: state the two-secret rule where they say CI holds one. Do not say a workflow exists. This is the only step that edits `CLAUDE.md`: also add `scripts/opi/` beside `scripts/gcp-vm/` as scripts that use the target's own tools, and write the image tool list so that `dilu-ssh` applies once the pinned image has it.
 
 `tests/repo.sh` rules (tags in brackets). "The workflow" is `.github/workflows/opi-health.yml`:
 
-1. `[tailnet-name]`: walk every file under `.github`, `scripts` and `actions` (when present), except the workflow. A file whose lowercased text holds `dilu_tailnet` or `tailnet_bws_access_token` fails.
+1. `[tailnet-name]`: walk `.github`, `scripts` and `actions` (when present) recursively with `shopt -s nullglob dotglob`, skipping symlinks, as `walk` in `tests/public.sh` does, except the workflow. A file whose lowercased text holds `dilu_tailnet` or `tailnet_bws_access_token` fails.
 2. `[tailnet-env]`: in every workflow, each non-comment line outside block scalars that holds `environment` (any case) must be `environment: vm` or `environment: docker-hub` (trailing comment allowed). The workflow may also use `environment: tailnet`. Every other form fails, block, flow, quoted and expression forms included.
 3. `[secrets]`: replace the `re_secret` loop (lines 618-624). Per non-comment line, block scalars included: remove the exact text `secrets.BWS_ACCESS_TOKEN` when no word character follows it; in the workflow also `secrets.TAILNET_BWS_ACCESS_TOKEN`; in `gcp-vm-tailscale-update.yml` also a line that is only `secrets: inherit`. If the lowercased rest still holds `secrets` as a word, fail. This rejects `secrets: inherit` elsewhere, `secrets[...]`, `toJSON(secrets)` and any case variant. The one `inherit` exception exists because `check_tsu` requires it.
 4. `[job-uses]`: a job-level `uses:` must be `./.github/workflows/gcp-vm-run.yml`.
-5. `[golden]`: when the workflow exists, `tests/golden/opi-health.yml` must exist and match byte for byte. Compare with `mapfile -d ''` on both files (`$(<file)` drops trailing newlines). An absent workflow passes, with or without the golden file.
+5. `[golden]`: when the workflow exists, `tests/golden/opi-health.yml` must exist and match. Read each file with `mapfile -d ''` (`$(<file)` drops trailing newlines), then in both strings replace the first match of `actions/checkout@[0-9a-f]{40} # v[0-9]+(\.[0-9]+)*` with a fixed word and compare exactly. Dependabot bumps that line in the workflow only; `sha-pin` still checks its form. An absent workflow passes, with or without the golden file.
 6. `[old-image]`: the workflow must not contain `cd825a668a96`, the digest from before dilu's tailnet join.
 
-Put the logic in small functions that take name and text (or two paths), so fixtures can call them. Fixtures, in the style of `base` and `mutate`: each name in upper, lower and mixed case in a workflow, a script and an action file, and in a comment; `environment: tailnet`, `"tailnet"`, block `name: tailnet`, flow map, `${{ 'tailnet' }}`, all outside the workflow; `secrets.OTHER`, `SECRETS.OTHER`, `secrets['X']`, `toJSON(secrets)`, `secrets: inherit` in another file; a job-level `uses:` of another path; golden equal (pass), one byte changed, extra trailing newline, golden missing, workflow absent (pass); the old digest. All existing fixtures and real files still pass. Change `**Version**: 1.5.0` (line 1067) to `**Version**: 2.0.0`, add `TAILNET_BWS_ACCESS_TOKEN` to that list, and fix the header comment and the final `ok repo:` message that name only one secret.
+Put the logic in small functions that take strings, so fixtures can call them without files: `dilu-runner` has no `mkdir` or `rm`. The golden function takes both texts and whether each file exists. Fixtures, in the style of `base` and `mutate`: each name in upper, lower and mixed case in a workflow, a script and an action file, and in a comment; `environment: tailnet`, `"tailnet"`, block `name: tailnet`, flow map, `${{ 'tailnet' }}`, all outside the workflow; `secrets.OTHER`, `SECRETS.OTHER`, `secrets['X']`, `toJSON(secrets)`, `secrets: inherit` in another file; a job-level `uses:` of another path; golden equal (pass), another checkout SHA and version (pass), a checkout tag instead of a SHA (fail), one byte changed elsewhere, extra trailing newline, golden missing, workflow absent (pass); the old digest. All existing fixtures and real files still pass. Change `**Version**: 1.5.0` (line 1067) to `**Version**: 2.0.0`, add `TAILNET_BWS_ACCESS_TOKEN` to that list, and fix the header comment and the final `ok repo:` message that name only one secret.
 
 **Acceptance**: AC-013, AC-014. CI green.
 
 ### Step 2 (PR A): health script and its tests
 
-**Goal**: a read-only script that prints the six field lines. **Files**: `scripts/opi/health.sh`, `tests/opi-health.sh`, `CLAUDE.md` (add `scripts/opi/` beside `scripts/gcp-vm/` as scripts that use the target's own tools). Read `scripts/gcp-vm/tailscale.sh` (header and `main`) and `tests/gcp-vm-init.sh` (stub technique). The field table is the contract. The script must not contain the tailnet names rule 1 bans.
+**Goal**: a read-only script that prints the six field lines. **Files**: `scripts/opi/health.sh`, `tests/opi-health.sh`. Read `scripts/gcp-vm/tailscale.sh` (header and `main`) and `tests/gcp-vm-init.sh` (stub technique). The field table is the contract. The script must not contain the tailnet names rule 1 bans.
 
 `health.sh`:
 - Only comments, `main()` and `main </dev/null` at the top level, so a truncated copy is a syntax error and no child reads the script from stdin.
-- `set -uo pipefail` (no `-e`), `LC_ALL=C`. Every value goes through one `emit NAME VALUE PATTERN` that prints `unavailable` when the value is empty, over 80 characters or does not match. Emit in table order. Exit 0 even with `unavailable` fields.
+- The first lines inside `main` are `set -uo pipefail` (no `-e`) and `LC_ALL=C`, followed by the definition of `emit NAME VALUE PATTERN`, so that nothing but comments, `main` and its call is at the top level. Every value goes through `emit`, which prints `unavailable` when the value is empty, over 80 characters or does not match. Emit in table order. Exit 0 even with `unavailable` fields.
 - `docker` and `tailscale` calls run under `timeout 10`, stderr to `/dev/null`. `containers` is `unavailable` when either `docker ps` fails.
 - Tailscale: try `tailscale status --json --peers=false`, then `docker exec tailscale tailscale status --json --peers=false`; stop at the first answer whose `BackendState` is `Running`, else keep the first parsed one. `online` comes from `"Online": true|false`.
 - No `sudo`, no file write, no redirection to a file other than `/dev/null`.
@@ -149,6 +153,15 @@ Cases: all six present; per field, command failing, missing and unexpected outpu
 
 **Files**: put the new digest (`<NEW_DILU_DIGEST>`) at every pin in one commit: `ci.yml` (two), `gcp-vm-run.yml`, `docker-images.yml` (`DILU_RUNNER`), `README.md`. Add to the `ci.yml` test job, after the `dilu-gcp-ssh` check, the same check for `dilu-ssh` (no arguments, expect 200). Nothing else.
 
+Read the released digest with a registry query, no docker needed. `<sha>` is the full dilu `main` commit of the release run:
+
+```bash
+t=$(wget -qO- 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:sudtanj/dilu-runner:pull' | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+wget -S -O /dev/null --header "Authorization: Bearer $t" \
+  --header 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+  https://registry-1.docker.io/v2/sudtanj/dilu-runner/manifests/sha-<sha> 2>&1 | grep -i docker-content-digest
+```
+
 **Acceptance**: FR-004, AC-015. CI green. After merge, `vm-setup` on `main` is green.
 
 ### Step 4 (PR C): workflow, golden file and job tests
@@ -160,6 +173,11 @@ name: opi-health
 
 on:
   workflow_dispatch:
+    inputs:
+      probe:
+        description: Log in and run true instead of the health script
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -188,6 +206,7 @@ jobs:
           BWS_ACCESS_TOKEN: ${{ secrets.TAILNET_BWS_ACCESS_TOKEN }}
           DILU_TAILNET: "1"
           DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?"
+          OPI_PROBE: ${{ inputs.probe }}
         run: |
           [[ -z ${TAILSCALE_OAUTH_CLIENT_SECRET:-} ]] || { echo "opi-health: this image did not join the tailnet"; exit 1; }
           fail() { echo "opi-health: $1"; exit 1; }
@@ -201,16 +220,28 @@ jobs:
           port=${OPI_SSH_PORT:-22}
           [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || fail "OPI_SSH_PORT is not a port number"
           [[ -n ${OPI_SSH_HOST_KEY:-} ]] || fail "OPI_SSH_HOST_KEY is empty"
+          cmd='timeout -k 5 60 bash -s'
+          [[ ${OPI_PROBE:-} != true ]] || cmd=true
           pw=$OPI_SSH_PASSWORD
           unset OPI_SSH_PASSWORD
           exec {fd}< <(DILU_SSH_PASSWORD=$pw DILU_SSH_HOST_KEY=$OPI_SSH_HOST_KEY dilu-ssh --host "$OPI_TAILSCALE_IP" \
-            --port "$port" --user "$OPI_SSH_USER" --command 'timeout -k 5 60 bash -s' < scripts/opi/health.sh 2>/dev/null)
+            --port "$port" --user "$OPI_SSH_USER" --command "$cmd" < scripts/opi/health.sh 2>&1)
           pid=$!
           out=
           IFS= read -r -N 8192 -u "$fd" out || true
           while IFS= read -r -N 4096 -u "$fd" _; do :; done
           rc=0
           wait "$pid" || rc=$?
+          if ((rc >= 200 && rc <= 207)); then
+            re='^dilu-ssh: error\[[a-z]+\]: [A-Za-z0-9_ -]{1,100}$'
+            while IFS= read -r line; do
+              if [[ $line =~ $re ]]; then echo "$line"; fi
+            done <<<"$out"
+          fi
+          if [[ $cmd == true ]]; then
+            echo "opi-health: probe, dilu-ssh exit $rc"
+            exit "$rc"
+          fi
           n='[0-9]{1,9}'
           declare -A got=() pat=(
             [kernel]='^Linux [0-9]+\.[0-9]+\.[0-9]+([-+][a-z0-9]{1,16}){0,3}\+? (aarch64|armv[0-9]+l|x86_64)$'
@@ -258,19 +289,23 @@ jobs:
           if ((n)); then read -r -t 15 <> <(:) || true; fi
 ```
 
-The bounded read keeps at most 8192 characters and drains the rest, so `dilu-ssh` is not killed by a closed pipe and its exit status survives.
+The bounded read keeps at most 8192 characters and drains the rest, so `dilu-ssh` is not killed by a closed pipe and its exit status survives. Stdout and stderr share the pipe. The only stderr printed is a `dilu-ssh: error[class]:` line on exit 200 to 207, with its detail limited to letters, digits, `_`, space and `-`, so that device text cannot ride on it.
 
 Job tests, appended to `tests/opi-health.sh`: extract the first `run: |` block from the golden file, dedent it, run it with `bash --noprofile --norc -euo pipefail` from the repository root with a stubbed `dilu-ssh` that logs each call, its arguments, the two `DILU_SSH_*` variables, whether `OPI_SSH_PASSWORD` is still set, and its stdin. Use marker values.
 
 Cases: success, with stdin equal to `health.sh`, and `OPI_SSH_PASSWORD` unset in the call; `health.sh` output under the step 2 stubs passes unchanged; `TAILSCALE_OAUTH_CLIENT_SECRET` set gives the "did not join" line and no call; `ALL_PROXY` and `all_proxy` set fail with no call; exit 200, 201, 202, 203, 205 and 124 with all six lines still fail, one call each, no password or user in output; address edges `100.63.255.255` fail, `100.64.0.0` pass, `100.127.255.255` pass, `100.128.0.0` fail, leading zero, 256, a name, empty, trailing newline; users with uppercase, space, leading `-`, 33 characters; ports 0, 1, 65535, 65536, `022`, text; port absent and empty give `--port 22`; empty host key fails with no call; a banner, host name, address, email, duplicate field, unknown field, over-long value and stderr sentinel never appear; a line over 120 characters, output over 8192 characters and over 40 lines are cut and the run still reports `rc`; each field missing fails and names it; each required field `unavailable` fails; `containers` and `tailscale` `unavailable` pass.
 
+Probe and error cases: `OPI_PROBE=true` sends `--command true`, prints only the probe line (and any tool error line) and exits with the status; `false` and unset run the script; a `dilu-ssh: error[tunnel]:` line with exit 203 is printed; the same line with exit 1 is not; a detail holding a dot or a quote is not.
+
+Golden assertions, each an exact whole line in the golden file: the `if:` line; `    environment: tailnet`; `    timeout-minutes: 5`; `      cancel-in-progress: false`; the `dilu-env` `shell:` line; the `DILU_KEYS` line. The last `run: |` block must equal the cleanup text, held in the test as a literal copied from the dilu README.
+
 **Acceptance**: AC-002, 003, 005, 006, 007, 009, 010, 016. CI green, which includes the golden match.
 
 ### Step 5 (PR C): docs
 
-**Files**: `README.md`, `CLAUDE.md`, the constitution's tool list (add `dilu-ssh`).
+**Files**: `README.md` and the constitution's tool list (add `dilu-ssh`; no version bump).
 
-README: an `opi-health` section with what it reports (and that `unavailable` means unknown), how to run it and approve it, where to read the output (Loki, by the run id the console prints), the whole owner setup from the spec, exit codes (1 check failed; `dilu-ssh` 124, 200 to 207), how to change the workflow (both files in one pull request), revocation from the dilu README, the rollback runbook below, and the spec's risks.
+README: an `opi-health` section with what it reports (and that `unavailable` means unknown), how to run it and approve it (first with `probe` ticked), where to read the output (Loki, by the run id the console prints), the whole owner setup from the spec including the host prerequisites, exit codes (1 check failed; `dilu-ssh` 124, 200 to 207), how to change the workflow (both files in one pull request), revocation from the dilu README, the rollback runbook below, and the spec's risks.
 
 **Acceptance**: FR-018, AC-015.
 
@@ -279,7 +314,7 @@ README: an `opi-health` section with what it reports (and that `unavailable` mea
 1. CI green on each of the three pull requests.
 2. On PR C, apply to a scratch copy: a one-byte workflow edit, a second workflow naming `DILU_TAILNET`, the old digest. Read the failure tags.
 3. Review the golden file line by line against spec FR-002 and FR-003; the guard does not judge it.
-4. Live, after owner setup: confirm the console shows "output goes to Grafana Loki only"; AC-001 (six fields, under 3 minutes after approval); AC-002 (dispatch from a branch starts no step); AC-004 (Pi off); AC-005 (wrong password, then restore); a wrong pin gives 202; AC-012 (cancel, no `tag:ci` device left).
+4. Live, after owner setup: first dispatch with `probe` ticked, confirm the console shows "output goes to Grafana Loki only" and no `opi-health:` line, and find the probe line in Loki. Then AC-001 (six fields, under 3 minutes after approval); AC-002 (dispatch from a branch starts no step); AC-004 (Pi off); AC-005 (wrong password, then restore); a wrong pin gives 202; AC-012 (cancel, no `tag:ci` device left).
 5. Read console and Loki output for any value FR-012 bans (SC-003). Compare containers, services and packages on the Pi before and after (SC-005).
 
 | AC | Test |
@@ -320,24 +355,24 @@ README: an `opi-health` section with what it reports (and that `unavailable` mea
 
 ## Invariants for property tests
 
-1. For any device output, every line the job prints is a fixed message or a field line that matches the table.
+1. For any device output, every line the job prints is a fixed message, a field line that matches the table, or a tool error line that matches its pattern.
 2. For any input values, no printed line contains the password, user, port or address.
 3. `dilu-ssh` is called at most once, never when a check fails, and never sees `OPI_SSH_PASSWORD`.
-4. The run is green exactly when the status is 0, all six lines arrived and the four required ones are not `unavailable`.
+4. A run without `probe` is green exactly when the status is 0, all six lines arrived and the four required ones are not `unavailable`.
 5. No address outside `100.64.0.0/10` reaches `dilu-ssh`.
 6. For any device command behaviour, `health.sh` prints six lines, each matching or `unavailable`, and exits 0.
-7. Any one-byte change to the workflow alone makes `repo.sh` fail.
+7. Any one-byte change to the workflow alone, outside the checkout ref, makes `repo.sh` fail.
 
 ## Edge cases (feiyi-edge-cases)
 
 | Group | Answer |
 |---|---|
-| Inputs | Applies: empty, missing and malformed keys, 80/81 characters, duplicate, unknown and flooding output (job cases). No workflow inputs |
+| Inputs | Applies: empty, missing and malformed keys, 80/81 characters, duplicate, unknown and flooding output, the `probe` boolean (job cases) |
 | State | Applies: a rerun is safe; nothing is written on the device or runner. A dropped stream cannot run a partial script (`main`). No migration |
-| Time and concurrency | Applies: join 60 s, connect 10 s, handshake 15 s, command 10 s, script 60 s, job 5 min; one concurrency group. Clocks: N/A |
+| Time and concurrency | Applies: join 60 s, connect 30 s in total, handshake 15 s, command 10 s, script 60 s, job 5 min (budget under Technical Context); one concurrency group. Clocks: N/A |
 | Resources | Applies: a full disk is reported; the job keeps at most 8192 characters of device output |
 | Permissions and trust | Applies: environment secret, `main` only, reviewer approval, golden guard, pinned host key, device output untrusted |
-| UI | N/A: no run form |
+| UI | The run form has one checkbox with a description; no other UI |
 
 ## Rollout and rollback
 
@@ -345,11 +380,11 @@ README: an `opi-health` section with what it reports (and that `unavailable` mea
 2. Merge PR A.
 3. After dilu publishes: merge PR B. It changes the image of `vm-setup`, `gcp-vm-run` and the weekly Tailscale update, and starts an image build and publish. Watch those runs.
 4. Owner setup (spec).
-5. Merge PR C, dispatch once, confirm the Loki-only line and read the six fields.
+5. Merge PR C. Dispatch with `probe` ticked, confirm the Loki-only line, then dispatch without it and read the six fields in Loki.
 
 Rollback:
 1. To stop the check: disable `opi-health`, then revoke the CI account's read access. Do not delete the OAuth secret; the VM uses it.
-2. To pin any digest older than the post-#8 floor: delete `.github/workflows/opi-health.yml` in the same commit. An older image ignores `DILU_TAILNET` and exports the OAuth secret to the step. The golden file and tests may stay.
+2. To pin any digest older than the post-#8 floor: in the same commit, delete `.github/workflows/opi-health.yml` and remove PR B's `dilu-ssh` presence check from `ci.yml`. An older image ignores `DILU_TAILNET`, exports the OAuth secret to the step and has no `dilu-ssh`. The golden file and tests may stay.
 3. A bad image newer than the floor: re-pin in the workflow and the golden file together with the other pins.
 
 ## Assessments
@@ -368,6 +403,7 @@ Finding IDs and subjects as the lead relayed them; the lead confirmed this list 
 | Security S6, S8 and nits: `health.sh` and the job | Narrower kernel suffix with address, MAC and host name cases; bounded read that keeps the exit status; `[[ -v pat[$k] ]]`; password moved to a local and unset; `ALL_PROXY` fails; spec states `unavailable` is unknown; `scripts/opi/` added to `CLAUDE.md` |
 | Devops and security: rest of owner setup | Spec "Owner setup": custom `main`-only policy, ACL backup, grants and tests, dedicated account, Loki line, device removal |
 | Constitution | Only the joined job may read the token; the environment has a custom `main`-only policy |
+| Critic on `07b4984` | Checkout ref ignored by `[golden]`; `probe` input and Loki risk reworded; repinned to `41b6eac` with host prerequisites; rollback also removes the `ci.yml` check; golden assertions; brief nits |
 
 Two departures from the relayed instructions:
 
@@ -385,7 +421,8 @@ Two departures from the relayed instructions:
 ## Open risks
 
 - Neither the join nor `dilu-ssh` is released. A change there changes PR C's golden file.
-- Accepted: a one-word lowercase host name used as a kernel release suffix passes the pattern, because it looks like a platform tag. Acceptable because Loki shipping is required, so the fields go to Loki and not the public console.
+- The job cannot check that Loki shipping is on: the command never sees the `DILU_LOKI_*` keys. If the tailnet account cannot read all three, the fields are printed in the public console. Owner setup and the `probe` dispatch are the controls, and both are manual.
+- Accepted: a one-word lowercase host name used as a kernel release suffix passes the pattern, because it looks like a platform tag. It is acceptable while Loki shipping is on, which the owner setup requires.
 - `tailscale status` inside a `tailscale` container may not find its socket; the field then reads `unavailable`. Not checked on the device.
-- With Loki keys set, the fields reach Loki and not the console.
+- With Loki shipping on, the fields reach Loki and not the console.
 - A branch can edit the workflow, the golden file and the guard together. Review and the environment policy are the controls.
