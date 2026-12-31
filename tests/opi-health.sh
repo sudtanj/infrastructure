@@ -674,14 +674,36 @@ for v in 1 65535 ""; do
 	called $'arg --port\narg '"${v:-22}"
 done
 
-t "job: empty host key"
-jreset
+ula=fd7a:115c:a1e0
+nokey() {
+	jreset
+	unset 'E[OPI_SSH_HOST_KEY]'
+	E[OPI_TAILSCALE_IP]=$1
+}
+for v in "$ip" "$net.64.0.0" "$net.127.255.255" "$net.100.99.255" "$net.100.101.0" "$ula::1" "$ula:ab12:4843:cd96:6265:6667"; do
+	t "job: no host key, address $v accepted"
+	nokey "$v"
+	jrun
+	expect 0 "$good"
+	called "arg $v"
+	called "key "
+done
+t "job: empty host key is no host key"
+nokey "$ip"
 E[OPI_SSH_HOST_KEY]=
-refused "OPI_SSH_HOST_KEY is empty"
-t "job: no host key"
+jrun
+expect 0 "$good"
+called "key "
+for v in "$net.63.255.255" "$net.128.0.0" "$net.100.100.0" "$net.100.100.100" "$net.100.100.255" "$lan" \
+	"fd7a:115c:a1e1::1" "fe80::1" "$ula::1"$'\n' "$ula::g" opi-host ""; do
+	t "job: no host key, address '$v' refused"
+	nokey "$v"
+	refused "OPI_SSH_HOST_KEY is unset and OPI_TAILSCALE_IP is not a Tailscale address"
+done
+t "job: with a host key an IPv6 address is refused"
 jreset
-unset 'E[OPI_SSH_HOST_KEY]'
-refused "OPI_SSH_HOST_KEY is empty"
+E[OPI_TAILSCALE_IP]=$ula::1
+refused "OPI_TAILSCALE_IP is not a tailnet IPv4 address"
 
 t "job: device text is dropped"
 jreset
@@ -831,7 +853,7 @@ for l in "    if: github.ref == 'refs/heads/main' && contains(fromJSON('[\"push\
 	'          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}' '          DILU_TAILNET: "1"' \
 	'          OPI_PROBE: ${{ inputs.probe }}' \
 	'        shell: dilu-env bash --noprofile --norc -euo pipefail {0}' \
-	'          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?"'; do
+	'          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"'; do
 	found=0
 	for g in "${G[@]}"; do [[ $g != "$l" ]] || found=1; done
 	((found)) || bad "golden file lacks the line: $l"

@@ -17,9 +17,9 @@ Evidence:
 - This repository has no path to the device. `gcp-vm-run` reaches one GCP VM through `dilu-gcp-ssh`, which speaks IAP and nothing else.
 - `infrastructure-tools` reaches the device with `orangepi-bash-script-runner.yaml`. That workflow runs on a bare hosted runner, installs Tailscale and `sshpass` there, keeps its values as GitHub secrets and turns host key checking off. Constitution principles I and II and `tests/repo.sh` reject each of these here.
 - Dilu is adding the two missing parts: a tailnet join inside `dilu-env` (`DILU_TAILNET=1`) and a password SSH client (`dilu-ssh`).
-- The owner already keeps `OPI_TAILSCALE_IP`, `OPI_SSH_USER`, `OPI_SSH_PASSWORD` and the optional `OPI_SSH_PORT` in Bitwarden, and adds `OPI_SSH_HOST_KEY`, the Pi's SSH host key.
+- The owner already keeps `OPI_TAILSCALE_IP`, `OPI_SSH_USER`, `OPI_SSH_PASSWORD` and the optional `OPI_SSH_PORT` in Bitwarden. `OPI_SSH_HOST_KEY`, the Pi's SSH host key, is optional.
 
-**Announcement.** Start `opi-health` from the Actions tab. A job in `dilu-runner` joins your tailnet, checks the Orange Pi's pinned host key, logs in with its password, and reports kernel, uptime, root disk, memory, container counts and Tailscale state. It changes nothing on the device and prints no address, name or account. When the run is green, CI reached the Pi and collected the kernel, uptime, disk and memory. `containers` or `tailscale` reading `unavailable` means unknown, not healthy.
+**Announcement.** Start `opi-health` from the Actions tab. A job in `dilu-runner` joins your tailnet, checks the Orange Pi's host key when you stored one, logs in with its password, and reports kernel, uptime, root disk, memory, container counts and Tailscale state. It changes nothing on the device and prints no address, name or account. When the run is green, CI reached the Pi and collected the kernel, uptime, disk and memory. `containers` or `tailscale` reading `unavailable` means unknown, not healthy.
 
 This is a hypothesis: a manual CI run is a useful way for the owner to check the Pi. Success Criteria say how we measure it.
 
@@ -32,16 +32,17 @@ This is a hypothesis: a manual CI run is a useful way for the owner to check the
 - The first script is a read-only health check: `uname`, uptime, disk, memory, a Docker container count and the device's own Tailscale status.
 - The owner grants `tag:ci` access to the device's tailnet IP on `tcp:22`.
 - The job runs in `dilu-runner`, joins with `DILU_TAILNET=1` and `TAILSCALE_OAUTH_CLIENT_SECRET`, uses TUN mode, sits in its own job and has the dilu cleanup step.
-- Login goes through the image's `dilu-ssh --host IP [--port P] --user U --command CMD`, which reads `DILU_SSH_PASSWORD` and the required pin `DILU_SSH_HOST_KEY` (dilu `docs/plans/dilu-ssh/plan.md`, commit `41b6eac`).
+- Login goes through the image's `dilu-ssh --host IP [--port P] --user U --command CMD`, which reads `DILU_SSH_PASSWORD` and the pin `DILU_SSH_HOST_KEY` (optional for a Tailscale address since 2026-12-31) (dilu `docs/plans/dilu-ssh/plan.md`, commit `41b6eac`).
 - The job never runs for a pull request. It runs from `main` only.
 
 ### Session 2026-12-31 (owner decision)
 
 - The job uses the repository secret `BWS_ACCESS_TOKEN`, names no environment and needs no approval. Any workflow that can read `BWS_ACCESS_TOKEN` can read the Pi credentials; the owner accepted this on 2026-12-31.
+- The host key pin is optional. Without `OPI_SSH_HOST_KEY`, the tailnet's WireGuard peer identity authenticates the Pi. This replaces the required pin decided on 2026-12-30 (owner decision 2026-12-31).
 
 ### Session 2026-12-30 (lead decisions after the devops and security review)
 
-- The host key pin is required, as `OPI_SSH_HOST_KEY`. In userspace mode tailscale's SOCKS proxy dials a non-peer address outside the tunnel.
+- The host key pin is required, as `OPI_SSH_HOST_KEY` (replaced on 2026-12-31, see above). In userspace mode tailscale's SOCKS proxy dials a non-peer address outside the tunnel.
 - The work ships as three pull requests: rules and health script; image digest and a `dilu-ssh` check; workflow and README section.
 - The guard is a name allow-list plus a golden copy of the one joined workflow. It replaces the per-rule checks and the wider "joined job" scope below.
 - No push trigger and no thresholds.
@@ -112,8 +113,8 @@ A later edit that would give an unsafe job the tailnet fails `tests/repo.sh` bef
 | Wrong password or user | One attempt, red run. The job does not retry, so the device's login limiter is not tripped. |
 | Tailnet join fails | `dilu-env` exits 69 and the script does not run. The dilu README lists what to check. |
 | ACL denies, or the SSH port is not the granted one | Looks like an offline Pi: the connection fails. The owner checks the grant and the port. |
-| `OPI_TAILSCALE_IP` is not a tailnet IPv4 address | The job fails before any connection and names the key. A public or LAN value would send the password outside the tailnet. |
-| Host key differs from the pin, or the Pi was reinstalled | `dilu-ssh` exits 202 before the password is sent. The owner stores the new key. |
+| `OPI_TAILSCALE_IP` is not an address FR-006 allows | The job fails before any connection and names the key. A public or LAN value would send the password outside the tailnet. |
+| Host key differs from the pin, or the Pi was reinstalled | `dilu-ssh` exits 202 before the password is sent. The owner stores the new key. Without a pin, `dilu-ssh` does not compare host keys. |
 | Old image without the tailnet join | The first line of the job sees the OAuth secret and fails. Nothing is sent. |
 | `ALL_PROXY` is set | The join is not in TUN mode. The job fails before the login. |
 | Login or a device command hangs | A device-side limit on the script and `timeout-minutes` on the job bound the run. |
@@ -139,14 +140,14 @@ A later edit that would give an unsafe job the tailnet fails `tests/repo.sh` bef
 
 - **FR-001**: `.github/workflows/opi-health.yml` MUST trigger on `workflow_dispatch` and on no other event, with one boolean input `probe`, default false, which runs `true` on the device instead of the health script.
 - **FR-002**: The workflow MUST hold one job with: the `if:` line `github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name)`, `runs-on: ubuntu-24.04`, no `environment`, `permissions: contents: read`, `timeout-minutes: 5`, a concurrency group of its own with `cancel-in-progress: false`, the digest-pinned `dilu-runner` with `options: --user 0 --cap-add=NET_ADMIN --device=/dev/net/tun`, no job-level `env`, `services`, `volumes` or `defaults`, no `${{` in a `run:` block, and only these steps: a SHA-pinned checkout with `persist-credentials: false` and no `ref` or `repository`, one joined `dilu-env` step, the cleanup step.
-- **FR-003**: The joined step MUST use `shell: dilu-env bash --noprofile --norc -euo pipefail {0}` and set `BWS_ACCESS_TOKEN` from `secrets.BWS_ACCESS_TOKEN`, `DILU_TAILNET: "1"` and `DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?"`. Its first line MUST fail the run when `TAILSCALE_OAUTH_CLIENT_SECRET` is visible to the command. The cleanup step MUST follow it directly, with the `if: always()` text from the dilu README unchanged.
+- **FR-003**: The joined step MUST use `shell: dilu-env bash --noprofile --norc -euo pipefail {0}` and set `BWS_ACCESS_TOKEN` from `secrets.BWS_ACCESS_TOKEN`, `DILU_TAILNET: "1"` and `DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"`. Its first line MUST fail the run when `TAILSCALE_OAUTH_CLIENT_SECRET` is visible to the command. The cleanup step MUST follow it directly, with the `if: always()` text from the dilu README unchanged.
 - **FR-004**: Every `dilu-runner` pin in the repository MUST move in one change, containing nothing else but a `dilu-ssh` presence check, to a released digest that has both the tailnet join and `dilu-ssh`.
 
 **Login**
 
 - **FR-005**: The job MUST reach the device only through `dilu-ssh`, MUST pass the password and the pin as `DILU_SSH_PASSWORD` and `DILU_SSH_HOST_KEY` assignments on that call and never as an argument or file, MUST unset `OPI_SSH_PASSWORD` before the call, and MUST make one login attempt per run. It MUST install nothing.
-- **FR-006**: Before connecting, the job MUST check that `ALL_PROXY` is unset, that `OPI_TAILSCALE_IP` is an IPv4 address in the Tailscale range (`100.64.0.0/10`), that `OPI_SSH_USER` matches `^[a-z_][a-z0-9_-]{0,31}$`, that the port is a number from 1 to 65535 (22 when the key is absent or empty) and that `OPI_SSH_HOST_KEY` is not empty. A failed check MUST name the variable and not its value.
-- **FR-007**: The Pi's SSH host key MUST be pinned with `OPI_SSH_HOST_KEY`, one `authorized_keys` line, and the README MUST say how to get it.
+- **FR-006**: Before connecting, the job MUST check that `ALL_PROXY` is unset, that `OPI_TAILSCALE_IP` is an IPv4 address in the Tailscale range (`100.64.0.0/10`) when `OPI_SSH_HOST_KEY` is set, or else such an address outside `100.100.100.0/24` or an address in `fd7a:115c:a1e0::/48`, that `OPI_SSH_USER` matches `^[a-z_][a-z0-9_-]{0,31}$`, that the port is a number from 1 to 65535 (22 when the key is absent or empty) and nothing more about `OPI_SSH_HOST_KEY`, which may be absent or empty. A failed check MUST name the variable and not its value.
+- **FR-007**: The job MUST pin the Pi's SSH host key when `OPI_SSH_HOST_KEY`, one `authorized_keys` line, is set, and the README MUST say how to get it. Without it, the tailnet's WireGuard peer identity authenticates the Pi.
 
 **Health script**
 
@@ -192,7 +193,7 @@ A later edit that would give an unsafe job the tailnet fails `tests/repo.sh` bef
 | AC-003 | WHEN the join fails or the image cannot join, THE SYSTEM SHALL not attempt a login and SHALL end red | Dilu's AC 7; Script |
 | AC-004 | WHEN the Pi is offline or the ACL denies the port, THE SYSTEM SHALL end red within 5 minutes and print no address | Live |
 | AC-005 | WHEN the password or the host key is wrong, THE SYSTEM SHALL call `dilu-ssh` once, end red and print neither password nor user | Script; live |
-| AC-006 | WHEN `OPI_TAILSCALE_IP` falls outside `100.64.0.0/10`, or another check in FR-006 fails, THE SYSTEM SHALL exit non-zero before calling `dilu-ssh` and name the variable | Script, including both edges of the range and ports 0, 1, 65535 and 65536 |
+| AC-006 | WHEN `OPI_TAILSCALE_IP` falls outside the ranges FR-006 allows, or another check in FR-006 fails, THE SYSTEM SHALL exit non-zero before calling `dilu-ssh` and name the variable | Script, including both edges of the range and ports 0, 1, 65535 and 65536 |
 | AC-007 | WHEN `OPI_SSH_PORT` is absent or empty, THE SYSTEM SHALL use port 22 | Script |
 | AC-008 | WHEN a device command fails, is missing or returns unexpected text, THE SYSTEM SHALL report that field as `unavailable` | Script, one case per field, with 80 and 81 character values |
 | AC-009 | WHEN a required field is `unavailable` or a field line is missing, THE SYSTEM SHALL end red and name the field; WHEN only `containers` or `tailscale` is `unavailable`, THE SYSTEM SHALL end green | Script |
@@ -221,7 +222,7 @@ A later edit that would give an unsafe job the tailnet fails `tests/repo.sh` bef
 Do all of this, and dilu's own owner setup, before the workflow merges. The `docker-hub` fix in item 4 concerns an environment that exists today and can be done at once.
 
 1. **Tailscale**: save the current policy first; restoring it is the rollback. Add `tag:ci` to `tagOwners` and to the existing OAuth client, which needs the `auth_keys` write scope. Add explicit grants and policy `tests` before removing or narrowing any rule whose source is `*`. Grant `tag:ci` the Pi's tailnet IP on `tcp:22` and nothing wider. `infrastructure-tools` runners also SSH to the Pi, so keep a grant and a test for them. Keep Tailnet Lock off.
-2. **Pi**: use a dedicated non-root account for `OPI_SSH_USER` with a distinctive name (`dilu-env` masks values of 4 characters or more) and a long password used nowhere else. `sshd` needs `PasswordAuthentication yes`. Turn Tailscale SSH off on the Pi, or run `sshd` on another port and grant that port. Do not give the account Docker access: it equals root, and the accepted OAuth risk below relies on the account being unprivileged. `containers` then reads `unavailable`. Get the host key on the Pi with `cat /etc/ssh/ssh_host_ed25519_key.pub` and store that one line as `OPI_SSH_HOST_KEY`. Run `uname -r` on the Pi and check it against the `kernel` pattern in FR-010. If you turn off node key expiry for the Pi, it stays authorized until you remove it: when it is lost, sold or reinstalled, delete it under Machines in the Tailscale admin console.
+2. **Pi**: use a dedicated non-root account for `OPI_SSH_USER` with a distinctive name (`dilu-env` masks values of 4 characters or more) and a long password used nowhere else. `sshd` needs `PasswordAuthentication yes`. Turn Tailscale SSH off on the Pi, or run `sshd` on another port and grant that port. Do not give the account Docker access: it equals root, and the accepted OAuth risk below relies on the account being unprivileged. `containers` then reads `unavailable`. To pin the host key (optional), run `cat /etc/ssh/ssh_host_ed25519_key.pub` on the Pi and store that one line as `OPI_SSH_HOST_KEY`. Run `uname -r` on the Pi and check it against the `kernel` pattern in FR-010. If you turn off node key expiry for the Pi, it stays authorized until you remove it: when it is lost, sold or reinstalled, delete it under Machines in the Tailscale admin console.
 3. **Bitwarden**: the account behind `BWS_ACCESS_TOKEN` reads the `OPI_` keys, `TAILSCALE_OAUTH_CLIENT_SECRET` and the three `DILU_LOKI_` keys.
 4. **GitHub**: the job reads the repository secret `BWS_ACCESS_TOKEN`, from `main` only, with no approval. Any workflow that can read `BWS_ACCESS_TOKEN` can read the Pi credentials; the owner accepted this on 2026-12-31. The existing `docker-hub` environment has no branch policy: limit it to `main`.
 5. **Before the first dispatch**: in Bitwarden, check that the account can read all three of `DILU_LOKI_URL`, `DILU_LOKI_USER` and `DILU_LOKI_TOKEN`. Dispatch first with `probe` ticked and confirm the console shows the `dilu-env: output goes to Grafana Loki only` line. Dispatch the health check only after that.

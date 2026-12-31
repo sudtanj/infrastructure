@@ -33,7 +33,7 @@ jobs:
         env:
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           DILU_TAILNET: "1"
-          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?"
+          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"
           OPI_PROBE: ${{ inputs.probe }}
         run: |
           [[ -z ${TAILSCALE_OAUTH_CLIENT_SECRET:-} ]] || { echo "opi-health: this image did not join the tailnet"; exit 1; }
@@ -41,18 +41,24 @@ jobs:
           LC_ALL=C
           [[ -z ${ALL_PROXY:-}${all_proxy:-} ]] || fail "ALL_PROXY is set; the join is not in TUN mode"
           o='(0|[1-9][0-9]{0,2})'
+          v4=
           [[ $OPI_TAILSCALE_IP =~ ^100\.$o\.$o\.$o$ ]] &&
-            ((BASH_REMATCH[1] >= 64 && BASH_REMATCH[1] <= 127 && BASH_REMATCH[2] <= 255 && BASH_REMATCH[3] <= 255)) ||
-            fail "OPI_TAILSCALE_IP is not a tailnet IPv4 address"
+            ((BASH_REMATCH[1] >= 64 && BASH_REMATCH[1] <= 127 && BASH_REMATCH[2] <= 255 && BASH_REMATCH[3] <= 255)) && v4=1
+          if [[ -n ${OPI_SSH_HOST_KEY:-} ]]; then
+            [[ $v4 ]] || fail "OPI_TAILSCALE_IP is not a tailnet IPv4 address"
+          else
+            # no pin: only the tailnet's WireGuard peer identity authenticates the Pi
+            [[ ($v4 && $OPI_TAILSCALE_IP != 100.100.100.*) || $OPI_TAILSCALE_IP =~ ^fd7a:115c:a1e0:[0-9a-f:]{1,24}$ ]] ||
+              fail "OPI_SSH_HOST_KEY is unset and OPI_TAILSCALE_IP is not a Tailscale address"
+          fi
           [[ $OPI_SSH_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail "OPI_SSH_USER is not a plain user name"
           port=${OPI_SSH_PORT:-22}
           [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || fail "OPI_SSH_PORT is not a port number"
-          [[ -n ${OPI_SSH_HOST_KEY:-} ]] || fail "OPI_SSH_HOST_KEY is empty"
           cmd='timeout -k 5 60 bash -s'
           [[ ${OPI_PROBE:-} != true ]] || cmd=true
           pw=$OPI_SSH_PASSWORD
           unset OPI_SSH_PASSWORD
-          exec {fd}< <(DILU_SSH_PASSWORD=$pw DILU_SSH_HOST_KEY=$OPI_SSH_HOST_KEY dilu-ssh --host "$OPI_TAILSCALE_IP" --port "$port" --user "$OPI_SSH_USER" --command "$cmd" < scripts/opi/health.sh 2>&1)
+          exec {fd}< <(DILU_SSH_PASSWORD=$pw DILU_SSH_HOST_KEY=${OPI_SSH_HOST_KEY:-} dilu-ssh --host "$OPI_TAILSCALE_IP" --port "$port" --user "$OPI_SSH_USER" --command "$cmd" < scripts/opi/health.sh 2>&1)
           pid=$!
           out=
           IFS= read -r -N 8192 -u "$fd" out || true
