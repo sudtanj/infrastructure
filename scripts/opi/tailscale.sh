@@ -403,12 +403,12 @@ preflight() {
 	[[ $mode != check ]] || io_manifest "$image" || refuse image
 }
 
-# image_change: what apply would do to the daemon that runs
+# image_change: what apply would do to the daemon that runs. A logged out node is replaced, which logs it in again.
 image_change() {
 	if host_runs; then
 		echo takeover
 	elif [[ $(ctr_state "$CTR") == running && $(io_ctr_image "$CTR") == "$image"* &&
-		$(first_line "$(io_ctr_label "$CTR")") == "$(spec_of)" ]]; then
+		$(first_line "$(io_ctr_label "$CTR")") == "$(spec_of)" && $(backend) != NeedsLogin ]]; then
 		echo none
 	else
 		echo replace

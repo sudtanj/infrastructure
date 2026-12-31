@@ -966,6 +966,13 @@ load
 for k in "${!W[@]}"; do [[ $k != f:* || ${W[$k]} != *"$authkey"* ]] || bad "the auth key stays in ${k#f:}"; done
 no_leak
 
+t "a converged node that got logged out is replaced, to log in again"
+ctr_pi
+deploy "$img" 1.106.7
+put logged_out 1
+check
+says 'change replace'
+
 # --- the daemon flags and the pre-change check (FR-006) ---------------------------------------------
 t "exact docker run flags"
 ctr_pi
@@ -1440,6 +1447,36 @@ for k in hostver sshd-junk; do
 	says 'version deployed unknown'
 	no_leak
 done
+
+# --- the real API functions, with curl faked -----------------------------------------------------------------
+t "API calls: parsing, and the secret never in argv"
+: >"$log"
+got=$(PATH='' "$BASH" -c '
+source "$1"
+log=$2
+timeout() { shift; "$@"; }
+mktemp() { echo "$log.hdr"; }
+rm() { :; }
+curl() {
+	printf "%s\n" "curl $*" >>"$log"
+	case ${*: -1} in
+	*/oauth/token) echo "{\"access_token\": \"tok-1\", \"expires_in\": 3600}" ;;
+	*/keys) echo "{\"id\": \"k1\", \"key\": \"tskey-auth-abc-DEF\"}" ;;
+	*/routes) echo "{\"advertisedRoutes\": [], \"enabledRoutes\": [\"::/0\", \"0.0.0.0/0\"]}" ;;
+	*/devices) echo "{\"devices\": [{\"addresses\": [\"100.64.0.1\"], \"nodeId\": \"nA\", \"hostname\": \"a\", \"connectedToControl\": true},
+		{\"addresses\": [\"100.64.0.2\"], \"nodeId\": \"nB\", \"hostname\": \"b\", \"connectedToControl\": false},
+		{\"addresses\": [\"100.64.0.3\"], \"nodeId\": \"nC\", \"hostname\": \"c\"}]}" ;;
+	esac
+}
+secret=$3
+io_api_authkey tag:a,tag:b
+io_api_routes_get n1
+for i in 1 2 3 4; do echo "holder $(io_api_ip_holder 100.64.0.$i)"; done
+' _ "$script" "$log" "$secret" 2>&1)
+want=$'tskey-auth-abc-DEF\n::/0,0.0.0.0/0\nholder nA a true\nholder nB b false\nholder nC c true\nholder '
+[[ $got == "$want" ]] || bad "got: ${got//$'\n'/ | }"
+calls=$(<"$log")
+[[ $calls == *'curl '* && $calls != *"$secret"* && $calls != *tok-1* ]] || bad "a credential is a curl argument"
 
 # --- the file itself --------------------------------------------------------------------------------
 t "sourcing runs nothing"
