@@ -77,7 +77,7 @@ The owner dispatches `opi-tailscale` from `main`. No other event starts it.
 - **FR-003**: The build MUST keep upstream's default feature set and remove an explicit, committed list: the FR-004 features and others the source script cannot touch. It MUST keep every feature the source script, its compose file and entrypoint use, and Tailnet Lock (the parity table in plan.md). A test MUST compare upstream's feature names and the kept or omitted choice with `features.txt`, so that an upstream release that adds a feature fails CI.
 - **FR-004**: Tailscale SSH, Taildrop, Taildrive, Serve, Funnel, web client, log upload, auto-update, on-disk netmap and DNS caches, port advertising, debug and capture, and userspace networking MUST be absent.
 - **FR-005**: The image MUST keep the current run contract: `--config=<file>`, `--port=<n>`, `TS_TAILSCALED_EXTRA_ARGS`, state in `/var/lib/tailscale`, socket in `/var/run/tailscale`.
-- **FR-006**: It MUST run with a read-only root filesystem, a small `/tmp` tmpfs, all capabilities dropped except `NET_ADMIN` and `NET_RAW`, `no-new-privileges` and the TUN device. `NET_RAW` is dropped too when every smoke check passes without it. It runs as root, which those capabilities need under Docker.
+- **FR-006**: It MUST run with a read-only root filesystem, a small `/tmp` tmpfs, all capabilities dropped except `NET_ADMIN`, `no-new-privileges` and the TUN device. `NET_RAW` is dropped: every smoke check passes without it (S2). It runs as root, which `NET_ADMIN` needs under Docker.
 
 **Publishing and updates**
 

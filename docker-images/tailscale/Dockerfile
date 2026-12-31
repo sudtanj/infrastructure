@@ -17,6 +17,7 @@ RUN go mod download
 ARG TARGETOS TARGETARCH
 COPY entrypoint ./entrypoint
 # A feature that upstream adds or renames must be listed in features.txt before the image builds again.
+# amd64 is built without inlining to stay under 17 MB. arm64, which the Pi runs, fits with inlining on.
 RUN set -eu; \
     go run tailscale.com/cmd/featuretags --list >/tmp/list; \
     sed -n 's/^ *\([a-z0-9_]*\): .*/\1/p' /tmp/list | sort >/tmp/upstream; \
@@ -26,7 +27,9 @@ RUN set -eu; \
     tags=$(go run tailscale.com/cmd/featuretags --add=cli --remove="${omit%,}"); \
     echo "tags: $tags"; \
     test "$(go list -m -f '{{.Version}}' tailscale.com)" = "v$TAILSCALE_VERSION"; \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags "$tags" -trimpath \
+    gcflags=; \
+    if [ "$TARGETARCH" = amd64 ]; then gcflags=all=-l; fi; \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags "$tags" -trimpath -gcflags="$gcflags" \
         -ldflags "-s -w -X tailscale.com/version.longStamp=$TAILSCALE_VERSION -X tailscale.com/version.shortStamp=$TAILSCALE_VERSION" \
         -o /out/bin/tailscaled tailscale.com/cmd/tailscaled; \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w" -o /out/bin/entrypoint ./entrypoint; \

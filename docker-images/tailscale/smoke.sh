@@ -245,11 +245,8 @@ cmp -s "$tmp/resolv.before" "$tmp/resolv.after" || fail "/etc/resolv.conf change
 ! grep -q 100.100.100.100 "$tmp/resolv.after" || fail "/etc/resolv.conf points at MagicDNS"
 
 if [[ $mode == full ]]; then
-	if "$BASH" "${BASH_SOURCE[0]}" "$img" without-net-raw >"$tmp/no-raw.log" 2>&1; then
-		echo "NET_RAW: every check passed without it"
-	else
-		echo "NET_RAW: needed, the checks without it ended with:"
-		grep '^smoke:' "$tmp/no-raw.log" || tail -n 20 "$tmp/no-raw.log"
-	fi
+	# the Pi runs without NET_RAW (FR-006), so the checks must pass both ways
+	"$BASH" "${BASH_SOURCE[0]}" "$img" without-net-raw || fail "the checks fail without NET_RAW"
+	echo "NET_RAW: every check passed without it"
 fi
 echo "smoke: ok"

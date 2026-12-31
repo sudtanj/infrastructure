@@ -208,7 +208,7 @@ The job never merges, never calls a merge API and never edits `features.txt` or 
 
 **Goal**: an idempotent, self-reverting deploy script, proven with systemd and Docker.
 
-**Start from** `infrastructure-tools` `opi-init-tailscale-docker.sh`. Keep: host takeover, identity recovery, IP forwarding and `rp_filter`, the legacy iptables forward rules and unit, route approval, tags, IP pin, leftover removal, container flags, log caps on SD, `OPI_TS_EXIT_NODE`, `OPI_TS_PORT`, and the `/usr/local/bin/tailscale` wrapper. Drop: `OPI_TS_ATTACH`, `OPI_TS_MIGRATE=0`, image and memory overrides, every message that prints node data.
+**Start from** `infrastructure-tools` `opi-init-tailscale-docker.sh`. Keep: host takeover, identity recovery, IP forwarding and `rp_filter`, the legacy iptables forward rules and unit, route approval, tags, IP pin, leftover removal, container flags (without `NET_RAW`, which S2 showed is not needed), log caps on SD, `OPI_TS_EXIT_NODE`, `OPI_TS_PORT`, and the `/usr/local/bin/tailscale` wrapper. Drop: `OPI_TS_ATTACH`, `OPI_TS_MIGRATE=0`, image and memory overrides, every message that prints node data.
 
 **Modes**: `bash -s -- MODE [CHANGE_ID] CLIENT_ADDR`, `MODE` one of `check`, `apply`, `status`, `confirm`, `settings`, `ip`. Units run `run.sh change` and `run.sh rollback`.
 
@@ -401,7 +401,7 @@ Findings from the security review, applied above.
 - The OAuth secret reaches the Pi only for changing phases, and is deleted in every terminal state.
 - Bot pull requests cannot edit a Dockerfile or workflow (`scope`), once `scope` is a required check (owner action).
 - The pin comes from a publish run on `main`, checked against the registry.
-- The image runs as root with `NET_ADMIN` (and `NET_RAW` unless S2 drops it) on the host network, by design.
+- The image runs as root with `NET_ADMIN` on the host network, by design. S2 dropped `NET_RAW`.
 
 ## Rollback
 
