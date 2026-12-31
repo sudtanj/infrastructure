@@ -1,7 +1,7 @@
 #!/usr/bin/bash
 # Enforces constitution Principles I and II on .github/workflows, plus the rules the vm-setup job
 # lives under (specs/001-ci-vm-iap): every job runs in one pinned dilu-runner digest; the only CI
-# secrets a workflow reads are BWS_ACCESS_TOKEN and, in opi-health.yml only, TAILNET_BWS_ACCESS_TOKEN;
+# secret a workflow reads is BWS_ACCESS_TOKEN;
 # no id-token, no vars., no weakened host key checking, no other way onto the tailnet (spec 021).
 # These rules guard against mistakes in the merged file, not against a malicious PR that edits
 # this test.
@@ -680,7 +680,6 @@ scan_workflow() {
 	local push_main=0 push_other=0 n_cron=0 cron_bad=0 in_ck=0 ck_ok=0 in_runs_on=0
 	local step_uses="" cron skip
 	local secret_re='secrets\.(BWS_ACCESS_TOKEN)([^A-Za-z0-9_]|$)'
-	[[ $name == "$opi_wf_path" ]] && secret_re='secrets\.(BWS_ACCESS_TOKEN|TAILNET_BWS_ACCESS_TOKEN)([^A-Za-z0-9_]|$)'
 	# 007: is_fv is the checker workflow, is_ci the ci workflow, pr_paths and push_paths the paths: filters
 	local is_fv=0 is_ci=0 pr_paths=0 push_paths=0 push_inputs=0 vline fulltext=""
 	[[ $name == "$image_workflow" ]] && is_img=1
@@ -720,7 +719,7 @@ scan_workflow() {
 			# check_tsu requires inherit in the weekly caller
 			[[ $name == "$tsu_path" && $rest =~ $re_inherit ]] && rest=""
 			[[ ${rest,,} =~ $re_secrets_word ]] &&
-				add "$name:$n" secrets "only secrets.BWS_ACCESS_TOKEN, and secrets.TAILNET_BWS_ACCESS_TOKEN in $opi_wf_path, may be read"
+				add "$name:$n" secrets "only secrets.BWS_ACCESS_TOKEN may be read"
 		fi
 		((skip)) && continue
 
@@ -774,14 +773,13 @@ scan_workflow() {
 			((is_ci)) && [[ $job == scope ]] && add "$name:$n" scope-run-expr "no \${{ }} inside a run: block of the scope job"
 		fi
 		# environment: and uses: run before the block skip: a block header can be faked inside a quoted scalar
-		# environment: only these exact forms, so no other spelling can name the tailnet environment
+		# environment: only these exact forms, so no spelling can name another environment
 		if [[ ${line,,} == *environment* ]]; then
 			v=${line#"$lead"}
 			v=${v%%[[:space:]]#*}
 			v=${v%"${v##*[![:space:]]}"}
-			[[ $v == 'environment: vm' || $v == 'environment: docker-hub' ||
-				($name == "$opi_wf_path" && $v == 'environment: tailnet') ]] ||
-				add "$name:$n" tailnet-env "write environment: vm or docker-hub (tailnet only in $opi_wf_path)"
+			[[ $v == 'environment: vm' || $v == 'environment: docker-hub' ]] ||
+				add "$name:$n" tailnet-env "write environment: vm or docker-hub"
 		fi
 
 		# a local action is code no rule here reads, and a value on another line is not read either
@@ -1214,16 +1212,15 @@ fi
 constitution=.specify/memory/constitution.md
 if [[ -f $constitution ]]; then
 	ctext=$(<"$constitution")
-	for f in '**Version**: 2.0.0' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
-		'TAILNET_BWS_ACCESS_TOKEN' '.github/workflows/opi-health.yml' 'tests/golden/opi-health.yml' 'Loki'; do
-		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 2.0.0 amendment must mention: $f (021 FR-013, FR-014)")
+	for f in '**Version**: 2.1.0' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
+		'.github/workflows/opi-health.yml' 'tests/golden/opi-health.yml' 'Loki'; do
+		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 2.1.0 amendment must mention: $f (021 FR-013, FR-014)")
 	done
 fi
 [[ $(<.specify/templates/plan-template.md) == *'Only the CI secrets Principle II names'* ]] ||
 	msgs+=("FAIL .specify/templates/plan-template.md: [constitution] gate II must read: Only the CI secrets Principle II names (021 step 1)")
 for f in README.md CLAUDE.md; do
 	[[ -f $f && $(<"$f") == *feiyi* ]] || msgs+=("FAIL $f: [docs] must describe the feiyi image and its checker (007 T018)")
-	[[ -f $f && $(<"$f") == *TAILNET_BWS_ACCESS_TOKEN* ]] || msgs+=("FAIL $f: [docs] must state the two-secret rule (021 step 1)")
 done
 [[ $(<CLAUDE.md) == *scripts/opi/* ]] || msgs+=("FAIL CLAUDE.md: [docs] must name scripts/opi/ (021 step 1)")
 # A workflow that runs a repo script by path (not via bash or <) needs its exec bit, or the step exits 126.
@@ -3800,7 +3797,6 @@ permissions:
 jobs:
   opi-health:
     runs-on: ubuntu-24.04
-    environment: tailnet
     timeout-minutes: 5
     container:
       image: docker.io/sudtanj/dilu-runner@sha256:$d1
@@ -3812,7 +3808,7 @@ jobs:
       - name: Check the Orange Pi
         shell: dilu-env bash --noprofile --norc -euo pipefail {0}
         env:
-          BWS_ACCESS_TOKEN: \${{ secrets.TAILNET_BWS_ACCESS_TOKEN }}
+          BWS_ACCESS_TOKEN: \${{ secrets.BWS_ACCESS_TOKEN }}
           DILU_TAILNET: "1"
         run: |
           echo "opi-health: checking the Pi"
@@ -3832,16 +3828,9 @@ swap "environment: docker-hub passes [tailnet-env]" fixture vm-env "$base" "$env
 [[ "$(joined)" != *"[tailnet-env]"* ]] || opi_fail "environment: docker-hub must not raise [tailnet-env]"
 swap "the word environment in a comment" fixture "" "$base" "$env_line" "    # environment: tailnet"$'\n'"$env_line"
 swap "the word environment in a block scalar" fixture tailnet-env "$base" 'for t in tests/*.sh; do' 'echo "environment: tailnet"; for t in tests/*.sh; do'
-for f in .github/workflows/opi-health.yaml .github/workflows/x-opi-health.yml .github/workflows/ci.yml; do
-	clear_state
-	scan_workflow "$f" <<<"$opi_wf"
-	[[ "$(joined)" == *"[tailnet-env]"* ]] || opi_fail "environment: tailnet in $f should fail with [tailnet-env]"
-	[[ "$(joined)" == *"[secrets]"* ]] || opi_fail "the tailnet token in $f should fail with [secrets]"
-done
-swap "environment: tailnet with a comment" "$opi_wf_path" "" "$opi_wf" "environment: tailnet" "environment: tailnet # main only"
-for v in 'environment: "tailnet"' $'environment:\n      name: tailnet' 'environment: {name: tailnet}' \
+for v in 'environment: tailnet' 'environment: "tailnet"' $'environment:\n      name: tailnet' 'environment: {name: tailnet}' \
 	"environment: \${{ 'tailnet' }}" 'environment: prod'; do
-	swap "[tailnet-env] $v in the joined workflow" "$opi_wf_path" tailnet-env "$opi_wf" "environment: tailnet" "$v"
+	swap "[tailnet-env] $v in the joined workflow" "$opi_wf_path" tailnet-env "$opi_wf" "    timeout-minutes: 5" "    $v"$'\n'"    timeout-minutes: 5"
 done
 
 # [secrets] (AC-014)
@@ -3855,11 +3844,10 @@ swap "allowed token without spaces" fixture "" "$base" '${{ secrets.BWS_ACCESS_T
 swap "toJSON(secrets) in a block scalar" fixture secrets "$base" 'for t in tests/*.sh; do' 'echo "${{ toJSON(secrets) }}"; for t in tests/*.sh; do'
 swap "secrets[] in a block scalar" fixture secrets "$base" 'for t in tests/*.sh; do' "echo \"\${{ secrets['X'] }}\"; for t in tests/*.sh; do"
 swap "secrets in a comment" fixture "" "$base" "$env_line" "$env_line"$'\n'"    # secrets: inherit, toJSON(secrets)"
-for v in 'secrets.OTHER }}' "secrets['X'] }}" 'toJSON(secrets) }}' 'secrets.TAILNET_BWS_ACCESS_TOKEN_OLD }}'; do
-	swap "[secrets] $v in the joined workflow" "$opi_wf_path" secrets "$opi_wf" 'secrets.TAILNET_BWS_ACCESS_TOKEN }}' "$v"
+for v in 'secrets.OTHER }}' "secrets['X'] }}" 'toJSON(secrets) }}' 'secrets.TAILNET_BWS_ACCESS_TOKEN }}'; do
+	swap "[secrets] $v in the joined workflow" "$opi_wf_path" secrets "$opi_wf" 'secrets.BWS_ACCESS_TOKEN }}' "$v"
 done
-swap "the VM token in the joined workflow passes [secrets]" "$opi_wf_path" "" "$opi_wf" 'secrets.TAILNET_BWS_ACCESS_TOKEN' 'secrets.BWS_ACCESS_TOKEN'
-swap "secrets: inherit in the joined workflow" "$opi_wf_path" secrets "$opi_wf" "    environment: tailnet" $'    environment: tailnet\n    secrets: inherit'
+swap "secrets: inherit in the joined workflow" "$opi_wf_path" secrets "$opi_wf" "    timeout-minutes: 5" $'    timeout-minutes: 5\n    secrets: inherit'
 
 IFS= read -r -d '' call_wf <<'EOF'
 name: caller
@@ -3916,7 +3904,7 @@ for f in .github/workflows/opi-health.yaml .github/workflows/x-opi-health.yml sc
 done
 clear_state
 check_tailnet_name "$opi_wf_path" "$opi_wf"
-opi_expect "the joined workflow may name both" ""
+opi_expect "the joined workflow may name the switch" ""
 clear_state
 check_tailnet_name scripts/x.sh $'environment: tailnet\nTAILSCALE_OAUTH_CLIENT_SECRET TAILNET_BWS DILU_TAIL_NET'
 opi_expect "near-miss names" ""
@@ -4111,6 +4099,6 @@ done
 
 ((st_fail)) && fail=1
 if ((!fail)); then
-	echo "ok repo: $jobs jobs pinned to dilu-runner, only BWS_ACCESS_TOKEN and TAILNET_BWS_ACCESS_TOKEN allowed, fixtures passed"
+	echo "ok repo: $jobs jobs pinned to dilu-runner, only BWS_ACCESS_TOKEN allowed, fixtures passed"
 fi
 exit "$fail"

@@ -95,10 +95,7 @@ Runbook:
   test waits for the next release; a feiyi hash mismatch heals on the next run.
 - To roll an image back, revert the `versions.env` and `tags` change.
 
-CI holds two secrets, both Bitwarden machine-account tokens: `BWS_ACCESS_TOKEN`, and
-`TAILNET_BWS_ACCESS_TOKEN` for a separate read-only account. The second is a secret of the `tailnet`
-environment only, which deploys from `main` only, because any pull request from this repository can use a
-repository secret. Only the one job allowed to join the tailnet may read it. A step that needs
+CI holds one secret, `BWS_ACCESS_TOKEN`, a Bitwarden machine-account token. A step that needs
 secrets runs through `dilu-env`, which loads the keys listed in `DILU_KEYS` from Bitwarden,
 masks their values in the log, and keeps the token away from your command:
 
@@ -181,9 +178,8 @@ unit, sysctl or DNS write, and no `tailscale set` or `tailscale up`. If it canno
 skips and exits 0. A manual `gcp-vm-run` with `tailscale` ticked still converges in full. To run the weekly
 check now, open Actions, pick `gcp-vm-tailscale-update`, click Run workflow on `main`.
 
-The caller sets `secrets: inherit` so the called job can read `BWS_ACCESS_TOKEN`. That token lives only in the
-`vm` environment, and GitHub's docs don't say whether `inherit` covers environment-only secrets. If a run fails
-at `dilu-env` with an empty token, add a repository-level copy of `BWS_ACCESS_TOKEN`.
+The caller sets `secrets: inherit` so the called job can read `BWS_ACCESS_TOKEN`. The `vm` environment has
+its own copy, and a repository-level copy also exists (`opi-health` uses it).
 
 - A failed scheduled run emails the person who last changed the cron line. That email is the alert; there is no other.
 - The `vm-setup` group holds one running and one pending job. If a second job queues while the Sunday run is
@@ -220,7 +216,7 @@ before the merge; merge; dispatch `tailscale`, then `feiyi`, then all three.
 The owner sets these in the repository settings; the tests cannot read them:
 
 - Environment `vm`: deployment branches limited to exactly `main`, with `BWS_ACCESS_TOKEN` as its only secret.
-- No repository-level Actions secret.
+- One repository-level Actions secret, `BWS_ACCESS_TOKEN`, which `opi-health` reads.
 - Ruleset on `main`: pull request required, `test` check required, no bypass, no force push or deletion.
 - `GH_TOKEN` has Administration read and write on the `GH_RUNNER_REPO` repository. The service account has IAP SSH rights only.
 
@@ -244,8 +240,7 @@ The other four fields are required.
 
 To run it:
 
-1. Open Actions, pick `opi-health`, keep the ref on `main`, tick `probe` the first time, then approve the
-   `tailnet` environment. `probe` logs in and runs `true`.
+1. Open Actions, pick `opi-health`, keep the ref on `main`, tick `probe` the first time, and start it. `probe` logs in and runs `true`.
 2. Check that the console shows `dilu-env: output goes to Grafana Loki only` and no `opi-health:` line.
 3. Run it again without `probe`. Read the fields in Grafana Loki, filtering by the run id the console prints.
 
@@ -270,18 +265,14 @@ status, 206 connection lost, 207 bug. Exits 64 to 70 come from `dilu-env` (69: t
    Pi and store that one line as `OPI_SSH_HOST_KEY`. Check `uname -r` against the `kernel` pattern in the
    script. If you turn off node key expiry for the Pi, delete it under Machines when it is lost, sold or
    reinstalled.
-3. Bitwarden: create a machine account for the tailnet that no other workflow uses. Store
-   `OPI_TAILSCALE_IP`, `OPI_SSH_USER`, `OPI_SSH_PASSWORD`, `OPI_SSH_HOST_KEY` and optionally `OPI_SSH_PORT`
-   (default 22) in a project that only this account reads; the account behind `BWS_ACCESS_TOKEN` must not.
-   Put `TAILSCALE_OAUTH_CLIENT_SECRET` in a project that does not hold `GCP_SA_KEY`. The tailnet account
-   also reads the three `DILU_LOKI_` keys, and no project with `DOCKERHUB_TOKEN` or the VM's credentials.
-4. GitHub: create the environment `tailnet` with a custom branch policy that lists `main` only and yourself
-   as required reviewer, then store the account's token there as `TAILNET_BWS_ACCESS_TOKEN`, never as a
-   repository secret. Do this before any run names the environment, because GitHub creates a missing one
-   with no protection. Check the policy with
-   `gh api repos/<owner>/<repo>/environments/tailnet/deployment-branch-policies`. Limit the `docker-hub`
-   environment to `main` too.
-5. Before the first run, check in Bitwarden that the tailnet account can read `DILU_LOKI_URL`,
+3. Bitwarden: the account behind `BWS_ACCESS_TOKEN` reads `OPI_TAILSCALE_IP`, `OPI_SSH_USER`,
+   `OPI_SSH_PASSWORD`, `OPI_SSH_HOST_KEY`, optionally `OPI_SSH_PORT` (default 22),
+   `TAILSCALE_OAUTH_CLIENT_SECRET` and the three `DILU_LOKI_` keys.
+4. GitHub: store that account's token as the repository secret `BWS_ACCESS_TOKEN`. The job runs from `main`
+   only and needs no approval. Any workflow that can read
+   `BWS_ACCESS_TOKEN` can read the Pi credentials; the owner accepted this on 2026-12-31. Limit the
+   `docker-hub` environment to `main`.
+5. Before the first run, check in Bitwarden that the account can read `DILU_LOKI_URL`,
    `DILU_LOKI_USER` and `DILU_LOKI_TOKEN`. If it cannot, the fields are printed in the public console.
 
 To change the workflow or the script, change the file and its golden copy (`tests/golden/opi-health.yml`,
@@ -289,13 +280,13 @@ To change the workflow or the script, change the file and its golden copy (`test
 
 **Revoking access.** A holder of the OAuth secret can create reusable, non-ephemeral keys for every tag the
 client holds, and those keys can outlive the secret. Remove `tag:ci` from the OAuth client, revoke every
-auth key it created for `tag:ci`, remove all `tag:ci` devices and rotate the tailnet account's token. If
+auth key it created for `tag:ci`, remove all `tag:ci` devices and rotate `BWS_ACCESS_TOKEN`. If
 the secret leaked, rotate the client secret and update `TAILSCALE_OAUTH_CLIENT_SECRET` in Bitwarden; the VM
 reads it only on its next fresh login.
 
 **Rollback.**
 
-- To stop the check, disable `opi-health`, then revoke the tailnet account's read access. Keep the OAuth
+- To stop the check, disable `opi-health`, then revoke the read access to the `OPI_` keys. Keep the OAuth
   secret, which the VM uses.
 - To pin an image older than the first one with the tailnet join, delete
   `.github/workflows/opi-health.yml` and remove the `dilu-ssh` check from `ci.yml` in the same commit. An
@@ -305,14 +296,13 @@ reads it only on its next fresh login.
 
 **Risks.**
 
-- Any pull request from this repository can read `TAILSCALE_OAUTH_CLIENT_SECRET` through
-  `BWS_ACCESS_TOKEN`, join as `tag:ci` and try passwords on the Pi's SSH port. The owner accepted this. It
-  would not get the `OPI_*` values.
+- Any pull request from this repository can use `BWS_ACCESS_TOKEN`, join as `tag:ci` and log in to the Pi.
+  Any workflow that can read `BWS_ACCESS_TOKEN` can read the Pi credentials; the owner accepted this on 2026-12-31.
 - The OAuth client can create devices with every tag it holds, including the VM's, so a leak reaches as far
   as those tags do.
 - The job runs as root to get TUN mode.
 - The tests compare text. A branch can edit the workflow, the script, their golden copies and the guard
-  together, so review and the `main`-only environment are the controls.
+  together, so review is the control.
 - Password SSH gives CI whatever the account can do. Only the script is read-only.
 - The GCP jobs share the image digest, so a fault in a new image breaks them too.
 - A public run history shows when the check ran and whether it passed.
