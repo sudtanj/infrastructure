@@ -592,9 +592,9 @@ t "job: success"
 jreset
 jrun
 expect 0 "$good"
-called $'arg --host\narg '"$ip"$'\narg --port\narg 22\narg --user\narg '"$user"$'\narg --command\narg timeout -k 5 60 bash -s'
-called "pw $pass"
-called "key $key"
+# the whole call: an extra argument would put a value, the password at worst, in the process list
+want_call=$'CALL\narg --host\narg '$ip$'\narg --port\narg 22\narg --user\narg '$user$'\narg --command\narg timeout -k 5 60 bash -s\npw '$pass$'\nkey '$key
+[[ $jlog == "$want_call" ]] || bad "dilu-ssh call should be exactly '$want_call', got: $jlog"
 IFS= read -r -d '' want_stdin <"$script"
 sent=
 IFS= read -r -d '' sent <"$stdinf"
@@ -814,9 +814,22 @@ S_ssh= S_err='dilu-ssh: error[x]: sentinel' RC_ssh=203
 jrun
 expect 1 "$missing"$'\n'"opi-health: dilu-ssh exited 203"
 
+# AC-005: the messages dilu-ssh really prints for a wrong password or host key pass the filter, alone
+for v in '201 auth password authentication refused' '202 hostkey the server host key does not match the pin'; do
+	read -r rc class msg <<<"$v"
+	t "job: exit $rc, $class"
+	jreset
+	S_ssh= S_err="dilu-ssh: error[$class]: $msg" RC_ssh=$rc
+	jrun
+	expect 1 "dilu-ssh: error[$class]: $msg"$'\n'"$missing"$'\n'"opi-health: dilu-ssh exited $rc"
+	called CALL
+done
+
 t "golden: the lines that guard the joined job"
 for l in "    if: github.ref == 'refs/heads/main' && contains(fromJSON('[\"push\",\"schedule\",\"workflow_dispatch\"]'), github.event_name)" \
-	'    environment: tailnet' '    timeout-minutes: 5' '      cancel-in-progress: false' \
+	'    environment: tailnet' '    timeout-minutes: 5' '      group: opi-health' '      cancel-in-progress: false' \
+	'          BWS_ACCESS_TOKEN: ${{ secrets.TAILNET_BWS_ACCESS_TOKEN }}' '          DILU_TAILNET: "1"' \
+	'          OPI_PROBE: ${{ inputs.probe }}' \
 	'        shell: dilu-env bash --noprofile --norc -euo pipefail {0}' \
 	'          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?"'; do
 	found=0
@@ -825,6 +838,10 @@ for l in "    if: github.ref == 'refs/heads/main' && contains(fromJSON('[\"push\
 done
 
 t "golden: the cleanup step is the one from the dilu README"
+# right after the joined step, and run even when that step is cancelled
+text=$(<"$golden")
+[[ $text == *$'\n          exit "$bad"\n      - name: End a cancelled join\n        if: always()\n        shell: bash --noprofile --norc {0}\n        run: |\n'* ]] ||
+	bad "the cleanup step must follow the joined step, with if: always()"
 IFS= read -r -d '' cleanup <<'CLEANUP'
 n=0
 for f in /proc/[0-9]*/cmdline; do
