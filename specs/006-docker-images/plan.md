@@ -19,7 +19,7 @@ Review status: the critic, security and devops reviews were merged by the coordi
 
 **Language**: bash. `detect-images.sh` is about 30 lines of builtins plus `git`, and testable with a stub `git` function.
 
-**Secrets**: Bitwarden key `DOCKERHUB_TOKEN` (one key, no fallback). `BWS_ACCESS_TOKEN` lives only in the `docker-hub` environment.
+**Secrets**: Bitwarden key `DOCKERHUB_TOKEN` (one key, no fallback). `BWS_ACCESS_TOKEN` is the shared repository secret; only the login step reads it.
 
 **Dependencies**: `docker` with `buildx`, `git` and `jq` (login script) from the hosted runner image; `actions/checkout`, `docker/setup-buildx-action` (build only), `actions/upload-artifact`, `actions/download-artifact`, all pinned by SHA. `docker/login-action` is dropped.
 
@@ -33,7 +33,7 @@ Review status: the critic, security and devops reviews were merged by the coordi
 |------|--------|
 | I. dilu-runner by digest | Exception, amended below: both image jobs run without a container. |
 | II. Only `BWS_ACCESS_TOKEN` | Pass. One secret, one step. |
-| III. Nothing private in logs | Pass. All values from the Bitwarden list are masked; the token goes in on stdin. |
+| III. Nothing private in logs | Pass. Only the `DOCKERHUB_TOKEN` value is masked and no other value is printed; the token goes in on stdin. |
 | IV. Simplicity | Pass. Two scripts, one workflow. |
 | V. Tests | Pass. AC-to-test table below. |
 | VI. Public repo | Pass. Only the public namespace `sudtanj` and the public ghcr digest in PR 2 notes appear. |
@@ -102,8 +102,8 @@ Rules applied after the candidates exist:
 Mode 755. Needs `BWS_ACCESS_TOKEN` in the environment; `$1` is the pinned dilu-runner reference.
 
 1. `docker run --rm --cap-drop ALL --security-opt no-new-privileges -e BWS_ACCESS_TOKEN --entrypoint /usr/local/bin/bws "$1" secret list -o json`. The path is confirmed by the devops review.
-2. `::add-mask::` every `.value` in the list (CR and surrounding space stripped), before anything else uses it.
-3. Fail closed unless the list has exactly one entry and its key is `DOCKERHUB_TOKEN`. This is why the machine account sees a project holding only that key.
+2. `::add-mask::` the value of each entry keyed `DOCKERHUB_TOKEN` (CR and surrounding space stripped), before anything else uses it.
+3. Fail closed unless exactly one entry has the key `DOCKERHUB_TOKEN`. Other entries are ignored.
 4. Reject a token that is empty or has non-printable characters.
 5. `umask 077`; `DOCKER_CONFIG=$RUNNER_TEMP/docker-cfg`, created fresh; append `DOCKER_CONFIG=<that path>` to `GITHUB_ENV` (a path, not a secret) so later steps use and remove it.
 6. `printf '%s' "$token" | docker login docker.io -u sudtanj --password-stdin`.
@@ -194,7 +194,7 @@ Invariants qa checks: the only tag pushed is `sha-<12>`; no push step precedes t
 | build | Dockerfile or smoke fails | exit code | recorded, loop continues, job fails at the end | repo.sh rule 8 |
 | artifact | upload fails | step exit | job fails, publish skipped | `if-no-files-found: error` text |
 | publish: load | ID mismatch, bad name in `ids.txt` | compare, regex | that image dropped, step fails | text |
-| login | env or secret missing, list not exactly one entry, key name wrong, Hub rejects | script checks | exit 1, no push, no value printed | text |
+| login | env or secret missing, not exactly one `DOCKERHUB_TOKEN` entry, Hub rejects | script checks | exit 1, no push, no value printed | text |
 | push | rate limit, network, repo missing or private, scope too small | push exit, no digest | step fails after trying the rest, logout still runs | text |
 | verify | pushed digest differs from registry | compare | fail | text |
 | anonymous inspect | repo private | inspect exit | fail, summary says so | text |
@@ -211,7 +211,7 @@ Invariants qa checks: the only tag pushed is `sha-<12>`; no push step precedes t
 ## Security assessment
 
 - Trust boundary: PR code runs only in `build` (no secret, no environment). `publish` runs from merged `main` only. Fork PR workflows need owner approval (setting in the quickstart).
-- Token: fetched late, in a container with `--cap-drop ALL` and `no-new-privileges`, masked, sent on stdin, stored in a fresh `DOCKER_CONFIG` under `umask 077`, logged out and deleted under `if: always()`. The machine account reads one project that holds only `DOCKERHUB_TOKEN`, so a leaked `BWS_ACCESS_TOKEN` gives Hub write, not the GCP keys. The Hub token has no Delete scope.
+- Token: fetched late, in a container with `--cap-drop ALL` and `no-new-privileges`, masked, sent on stdin, stored in a fresh `DOCKER_CONFIG` under `umask 077`, logged out and deleted under `if: always()`. The machine account is shared with other workflows, so a leaked `BWS_ACCESS_TOKEN` gives Hub write and their secrets too; the owner accepted this. The Hub token has no Delete scope.
 - The artifact crosses from the code-running job to the secret job, so `publish` treats it as data: names re-validated, image IDs compared to detect corruption (the trust anchor is that only `main`-branch code produces the artifact, not the ID check). It holds only public content and lives one day.
 - No new third-party code beyond two first-party artifact actions, pinned by SHA.
 - Residual: a malicious `Dockerfile` merged to `main` can push a bad image as `sha-<12>`; the owner reviews each PR, and Dependabot auto-merge is off.
@@ -240,7 +240,7 @@ Invariants qa checks: the only tag pushed is `sha-<12>`; no push step precedes t
 3. Success is the summary digest plus the passed anonymous inspect. On failure: fix, then dispatch on `main` with an empty input or the image name.
 4. Only then open PR 2 (outside this pull request's acceptance).
 
-Rollback: revert PR 1 (restores `images/`, `runner-image.yml` and the ghcr publish; the VM never left ghcr). Remove the environment secret to disable publishing without a revert. Pushed Hub tags stay.
+Rollback: revert PR 1 (restores `images/`, `runner-image.yml` and the ghcr publish; the VM never left ghcr). Delete `DOCKERHUB_TOKEN` from Bitwarden to disable publishing without a revert. Pushed Hub tags stay.
 
 ## Open risks
 

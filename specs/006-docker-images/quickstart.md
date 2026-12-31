@@ -3,7 +3,7 @@
 ## Owner prerequisites (all before merging PR 1)
 
 1. In the GitHub repository settings, create the environment `docker-hub` and restrict its deployment branches to `main`.
-2. In Bitwarden Secrets Manager, create a project that holds only the secret keyed `DOCKERHUB_TOKEN`. Create a machine account with read access to that project only. Store its access token as the secret `BWS_ACCESS_TOKEN` of the `docker-hub` environment.
+2. In Bitwarden Secrets Manager, store the Docker Hub token as the only secret keyed `DOCKERHUB_TOKEN` that the CI machine account can read. The account may read other secrets. Its access token is the repository secret `BWS_ACCESS_TOKEN`.
 3. Create a Docker Hub access token with Read and Write scope, account-wide so it can create repositories, and without Delete. Save it as `DOCKERHUB_TOKEN`.
 4. On Docker Hub, create `sudtanj/gh-runner` as a public repository.
 5. Add a ruleset on `main`: pull request required, no bypass, force push and deletion blocked.
@@ -28,7 +28,7 @@ Expected: each script ends with an `ok` line.
 
 Run the workflow from `main` with `workflow_dispatch`, leaving `image` empty to rebuild all images or naming one folder. Check the step that failed:
 
-- login: the environment secret, the Bitwarden project (exactly one secret, `DOCKERHUB_TOKEN`) or the Hub token.
+- login: the repository secret `BWS_ACCESS_TOKEN`, the Bitwarden secret keyed `DOCKERHUB_TOKEN` (missing or duplicated) or the Hub token.
 - push: the repository exists and the token has Write scope.
 - anonymous inspect: the Docker Hub repository is private; make it public.
 

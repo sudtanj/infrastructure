@@ -267,7 +267,7 @@ image_publish_rules() {
 check_login_script() {
 	local name=$1 text=$2 needle
 	for needle in '--password-stdin' '::add-mask::' '--cap-drop ALL' 'no-new-privileges' '/usr/local/bin/bws' 'umask 077' \
-		'DOCKERHUB_TOKEN' 'DOCKER_CONFIG' 'GITHUB_ENV' 'BWS_ACCESS_TOKEN' 'docker login docker.io -u sudtanj'; do
+		'select(.key == "DOCKERHUB_TOKEN")' 'DOCKER_CONFIG' 'GITHUB_ENV' 'BWS_ACCESS_TOKEN' 'docker login docker.io -u sudtanj'; do
 		[[ $text == *"$needle"* ]] || add "$name" login-text "the login script must contain: $needle"
 	done
 	any_line "$re_xtrace" "$text" && add "$name" login-text "the login script must not turn on set -x"
@@ -2109,9 +2109,8 @@ read -r -d '' login_base <<'EOF'
 set -euo pipefail
 umask 077
 out=$(docker run --rm --cap-drop ALL --security-opt no-new-privileges -e BWS_ACCESS_TOKEN --entrypoint /usr/local/bin/bws "$1" secret list -o json)
-token=$(printf '%s' "$out" | jq -r '.[0].value')
+token=$(printf '%s' "$out" | jq -r '.[] | select(.key == "DOCKERHUB_TOKEN") | .value')
 echo "::add-mask::$token"
-[[ $(printf '%s' "$out" | jq -r '.[0].key') == DOCKERHUB_TOKEN ]] || exit 1
 cfg=$RUNNER_TEMP/docker-cfg
 DOCKER_CONFIG=$cfg
 echo "DOCKER_CONFIG=$cfg" >>"$GITHUB_ENV"
