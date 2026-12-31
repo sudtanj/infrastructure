@@ -76,7 +76,7 @@ jobs:
             exit 1
           fi
 
-  # The real apply of scripts/opi/tailscale.sh against a throwaway control server (specs/022-opi-tailscale, S5). It
+  # The real apply of the Pi deploy script against a throwaway control server (specs/022-opi-tailscale, S5). It
   # needs systemd and a Docker daemon, so it has no container; it holds no secret and reaches no device.
   opi-apply:
     runs-on: ubuntu-24.04
