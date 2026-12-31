@@ -268,8 +268,10 @@ status, 206 connection lost, 207 bug. Exits 64 to 70 come from `dilu-env` (69: t
    script. If you turn off node key expiry for the Pi, delete it under Machines when it is lost, sold or
    reinstalled.
 3. Bitwarden: the account behind `BWS_ACCESS_TOKEN` reads `OPI_TAILSCALE_IP`, `OPI_SSH_USER`,
-   `OPI_SSH_PASSWORD`, optionally `OPI_SSH_HOST_KEY` and `OPI_SSH_PORT` (default 22),
+   `OPI_SSH_PASSWORD`, optionally `OPI_TS_IP`, `OPI_SSH_HOST_KEY` and `OPI_SSH_PORT` (default 22),
    `TAILSCALE_OAUTH_CLIENT_SECRET` and the three `DILU_LOKI_` keys.
+   The job connects to `OPI_TS_IP`, the tailnet IP the Pi is pinned to, and uses `OPI_TAILSCALE_IP` only when
+   `OPI_TS_IP` is absent, since that one may be a MagicDNS name or a LAN IP.
 4. GitHub: store that account's token as the repository secret `BWS_ACCESS_TOKEN`. The job runs from `main`
    only and needs no approval. Any workflow that can read
    `BWS_ACCESS_TOKEN` can read the Pi credentials; the owner accepted this on 2026-12-31. Limit the

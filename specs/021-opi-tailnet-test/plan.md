@@ -26,7 +26,7 @@ A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runne
 
 **Language/Version**: bash builtins in the job and tests. `health.sh` runs on the device and uses its `uname`, `df`, `timeout`, `docker` and `tailscale`.
 
-**Secrets**: `TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?`, plus the `DILU_LOKI_*` keys that `dilu-env` reads itself.
+**Secrets**: `TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_TS_IP? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?`, plus the `DILU_LOKI_*` keys that `dilu-env` reads itself.
 
 **Primary Dependencies**: `dilu-ssh` (dilu `docs/plans/dilu-ssh/plan.md`, commit `41b6eac`) and the `DILU_TAILNET` join (dilu pull request 8). Neither is released.
 
@@ -217,7 +217,7 @@ jobs:
         env:
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           DILU_TAILNET: "1"
-          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"
+          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_TS_IP? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"
           OPI_PROBE: ${{ inputs.probe }}
         run: |
           [[ -z ${TAILSCALE_OAUTH_CLIENT_SECRET:-} ]] || { echo "opi-health: this image did not join the tailnet"; exit 1; }
@@ -226,14 +226,16 @@ jobs:
           [[ -z ${ALL_PROXY:-}${all_proxy:-} ]] || fail "ALL_PROXY is set; the join is not in TUN mode"
           o='(0|[1-9][0-9]{0,2})'
           v4=
-          [[ $OPI_TAILSCALE_IP =~ ^100\.$o\.$o\.$o$ ]] &&
+          # OPI_TS_IP wins: OPI_TAILSCALE_IP may be a MagicDNS name or a LAN IP
+          host=${OPI_TS_IP:-$OPI_TAILSCALE_IP}
+          [[ $host =~ ^100\.$o\.$o\.$o$ ]] &&
             ((BASH_REMATCH[1] >= 64 && BASH_REMATCH[1] <= 127 && BASH_REMATCH[2] <= 255 && BASH_REMATCH[3] <= 255)) && v4=1
           if [[ -n ${OPI_SSH_HOST_KEY:-} ]]; then
-            [[ $v4 ]] || fail "OPI_TAILSCALE_IP is not a tailnet IPv4 address"
+            [[ $v4 ]] || fail "the Pi address is not a tailnet IPv4 address"
           else
             # no pin: only the tailnet's WireGuard peer identity authenticates the Pi
-            [[ ($v4 && $OPI_TAILSCALE_IP != 100.100.100.*) || $OPI_TAILSCALE_IP =~ ^fd7a:115c:a1e0:[0-9a-f:]{1,24}$ ]] ||
-              fail "OPI_SSH_HOST_KEY is unset and OPI_TAILSCALE_IP is not a Tailscale address"
+            [[ ($v4 && $host != 100.100.100.*) || $host =~ ^fd7a:115c:a1e0:[0-9a-f:]{1,24}$ ]] ||
+              fail "OPI_SSH_HOST_KEY is unset and the Pi address is not a Tailscale address"
           fi
           [[ $OPI_SSH_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail "OPI_SSH_USER is not a plain user name"
           port=${OPI_SSH_PORT:-22}
@@ -242,7 +244,7 @@ jobs:
           [[ ${OPI_PROBE:-} != true ]] || cmd=true
           pw=$OPI_SSH_PASSWORD
           unset OPI_SSH_PASSWORD
-          exec {fd}< <(DILU_SSH_PASSWORD=$pw DILU_SSH_HOST_KEY=${OPI_SSH_HOST_KEY:-} dilu-ssh --host "$OPI_TAILSCALE_IP" \
+          exec {fd}< <(DILU_SSH_PASSWORD=$pw DILU_SSH_HOST_KEY=${OPI_SSH_HOST_KEY:-} dilu-ssh --host "$host" \
             --port "$port" --user "$OPI_SSH_USER" --command "$cmd" < scripts/opi/health.sh 2>&1)
           pid=$!
           out=
