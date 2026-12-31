@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: docker.io/sudtanj/dilu-runner@sha256:cd825a668a964ffe081a5daec0df149bde530d647ce4a617cfc715f00cbfdfc9
+      image: docker.io/sudtanj/dilu-runner@sha256:48ac2881068f61a300dcf4821692d9cf7fb5b9b391f40a72dd544e46dde6fde2
       # actions/checkout writes the workspace as the host runner user.
       options: --user 1001
     steps:
@@ -43,6 +43,12 @@ jobs:
           rc=0
           dilu-gcp-ssh >/dev/null 2>&1 || rc=$?
           [[ $rc == 200 ]] || { echo "dilu-gcp-ssh exited $rc, expected 200 (usage error); is the image digest right?"; exit 1; }
+
+      - name: Check dilu-ssh is in the image
+        run: |
+          rc=0
+          dilu-ssh >/dev/null 2>&1 || rc=$?
+          [[ $rc == 200 ]] || { echo "dilu-ssh exited $rc, expected 200 (usage error); is the image digest right?"; exit 1; }
 
   # The bump branch of the feiyi checker may change only its two pin files. This is a required check, so an
   # auto-merged bump cannot carry anything else. It runs on a bare hosted runner because dilu-runner has no git.
@@ -82,7 +88,7 @@ jobs:
     permissions:
       contents: read
     container:
-      image: docker.io/sudtanj/dilu-runner@sha256:cd825a668a964ffe081a5daec0df149bde530d647ce4a617cfc715f00cbfdfc9
+      image: docker.io/sudtanj/dilu-runner@sha256:48ac2881068f61a300dcf4821692d9cf7fb5b9b391f40a72dd544e46dde6fde2
       options: --user 1001
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

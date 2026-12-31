@@ -242,10 +242,12 @@ jobs:
           rc=0
           wait "$pid" || rc=$?
           if ((rc >= 200 && rc <= 207)); then
-            re='^dilu-ssh: error\[[a-z]+\]: [A-Za-z0-9_ -]{1,100}$'
+            re='^dilu-ssh: error\[(usage|auth|hostkey|tunnel|ssh|status|lost|internal)\]: [A-Za-z0-9_ ,;-]{1,100}$'
+            err=
             while IFS= read -r line; do
-              if [[ $line =~ $re ]]; then echo "$line"; fi
+              if [[ $line =~ $re ]]; then err=$line; fi
             done <<<"$out"
+            [[ -z $err ]] || echo "$err"
           fi
           if [[ $cmd == true ]]; then
             echo "opi-health: probe, dilu-ssh exit $rc"
@@ -298,7 +300,7 @@ jobs:
           if ((n)); then read -r -t 15 <> <(:) || true; fi
 ```
 
-The bounded read keeps at most 8192 characters and drains the rest, so `dilu-ssh` is not killed by a closed pipe and its exit status survives. Stdout and stderr share the pipe. The only stderr printed is a `dilu-ssh: error[class]:` line on exit 200 to 207, with its detail limited to letters, digits, `_`, space and `-`, so that device text cannot ride on it.
+The bounded read keeps at most 8192 characters and drains the rest, so `dilu-ssh` is not killed by a closed pipe and its exit status survives. Stdout and stderr share the pipe. The only stderr printed is the last `dilu-ssh: error[class]:` line on exit 200 to 207, with one of the eight classes and a detail limited to letters, digits, `_`, space, `,`, `;` and `-`. A hostile device can print one such line before `dilu-ssh` prints its own; the job keeps the last, which is the tool's.
 
 Job tests, appended to `tests/opi-health.sh`: extract the first `run: |` block from the golden file, dedent it, run it with `bash --noprofile --norc -euo pipefail` from the repository root with a stubbed `dilu-ssh` that logs each call, its arguments, the two `DILU_SSH_*` variables, whether `OPI_SSH_PASSWORD` is still set, and its stdin. Use marker values.
 

@@ -11,7 +11,7 @@ promise of support or stable interfaces.
 - Every CI job MUST run inside `docker.io/sudtanj/dilu-runner`, pinned by digest
   (`docker.io/sudtanj/dilu-runner@sha256:...`). On GitHub Actions that means `container:` on
   every job; on other vendors, the job image.
-- Scripts MUST run on what the image provides: static bash 5.3 builtins, `bws` and `dilu-env`.
+- Scripts MUST run on what the image provides: static bash 5.3 builtins, `bws`, `dilu-env` and `dilu-ssh`.
   The image has no coreutils, package manager, `curl` or `git`. A script that needs another tool
   MUST justify it in the feature's `plan.md` (Complexity Tracking) and say where the tool comes
   from.

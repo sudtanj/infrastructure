@@ -1,0 +1,119 @@
+name: opi-health
+
+on:
+  workflow_dispatch:
+    inputs:
+      probe:
+        description: Log in and run true instead of the health script
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  opi-health:
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name)
+    runs-on: ubuntu-24.04
+    environment: tailnet
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    concurrency:
+      group: opi-health
+      cancel-in-progress: false
+    container:
+      image: docker.io/sudtanj/dilu-runner@sha256:48ac2881068f61a300dcf4821692d9cf7fb5b9b391f40a72dd544e46dde6fde2
+      options: --user 0 --cap-add=NET_ADMIN --device=/dev/net/tun
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the Orange Pi
+        shell: dilu-env bash --noprofile --norc -euo pipefail {0}
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.TAILNET_BWS_ACCESS_TOKEN }}
+          DILU_TAILNET: "1"
+          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?"
+          OPI_PROBE: ${{ inputs.probe }}
+        run: |
+          [[ -z ${TAILSCALE_OAUTH_CLIENT_SECRET:-} ]] || { echo "opi-health: this image did not join the tailnet"; exit 1; }
+          fail() { echo "opi-health: $1"; exit 1; }
+          LC_ALL=C
+          [[ -z ${ALL_PROXY:-}${all_proxy:-} ]] || fail "ALL_PROXY is set; the join is not in TUN mode"
+          o='(0|[1-9][0-9]{0,2})'
+          [[ $OPI_TAILSCALE_IP =~ ^100\.$o\.$o\.$o$ ]] &&
+            ((BASH_REMATCH[1] >= 64 && BASH_REMATCH[1] <= 127 && BASH_REMATCH[2] <= 255 && BASH_REMATCH[3] <= 255)) ||
+            fail "OPI_TAILSCALE_IP is not a tailnet IPv4 address"
+          [[ $OPI_SSH_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail "OPI_SSH_USER is not a plain user name"
+          port=${OPI_SSH_PORT:-22}
+          [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || fail "OPI_SSH_PORT is not a port number"
+          [[ -n ${OPI_SSH_HOST_KEY:-} ]] || fail "OPI_SSH_HOST_KEY is empty"
+          cmd='timeout -k 5 60 bash -s'
+          [[ ${OPI_PROBE:-} != true ]] || cmd=true
+          pw=$OPI_SSH_PASSWORD
+          unset OPI_SSH_PASSWORD
+          exec {fd}< <(DILU_SSH_PASSWORD=$pw DILU_SSH_HOST_KEY=$OPI_SSH_HOST_KEY dilu-ssh --host "$OPI_TAILSCALE_IP" --port "$port" --user "$OPI_SSH_USER" --command "$cmd" < scripts/opi/health.sh 2>&1)
+          pid=$!
+          out=
+          IFS= read -r -N 8192 -u "$fd" out || true
+          while IFS= read -r -N 4096 -u "$fd" _; do :; done
+          rc=0
+          wait "$pid" || rc=$?
+          if ((rc >= 200 && rc <= 207)); then
+            re='^dilu-ssh: error\[(usage|auth|hostkey|tunnel|ssh|status|lost|internal)\]: [A-Za-z0-9_ ,;-]{1,100}$'
+            err=
+            while IFS= read -r line; do
+              if [[ $line =~ $re ]]; then err=$line; fi
+            done <<<"$out"
+            [[ -z $err ]] || echo "$err"
+          fi
+          if [[ $cmd == true ]]; then
+            echo "opi-health: probe, dilu-ssh exit $rc"
+            exit "$rc"
+          fi
+          n='[0-9]{1,9}'
+          declare -A got=() pat=(
+            [kernel]='^Linux [0-9]+\.[0-9]+\.[0-9]+([-+][a-z0-9]{1,16}){0,3}\+? (aarch64|armv[0-9]+l|x86_64)$'
+            [uptime]='^[0-9]{1,10}$'
+            [disk]="^used [0-9]{1,3}% free $n MiB\$"
+            [memory]="^total $n MiB available $n MiB\$"
+            [containers]='^running [0-9]{1,5} total [0-9]{1,5}$'
+            [tailscale]='^state (NoState|NeedsLogin|NeedsMachineAuth|Stopped|Starting|Running|InUseOtherUser) online (yes|no)$'
+          )
+          lines=0
+          while IFS= read -r line && ((lines++ < 40)); do
+            ((${#line} <= 120)) && [[ $line =~ ^opi-health:\ ([a-z]+)\ (.*)$ ]] || continue
+            k=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+            [[ -v pat[$k] && ! -v got[$k] ]] && ((${#v} <= 80)) || continue
+            [[ $v == unavailable || $v =~ ${pat[$k]} ]] || continue
+            got[$k]=$v
+          done <<<"$out"
+          bad=0
+          for k in kernel uptime disk memory containers tailscale; do
+            if [[ ! -v got[$k] ]]; then
+              echo "opi-health: missing $k"
+              bad=1
+              continue
+            fi
+            echo "opi-health: $k ${got[$k]}"
+            if [[ ${got[$k]} == unavailable && $k != containers && $k != tailscale ]]; then
+              echo "opi-health: required $k unavailable"
+              bad=1
+            fi
+          done
+          if ((rc != 0)); then
+            echo "opi-health: dilu-ssh exited $rc"
+            bad=1
+          fi
+          exit "$bad"
+      - name: End a cancelled join
+        if: always()
+        shell: bash --noprofile --norc {0}
+        run: |
+          n=0
+          for f in /proc/[0-9]*/cmdline; do
+            mapfile -d '' a 2>/dev/null <"$f" || continue
+            if [[ " ${a[*]} " == *"/dilu-env --dilu-run "* ]]; then p=${f%/cmdline}; kill -TERM "${p#/proc/}" && n=1; fi
+          done
+          if ((n)); then read -r -t 15 <> <(:) || true; fi
