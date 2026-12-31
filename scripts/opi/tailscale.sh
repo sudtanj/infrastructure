@@ -10,6 +10,8 @@ STATE_DIR=/var/lib/tailscale-docker
 UNIT_DIR=/etc/systemd/system
 HOST_STATE=/var/lib/tailscale/tailscaled.state
 SYSCTL_CONF=/etc/sysctl.d/99-tailscale.conf
+# /run is writable by root only; /run/lock is not
+LOCK_FILE=/run/opi-tailscale.lock
 CTR=tailscale
 CTR_PREV=tailscale-previous
 API=https://api.tailscale.com/api/v2
@@ -119,7 +121,12 @@ io_legacy_drop() {
 }
 io_iptables() { timeout 20 "$@" >/dev/null 2>&1; }
 io_lock() {
-	exec 9>"/run/lock/opi-tailscale.lock" || return 1
+	local old rc=0
+	old=$(umask)
+	umask 077
+	exec 9>"$LOCK_FILE" || rc=1
+	umask "$old"
+	((rc == 0)) || return 1
 	# the rollback waits for a run that is finishing; an SSH session reports busy at once
 	if [[ $mode == rollback || $mode == change || $mode == confirm ]]; then
 		timeout 130 flock -w 120 9
@@ -194,7 +201,7 @@ io_api_routes_get() {
 io_api_routes_set() { api POST "/device/$1/routes" "{\"routes\": $(json_list "$2")}" >/dev/null; }
 io_api_ip_set() { api POST "/device/$1/ip" "{\"ipv4\": \"$2\"}" >/dev/null; }
 io_api_ip_holder() {
-	local out dev id name online
+	local out dev id name online tags
 	out=$(api GET /tailnet/-/devices) || return 1
 	out=${out//[[:space:]]/}
 	[[ $out == *'"devices":['* ]] || return 1
@@ -207,7 +214,9 @@ io_api_ip_holder() {
 		# a device that may be online is never treated as a leftover
 		online=true
 		[[ $dev == *'"connectedToControl":false'* ]] && online=false
-		printf '%s %s %s\n' "$id" "$name" "$online"
+		tags=
+		[[ $dev =~ \"tags\":\[([^]]*)\] ]] && tags=${BASH_REMATCH[1]//\"/}
+		printf '%s %s %s%s\n' "$id" "$name" "$online" "${tags:+ $tags}"
 		return 0
 	done <<<"${out//\},\{/$'}\n{'}"
 }
@@ -293,7 +302,8 @@ backend() {
 }
 node_id() {
 	local v
-	[[ $(status_json) =~ \"Self\":\{.*\"ID\":\"([^\"]*)\" ]] || return 1
+	# ID is the first field of Self; Peer and ExitNodeStatus carry IDs of other nodes
+	[[ $(status_json) =~ \"Self\":\{\"ID\":\"([^\"]*)\" ]] || return 1
 	v=${BASH_REMATCH[1]}
 	[[ $v =~ ^[A-Za-z0-9]{1,32}$ ]] && printf '%s' "$v"
 }
@@ -333,6 +343,10 @@ read_inputs() {
 	if [[ -n $routes ]]; then
 		r="($octet\.$octet\.$octet\.$octet/(3[0-2]|[12]?[0-9])|[0-9A-Fa-f]*:[0-9A-Fa-f:]*/(12[0-8]|1[01][0-9]|[1-9]?[0-9]))"
 		[[ $routes =~ ^$r(,$r)*$ ]] || { bad OPI_TS_ROUTES; return; }
+		# tailscale reports IPv6 routes in canonical form, so any other spelling would never compare equal
+		for r in ${routes//,/ }; do
+			[[ $r != *:* ]] || v6_canonical "${r%/*}" || { bad OPI_TS_ROUTES; return; }
+		done
 	fi
 	[[ -n $hostname ]] || hostname=$(first_line "$(io_hostname)")
 	# an empty name means io_hostname is unavailable too; the device checks report that
@@ -342,6 +356,38 @@ read_inputs() {
 	[[ $image =~ $image_re ]] || { bad IMAGE; return; }
 	v=${image%@*}
 	[[ $version =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ && ${v##*:} == "$version" ]] || { bad VERSION; return; }
+}
+
+# v6_canonical ADDR: RFC 5952 form (lower case, no leading zeros, the first longest zero run written as ::)
+v6_canonical() {
+	local a=$1 head tail g h=() t=() gap=0 run=0
+	[[ $a != *[A-F]* && $a != *:::* && $a != *::*::* ]] || return 1
+	if [[ $a == *::* ]]; then
+		head=${a%%::*} tail=${a#*::}
+		[[ $head != :* && $tail != *: ]] || return 1
+		IFS=: read -r -a h <<<"$head"
+		IFS=: read -r -a t <<<"$tail"
+		gap=$((8 - ${#h[@]} - ${#t[@]}))
+		((gap >= 2)) || return 1
+		[[ ${h[-1]-} != 0 && ${t[0]-} != 0 ]] || return 1
+	else
+		[[ $a != :* && $a != *: ]] || return 1
+		IFS=: read -r -a h <<<"$a"
+		((${#h[@]} == 8)) || return 1
+	fi
+	for g in "${h[@]}" "${t[@]}"; do
+		[[ $g =~ ^(0|[1-9a-f][0-9a-f]{0,3})$ ]] || return 1
+	done
+	# a zero run left of :: must be shorter than the gap, one right of it no longer
+	for g in "${h[@]}"; do
+		if [[ $g == 0 ]]; then ((++run)); else run=0; fi
+		((run < 2 || (gap > 0 && run < gap))) || return 1
+	done
+	run=0
+	for g in "${t[@]}"; do
+		if [[ $g == 0 ]]; then ((++run)); else run=0; fi
+		((run < 2 || run <= gap)) || return 1
+	done
 }
 
 extra_args_ok() {
@@ -427,7 +473,7 @@ warnings() {
 # --- the change: record, units, run.sh -------------------------------------------------------------------------
 run_script() {
 	printf '#!/bin/bash\n'
-	declare -p STATE_DIR UNIT_DIR HOST_STATE SYSCTL_CONF CTR CTR_PREV API control_url image_re confirm_secs
+	declare -p STATE_DIR UNIT_DIR HOST_STATE SYSCTL_CONF LOCK_FILE CTR CTR_PREV API control_url image_re confirm_secs
 	declare -f
 	printf 'main "$@" </dev/null\n'
 }
@@ -515,7 +561,6 @@ prepare() { # PHASE ID
 	else
 		record_put settings.prev "$(vars node old_tags old_routes old_ip leftover do_tags do_routes)" || return 1
 	fi
-	record_put env "$(vars secret tags want_ip routes hostname extra exit_node port image version)" || return 1
 	for w in "${warns[@]}"; do
 		record_put warn "$(record warn)"$'\n'"$w" || return 1
 	done
@@ -527,14 +572,18 @@ start_change() {
 	local id
 	id=$(first_line "$(io_random_hex)")
 	[[ $id =~ ^[0-9a-f]{16}$ ]] || return 11
-	if prepare "$1" "$id" && write_state changing && io_systemctl start opi-tailscale-change.service; then
+	# the secret reaches the disk only once a timer and a boot unit stand by to delete it
+	if prepare "$1" "$id" && write_state changing &&
+		record_put env "$(vars secret tags want_ip routes hostname extra exit_node port image version)" &&
+		io_systemctl start opi-tailscale-change.service; then
 		say "state changing change $id"
 		return 0
 	fi
 	# the running setup has not changed yet
-	write_state rolled-back
-	disarm
-	io_rm "$STATE_DIR/change/env"
+	if write_state rolled-back; then
+		io_rm "$STATE_DIR/change/env"
+		disarm
+	fi
 	say "state rolled-back change $id"
 	return 11
 }
@@ -710,11 +759,12 @@ phase_settings() {
 	load_record settings.prev
 	if ((do_tags)); then
 		record_put did-tags 1 || return 1
-		io_api_tags_set "$node" "$tags" || { io_rm "$STATE_DIR/change/did-tags"; warn api-failed; return 1; }
+		# the marker stays on failure: a call that timed out may still have been applied
+		io_api_tags_set "$node" "$tags" || { warn api-failed; return 1; }
 	fi
 	if ((do_routes)); then
 		record_put did-routes 1 || return 1
-		io_api_routes_set "$node" "$(want_routes)" || { io_rm "$STATE_DIR/change/did-routes"; warn api-failed; return 1; }
+		io_api_routes_set "$node" "$(want_routes)" || { warn api-failed; return 1; }
 		same_set "$(first_line "$(io_api_routes_get "$node")")" "$(want_routes)" || warn routes-not-approved
 	fi
 	[[ $(backend) == Running ]]
@@ -727,10 +777,10 @@ phase_ip() {
 	fi
 	record_put did-ip 1 || return 1
 	if ! io_api_ip_set "$node" "$want_ip"; then
-		io_rm "$STATE_DIR/change/did-ip"
 		warn ip-refused
 		return 0
 	fi
+	record_put did-ip applied || return 1
 	for ((i = 0; i < 30; i++)); do
 		[[ $(node_ip) == "$want_ip" ]] && return 0
 		io_sleep 2
@@ -753,71 +803,109 @@ change() {
 # --- rollback and confirm -------------------------------------------------------------------------------------
 # restore_image: back to what ran before. It never needs the new image, and running it twice is safe.
 restore_image() {
-	local state=$STATE_DIR/state/tailscaled.state json=$STATE_DIR/tailscaled.json c=$STATE_DIR/change
+	local state=$STATE_DIR/state/tailscaled.state json=$STATE_DIR/tailscaled.json c=$STATE_DIR/change rc=0
 	load_record prev
+	# a failed step never stops the later ones: the host daemon is the way back in
+	io_docker_ok || rc=1
 	if ((was_ctr)); then
 		# without a renamed container, the one under CTR is still the previous one
 		if [[ -n $(ctr_state "$CTR_PREV") ]]; then
-			[[ -z $(ctr_state "$CTR") ]] || io_ctr_rm "$CTR" || return 1
-			io_ctr_rename "$CTR_PREV" "$CTR" || return 1
+			{ [[ -z $(ctr_state "$CTR") ]] || io_ctr_rm "$CTR"; } && io_ctr_rename "$CTR_PREV" "$CTR" || rc=1
 		fi
-		io_ctr_stop "$CTR" || return 1
-	else
-		[[ -z $(ctr_state "$CTR") ]] || io_ctr_rm "$CTR" || return 1
+		io_ctr_stop "$CTR" || rc=1
+	elif [[ -n $(ctr_state "$CTR") ]]; then
+		io_ctr_rm "$CTR" || { io_ctr_stop "$CTR"; rc=1; }
 	fi
 	if ((had_state)); then
-		io_cp "$c/tailscaled.state.prev" "$state" || return 1
+		io_cp "$c/tailscaled.state.prev" "$state" || rc=1
 	else
-		io_rm "$state" || return 1
+		io_rm "$state" || rc=1
 	fi
 	if ((had_json)); then
-		io_cp "$c/tailscaled.json.prev" "$json" || return 1
+		io_cp "$c/tailscaled.json.prev" "$json" || rc=1
 	else
-		io_rm "$json" || return 1
+		io_rm "$json" || rc=1
 	fi
-	((ctr_running == 0)) || io_ctr_start "$CTR" || return 1
-	((was_host)) || return 0
-	io_systemctl unmask tailscaled || return 1
-	if ((host_enabled)); then
-		io_systemctl enable --now tailscaled
-	else
-		io_systemctl start tailscaled
+	# while the previous container still has its other name, CTR is the new one
+	if ((ctr_running)); then
+		[[ -z $(ctr_state "$CTR_PREV") ]] && io_ctr_start "$CTR" || rc=1
 	fi
+	if ((was_host)); then
+		io_systemctl unmask tailscaled || rc=1
+		if ((host_enabled)); then
+			io_systemctl enable --now tailscaled || rc=1
+		else
+			io_systemctl start tailscaled || rc=1
+		fi
+	fi
+	return "$rc"
 }
+# api_retry CMD...: three attempts, for undoing what the control server holds
+api_retry() {
+	local i
+	for i in 1 2 3; do
+		"$@" && return 0
+		((i == 3)) || io_sleep 5
+	done
+	return 1
+}
+# Each marker stays until its undo succeeded. Setting the old value twice is harmless.
 restore_api() {
 	local c=$STATE_DIR/change ok=0
 	load_record settings.prev
-	! io_exists "$c/did-tags" || io_api_tags_set "$node" "$old_tags" || ok=1
-	! io_exists "$c/did-routes" || io_api_routes_set "$node" "$old_routes" || ok=1
-	! io_exists "$c/did-ip" || io_api_ip_set "$node" "$old_ip" || ok=1
+	if io_exists "$c/did-tags"; then
+		api_retry io_api_tags_set "$node" "$old_tags" && io_rm "$c/did-tags" || ok=1
+	fi
+	if io_exists "$c/did-routes"; then
+		api_retry io_api_routes_set "$node" "$old_routes" && io_rm "$c/did-routes" || ok=1
+	fi
+	if io_exists "$c/did-ip"; then
+		# an address change that never answered and does not show on the node has nothing to undo
+		if [[ $(record did-ip) != applied && $(node_ip) == "$old_ip" ]] || api_retry io_api_ip_set "$node" "$old_ip"; then
+			io_rm "$c/did-ip"
+		else
+			ok=1
+		fi
+	fi
 	((ok == 0)) || warn api-failed
 	return "$ok"
 }
 restore() {
-	local result=rolled-back
-	if [[ $(record phase) == image ]]; then
+	local result=rolled-back phase
+	phase=$(record phase)
+	if [[ $phase == image ]]; then
 		restore_image || result=rollback-failed
 	else
 		restore_api || result=rollback-failed
 	fi
-	write_state "$result"
-	io_rm "$STATE_DIR/change/env"
+	# until the result is on disk, keep everything so that the timer or the boot unit can run this again
+	write_state "$result" || { say_state; return 12; }
 	# after a failed rollback the saved node state is what a person restores from
-	[[ $result == rollback-failed ]] || io_rm "$STATE_DIR/change/tailscaled.state.prev"
-	disarm
+	if [[ $result == rolled-back ]]; then
+		io_rm "$STATE_DIR/change/tailscaled.state.prev" "$STATE_DIR/state/tailscaled.state.before-recovery"
+	fi
+	io_rm "$STATE_DIR/change/env"
+	if [[ $result == rollback-failed && $phase == image ]]; then
+		# the boot unit stays, to try the rollback again
+		io_systemctl stop opi-tailscale-rollback.timer
+	else
+		disarm
+	fi
 	say_state
 }
+# A failed image rollback needs no secret, so it can be tried again.
+retryable() { [[ $(current_state) == rollback-failed && $(record phase) == image ]]; }
 rollback() {
-	if ! pending; then
-		disarm
+	if ! pending && ! retryable; then
 		io_rm "$STATE_DIR/change/env"
+		disarm
 		[[ $(current_state) == confirmed ]] || say_state
 		return
 	fi
 	# a stuck change unit holds the lock
 	io_systemctl stop opi-tailscale-change.service
 	io_lock || return 13
-	pending || { say_state; return; }
+	pending || retryable || { say_state; return; }
 	load_record env
 	restore
 }
@@ -859,9 +947,9 @@ confirm() { # CHANGE_ID
 	esac
 	load_record env
 	write_state confirmed || return 13
-	disarm
 	[[ $(record phase) != image ]] || retire
 	io_rm "$STATE_DIR/change/env" "$STATE_DIR/change/tailscaled.state.prev"
+	disarm
 	say_state
 }
 
@@ -910,11 +998,21 @@ apply() {
 	say 'preflight pass'
 	warnings
 	say "change $kind"
-	[[ $kind == none ]] || start_change image
+	if [[ $kind == none ]]; then
+		# a converged node still gets its kernel settings and firewall rules back
+		sysctls && forward_rules
+		return
+	fi
+	start_change image
+}
+# scrub: an interrupted run can leave the secret behind; without a pending change nothing needs it
+scrub() {
+	io_exists "$STATE_DIR/change/env" && ! pending && io_lock && ! pending || return 0
+	io_rm "$STATE_DIR/change/env"
 }
 # settings and ip change what the control server holds for a converged node, each with its own confirm
 api_phase() { # settings|ip
-	local kind node old_tags= old_routes= old_ip= leftover= do_tags=0 do_routes=0 holder id name online
+	local kind node old_tags= old_routes= old_ip= leftover= do_tags=0 do_routes=0 holder id name online held
 	read_inputs || return
 	io_lock || { say_state; return 13; }
 	! pending || { say_state; return 13; }
@@ -941,10 +1039,11 @@ api_phase() { # settings|ip
 		((do_tags || do_routes)) || { say 'change none'; return 0; }
 	else
 		old_ip=$(node_ip) && holder=$(io_api_ip_holder "$want_ip") || { warn api-failed; say 'change none'; return 0; }
-		read -r id name online <<<"$(first_line "$holder")"
+		read -r id name online held <<<"$(first_line "$holder")"
 		if [[ -n ${id-} && $id != "$node" ]]; then
-			# only this Pi's own offline leftover may make room
-			if [[ $id =~ ^[A-Za-z0-9]{1,32}$ && $name == "$hostname" && $online == false ]]; then
+			# only this Pi's own offline leftover may make room: same name and same tags
+			if [[ $id =~ ^[A-Za-z0-9]{1,32}$ && $name == "$hostname" && $online == false && -n $held ]] &&
+				same_set "$held" "$tags"; then
 				leftover=$id
 			else
 				warn ip-taken
@@ -967,6 +1066,7 @@ main() {
 	secret=${OPI_IN_TAILSCALE_OAUTH_CLIENT_SECRET-}
 	export -n secret OPI_IN_TAILSCALE_OAUTH_CLIENT_SECRET
 	warns=() api_hdr=
+	scrub
 	case $mode in
 	change) change ;;
 	rollback) rollback ;;

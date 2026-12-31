@@ -15,7 +15,7 @@
 #             TAILSCALED_EXTRA_ARGS,EXIT_NODE,PORT} (optional: none, none, io_hostname, empty, 1, 41641).
 #             OPI_IN_IMAGE matches image_re (the pin shape) and its tag equals OPI_IN_VERSION (else input VERSION).
 #             SUDO_USER names the SSH user. Every `preflight fail input <NAME>` uses the name without OPI_IN_.
-#   globals   STATE_DIR=/var/lib/tailscale-docker UNIT_DIR=/etc/systemd/system
+#   globals   STATE_DIR=/var/lib/tailscale-docker UNIT_DIR=/etc/systemd/system LOCK_FILE=/run/opi-tailscale.lock
 #             a non-empty control_url becomes "ServerURL" in tailscaled.json (default empty: none); only check
 #             calls io_manifest (a plain-HTTP CI registry cannot answer it for apply)
 #             HOST_STATE=/var/lib/tailscale/tailscaled.state control_url image_re confirm_secs=300
@@ -80,7 +80,7 @@
 #     io_api_routes_get NODE       approved routes, comma separated
 #     io_api_routes_set NODE ROUTES
 #     io_api_ip_set NODE IPV4
-#     io_api_ip_holder IPV4        "NODE_ID HOSTNAME true|false(online)", nothing when free
+#     io_api_ip_holder IPV4        "NODE_ID HOSTNAME true|false(online) [TAGS]", nothing when free
 #     io_api_delete NODE
 #   The API functions read the secret from the script's own variable: no io_* argument ever holds it.
 set -uo pipefail
@@ -237,6 +237,7 @@ io_ctr_start() {
 }
 io_ctr_rm() {
 	step io_ctr_rm "$@" || return 1
+	[[ -z ${W[norm]-} ]] || return 1
 	unset "W[ctr:$1]" "W[cimg:$1]" "W[clabel:$1]" "W[croutes:$1]"
 	done_step
 }
@@ -275,6 +276,7 @@ io_ts() {
 		[[ -z ${W[tags]-} ]] || tags="\"Tags\": [\"${W[tags]//,/\",\"}\"],"
 		out "{
   \"BackendState\": \"$v\",
+  ${W[exitid]+\"ExitNodeStatus\": {\"ID\": \"${W[exitid]}\"},}
   \"Self\": {
     \"ID\": \"${W[node:$key]-${W[node]}}\",
     \"HostName\": \"${W[hostname]}\",
@@ -282,6 +284,7 @@ io_ts() {
     \"TailscaleIPs\": [\"${W[ip:$key]-${W[ip]}}\"],
     \"Online\": true
   }
+${W[exitid]+,\"Peer\": {\"k\": {\"ID\": \"${W[exitid]}\"}}}
 }"
 		;;
 	version)
@@ -443,6 +446,7 @@ io_cp() {
 }
 io_mv() {
 	step io_mv "$@" || return 1
+	[[ -z ${W[nomv]-} ]] || return 1
 	[[ -v W[f:$1] ]] || return 1
 	W[f:$2]=${W[f:$1]}
 	W[m:$2]=${W[m:$1]-600}
@@ -450,20 +454,24 @@ io_mv() {
 	done_step
 }
 io_sync() { step io_sync || return 1; done_step; }
+# lie KIND: once, the call takes effect and still reports failure, as a lost answer would
+lie() { [[ -z ${W[lie:$1]-} ]] || { unset "W[lie:$1]"; save; return 28; }; }
 # the API: no call without the secret in the script's own variables
 api() {
 	step "$@" || return 1
+	if ((${W[flaky]:-0} > 0)); then W[flaky]=$((W[flaky] - 1)); save; return 22; fi
 	[[ -z ${W[apidown]-} ]] || { echo "stderr-sentinel api response-body-sentinel" >&2; return 22; }
 }
 io_api_authkey() { api io_api_authkey "$@" || return 1; out "$AUTHKEY_SENTINEL"; done_step; }
-io_api_tags_set() { api io_api_tags_set "$@" || return 1; W[tags]=$2; done_step; }
+io_api_tags_set() { api io_api_tags_set "$@" || return 1; W[tags]=$2; done_step; lie tags; }
 io_api_routes_get() { api io_api_routes_get "$@" || return 1; out "${W[approved]-}"; }
-io_api_routes_set() { api io_api_routes_set "$@" || return 1; [[ -n ${W[noapprove]-} ]] || W[approved]=$2; done_step; }
+io_api_routes_set() { api io_api_routes_set "$@" || return 1; [[ -n ${W[noapprove]-} ]] || W[approved]=$2; done_step; lie routes; }
 io_api_ip_set() {
 	api io_api_ip_set "$@" || return 1
 	[[ -z ${W[iprefused]-} ]] || return 22
 	W[ip]=$2
 	done_step
+	lie ip
 }
 io_api_ip_holder() { api io_api_ip_holder "$@" || return 1; out "${W[holder:$1]-}"; }
 io_api_delete() { api io_api_delete "$@" || return 1; W[deleted]+=" $1"; done_step; }
@@ -1585,7 +1593,7 @@ for holder in "nOTHER othername false" "nOTHER $host true"; do
 done
 t "this Pi's offline leftover is removed"
 ip_pi
-put "holder:$ip2" "nOLD $host false"
+put "holder:$ip2" "nOLD $host false $tag"
 ipmode
 change
 [[ $(get deleted) == " nOLD" && $(get ip) == "$ip2" ]] || bad "deleted '$(get deleted)', ip $(get ip)"
@@ -1632,6 +1640,222 @@ t "no warning on a clean host"
 host_pi
 check
 silent_on warn
+
+# --- only Self names this node ------------------------------------------------------------------------
+t "IDs of other nodes in status are not taken for this node's"
+tagged_world() {
+	ctr_pi
+	deploy "$img" 1.106.7
+	put approved "$lan"
+	IN[OPI_TS_TAGS]=tag:newtag
+}
+all=""
+tagged_world
+put exitid nEXITNODE
+settings
+says 'change settings'
+change
+is_state awaiting-confirm
+[[ $(state) == awaiting-confirm && $calls == *"io_api_tags_set|$node|"* && $calls != *nEXITNODE* ]] ||
+	bad "another node's ID was used: $(grep_calls io_api_)"
+no_leak
+
+# --- the lock -----------------------------------------------------------------------------------------
+t "the lock file is where only root can create it"
+got=$(PATH='' "$BASH" -c 'source "$1"; printf "%s\n" "$LOCK_FILE"; declare -f io_lock' _ "$script" 2>&1)
+[[ ${got%%$'\n'*} == /run/opi-tailscale.lock && $got == *'umask 077'*'exec 9> "$LOCK_FILE"'* ]] || bad "got: $got"
+t "the lock is taken under umask 077, which is then put back"
+got=$(PATH='' "$BASH" -c 'source "$1"; LOCK_FILE=$2; mode=apply; flock() { :; }
+exec() { umask; command exec "$@"; }; umask 022; io_lock; umask' _ "$script" "$dir/$id.lock" 2>&1)
+[[ $got == $'0077\n0022' ]] || bad "got: ${got//$'\n'/ | }"
+
+# --- the secret on disk -------------------------------------------------------------------------------
+t "the secret is written only after the rollback is armed"
+ctr_pi
+apply
+a=$(idx "io_systemctl|start|$timer") b=$(idx "io_write|$sd/change/env|*")
+((a > 0 && b > a)) || bad "timer start at call $a, env written at call $b"
+t "confirm retires, then drops the secret, then disarms"
+change
+confirm
+a=$(idx 'io_rmi|*') b=$(idx "io_rm|$sd/change/env*") c=$(idx "io_systemctl|stop|$timer")
+((a > 0 && b > a && c > b)) || bad "retire $a, rm env $b, disarm $c"
+t "rollback drops the secret, then disarms"
+ctr_pi
+apply
+change
+rollback
+a=$(idx "io_rm|$sd/change/env") c=$(idx "io_systemctl|stop|$timer")
+((a > 0 && c > a)) || bad "rm env $a, disarm $c"
+for left in confirmed rolled-back rollback-failed none; do
+	for mode in check status apply confirm; do
+		t "a secret left behind with state $left goes at the start of $mode"
+		ctr_pi
+		put "f:$sd/change/env" "secret=$secret"
+		# refuses apply before it can start a change of its own
+		put arch x86_64
+		[[ $left == none ]] || put "f:$sd/change/state" "$left"
+		run "$mode" "$client"
+		[[ -z $(get "f:$sd/change/env") ]] || bad "change/env stays"
+	done
+done
+t "status leaves the secret of a pending change"
+ctr_pi
+apply
+status
+[[ -n $(get "f:$sd/change/env") ]] || bad "change/env of a pending change was deleted"
+
+# --- another device's address ------------------------------------------------------------------------
+for held in "" tag:other "$tag,tag:other"; do
+	t "a device of the same name with tags '$held' is not this Pi's leftover"
+	ip_pi
+	put "holder:$ip2" "nOTHER $host false $held"
+	ipmode
+	says 'warn ip-taken'
+	[[ $calls != *io_api_delete* ]] || bad "deleted it"
+done
+
+# --- no second copy of a node key after a rollback ---------------------------------------------------
+t "the copy made during identity recovery goes with the rollback"
+ctr_pi
+put "f:$hs.moved-to-docker" original-node-key
+put deadkey ctr-node-key
+put nolink 1
+apply
+change
+is_state rolled-back
+[[ -z $(get "f:$sd/state/tailscaled.state.before-recovery") ]] || bad "the copy stays"
+
+# --- docker fails during the restore -----------------------------------------------------------------
+t "docker fails during restore: the host tailscaled still comes back, and boot tries again"
+all=""
+host_pi
+apply
+change
+put norm 1
+tick 301
+is_state rollback-failed
+[[ $calls == *'io_systemctl|unmask|tailscaled'* && $calls == *'io_systemctl|enable|--now|tailscaled'* ]] ||
+	bad "the host tailscaled was not unmasked and started: $(grep_calls io_systemctl)"
+[[ -n $(get active:tailscaled) ]] || bad "the host tailscaled does not run"
+[[ -n $(get enabled:opi-tailscale-boot) ]] || bad "the boot unit must stay to retry"
+env_gone
+drop norm
+boot
+is_state rolled-back
+old_host
+[[ -z $(get enabled:opi-tailscale-boot) ]] || bad "the boot unit stays after a good rollback"
+no_leak
+t "docker fails during restore of a container: the new one is not started, the retry restores"
+ctr_pi
+apply
+change
+put norm 1
+tick 301
+is_state rollback-failed
+[[ $(get ctr:tailscale) != running ]] || bad "the unconfirmed container was started again"
+drop norm
+boot
+is_state rolled-back
+old_ctr
+
+# --- a result that cannot be written -----------------------------------------------------------------
+t "nothing is cleaned up until the rollback result is on disk"
+ctr_pi
+apply
+change
+put nomv 1
+rollback
+[[ $(state) == awaiting-confirm && -n $(get "f:$sd/change/env") ]] || bad "state $(state), env dropped"
+[[ -n $(get "f:$sd/change/tailscaled.state.prev") && -n $(get enabled:opi-tailscale-boot) ]] ||
+	bad "cleaned up or disarmed without a result"
+drop nomv
+rollback
+is_state rolled-back
+
+# --- API calls whose answer is lost ------------------------------------------------------------------
+for kind in tags routes; do
+	t "$kind applied but reported as failed is undone"
+	all=""
+	tagged_world
+	put "lie:$kind" 1
+	settings
+	change
+	exits 11
+	is_state rolled-back
+	[[ $(get tags) == "$tag" && $(get approved) == "$lan" ]] || bad "tags $(get tags) routes $(get approved)"
+	no_leak
+done
+t "an address change reported as failed but applied is undone"
+ip_pi
+put lie:ip 1
+ipmode
+change
+tick 301
+is_state rolled-back
+[[ $(get ip) == "$ip" ]] || bad "address is $(get ip)"
+t "a refused address leaves nothing to undo"
+ip_pi
+put iprefused 1
+ipmode
+change
+tick 301
+is_state rolled-back
+[[ $calls != *io_api_ip_set* ]] || bad "set the address the node already has"
+t "rollback retries the API"
+tagged_world
+settings
+change
+put flaky 2
+tick 301
+is_state rolled-back
+[[ $(get tags) == "$tag" ]] || bad "tags $(get tags)"
+t "rollback gives up after three attempts per call and keeps the markers"
+tagged_world
+settings
+change
+put apidown 1
+tick 301
+is_state rollback-failed
+n=0
+while IFS= read -r l; do [[ $l != io_api_tags_set* ]] || ((n++)); done <<<"$calls"
+((n == 3)) || bad "$n attempts"
+[[ -n $(get "f:$sd/change/did-tags") && -n $(get "f:$sd/change/did-routes") ]] || bad "a marker is gone"
+env_gone
+
+# --- IPv6 routes must be written the way tailscale reports them ---------------------------------------
+for v in FD00::/64 fd00:0::/64 fd00:0db8::/32 fd00:0:0:0:0:0:0:1/128 fd00::0:1/128 \
+	2001:db8:0:0:1::1/128 2001:db8::0:1:0:0:1/128 1:2:3:4:5:6:7/128 1:2:3:4:5:6:7::8/128; do
+	bad_input OPI_TS_ROUTES "$v"
+done
+for v in ::/0 fd00::/8 fd00:0:0:1::/64 fd00::1/128 2001:db8::1:0:0:1/128 2001:db8:0:1:1:1:1:1/128 2001:0:0:1::1/128 "$lan,fd00::/64"; do
+	t "IPv6 route $v is accepted"
+	ctr_pi
+	IN[OPI_TS_ROUTES]=$v
+	check
+	exits 0
+done
+
+# --- a converged node gets its kernel settings and firewall rules back --------------------------------
+t "second apply on a converged node reapplies sysctls and legacy rules"
+ctr_pi
+put legacy /usr/sbin/iptables-legacy
+deploy "$img" 1.106.7
+drop sys:net.ipv4.ip_forward
+first=""
+for n in 1 2; do
+	apply
+	exits 0
+	says 'change none'
+	untouched
+	[[ $calls == *'io_sysctl_apply|'* && $calls == *'io_iptables|/usr/sbin/iptables-legacy|-w|10|-A|'* ]] ||
+		bad "not reapplied"
+	[[ $calls != *opi-tailscale* && $calls != *"io_docker_run|-d"* ]] || bad "started a change"
+	got=$(get "f:$sd/forward-rules")$(get f:/etc/sysctl.d/99-tailscale.conf)
+	[[ -z $first || $got == "$first" ]] || bad "the second run wrote other rules"
+	first=$got
+done
+[[ $(get sys:net.ipv4.ip_forward) == 1 ]] || bad "ip_forward is not back"
 
 # --- the secret and the terminal states -------------------------------------------------------------
 t "the OAuth secret is not exported to commands"
