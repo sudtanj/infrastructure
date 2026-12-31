@@ -1,6 +1,7 @@
 #!/usr/bin/bash
-# Sourced. The grammar of an image folder's versions.env and tags, the stricter feiyi form of both, and the
-# version compare. Defines functions only, prints nothing. Bash builtins only (dilu-runner has no coreutils).
+# Sourced. The grammar of an image folder's versions.env, tags and platforms, the stricter feiyi form of versions.env
+# and tags, and the version compare. Defines functions only, prints nothing. Bash builtins only (dilu-runner has no
+# coreutils).
 # Every message goes to stderr as "<prefix>: <what>", with upstream or file text only through printf %q.
 
 # pins_fail PREFIX WHAT [VALUE]: prints one message and returns 1.
@@ -73,6 +74,16 @@ check_tags_text() {
 		TAG_LINES+=("$line")
 	done <<<"${text%$'\n'}"
 	((${#TAG_LINES[@]} <= 5)) || { pins_fail "$prefix" "tags has more than 5 lines"; return 1; }
+}
+
+# check_platforms_text PREFIX TEXT: the platforms grammar, one platform built besides linux/amd64. Sets
+# PLATFORM_LINES. An empty TEXT is fine.
+check_platforms_text() {
+	local LC_ALL=C prefix=$1 text=$2
+	PLATFORM_LINES=()
+	[[ -z $text ]] && return 0
+	[[ $text == $'linux/arm64\n' ]] || { pins_fail "$prefix" "platforms must be the one line linux/arm64" "$text"; return 1; }
+	PLATFORM_LINES=(linux/arm64)
 }
 
 # validate_pins TEXT: TEXT is the feiyi versions.env of FR-002. Sets PIN_CLAUDE_V, PIN_CLAUDE_H, PIN_CODEX_V,

@@ -49,12 +49,23 @@ jobs:
           while IFS= read -r name; do
             inputs=$(bash scripts/ci/image-inputs.sh "$name" </dev/null) || { failed+=("$name"); continue; }
             args=()
+            platform=""
             while IFS= read -r l; do
               if [[ $l == "arg "* ]]; then args+=(--build-arg "${l#arg }"); fi
+              if [[ $l == "platform "* ]]; then platform=${l#platform }; fi
             done <<<"$inputs"
             if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t "$name:smoke" "docker-images/$name" </dev/null; then
               failed+=("$name")
               continue
+            fi
+            # The second platform is cross-compiled and not run here; it is built first so smoke.sh can measure it.
+            if [[ -n $platform ]]; then
+              docker buildx build --load --provenance=false --platform "$platform" --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t "$name:smoke-arm64" "docker-images/$name" </dev/null || { failed+=("$name"); continue; }
+              cid=$(docker create "$name:smoke-arm64" </dev/null) || { failed+=("$name"); continue; }
+              size=$(set -o pipefail; docker export "$cid" </dev/null | wc -c) || { failed+=("$name"); continue; }
+              docker rm "$cid" </dev/null >/dev/null || { failed+=("$name"); continue; }
+              echo "size: $name $platform unpacked $size bytes"
+              ((size <= 22000000)) || { echo "::error::$name $platform is over 22000000 bytes unpacked"; failed+=("$name"); continue; }
             fi
             if [[ -f docker-images/$name/smoke.sh ]]; then
               bash "docker-images/$name/smoke.sh" "$name:smoke" </dev/null || { failed+=("$name"); continue; }
@@ -74,12 +85,17 @@ jobs:
           dir=$RUNNER_TEMP/images
           mkdir -p "$dir"
           : >"$dir/tags.txt"
+          : >"$dir/arm64.txt"
           while IFS= read -r name; do
             docker save -o "$dir/$name.tar" "$name:smoke"
             echo "$name=$(docker image inspect --format '{{.Id}}' "$name:smoke")" >>"$dir/ids.txt"
             inputs=$(bash scripts/ci/image-inputs.sh "$name")
             while IFS= read -r l; do
               if [[ $l == "tag "* ]]; then echo "$name=${l#tag }" >>"$dir/tags.txt"; fi
+              if [[ $l == "platform "* ]]; then
+                docker save -o "$dir/$name.arm64.tar" "$name:smoke-arm64"
+                echo "$name=$(docker image inspect --format '{{.Id}}' "$name:smoke-arm64")" >>"$dir/arm64.txt"
+              fi
             done <<<"$inputs"
           done <"$RUNNER_TEMP/passed.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -117,14 +133,25 @@ jobs:
           dir=$RUNNER_TEMP/images
           : >"$RUNNER_TEMP/ok.txt"
           : >"$RUNNER_TEMP/rejected.txt"
+          declare -A arm
+          while IFS== read -r name id; do
+            if [[ -n $name ]]; then arm[$name]=$id; fi
+          done <"$dir/arm64.txt"
           while IFS== read -r name id; do
             [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || { echo "::error::rejected an artifact entry with an invalid image name"; echo "?" >>"$RUNNER_TEMP/rejected.txt"; continue; }
-            if docker load -i "$dir/$name.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke") == "$id" ]]; then
-              echo "$name=$id" >>"$RUNNER_TEMP/ok.txt"
-            else
+            if ! { docker load -i "$dir/$name.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke") == "$id" ]]; }; then
               echo "::error::image $name did not load with the recorded ID"
               echo "$name" >>"$RUNNER_TEMP/rejected.txt"
+              continue
             fi
+            # The checkout, not the artifact, says which images need a second platform.
+            if [[ -s docker-images/$name/platforms ]] &&
+              ! { docker load -i "$dir/$name.arm64.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke-arm64") == "${arm[$name]:-}" ]]; }; then
+              echo "::error::the arm64 image of $name did not load with the recorded ID"
+              echo "$name" >>"$RUNNER_TEMP/rejected.txt"
+              continue
+            fi
+            echo "$name=$id" >>"$RUNNER_TEMP/ok.txt"
           done <"$dir/ids.txt"
       - name: Log in to Docker Hub
         env:
@@ -135,18 +162,55 @@ jobs:
           : >"$RUNNER_TEMP/pushed.txt"
           : >"$RUNNER_TEMP/pushed-tags.txt"
           failed=0
+          # push_image ID REF: pushes and compares the registry digest; REPLY is that digest.
+          push_image() {
+            local id=$1 ref=$2 out
+            docker tag "$id" "$ref"
+            out=$(docker push "$ref" 2>&1) || { echo "$out"; echo "::error::push of $ref failed"; return 1; }
+            echo "$out"
+            [[ $out =~ digest:\ (sha256:[0-9a-f]{64}) ]] && REPLY=${BASH_REMATCH[1]} &&
+              [[ $(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') == "$REPLY" ]] ||
+              { echo "::error::the registry digest of $ref does not match the push"; return 1; }
+          }
+          # count TEXT PART: REPLY is how often PART occurs in TEXT.
+          count() {
+            local rest=${1//"$2"/}
+            REPLY=$(((${#1} - ${#rest}) / ${#2}))
+          }
+          # two_platforms REF AMD ARM: the manifest has exactly these two children, linux/amd64 and linux/arm64.
+          two_platforms() {
+            local raw part
+            raw=$(docker buildx imagetools inspect --raw "$1") || return 1
+            raw=${raw//[[:space:]]/}
+            for part in '"digest":' '"platform":' '"os":"linux"'; do
+              count "$raw" "$part"
+              ((REPLY == 2)) || return 1
+            done
+            for part in "\"$2\"" "\"$3\"" '"architecture":"amd64"' '"architecture":"arm64"'; do
+              count "$raw" "$part"
+              ((REPLY == 1)) || return 1
+            done
+          }
+          declare -A arm_ids
+          while IFS== read -r name id; do
+            if [[ -n $name ]]; then arm_ids[$name]=$id; fi
+          done <"$RUNNER_TEMP/images/arm64.txt"
           while IFS== read -r name id; do
             ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
-            docker tag "$id" "$ref"
-            out=$(docker push "$ref" 2>&1) || { echo "$out"; echo "::error::push of $name failed"; failed=1; continue; }
-            echo "$out"
-            if [[ $out =~ digest:\ (sha256:[0-9a-f]{64}) ]] &&
-              [[ $(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') == "${BASH_REMATCH[1]}" ]]; then
-              echo "$name=${BASH_REMATCH[1]}=$(docker image inspect --format '{{.Size}}' "$id")" >>"$RUNNER_TEMP/pushed.txt"
+            if [[ -s docker-images/$name/platforms ]]; then
+              push_image "$id" "$ref-amd64" || { failed=1; continue; }
+              amd=$REPLY
+              push_image "${arm_ids[$name]}" "$ref-arm64" || { failed=1; continue; }
+              arm=$REPLY
+              docker buildx imagetools create -t "$ref" "docker.io/sudtanj/$name@$amd" "docker.io/sudtanj/$name@$arm" || { echo "::error::the manifest of $name was not created"; failed=1; continue; }
+              two_platforms "$ref" "$amd" "$arm" || { echo "::error::the manifest of $name is not linux/amd64 plus linux/arm64"; failed=1; continue; }
+              digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') || digest=""
+              [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no manifest digest for $name"; failed=1; continue; }
             else
-              echo "::error::the registry digest of $name does not match the push"
-              failed=1
+              push_image "$id" "$ref" || { failed=1; continue; }
+              digest=$REPLY
             fi
+            echo "$name=$digest=$(docker image inspect --format '{{.Size}}' "$id")" >>"$RUNNER_TEMP/pushed.txt"
           done <"$RUNNER_TEMP/ok.txt"
           exit "$failed"
       - name: Push the extra tags
@@ -158,12 +222,28 @@ jobs:
           fi
           declare -A ids
           while IFS== read -r name id; do ids[$name]=$id; done <"$RUNNER_TEMP/ok.txt"
+          declare -A manifests
+          while IFS== read -r name digest _; do manifests[$name]=$digest; done <"$RUNNER_TEMP/pushed.txt"
           failed=0
           while IFS== read -r name tag; do
             [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || continue
             [[ $tag =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || continue
             [[ -n ${ids[$name]:-} ]] || continue
             ref=docker.io/sudtanj/$name:$tag
+            # A two-platform image is tagged from its manifest digest, never by pushing one platform.
+            if [[ -s docker-images/$name/platforms ]]; then
+              digest=${manifests[$name]:-}
+              [[ -n $digest ]] || continue
+              docker buildx imagetools create -t "docker.io/sudtanj/$name:$tag" "docker.io/sudtanj/$name@$digest" || { echo "::error::tag $name:$tag was not created"; failed=1; continue; }
+              if [[ $(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') == "$digest" ]]; then
+                echo "$name=$tag" >>"$RUNNER_TEMP/pushed-tags.txt"
+                echo "$ref@$digest" >>"$GITHUB_STEP_SUMMARY"
+              else
+                echo "::error::the registry digest of $name:$tag does not match the manifest"
+                failed=1
+              fi
+              continue
+            fi
             docker tag "${ids[$name]}" "$ref"
             out=$(docker push "$ref" 2>&1) || { echo "$out"; echo "::error::push of $name:$tag failed"; failed=1; continue; }
             if [[ $out =~ digest:\ (sha256:[0-9a-f]{64}) ]] &&
@@ -186,6 +266,14 @@ jobs:
           while IFS== read -r name digest size; do
             if docker buildx imagetools inspect "docker.io/sudtanj/$name@$digest" >/dev/null; then
               echo "docker.io/sudtanj/$name@$digest (unpacked bytes: $size)" >>"$GITHUB_STEP_SUMMARY"
+              if [[ $name == tailscale ]]; then
+                while IFS== read -r tagged tag; do
+                  if [[ $tagged == "$name" ]]; then
+                    echo "$tag $digest $GITHUB_SHA" >"$RUNNER_TEMP/tailscale-digest"
+                    echo "tailscale-digest: $tag $digest $GITHUB_SHA" >>"$GITHUB_STEP_SUMMARY"
+                  fi
+                done <"$RUNNER_TEMP/images/tags.txt"
+              fi
             else
               echo "::error::$name is not readable anonymously: make the Docker Hub repository public"
               echo "$name: not readable anonymously, the Docker Hub repository may be private" >>"$GITHUB_STEP_SUMMARY"
@@ -200,3 +288,11 @@ jobs:
           done <"$RUNNER_TEMP/pushed-tags.txt"
           [[ ! -s $RUNNER_TEMP/rejected.txt ]] || failed=1
           exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: tailscale-digest
+          path: ${{ runner.temp }}/tailscale-digest
+          retention-days: 30
+          if-no-files-found: ignore
+          overwrite: true
