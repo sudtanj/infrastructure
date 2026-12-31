@@ -222,6 +222,7 @@ io_ctr_image() { rec io_ctr_image "$@"; [[ -n ${W[ctr:$1]-} ]] && out "${W[cimg:
 io_ctr_label() { rec io_ctr_label "$@"; [[ -n ${W[ctr:$1]-} ]] && out "${W[clabel:$1]-}"; }
 io_ctr_stop() {
 	step io_ctr_stop "$@" || return 1
+	[[ -z ${W[nostop]-} ]] || return 1
 	[[ -n ${W[ctr:$1]-} ]] || return 1
 	W[ctr:$1]=exited
 	done_step
@@ -273,7 +274,9 @@ io_ts() {
 		local key=${W[f:/var/lib/tailscale-docker/state/tailscaled.state]-none}
 		[[ -z ${W[logged_out]-} && ${W[deadkey]-} != "$key" ]] || v=NeedsLogin
 		local tags=
-		[[ -z ${W[tags]-} ]] || tags="\"Tags\": [\"${W[tags]//,/\",\"}\"],"
+		# seentags, seenip: what the daemon still reports after the control server changed
+		local seen=${W[seentags]-${W[tags]-}}
+		[[ -z $seen ]] || tags="\"Tags\": [\"${seen//,/\",\"}\"],"
 		out "{
   \"BackendState\": \"$v\",
   ${W[exitid]+\"ExitNodeStatus\": {\"ID\": \"${W[exitid]}\"},}
@@ -292,7 +295,7 @@ ${W[exitid]+,\"Peer\": {\"k\": {\"ID\": \"${W[exitid]}\"}}}
 		;;
 	"ip -4")
 		local key=${W[f:/var/lib/tailscale-docker/state/tailscaled.state]-none}
-		out "${W[ip:$key]-${W[ip]}}"
+		out "${W[seenip]-${W[ip:$key]-${W[ip]}}}"
 		;;
 	"get ssh") out "${W[ssh]:-false}" ;;
 	"get advertise-routes")
@@ -707,7 +710,7 @@ refused() {
 	says "preflight fail $1"
 	untouched
 	[[ $calls != *io_api_* ]] || bad "a refused apply called the API"
-	[[ $calls != *opi-tailscale-change* && $calls != *"io_systemctl|restart|$timer"* ]] || bad "a refused apply armed or started a unit"
+	[[ $calls != *opi-tailscale-change* && $calls != *"|$timer"* ]] || bad "a refused apply armed or started a unit"
 	[[ $calls != *"io_write|$sd/change/"* ]] || bad "a refused apply wrote a change record"
 	no_leak
 }
@@ -757,7 +760,7 @@ apply
 exits 10
 says 'preflight fail version'
 untouched
-[[ $calls != *"io_systemctl|restart|$timer"* ]] || bad "the timer was armed before the image was checked"
+[[ $calls != *"|$timer"* ]] || bad "the timer was armed before the image was checked"
 no_leak
 t "lock on without a saved identity"
 all=""
@@ -1930,11 +1933,61 @@ t "a change recorded while rollback waits for the lock is rolled back, not disar
 ctr_pi
 apply
 put "f:$sd/change/state" confirmed
+# a confirmed change has no secret left, so the start of the run takes no lock of its own
+drop "f:$sd/change/env"
 put onlock changing
 rollback
 exits 11
 is_state rolled-back
 old_ctr
+
+# --- never two daemons ---------------------------------------------------------------------------------
+t "the previous container is not started while the new one still runs"
+ctr_pi
+apply
+change
+put norm 1
+put nostop 1
+rollback
+exits 12
+[[ $(get ctr:tailscale) == running && $(get ctr:tailscale-previous) != running ]] ||
+	bad "new $(get ctr:tailscale), previous $(get ctr:tailscale-previous)"
+
+# --- the status the daemon reports can lag behind the control server ----------------------------------
+t "tags that were set are written back although the daemon still reports the old ones"
+tagged_world
+settings
+change
+put seentags "$tag"
+tick 301
+is_state rolled-back
+[[ $(get tags) == "$tag" ]] || bad "tags $(get tags)"
+t "an address that was set is written back although the daemon still reports the old one"
+ip_pi
+ipmode
+change
+[[ $(get ip) == "$ip2" ]] || bad "the address was not set: $(get ip)"
+put seenip "$ip"
+tick 301
+is_state rolled-back
+[[ $(get ip) == "$ip" ]] || bad "address is $(get ip)"
+
+# --- the window between arming and writing the secret -------------------------------------------------
+for phase in image settings; do
+	t "power lost after arming, before the secret is written: $phase"
+	if [[ $phase == image ]]; then
+		ctr_pi
+		apply
+	else
+		tagged_world
+		settings
+	fi
+	drop "f:$sd/change/env"
+	boot
+	is_state rolled-back
+	[[ $calls != *io_api_*_set* ]] || bad "wrote to the control server although nothing had changed"
+	[[ $phase != image ]] || old_ctr
+done
 
 # --- the secret and the terminal states -------------------------------------------------------------
 t "the OAuth secret is not exported to commands"
