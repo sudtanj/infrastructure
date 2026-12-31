@@ -2242,11 +2242,8 @@ read() {
 	builtin read "$@"
 }
 # exported: does any exported variable hold TEXT
-exported() {
-	local v
-	for v in $(compgen -e); do [[ ${!v-} != *"$1"* ]] || return 0; done
-	return 1
-}
+# dilu-runner's bash has no compgen (built without progcomp), so export -p lists what is exported
+exported() { [[ $(export -p) == *"$1"* ]]; }
 /usr/local/libexec/dilu/curl() {
 	local args=("$@") i a url= outfile= bounded= l text
 	local secret=$J_S1$J_S2
@@ -2861,10 +2858,10 @@ sudo() {
 EOF
 	IFS= read -r -d '' jprobe <<'EOF'
 printf 'ARGS %s\n' "$*"
-for v in $(compgen -e); do
-	case $v in OPI_* | LD_*) printf 'IN %s=%s\n' "$v" "${!v}" ;; esac
-	[[ ${!v} != *password-''sentinel* ]] || echo "LEAK $v"
+for v in "${!OPI_@}" "${!LD_@}"; do
+	[[ ${!v@a} != *x* ]] || printf 'IN %s=%s\n' "$v" "${!v}"
 done
+[[ $(export -p) != *password-''sentinel* ]] || echo LEAK
 printf 'PATHIS %s\n' "$PATH"
 exit 7
 EOF

@@ -155,6 +155,7 @@ opi() {
 	printf '%s\n' "$out"
 	while IFS= read -r l; do
 		[[ -z $l || $l =~ ^opi-tailscale:\ (preflight|change|version|state|warn)\ [a-zA-Z0-9\ ._()-]+$ ]] ||
+			[[ $1 == status && $l =~ ^opi-tailscale:\ node\ [A-Za-z0-9]{1,32}$ ]] ||
 			fail "a line outside the output grammar from $1"
 	done <<<"$out"
 	return "$rc"
