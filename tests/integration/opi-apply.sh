@@ -200,6 +200,10 @@ opi confirm "$(change_id)" || fail "confirm failed"
 ! systemctl is-active --quiet opi-tailscale-rollback.timer || fail "the timer is still armed"
 running || fail "no container"
 [[ $(backend) == Running ]] || fail "the container daemon is not Running"
+# the script reads its own ID and tags out of the status text; the stub tests only know the fake's layout
+self=$(docker exec tailscale tailscale status --json --peers=false | jq -er .Self.ID)
+[[ $(bash -c 'source "$1"; node_id' _ "$script") == "$self" ]] || fail "node_id does not read this node's ID"
+[[ $(bash -c 'source "$1"; node_tags' _ "$script") == tag:opi ]] || fail "node_tags does not read this node's tags"
 [[ $(systemctl is-enabled tailscaled) == masked* ]] || fail "the host tailscaled is not masked"
 [[ $(docker exec tailscale tailscale ip -4) == "$ip_before" ]] || fail "the node address changed"
 [[ ! -e $sd/change/env ]] || fail "change/env is left after confirm"
