@@ -24,11 +24,16 @@ io_npm_versions() (
 			| "\(.key) \(.value | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)"'
 )
 
-# lines "<tag> <prerelease 0/1> <published epoch> <sha256 hex or ->" of the published Codex releases
+# lines "<tag> <prerelease 0/1> <published epoch> <sha256 hex or ->" of the published Codex releases. GraphQL
+# returns only these fields: the REST list carries every asset, and GitHub cancels a page of 100 releases.
 io_codex_releases() {
-	io_gh api 'repos/openai/codex/releases?per_page=100' --jq '.[] | select(.draft | not)
-		| "\(.tag_name) \(if .prerelease then 1 else 0 end) \(.published_at | fromdateiso8601) \(
-			[.assets[] | select(.name == "codex-x86_64-unknown-linux-musl.tar.gz") | .digest // empty | sub("^sha256:"; "")] | first // "-")"'
+	io_gh api graphql -f query='{repository(owner: "openai", name: "codex") {
+		releases(first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {nodes {
+			tagName isDraft isPrerelease publishedAt
+			releaseAssets(first: 1, name: "codex-x86_64-unknown-linux-musl.tar.gz") {nodes {digest}}}}}}' \
+		--jq '.data.repository.releases.nodes[] | select(.isDraft | not)
+		| "\(.tagName) \(if .isPrerelease then 1 else 0 end) \(.publishedAt | fromdateiso8601) \(
+			[.releaseAssets.nodes[].digest // empty | sub("^sha256:"; "")] | first // "-")"'
 }
 
 # One line "<version> <sha256>" from the signed manifest of Claude Code VERSION. Exit 4 when the manifest is
@@ -99,9 +104,10 @@ io_registry_digest() {
 }
 
 io_git_remote_sha() {
-	local sha _
-	read -r sha _ < <(io_git ls-remote origin refs/heads/bot/feiyi-versions) || return 1
-	[[ -z $sha ]] || printf '%s\n' "$sha"
+	local out
+	out=$(io_git ls-remote origin refs/heads/bot/feiyi-versions) || return 1
+	# no output: the branch does not exist yet
+	[[ -z $out ]] || printf '%s\n' "${out%%[[:space:]]*}"
 }
 io_git_switch_branch() { io_git switch -C bot/feiyi-versions main; }
 io_git_changed_paths() { io_git diff --name-only main; }

@@ -153,6 +153,13 @@ P_ENV=docker-images/feiyi/versions.env
 P_TAGS=docker-images/feiyi/tags
 BOT=app/github-actions
 
+# the real wrapper, with io_git stubbed: no bot branch yet is an empty success, a failed ls-remote is not
+t AC-009 "io_git_remote_sha: missing branch, existing branch, failed ls-remote"
+out=$(io_git() { :; } && io_git_remote_sha) && [[ -z $out ]] || bad "a missing branch must print nothing and succeed"
+out=$(io_git() { printf '%s\trefs/heads/bot/feiyi-versions\n' "$R"; } && io_git_remote_sha) && [[ $out == "$R" ]] ||
+	bad "an existing branch must print its SHA, got $(printf '%q' "$out")"
+(io_git() { return 128; } && io_git_remote_sha) && bad "a failed ls-remote must fail"
+
 slurp() {
 	local v=""
 	IFS= read -r -d '' v <"$1" || true

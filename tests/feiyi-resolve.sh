@@ -106,6 +106,12 @@ for fn in main ver_cmp validate_pins validate_tags_file; do
 done
 declare -F main >/dev/null || exit 1
 
+# the real Codex wrapper, with io_gh stubbed: the REST list of 100 releases is too large for GitHub to serve
+t AC-012 "io_codex_releases asks GraphQL for the one asset it needs"
+q=$(io_gh() { printf '%s ' "$@"; } && io_codex_releases)
+[[ $q == "api graphql "* && $q == *'name: "codex-x86_64-unknown-linux-musl.tar.gz"'* ]] ||
+	bad "unexpected gh call: $(printf '%q' "$q")"
+
 H=3600
 hx() { # char: 64 copies
 	local s
