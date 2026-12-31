@@ -1,7 +1,7 @@
 name: opi-tailscale
 
 # Deploys the pinned Tailscale image on the Orange Pi (specs/022-opi-tailscale, step S6). The log is public:
-# the job prints only its own lines, the grammar of scripts/opi/tailscale.sh and known dilu-ssh error lines.
+# the job prints only its own lines, the script's output grammar and known dilu-ssh error lines.
 on:
   workflow_dispatch:
     inputs:
@@ -63,8 +63,8 @@ jobs:
           [[ -z ${ALL_PROXY:-}${all_proxy:-} ]] || fail "ALL_PROXY is set; the join is not in TUN mode"
           [[ $secret != *$'\n'* ]] || fail "TAILSCALE_OAUTH_CLIENT_SECRET holds a newline"
           [[ $pw != *$'\n'* ]] || fail "OPI_SSH_PASSWORD holds a newline"
-          for k in OPI_TS_TAGS OPI_TS_IP OPI_TS_ROUTES OPI_TS_HOSTNAME OPI_TS_TAILSCALED_EXTRA_ARGS OPI_TS_EXIT_NODE \
-            OPI_TS_PORT OPI_SSH_USER OPI_SSH_HOST_KEY OPI_SSH_PORT; do
+          keys=(OPI_TS_TAGS OPI_TS_IP OPI_TS_ROUTES OPI_TS_HOSTNAME OPI_TS_TAILSCALED_EXTRA_ARGS OPI_TS_EXIT_NODE OPI_TS_PORT OPI_SSH_USER OPI_SSH_HOST_KEY OPI_SSH_PORT)
+          for k in "${keys[@]}"; do
             [[ ${!k-} != *$'\n'* ]] || fail "$k holds a newline"
           done
 
@@ -93,8 +93,8 @@ jobs:
 
           # what goes to the script's stdin after the password, and the names its reader accepts
           inputs= pats=OPI_IN_TAILSCALE_OAUTH_CLIENT_SECRET=*
-          for k in OPI_TS_TAGS OPI_TS_IP OPI_TS_ROUTES OPI_TS_HOSTNAME OPI_TS_TAILSCALED_EXTRA_ARGS OPI_TS_EXIT_NODE \
-            OPI_TS_PORT; do
+          keys=(OPI_TS_TAGS OPI_TS_IP OPI_TS_ROUTES OPI_TS_HOSTNAME OPI_TS_TAILSCALED_EXTRA_ARGS OPI_TS_EXIT_NODE OPI_TS_PORT)
+          for k in "${keys[@]}"; do
             pats+="|OPI_IN_$k=*"
             [[ -z ${!k-} ]] || inputs+="OPI_IN_$k=${!k}"$'\n'
           done
@@ -103,8 +103,8 @@ jobs:
 
           # api CURL_ARGS...: credentials reach curl on stdin only
           api() {
-            /usr/local/libexec/dilu/curl -q --silent --fail --globoff --noproxy '*' --proto =https --tlsv1.2 \
-              --max-redirs 0 --connect-timeout 10 --max-time 30 "$@" 2>/dev/null
+            local opts=(--silent --fail --globoff --noproxy '*' --proto =https --tlsv1.2 --max-redirs 0)
+            /usr/local/libexec/dilu/curl -q "${opts[@]}" --connect-timeout 10 --max-time 30 "$@" 2>/dev/null
           }
           base=https://api.tailscale.com/api/v2
           id=${secret#tskey-client-}
