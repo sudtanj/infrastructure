@@ -50,7 +50,7 @@ jobs:
       RUN_RUNNER: ${{ inputs.runner }}
       RUN_TAILSCALE_UPDATE_ONLY: ${{ inputs.tailscale_update_only }}
     container:
-      image: docker.io/sudtanj/dilu-runner@sha256:cd825a668a964ffe081a5daec0df149bde530d647ce4a617cfc715f00cbfdfc9
+      image: docker.io/sudtanj/dilu-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
       options: --user 1001
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
