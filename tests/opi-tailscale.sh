@@ -28,7 +28,7 @@
 #             (OnActiveSec=$confirm_secs), opi-tailscale-boot.service (run.sh rollback). Armed with
 #             io_systemctl (start or enable --now); the change unit is started with io_systemctl start.
 #             apply, settings and ip only prepare, arm, start the change unit and return 0; the unit does the work.
-#   exit      0 ok, 10 preflight refusal, 11 rolled back, 12 rollback failed, 13 busy.
+#   exit      0 ok, 1 reapply failed on a converged node, 10 preflight refusal, 11 rolled back, 12 rollback failed, 13 busy.
 #             status, confirm, change, rollback: 11 when the result is rolled-back, 12 when rollback-failed.
 #             confirm with a wrong ID while a change is pending: 13.
 #   output    stdout and stderr together: only these lines, anywhere, ever.
@@ -37,7 +37,7 @@
 #               opi-tailscale: change (none|takeover|replace|settings|ip)
 #               opi-tailscale: version (deployed|target) (X.Y.Z|unknown)
 #               opi-tailscale: state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)[ change <id>]
-#               opi-tailscale: warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed)
+#               opi-tailscale: warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed|settings-not-applied)
 #             check prints preflight, change and both version lines. A warn about the API must reach the output
 #             of the mode or of a later status: the unit's journal is not read by the workflow.
 #
@@ -381,6 +381,7 @@ table ip nat { chain ts-postrouting { } }"
 io_sysctl_get() { rec io_sysctl_get "$@"; out "${W[sys:$1]:-0}"; }
 io_sysctl_apply() {
 	step io_sysctl_apply "$@" || return 1
+	[[ -z ${W[sysfail]-} ]] || return 1
 	local k eq v
 	while read -r k eq v; do [[ $eq != = ]] || W[sys:$k]=$v; done <<<"${W[f:$1]-}"
 	[[ -z ${W[nosysctl]-} ]] || unset 'W[sys:net.ipv4.ip_forward]'
@@ -391,6 +392,8 @@ io_legacy_drop() { rec io_legacy_drop; [[ -z ${W[legacy]-} ]] || out "${W[legacy
 io_iptables() { step io_iptables "$@" || return 1; done_step; }
 io_lock() {
 	rec io_lock
+	# the state another run wrote while this one waited for the lock
+	[[ -z ${W[onlock]-} ]] || { W[f:/var/lib/tailscale-docker/change/state]=${W[onlock]}; unset "W[onlock]"; save; }
 	[[ -z ${W[lock_busy]-} ]] || return 1
 	# a change unit that is still active holds the lock
 	[[ $MODE == change || -z ${W[stuck]-} || -z ${W[active:opi-tailscale-change]-} ]]
@@ -463,9 +466,9 @@ api() {
 	[[ -z ${W[apidown]-} ]] || { echo "stderr-sentinel api response-body-sentinel" >&2; return 22; }
 }
 io_api_authkey() { api io_api_authkey "$@" || return 1; out "$AUTHKEY_SENTINEL"; done_step; }
-io_api_tags_set() { api io_api_tags_set "$@" || return 1; W[tags]=$2; done_step; lie tags; }
+io_api_tags_set() { api io_api_tags_set "$@" || return 1; [[ -z ${W[ro:tags]-} ]] || return 22; W[tags]=$2; done_step; lie tags; }
 io_api_routes_get() { api io_api_routes_get "$@" || return 1; out "${W[approved]-}"; }
-io_api_routes_set() { api io_api_routes_set "$@" || return 1; [[ -n ${W[noapprove]-} ]] || W[approved]=$2; done_step; lie routes; }
+io_api_routes_set() { api io_api_routes_set "$@" || return 1; [[ -z ${W[ro:routes]-} ]] || return 22; [[ -n ${W[noapprove]-} ]] || W[approved]=$2; done_step; lie routes; }
 io_api_ip_set() {
 	api io_api_ip_set "$@" || return 1
 	[[ -z ${W[iprefused]-} ]] || return 22
@@ -505,7 +508,7 @@ img_same=$repo:1.106.7@sha256:${hex_a//a/3}
 sd=/var/lib/tailscale-docker
 hs=/var/lib/tailscale/tailscaled.state
 timer=opi-tailscale-rollback.timer
-grammar='^opi-tailscale: (preflight pass|preflight fail (arch|tools|systemd|tun|docker|cgroup|disk|image|version|downgrade|sshd|tailnet-lock|extra-args|rollback-failed)|preflight fail input (TAILSCALE_OAUTH_CLIENT_SECRET|OPI_TS_TAGS|OPI_TS_IP|OPI_TS_ROUTES|OPI_TS_HOSTNAME|OPI_TS_TAILSCALED_EXTRA_ARGS|OPI_TS_EXIT_NODE|OPI_TS_PORT|IMAGE|VERSION|CLIENT_ADDR)|change (none|takeover|replace|settings|ip)|version (deployed|target) ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)|state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?|warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed))$'
+grammar='^opi-tailscale: (preflight pass|preflight fail (arch|tools|systemd|tun|docker|cgroup|disk|image|version|downgrade|sshd|tailnet-lock|extra-args|rollback-failed)|preflight fail input (TAILSCALE_OAUTH_CLIENT_SECRET|OPI_TS_TAGS|OPI_TS_IP|OPI_TS_ROUTES|OPI_TS_HOSTNAME|OPI_TS_TAILSCALED_EXTRA_ARGS|OPI_TS_EXIT_NODE|OPI_TS_PORT|IMAGE|VERSION|CLIENT_ADDR)|change (none|takeover|replace|settings|ip)|version (deployed|target) ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)|state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?|warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed|settings-not-applied))$'
 
 declare -A W=() IN=()
 rc=0 out="" calls="" all=""
@@ -704,7 +707,7 @@ refused() {
 	says "preflight fail $1"
 	untouched
 	[[ $calls != *io_api_* ]] || bad "a refused apply called the API"
-	[[ $calls != *opi-tailscale-change* && $calls != *"io_systemctl|start|$timer"* ]] || bad "a refused apply armed or started a unit"
+	[[ $calls != *opi-tailscale-change* && $calls != *"io_systemctl|restart|$timer"* ]] || bad "a refused apply armed or started a unit"
 	[[ $calls != *"io_write|$sd/change/"* ]] || bad "a refused apply wrote a change record"
 	no_leak
 }
@@ -754,7 +757,7 @@ apply
 exits 10
 says 'preflight fail version'
 untouched
-[[ $calls != *"io_systemctl|start|$timer"* ]] || bad "the timer was armed before the image was checked"
+[[ $calls != *"io_systemctl|restart|$timer"* ]] || bad "the timer was armed before the image was checked"
 no_leak
 t "lock on without a saved identity"
 all=""
@@ -1673,7 +1676,7 @@ exec() { umask; command exec "$@"; }; umask 022; io_lock; umask' _ "$script" "$d
 t "the secret is written only after the rollback is armed"
 ctr_pi
 apply
-a=$(idx "io_systemctl|start|$timer") b=$(idx "io_write|$sd/change/env|*")
+a=$(idx "io_systemctl|restart|$timer") b=$(idx "io_write|$sd/change/env|*")
 ((a > 0 && b > a)) || bad "timer start at call $a, env written at call $b"
 t "confirm retires, then drops the secret, then disarms"
 change
@@ -1856,6 +1859,82 @@ for n in 1 2; do
 	first=$got
 done
 [[ $(get sys:net.ipv4.ip_forward) == 1 ]] || bad "ip_forward is not back"
+
+# --- a client that may not write ---------------------------------------------------------------------
+# put apidown would fail the reads too; here only the writes are refused, as a 403 does
+for kind in tags routes; do
+	t "$kind refused forward and back: nothing changed, so the rollback still succeeds"
+	all=""
+	tagged_world
+	[[ $kind == tags ]] || IN[OPI_TS_TAGS]=$tag
+	put "ro:$kind" 1
+	settings
+	change
+	exits 11
+	is_state rolled-back
+	[[ $calls != *"io_api_${kind}_set"*"io_api_${kind}_set"* ]] || bad "wrote again although nothing changed"
+	env_gone
+	no_leak
+done
+
+# --- docker cannot remove the new container ----------------------------------------------------------
+t "the previous container runs under its other name when the new one cannot be removed"
+ctr_pi
+apply
+change
+put norm 1
+rollback
+exits 12
+is_state rollback-failed
+[[ $(get ctr:tailscale-previous) == running && $(get ctr:tailscale) != running ]] ||
+	bad "previous $(get ctr:tailscale-previous), new $(get ctr:tailscale)"
+drop norm
+boot
+is_state rolled-back
+old_ctr
+
+# --- a reapply that fails on a converged node ---------------------------------------------------------
+t "a failed sysctl reapply still sets the firewall rules, warns and exits 1"
+all=""
+ctr_pi
+put legacy /usr/sbin/iptables-legacy
+deploy "$img" 1.106.7
+put sysfail 1
+apply
+exits 1
+says 'warn settings-not-applied'
+[[ $calls == *'io_iptables|/usr/sbin/iptables-legacy|-w|10|-A|'* ]] || bad "the firewall rules were skipped"
+no_leak
+
+# --- the timer survives a result that cannot be written ----------------------------------------------
+t "an unwritten rollback result arms the timer again"
+ctr_pi
+apply
+change
+put nomv 1
+tick 301
+[[ $calls == *"io_systemctl|restart|$timer"* && -n $(get deadline) ]] || bad "the timer was not armed again"
+drop nomv
+tick 301
+is_state rolled-back
+old_ctr
+
+# --- disarming only under the lock -------------------------------------------------------------------
+t "rollback with nothing pending leaves the timer alone while another run holds the lock"
+ctr_pi
+put lock_busy 1
+rollback
+exits 13
+[[ $calls != *io_systemctl* ]] || bad "disarmed without the lock: $(grep_calls io_systemctl)"
+t "a change recorded while rollback waits for the lock is rolled back, not disarmed"
+ctr_pi
+apply
+put "f:$sd/change/state" confirmed
+put onlock changing
+rollback
+exits 11
+is_state rolled-back
+old_ctr
 
 # --- the secret and the terminal states -------------------------------------------------------------
 t "the OAuth secret is not exported to commands"

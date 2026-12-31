@@ -132,6 +132,11 @@ manifest digest to the run artifact `tailscale-digest`. Details in `docker-image
 minutes. No workflow runs it on the Pi yet. The `opi-apply` job runs its `apply` on a throwaway CI runner against
 a local control server.
 
+If a rollback fails, the script records `rollback-failed` and refuses further changes. When the failed change was
+to the container or the host service, the Pi tries the rollback again on every boot. After you have repaired the
+Pi by hand, remove the directory `/var/lib/tailscale-docker/change` on it. That clears the record and stops the
+retries. The directory holds the saved node state, so remove it only once the Pi is back on your tailnet.
+
 `tailscale-versions.yml` runs once a day and by hand, from `main`, with `GITHUB_TOKEN` only
 (`scripts/ci/tailscale-bump.sh`). A newer stable release (even minor), Go patch or base digest goes to one pull
 request from `bot/tailscale-version`. Once `scripts/opi/tailscale.image` exists, a published image that differs

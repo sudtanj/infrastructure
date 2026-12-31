@@ -369,7 +369,8 @@ v6_canonical() {
 		IFS=: read -r -a t <<<"$tail"
 		gap=$((8 - ${#h[@]} - ${#t[@]}))
 		((gap >= 2)) || return 1
-		[[ ${h[-1]-} != 0 && ${t[0]-} != 0 ]] || return 1
+		((${#h[@]} == 0)) || [[ ${h[-1]} != 0 ]] || return 1
+		[[ ${t[0]-} != 0 ]] || return 1
 	else
 		[[ $a != :* && $a != *: ]] || return 1
 		IFS=: read -r -a h <<<"$a"
@@ -565,7 +566,7 @@ prepare() { # PHASE ID
 		record_put warn "$(record warn)"$'\n'"$w" || return 1
 	done
 	io_write "$STATE_DIR/run.sh" 700 <<<"$(run_script)" && write_units && io_systemctl daemon-reload &&
-		io_systemctl enable opi-tailscale-boot.service && io_systemctl start opi-tailscale-rollback.timer
+		io_systemctl enable opi-tailscale-boot.service && io_systemctl restart opi-tailscale-rollback.timer
 }
 # start_change PHASE: record, arm the rollback, then hand over to the change unit
 start_change() {
@@ -761,10 +762,12 @@ phase_settings() {
 		record_put did-tags 1 || return 1
 		# the marker stays on failure: a call that timed out may still have been applied
 		io_api_tags_set "$node" "$tags" || { warn api-failed; return 1; }
+		record_put did-tags applied || return 1
 	fi
 	if ((do_routes)); then
 		record_put did-routes 1 || return 1
 		io_api_routes_set "$node" "$(want_routes)" || { warn api-failed; return 1; }
+		record_put did-routes applied || return 1
 		same_set "$(first_line "$(io_api_routes_get "$node")")" "$(want_routes)" || warn routes-not-approved
 	fi
 	[[ $(backend) == Running ]]
@@ -828,7 +831,13 @@ restore_image() {
 	fi
 	# while the previous container still has its other name, CTR is the new one
 	if ((ctr_running)); then
-		[[ -z $(ctr_state "$CTR_PREV") ]] && io_ctr_start "$CTR" || rc=1
+		if [[ -z $(ctr_state "$CTR_PREV") ]]; then
+			io_ctr_start "$CTR" || rc=1
+		else
+			# the new one could not be removed; stopped, it leaves room for the previous one under its other name
+			[[ $(ctr_state "$CTR") == running ]] || io_ctr_start "$CTR_PREV"
+			rc=1
+		fi
 	fi
 	if ((was_host)); then
 		io_systemctl unmask tailscaled || rc=1
@@ -849,18 +858,29 @@ api_retry() {
 	done
 	return 1
 }
-# Each marker stays until its undo succeeded. Setting the old value twice is harmless.
+# Each marker stays until its undo succeeded. Setting the old value twice is harmless, but a call that was refused
+# or never answered may have changed nothing: then nothing is written, so a client without the right to write
+# does not leave the rollback failed for good.
 restore_api() {
 	local c=$STATE_DIR/change ok=0
 	load_record settings.prev
 	if io_exists "$c/did-tags"; then
-		api_retry io_api_tags_set "$node" "$old_tags" && io_rm "$c/did-tags" || ok=1
+		if [[ $(record did-tags) != applied ]] && same_set "$(node_tags)" "$old_tags" ||
+			api_retry io_api_tags_set "$node" "$old_tags"; then
+			io_rm "$c/did-tags"
+		else
+			ok=1
+		fi
 	fi
 	if io_exists "$c/did-routes"; then
-		api_retry io_api_routes_set "$node" "$old_routes" && io_rm "$c/did-routes" || ok=1
+		if [[ $(record did-routes) != applied ]] && routes_are "$old_routes" ||
+			api_retry io_api_routes_set "$node" "$old_routes"; then
+			io_rm "$c/did-routes"
+		else
+			ok=1
+		fi
 	fi
 	if io_exists "$c/did-ip"; then
-		# an address change that never answered and does not show on the node has nothing to undo
 		if [[ $(record did-ip) != applied && $(node_ip) == "$old_ip" ]] || api_retry io_api_ip_set "$node" "$old_ip"; then
 			io_rm "$c/did-ip"
 		else
@@ -870,6 +890,11 @@ restore_api() {
 	((ok == 0)) || warn api-failed
 	return "$ok"
 }
+# routes_are ROUTES: the control server answered and approves exactly these
+routes_are() {
+	local v
+	v=$(io_api_routes_get "$node") && same_set "$(first_line "$v")" "$1"
+}
 restore() {
 	local result=rolled-back phase
 	phase=$(record phase)
@@ -878,8 +903,12 @@ restore() {
 	else
 		restore_api || result=rollback-failed
 	fi
-	# until the result is on disk, keep everything so that the timer or the boot unit can run this again
-	write_state "$result" || { say_state; return 12; }
+	# until the result is on disk, keep everything; a fired timer does not fire again on its own
+	if ! write_state "$result"; then
+		io_systemctl restart opi-tailscale-rollback.timer
+		say_state
+		return 12
+	fi
 	# after a failed rollback the saved node state is what a person restores from
 	if [[ $result == rolled-back ]]; then
 		io_rm "$STATE_DIR/change/tailscaled.state.prev" "$STATE_DIR/state/tailscaled.state.before-recovery"
@@ -897,10 +926,14 @@ restore() {
 retryable() { [[ $(current_state) == rollback-failed && $(record phase) == image ]]; }
 rollback() {
 	if ! pending && ! retryable; then
-		io_rm "$STATE_DIR/change/env"
-		disarm
-		[[ $(current_state) == confirmed ]] || say_state
-		return
+		# an apply may be arming a new change right now; look again under its lock
+		io_lock || return 13
+		if ! pending && ! retryable; then
+			io_rm "$STATE_DIR/change/env"
+			disarm
+			[[ $(current_state) == confirmed ]] || say_state
+			return
+		fi
 	fi
 	# a stuck change unit holds the lock
 	io_systemctl stop opi-tailscale-change.service
@@ -957,7 +990,7 @@ confirm() { # CHANGE_ID
 status() {
 	local w
 	while IFS= read -r w; do
-		[[ $w != @(serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed) ]] ||
+		[[ $w != @(serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed|settings-not-applied) ]] ||
 			say "warn $w"
 	done <<<"$(record warn)"
 	say_state
@@ -1000,8 +1033,11 @@ apply() {
 	say "change $kind"
 	if [[ $kind == none ]]; then
 		# a converged node still gets its kernel settings and firewall rules back
-		sysctls && forward_rules
-		return
+		local rc=0
+		sysctls || rc=1
+		forward_rules || rc=1
+		((rc == 0)) || warn settings-not-applied
+		return "$rc"
 	fi
 	start_change image
 }
