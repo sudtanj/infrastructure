@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: dockerhub-login.sh IMAGE
-# Logs in to Docker Hub as sudtanj with the access token held in the one Bitwarden secret keyed
-# DOCKERHUB_TOKEN. bws runs inside IMAGE (the pinned dilu-runner), so GitHub stores only BWS_ACCESS_TOKEN.
+# Logs in to Docker Hub as sudtanj with the access token held in the Bitwarden secret keyed
+# DOCKERHUB_TOKEN. The machine account may read other secrets; exactly one may have that key.
+# bws runs inside IMAGE (the pinned dilu-runner), so GitHub stores only BWS_ACCESS_TOKEN.
 set -euo pipefail
 : "${BWS_ACCESS_TOKEN:?BWS_ACCESS_TOKEN is not set}"
 : "${RUNNER_TEMP:?RUNNER_TEMP is not set}"
@@ -9,19 +10,22 @@ set -euo pipefail
 
 list=$(docker run --rm --cap-drop ALL --security-opt no-new-privileges -e BWS_ACCESS_TOKEN \
 	--entrypoint /usr/local/bin/bws "$1" secret list -o json)
+matches=$(jq -c '[.[] | select(.key == "DOCKERHUB_TOKEN")]' <<<"$list")
 
+# Only the value that is used is masked: masking each line of unrelated multi-line secrets would
+# blank common text such as braces throughout the log.
 while IFS= read -r v; do
 	v=${v//$'\r'/}
 	v=${v#"${v%%[![:space:]]*}"} v=${v%"${v##*[![:space:]]}"}
 	[[ -n $v ]] && echo "::add-mask::$v"
-done < <(jq -r '.[].value // empty' <<<"$list")
+done < <(jq -r '.[].value // empty' <<<"$matches")
 
-if [[ $(jq -r 'length' <<<"$list") != 1 || $(jq -r '.[0].key' <<<"$list") != DOCKERHUB_TOKEN ]]; then
-	echo "::error::the Bitwarden project must hold exactly one secret, keyed DOCKERHUB_TOKEN" >&2
+if [[ $(jq -r 'length' <<<"$matches") != 1 ]]; then
+	echo "::error::the Bitwarden account must read exactly one secret keyed DOCKERHUB_TOKEN" >&2
 	exit 1
 fi
 
-token=$(jq -j '.[0].value' <<<"$list")
+token=$(jq -j '.[0].value // empty' <<<"$matches")
 token=${token//$'\r'/}
 token=${token#"${token%%[![:space:]]*}"} token=${token%"${token##*[![:space:]]}"}
 if [[ -z $token || $token == *[![:graph:]]* ]]; then

@@ -119,7 +119,7 @@ The owner creates `docker-images/<name>/Dockerfile` (and optionally `smoke.sh`).
 - **A folder name with a newline or a space**: rejected like AC-016. A changed path containing a newline is read intact (NUL-separated diff) (**AC-025**).
 - **A dispatch and a push on the same commit**: neither cancels or replaces the other (**AC-026**).
 - **Docker Hub or Bitwarden is down, or the token is wrong**: publish fails before pushing, says which step failed, and prints no secret (**AC-027**).
-- **The Bitwarden project holds more or fewer than one secret for the machine account**: login fails closed (**AC-028**).
+- **The machine account reads no secret or more than one secret keyed `DOCKERHUB_TOKEN`**: login fails closed. Other keys are ignored (**AC-028**).
 - **A re-run of the same commit**: pushes `sha-<12>` again. The digest in the summary is the one to pin.
 
 ## Requirements *(mandatory)*
