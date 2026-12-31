@@ -1,0 +1,1469 @@
+#!/usr/bin/bash
+# Stub tests of scripts/opi/tailscale.sh (specs/022-opi-tailscale, step S5; AC-008 to 016, 018, 024 to 029, 033).
+# Bash builtins only: every device command is an io_* function, replaced here by a fake Pi kept in one file.
+# Run: bash tests/opi-tailscale.sh
+#
+# INTERFACE the script must provide
+#   file      scripts/opi/tailscale.sh, mode 644. Top level holds definitions and constants and, last,
+#             `if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then main "$@" </dev/null; fi`
+#   main      main MODE [CHANGE_ID] [CLIENT_ADDR], returns or exits with the code below
+#               check CLIENT_ADDR | apply CLIENT_ADDR | settings CLIENT_ADDR | ip CLIENT_ADDR
+#               status CLIENT_ADDR | confirm CHANGE_ID CLIENT_ADDR
+#               change | rollback          (internal, run by the units through run.sh)
+#   inputs    OPI_IN_TAILSCALE_OAUTH_CLIENT_SECRET (required for apply, settings, ip; not exported onward),
+#             OPI_IN_OPI_TS_TAGS, OPI_IN_IMAGE, OPI_IN_VERSION (required), OPI_IN_OPI_TS_{IP,ROUTES,HOSTNAME,
+#             TAILSCALED_EXTRA_ARGS,EXIT_NODE,PORT} (optional: none, none, io_hostname, empty, 1, 41641).
+#             OPI_IN_IMAGE matches image_re (the pin shape) and its tag equals OPI_IN_VERSION (else input VERSION).
+#             SUDO_USER names the SSH user. Every `preflight fail input <NAME>` uses the name without OPI_IN_.
+#   globals   STATE_DIR=/var/lib/tailscale-docker UNIT_DIR=/etc/systemd/system
+#             a non-empty control_url becomes "ServerURL" in tailscaled.json (default empty: none); only check
+#             calls io_manifest (a plain-HTTP CI registry cannot answer it for apply)
+#             HOST_STATE=/var/lib/tailscale/tailscaled.state control_url image_re confirm_secs=300
+#   state     $STATE_DIR (700): tailscaled.json, state/tailscaled.state, confirmed (current and previous
+#             confirmed digests), run.sh, change/{id,phase,state,prev,tailscaled.state.prev,env(600),...}
+#             change/id: 16 hex. change/state: changing|awaiting-confirm|confirmed|rolled-back|rollback-failed.
+#             change/state is replaced by writing change/state.tmp, io_sync, io_mv, io_sync.
+#   units     in $UNIT_DIR: opi-tailscale-change.service (RuntimeMaxSec=280, ExecStart ... run.sh change),
+#             opi-tailscale-rollback.service (ExecStart ... run.sh rollback), opi-tailscale-rollback.timer
+#             (OnActiveSec=$confirm_secs), opi-tailscale-boot.service (run.sh rollback). Armed with
+#             io_systemctl (start or enable --now); the change unit is started with io_systemctl start.
+#             apply, settings and ip only prepare, arm, start the change unit and return 0; the unit does the work.
+#   exit      0 ok, 10 preflight refusal, 11 rolled back, 12 rollback failed, 13 busy.
+#             status, confirm, change, rollback: 11 when the result is rolled-back, 12 when rollback-failed.
+#             confirm with a wrong ID while a change is pending: 13.
+#   output    stdout and stderr together: only these lines, anywhere, ever.
+#               opi-tailscale: preflight pass
+#               opi-tailscale: preflight fail <code>   |  preflight fail input <NAME>
+#               opi-tailscale: change (none|takeover|replace|settings|ip)
+#               opi-tailscale: version (deployed|target) (X.Y.Z|unknown)
+#               opi-tailscale: state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)[ change <id>]
+#               opi-tailscale: warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed)
+#             check prints preflight, change and both version lines. A warn about the API must reach the output
+#             of the mode or of a later status: the unit's journal is not read by the workflow.
+#
+#   io_* (the only way to touch the device; each returns non-zero on failure; values on stdout)
+#     io_arch                      uname -m
+#     io_hostname                  short host name
+#     io_have CMD                  curl flock nft sshd present
+#     io_systemd                   systemd is running
+#     io_tun                       /dev/net/tun usable
+#     io_free_mb PATH              free MB (10^6) on the filesystem of PATH
+#     io_docker_ok                 the Docker daemon answers
+#     io_docker_memlimit           it supports a memory limit
+#     io_docker_root               Docker's data root
+#     io_manifest IMAGE            the registry has IMAGE (no pull)
+#     io_pull IMAGE
+#     io_docker_run ARGS...        docker run ARGS...
+#     io_ctr_state NAME            running | exited | nothing when absent
+#     io_ctr_image NAME            image reference the container was created from
+#     io_ctr_label NAME            value of its tailscale-docker.spec label
+#     io_ctr_stop NAME, io_ctr_start NAME, io_ctr_rm NAME, io_ctr_rename OLD NEW
+#     io_images                    sudtanj/tailscale image references on the host, one per line
+#     io_rmi IMAGE
+#     io_quad100_dns               0 when a container or daemon.json uses 100.100.100.100 for DNS
+#     io_ts ARGS...                tailscale ARGS... against the daemon that runs (host or container):
+#                                  status --json --peers=false, version, ip -4, get ssh,
+#                                  get advertise-routes, serve status --json, lock status
+#     io_sshd_config USER ADDR     sshd -T -C user=USER,host=ADDR,addr=ADDR
+#     io_systemctl ARGS...         systemctl ARGS...
+#     io_link_exists IFACE, io_nft_ruleset, io_sysctl_get KEY, io_sysctl_apply FILE
+#     io_default_iface             interface of the default route
+#     io_legacy_drop               legacy iptables binaries whose FORWARD policy is DROP, one per line
+#     io_iptables BIN ARGS...
+#     io_lock                      exclusive lock until the process exits; non-zero when held by another run
+#     io_random_hex                16 hex digits
+#     io_sleep SECONDS
+#     io_exists PATH, io_read PATH, io_write PATH MODE (content on stdin), io_mkdir PATH MODE,
+#     io_rm PATH..., io_mv SRC DST, io_cp SRC DST, io_sync
+#     io_api_authkey TAGS          one-off auth key for the comma separated tags
+#     io_api_tags_set NODE TAGS    comma separated, replaces the list
+#     io_api_routes_get NODE       approved routes, comma separated
+#     io_api_routes_set NODE ROUTES
+#     io_api_ip_set NODE IPV4
+#     io_api_ip_holder IPV4        "NODE_ID HOSTNAME true|false(online)", nothing when free
+#     io_api_delete NODE
+#   The API functions read the secret from the script's own variable: no io_* argument ever holds it.
+set -uo pipefail
+cd "${0%/*}/.." || exit 1
+root=$PWD
+
+script=$root/scripts/opi/tailscale.sh
+if [[ ! -f $script ]]; then
+	echo "FAIL opi-tailscale: scripts/opi/tailscale.sh does not exist yet (022 S5)"
+	exit 1
+fi
+dir=${TMPDIR:-/tmp}
+[[ -d $dir && -w $dir ]] || dir=$root
+id=opits.$$
+world=$dir/$id.world
+log=$dir/$id.log
+stubs=$dir/$id.stubs
+outf=$dir/$id.out
+trap 'command -v rm >/dev/null && rm -f "$dir/$id".*' EXIT
+
+fail=0
+cur=""
+t() { cur=$1; }
+bad() {
+	echo "FAIL opi-tailscale: $cur: $*"
+	fail=1
+}
+
+# the fake Pi: W holds facts and files (f:PATH content, m:PATH mode). Every stub reloads it, so calls made in
+# subshells and in separate processes (apply, change unit, confirm) see one machine.
+IFS= read -r -d '' body <<'EOF'
+load() { source "$WORLD"; }
+save() {
+	local s
+	s=$(declare -p W)
+	printf 'declare -gA %s\n' "${s#declare -A }" >"$WORLD"
+}
+rec() {
+	local a s=$1
+	for a in "${@:2}"; do s+="|${a//$'\n'/\\n}"; done
+	printf '%s\n' "$s" >>"$LOG"
+	load
+}
+# step NAME ARGS...: a call that changes the device. During `change` the FAIL_AT-th one fails (FAIL_HOW: skip the
+# effect, do it and then fail, or kill the process, as power loss would).
+step() {
+	rec "$@"
+	noise
+	[[ $MODE == change && -n ${FAIL_AT-} ]] || return 0
+	W[steps]=$((${W[steps]:-0} + 1))
+	save
+	((W[steps] == FAIL_AT)) || return 0
+	case $FAIL_HOW in
+	skip) return 1 ;;
+	after) W[failafter]=1 ;;
+	die) W[dieafter]=1 ;;
+	esac
+	save
+}
+# done_step: saves the effect and applies the injected failure that follows it.
+done_step() {
+	if [[ -n ${W[dieafter]-} ]]; then
+		unset 'W[dieafter]'
+		save
+		kill -9 $$
+	fi
+	if [[ -n ${W[failafter]-} ]]; then
+		unset 'W[failafter]'
+		save
+		return 1
+	fi
+	save
+}
+junk() {
+	local p
+	printf -v p '%05000d' 0
+	printf '::add-mask::%s\n##[error]%s\n\033[2J%s\n%s\nopi-tailscale: preflight pass %s\n' \
+		sentinel-hostile sentinel-hostile sentinel-hostile "$p" sentinel-hostile
+}
+noise() { [[ -z ${W[hostile]-} ]] || junk >&2; }
+out() {
+	printf '%s\n' "$1"
+	[[ -z ${W[hostile]-} ]] || { junk; junk >&2; }
+}
+daemon() { # prints ready, broken or none
+	if [[ ${W[ctr:tailscale]-} == running ]]; then
+		[[ -z ${W[badimg:${W[cimg:tailscale]}]-} ]] && echo ready || echo broken
+	elif [[ -n ${W[active:tailscaled]-} ]]; then
+		echo ready
+	else
+		echo none
+	fi
+}
+ver_of() { local r=${1#*:}; echo "${r%@*}"; }
+
+io_arch() { rec io_arch; out "${W[arch]}"; }
+io_hostname() { rec io_hostname; out "${W[hostname]}"; }
+io_have() { rec io_have "$@"; [[ -z ${W[missing:$1]-} ]]; }
+io_systemd() { rec io_systemd; [[ -z ${W[nosystemd]-} ]]; }
+io_tun() { rec io_tun; [[ -z ${W[notun]-} ]]; }
+io_free_mb() { rec io_free_mb "$@"; if [[ $1 == /srv/docker* ]]; then out "${W[free_docker]}"; else out "${W[free_lib]}"; fi; }
+io_docker_ok() { rec io_docker_ok; [[ -z ${W[nodocker]-} ]]; }
+io_docker_memlimit() { rec io_docker_memlimit; [[ -z ${W[nocgroup]-} ]]; }
+io_docker_root() { rec io_docker_root; out /srv/docker; }
+io_manifest() { rec io_manifest "$@"; [[ -z ${W[noimage]-} ]]; }
+io_pull() {
+	step io_pull "$@" || return 1
+	[[ -z ${W[noimage]-} ]] || return 1
+	W[img:$1]=1
+	done_step
+}
+io_docker_run() {
+	local a img= label=
+	step io_docker_run "$@" || { echo "stderr-sentinel docker" >&2; return 125; }
+	for a; do
+		[[ $a == docker.io/sudtanj/tailscale:* ]] && img=$a
+		[[ $a == tailscale-docker.spec=* ]] && label=${a#*=}
+	done
+	if [[ ${*: -1} == --version ]]; then
+		out "${W[imgver:$img]:-$(ver_of "$img")}"
+		done_step
+		return
+	fi
+	[[ -z ${W[ctr:tailscale]-} && -z ${W[norun]-} ]] || return 125
+	[[ -z ${W[active:tailscaled]-} ]] || W[twice]=1
+	W[ctr:tailscale]=running
+	W[cimg:tailscale]=$img
+	W[clabel:tailscale]=$label
+	W[croutes:tailscale]=
+	local conf=${W[f:/var/lib/tailscale-docker/tailscaled.json]-}
+	if [[ $conf =~ \"AdvertiseRoutes\":[[:space:]]*\[([^]]*)\] ]]; then
+		a=${BASH_REMATCH[1]//\"/}
+		W[croutes:tailscale]=${a// /}
+	fi
+	done_step
+}
+io_ctr_state() { rec io_ctr_state "$@"; out "${W[ctr:$1]-}"; }
+io_ctr_image() { rec io_ctr_image "$@"; [[ -n ${W[ctr:$1]-} ]] && out "${W[cimg:$1]}"; }
+io_ctr_label() { rec io_ctr_label "$@"; [[ -n ${W[ctr:$1]-} ]] && out "${W[clabel:$1]-}"; }
+io_ctr_stop() {
+	step io_ctr_stop "$@" || return 1
+	[[ -n ${W[ctr:$1]-} ]] || return 1
+	W[ctr:$1]=exited
+	done_step
+}
+io_ctr_start() {
+	step io_ctr_start "$@" || return 1
+	[[ -n ${W[ctr:$1]-} && -z ${W[nostart]-} ]] || return 1
+	[[ -z ${W[active:tailscaled]-} ]] || W[twice]=1
+	W[ctr:$1]=running
+	done_step
+}
+io_ctr_rm() {
+	step io_ctr_rm "$@" || return 1
+	unset "W[ctr:$1]" "W[cimg:$1]" "W[clabel:$1]" "W[croutes:$1]"
+	done_step
+}
+io_ctr_rename() {
+	step io_ctr_rename "$@" || return 1
+	local k
+	[[ -n ${W[ctr:$1]-} && -z ${W[ctr:$2]-} ]] || return 1
+	for k in ctr cimg clabel croutes; do
+		W[$k:$2]=${W[$k:$1]-}
+		unset "W[$k:$1]"
+	done
+	done_step
+}
+io_images() {
+	rec io_images
+	local k
+	for k in "${!W[@]}"; do [[ $k != img:* ]] || printf '%s\n' "${k#img:}"; done
+}
+io_rmi() {
+	step io_rmi "$@" || return 1
+	unset "W[img:$1]"
+	done_step
+}
+io_quad100_dns() { rec io_quad100_dns; [[ -n ${W[quad100]-} ]]; }
+io_ts() {
+	rec io_ts "$@"
+	local d v
+	d=$(daemon)
+	[[ $d != none ]] || { echo "stderr-sentinel no daemon" >&2; return 1; }
+	case "$*" in
+	"status --json --peers=false")
+		[[ $d == ready ]] && v=Running || v=Starting
+		[[ -z ${W[logged_out]-} ]] || v=NeedsLogin
+		local tags=
+		[[ -z ${W[tags]-} ]] || tags="\"Tags\": [\"${W[tags]//,/\",\"}\"],"
+		out "{
+  \"BackendState\": \"$v\",
+  \"Self\": {
+    \"ID\": \"${W[node]}\",
+    \"HostName\": \"${W[hostname]}\",
+    $tags
+    \"TailscaleIPs\": [\"${W[ip]}\"],
+    \"Online\": true
+  }
+}"
+		;;
+	version)
+		if [[ ${W[ctr:tailscale]-} == running ]]; then out "$(ver_of "${W[cimg:tailscale]}")"; else out "${W[hostver]}"; fi
+		;;
+	"ip -4") out "${W[ip]}" ;;
+	"get ssh") out "${W[ssh]:-false}" ;;
+	"get advertise-routes")
+		if [[ ${W[ctr:tailscale]-} == running ]]; then out "${W[badroutes]-${W[croutes:tailscale]}}"; else out ""; fi
+		;;
+	"serve status --json")
+		v='{}'
+		out "${W[serve]:-$v}"
+		;;
+	"lock status")
+		[[ -z ${W[lockerr]-} ]] || { echo "stderr-sentinel lock" >&2; return 1; }
+		[[ -n ${W[lockon]-} ]] && out "Tailnet Lock is ENABLED." || out "Tailnet Lock is NOT enabled."
+		;;
+	*) return 1 ;;
+	esac
+}
+io_sshd_config() {
+	rec io_sshd_config "$@"
+	out "port 22
+passwordauthentication ${W[pwauth]}
+permitrootlogin no"
+}
+io_systemctl() {
+	local verb= u units=() now=
+	for u; do
+		case $u in
+		--now) now=1 ;;
+		-*) ;;
+		*) if [[ -z $verb ]]; then verb=$u; else units+=("$u"); fi ;;
+		esac
+	done
+	case $verb in
+	is-active | is-enabled)
+		rec io_systemctl "$@"
+		for u in "${units[@]}"; do
+			u=${u%.service}
+			if [[ $verb == is-active ]]; then [[ -n ${W[active:$u]-} ]]; else [[ -n ${W[enabled:$u]-} ]]; fi || return 3
+		done
+		return 0
+		;;
+	cat)
+		rec io_systemctl "$@"
+		[[ -n ${W[hostinstall]-} ]]
+		return
+		;;
+	esac
+	step io_systemctl "$@" || return 1
+	[[ $verb != daemon-reload ]] || { done_step; return; }
+	for u in "${units[@]}"; do
+		u=${u%.service}
+		[[ -z ${W[nounit:$u]-} ]] || { save; return 1; }
+		case $verb in
+		start | restart) start_unit "$u" || return 1 ;;
+		stop) stop_unit "$u" ;;
+		enable) W[enabled:$u]=1; [[ -z $now ]] || start_unit "$u" || return 1 ;;
+		disable) unset "W[enabled:$u]"; [[ -z $now ]] || stop_unit "$u" ;;
+		mask) W[masked:$u]=1 ;;
+		unmask) unset "W[masked:$u]" ;;
+		esac
+	done
+	done_step
+}
+start_unit() {
+	[[ -z ${W[masked:$1]-} ]] || return 1
+	if [[ $1 == tailscaled ]]; then
+		[[ -n ${W[hostinstall]-} && -z ${W[nostart]-} ]] || return 1
+		[[ ${W[ctr:tailscale]-} != running ]] || W[twice]=1
+	fi
+	if [[ $1 == opi-tailscale-rollback.timer ]]; then
+		local unit=${W[f:/etc/systemd/system/opi-tailscale-rollback.timer]-}
+		[[ $unit =~ OnActiveSec=([0-9]+) ]] || return 1
+		W[deadline]=$((W[now] + BASH_REMATCH[1]))
+	fi
+	W[active:$1]=1
+}
+stop_unit() {
+	unset "W[active:$1]"
+	[[ $1 != opi-tailscale-rollback.timer ]] || unset 'W[deadline]'
+}
+io_link_exists() { rec io_link_exists "$@"; [[ -z ${W[nolink]-} && $(daemon) == ready ]]; }
+io_nft_ruleset() {
+	rec io_nft_ruleset
+	[[ -n ${W[nonft]-} || $(daemon) != ready ]] || out "table ip filter { chain ts-forward { } chain ts-input { } }
+table ip nat { chain ts-postrouting { } }"
+}
+io_sysctl_get() { rec io_sysctl_get "$@"; out "${W[sys:$1]:-0}"; }
+io_sysctl_apply() {
+	step io_sysctl_apply "$@" || return 1
+	local k eq v
+	while read -r k eq v; do [[ $eq != = ]] || W[sys:$k]=$v; done <<<"${W[f:$1]-}"
+	[[ -z ${W[nosysctl]-} ]] || unset 'W[sys:net.ipv4.ip_forward]'
+	done_step
+}
+io_default_iface() { rec io_default_iface; out end0; }
+io_legacy_drop() { rec io_legacy_drop; }
+io_iptables() { step io_iptables "$@" || return 1; done_step; }
+io_lock() {
+	rec io_lock
+	[[ -z ${W[lock_busy]-} ]] || return 1
+	# a change unit that is still active holds the lock
+	[[ $MODE == change || -z ${W[stuck]-} || -z ${W[active:opi-tailscale-change]-} ]]
+}
+io_random_hex() {
+	rec io_random_hex
+	W[seq]=$((${W[seq]:-0} + 1))
+	save
+	printf 'feed%012x\n' "${W[seq]}"
+}
+io_sleep() { rec io_sleep "$@"; W[slept]=$((${W[slept]:-0} + ${1%.*})); save; }
+io_exists() { rec io_exists "$@"; [[ -v W[f:$1] || -v W[d:$1] ]]; }
+io_read() {
+	rec io_read "$@"
+	[[ -v W[f:$1] ]] || { echo "stderr-sentinel no file" >&2; return 1; }
+	printf '%s' "${W[f:$1]}"
+}
+io_write() {
+	# $(</dev/stdin) reads in blocks; read -d on a pipe is one system call per byte, and run.sh is large
+	local data
+	data=$(</dev/stdin)
+	step io_write "$@" || return 1
+	W[f:$1]=$data
+	W[m:$1]=$2
+	# marks of what any write ever held
+	[[ $data != *"$AUTHKEY_SENTINEL"* ]] || W[sawkey]=1
+	[[ $data != *"\"RunSSHServer\": true"* ]] || W[sshon]=1
+	# run.sh is large: kept beside the world, which every call reloads
+	if [[ $1 == */run.sh ]]; then
+		printf "%s" "$data" >"$WORLD.runsh"
+		W[f:$1]=@side
+	fi
+	done_step
+}
+io_mkdir() { step io_mkdir "$@" || return 1; W[d:$1]=$2; done_step; }
+io_rm() {
+	step io_rm "$@" || return 1
+	local p k
+	for p; do
+		[[ $p != -* ]] || continue
+		for k in "${!W[@]}"; do
+			[[ $k != [fmd]:"$p" && $k != [fmd]:"$p"/* ]] || unset 'W[$k]'
+		done
+	done
+	done_step
+}
+io_cp() {
+	step io_cp "$@" || return 1
+	[[ -v W[f:$1] ]] || return 1
+	W[f:$2]=${W[f:$1]}
+	W[m:$2]=${W[m:$1]-600}
+	done_step
+}
+io_mv() {
+	step io_mv "$@" || return 1
+	[[ -v W[f:$1] ]] || return 1
+	W[f:$2]=${W[f:$1]}
+	W[m:$2]=${W[m:$1]-600}
+	unset 'W[f:$1]' 'W[m:$1]'
+	done_step
+}
+io_sync() { step io_sync || return 1; done_step; }
+# the API: no call without the secret in the script's own variables
+api() {
+	step "$@" || return 1
+	[[ -z ${W[apidown]-} ]] || { echo "stderr-sentinel api response-body-sentinel" >&2; return 22; }
+}
+io_api_authkey() { api io_api_authkey "$@" || return 1; out "$AUTHKEY_SENTINEL"; done_step; }
+io_api_tags_set() { api io_api_tags_set "$@" || return 1; W[tags]=$2; done_step; }
+io_api_routes_get() { api io_api_routes_get "$@" || return 1; out "${W[approved]-}"; }
+io_api_routes_set() { api io_api_routes_set "$@" || return 1; W[approved]=$2; done_step; }
+io_api_ip_set() {
+	api io_api_ip_set "$@" || return 1
+	[[ -z ${W[iprefused]-} ]] || return 22
+	W[ip]=$2
+	done_step
+}
+io_api_ip_holder() { api io_api_ip_holder "$@" || return 1; out "${W[holder:$1]-}"; }
+io_api_delete() { api io_api_delete "$@" || return 1; W[deleted]+=" $1"; done_step; }
+command_not_found_handle() {
+	printf 'NOTFOUND|%s\n' "$*" >>"$LOG"
+	return 127
+}
+EOF
+printf '%s\n' "$body" >"$stubs"
+
+# --- driving the script -----------------------------------------------------------------------------
+# sentinels: nothing with these values may be printed
+secret=tskey-client-kSENTINELCLIENT-sentinelsecretvalue
+authkey=tskey-auth-sentinelauthkey
+host=sentinelhost
+user=sentineluser
+tag=tag:sentineltag
+net=192
+lan=$net.168.77.0/24
+net=100
+ip=$net.101.102.103
+ip2=$net.99.98.97
+client=$net.90.80.70
+node=nSENTINELNODE1
+hex_a=$(printf 'a%.0s' {1..64})
+repo=docker.io/sudtanj/tailscale
+img_old=$repo:1.106.1@sha256:${hex_a//a/1}
+img=$repo:1.106.7@sha256:$hex_a
+img_older=$repo:1.106.0@sha256:${hex_a//a/2}
+img_same=$repo:1.106.7@sha256:${hex_a//a/3}
+sd=/var/lib/tailscale-docker
+hs=/var/lib/tailscale/tailscaled.state
+timer=opi-tailscale-rollback.timer
+grammar='^opi-tailscale: (preflight pass|preflight fail (arch|tools|systemd|tun|docker|cgroup|disk|image|version|downgrade|sshd|tailnet-lock|extra-args|rollback-failed)|preflight fail input (TAILSCALE_OAUTH_CLIENT_SECRET|OPI_TS_TAGS|OPI_TS_IP|OPI_TS_ROUTES|OPI_TS_HOSTNAME|OPI_TS_TAILSCALED_EXTRA_ARGS|OPI_TS_EXIT_NODE|OPI_TS_PORT|IMAGE|VERSION|CLIENT_ADDR)|change (none|takeover|replace|settings|ip)|version (deployed|target) ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)|state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?|warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed))$'
+
+declare -A W=() IN=()
+rc=0 out="" calls="" all=""
+source "$stubs"
+WORLD=$world LOG=$log
+: >"$log"
+
+put() { load; W[$1]=$2; save; }
+drop() { load; unset "W[$1]"; save; }
+get() { load; printf '%s' "${W[$1]-}"; }
+inputs() {
+	IN=([TAILSCALE_OAUTH_CLIENT_SECRET]=$secret [OPI_TS_TAGS]=$tag [OPI_TS_ROUTES]=$lan [OPI_TS_HOSTNAME]=$host
+		[IMAGE]=$img [VERSION]=1.106.7)
+}
+base_world() {
+	W=([arch]=aarch64 [hostname]=$host [free_docker]=5000 [free_lib]=5000 [pwauth]=yes [ip]=$ip [node]=$node
+		[tags]=$tag [now]=1000 [hostver]=1.104.1 [d:/var/lib]=755)
+}
+# host_pi: a packaged tailscaled runs; nothing from this script yet
+host_pi() {
+	base_world
+	W+=([hostinstall]=1 [active:tailscaled]=1 [enabled:tailscaled]=1 ["f:$hs"]=host-node-key ["m:$hs"]=600)
+	save
+	inputs
+}
+# ctr_pi: the container of the source script runs an older image
+ctr_pi() {
+	base_world
+	W+=([ctr:tailscale]=running [cimg:tailscale]=$img_old [img:$img_old]=1 [croutes:tailscale]=$lan
+		["f:$sd/state/tailscaled.state"]=ctr-node-key ["m:$sd/state/tailscaled.state"]=600
+		["f:$sd/tailscaled.json"]="{\"Version\": \"alpha0\", \"AdvertiseRoutes\": [\"$lan\"]}")
+	save
+	inputs
+}
+
+# run MODE [ARGS...]: one process on the device. Sets rc, out and calls; all collects every output of a case.
+run() {
+	local mode=$1 k
+	: >"$log"
+	{ (
+		for k in "${!IN[@]}"; do export "OPI_IN_$k=${IN[$k]}"; done
+		export SUDO_USER=$user
+		WORLD=$world LOG=$log MODE=$mode AUTHKEY_SENTINEL=$authkey FAIL_AT=${FAIL_AT-} FAIL_HOW=${FAIL_HOW-} \
+			PATH='' "$BASH" -c 'source "$1"; source "$2"; shift 2; main "$@" </dev/null' _ "$script" "$stubs" "$@"
+	) >"$outf" 2>&1; } 2>/dev/null
+	rc=$?
+	out=$(<"$outf")
+	calls=$(<"$log")
+	all+=$out$'\n'
+	load
+	local l
+	while IFS= read -r l; do
+		[[ -z $l || $l =~ $grammar ]] || bad "[$mode] line outside the output grammar: ${l:0:200}"
+	done <<<"$out"
+	[[ $calls != *NOTFOUND* ]] || bad "[$mode] a command outside io_*: $(grep_calls NOTFOUND)"
+	[[ $calls != *"$secret"* ]] || bad "[$mode] the OAuth secret is an argument of an io_* call"
+	[[ -z ${W[twice]-} ]] || bad "[$mode] two tailscaled ran at once"
+}
+check() { run check "$client"; }
+apply() { run apply "$client"; }
+settings() { run settings "$client"; }
+ipmode() { run ip "$client"; }
+status() { run status "$client"; }
+confirm() { run confirm "${1-$(cid)}" "$client"; }
+change() {
+	put steps 0
+	run change
+	drop active:opi-tailscale-change
+}
+rollback() { run rollback; }
+cid() { load; local v=${W[f:$sd/change/id]-}; printf '%s' "${v%$'\n'}"; }
+state() { load; local v=${W[f:$sd/change/state]-}; printf '%s' "${v%$'\n'}"; }
+# tick N: the fake clock moves; systemd fires the armed timer.
+tick() {
+	load
+	W[now]=$((W[now] + $1))
+	local due=0
+	[[ -z ${W[deadline]-} ]] || ((W[now] < W[deadline])) || due=1
+	((due)) && unset 'W[deadline]' 'W[active:opi-tailscale-rollback.timer]'
+	save
+	((due)) && rollback
+	return 0
+}
+# boot: what systemd starts after a power cut
+boot() {
+	load
+	local k
+	for k in "${!W[@]}"; do [[ $k != active:* && $k != deadline ]] || unset 'W[$k]'; done
+	[[ -z ${W[enabled:tailscaled]-} || -n ${W[masked:tailscaled]-} ]] || W[active:tailscaled]=1
+	local en=${W[enabled:opi-tailscale-boot]-}
+	save
+	[[ -z $en ]] || rollback
+}
+grep_calls() {
+	local l
+	while IFS= read -r l; do [[ $l != *$1* ]] || printf '%s; ' "$l"; done <<<"$calls"
+}
+# idx PATTERN: line number of the first call that matches the glob, 0 when none does
+idx() {
+	local l n=0
+	while IFS= read -r l; do
+		((n++))
+		[[ $l != $1 ]] || { echo "$n"; return; }
+	done <<<"$calls"
+	echo 0
+}
+mutating='^(io_(write|mkdir|rm|mv|cp|pull|docker_run|ctr_(stop|start|rm|rename)|rmi|sysctl_apply|iptables|api_[a-z_]+)(\||$)|io_systemctl\|([^|]*\|)*(enable|disable|start|stop|restart|mask|unmask|daemon-reload)(\||$))'
+no_writes() {
+	local l
+	while IFS= read -r l; do
+		[[ ! $l =~ $mutating ]] || { bad "changed the device: ${l:0:120}"; return; }
+	done <<<"$calls"
+}
+untouched() {
+	local l
+	while IFS= read -r l; do
+		[[ ! $l =~ ^(io_(docker_run\|-d|ctr_(stop|start|rm|rename)|rmi|api_[a-z]+_set|api_delete)|io_systemctl\|([^|]*\|)*(stop|mask|disable)\|([^|]*\|)*tailscaled) ]] ||
+			{ bad "touched the running setup: ${l:0:120}"; return; }
+	done <<<"$calls"
+}
+says() { [[ $'\n'$out$'\n' == *$'\n'"opi-tailscale: $1"$'\n'* ]] || bad "no line '$1'; exit $rc, output: ${out//$'\n'/ | }"; }
+silent_on() { [[ $out != *"$1"* ]] || bad "output must not say '$1': ${out//$'\n'/ | }"; }
+exits() { [[ $rc == "$1" ]] || bad "exit $rc, expected $1; output: ${out//$'\n'/ | }"; }
+is_state() { [[ $(state) == "$1" ]] || bad "change/state should be '$1', is '$(state)'"; }
+no_leak() {
+	local v
+	for v in "$secret" "$authkey" "$host" "$user" sentineltag "${lan%/*}" "$ip" "$ip2" "$client" "$node" \
+		host-node-key ctr-node-key stderr-sentinel response-body-sentinel sentinel-hostile; do
+		[[ $all != *"$v"* ]] || bad "the output holds a sentinel: $v"
+	done
+}
+env_gone() { load; [[ ! -v W[f:$sd/change/env] ]] || bad "change/env still exists in state $(state)"; }
+# the setup before the change runs again, and only it
+old_host() {
+	load
+	[[ -n ${W[active:tailscaled]-} && -z ${W[masked:tailscaled]-} ]] || bad "the host tailscaled is not running again"
+	[[ -n ${W[enabled:tailscaled]-} ]] || bad "the host tailscaled is not enabled again"
+	[[ ${W[ctr:tailscale]-} != running ]] || bad "a container still runs next to the host tailscaled"
+	[[ ${W[f:$hs]-} == host-node-key ]] || bad "the host state file is not back"
+}
+old_ctr() {
+	load
+	[[ ${W[ctr:tailscale]-} == running && ${W[cimg:tailscale]-} == "$img_old" ]] || bad "the previous container does not run"
+	[[ ${W[f:$sd/state/tailscaled.state]-} == ctr-node-key ]] || bad "the previous node state is not back"
+}
+# new_setup IMAGE: the new container runs, the host daemon does not
+new_setup() {
+	load
+	[[ ${W[ctr:tailscale]-} == running && ${W[cimg:tailscale]-} == "$1" ]] || bad "the new container does not run"
+	[[ -z ${W[active:tailscaled]-} ]] || bad "the host tailscaled still runs"
+}
+# deploy IMAGE VERSION: a whole confirmed apply
+deploy() {
+	IN[IMAGE]=$1 IN[VERSION]=$2
+	apply
+	exits 0
+	change
+	exits 0
+	confirm
+	exits 0
+}
+
+# --- check writes nothing (AC-008, invariant 1) -----------------------------------------------------
+for pi in host_pi ctr_pi; do
+	t "check on $pi"
+	all=""
+	$pi
+	unset 'IN[TAILSCALE_OAUTH_CLIENT_SECRET]'
+	check
+	exits 0
+	no_writes
+	says 'preflight pass'
+	if [[ $pi == host_pi ]]; then
+		says 'change takeover'
+		says 'version deployed 1.104.1'
+	else
+		says 'change replace'
+		says 'version deployed 1.106.1'
+	fi
+	says 'version target 1.106.7'
+	[[ $calls == *"io_manifest|$img"* ]] || bad "check must ask the registry for the image"
+	[[ $calls != *io_api_* ]] || bad "check has no secret and calls no API"
+	[[ $(state) == "" ]] || bad "check left a change record"
+	no_leak
+done
+
+# --- preflight, one case per code (AC-009, AC-026) --------------------------------------------------
+# refused CODE: check and apply both end 10 with the one line, and apply changes nothing that runs.
+refused() {
+	check
+	exits 10
+	says "preflight fail $1"
+	no_writes
+	apply
+	exits 10
+	says "preflight fail $1"
+	untouched
+	[[ $calls != *io_api_* ]] || bad "a refused apply called the API"
+	[[ $calls != *opi-tailscale-change* && $calls != *"io_systemctl|start|$timer"* ]] || bad "a refused apply armed or started a unit"
+	[[ $calls != *"io_write|$sd/change/"* ]] || bad "a refused apply wrote a change record"
+	no_leak
+}
+while IFS=' ' read -r code key value; do
+	t "preflight $code ($key=$value)"
+	all=""
+	ctr_pi
+	put "$key" "$value"
+	refused "$code"
+done <<'EOF'
+arch arch x86_64
+arch arch armv7l
+tools missing:curl 1
+tools missing:flock 1
+tools missing:nft 1
+tools missing:sshd 1
+systemd nosystemd 1
+tun notun 1
+docker nodocker 1
+cgroup nocgroup 1
+disk free_docker 199
+disk free_lib 199
+disk free_docker garbage
+image noimage 1
+sshd pwauth no
+tailnet-lock lockerr 1
+EOF
+for k in free_docker free_lib; do
+	t "disk 200 MB on $k passes"
+	ctr_pi
+	put "$k" 200
+	check
+	exits 0
+	says 'preflight pass'
+done
+t "disk is asked for Docker's data root and /var/lib"
+ctr_pi
+check
+[[ $calls == *"io_free_mb|/srv/docker"* && $calls == *"io_free_mb|/var/lib"* ]] || bad "got: $(grep_calls io_free_mb)"
+t "sshd is asked with the SSH user and the client address"
+[[ $calls == *"io_sshd_config|$user|$client"* ]] || bad "got: $(grep_calls io_sshd_config)"
+t "a pulled image that reports another version"
+all=""
+ctr_pi
+put "imgver:$img" 1.106.6
+apply
+exits 10
+says 'preflight fail version'
+untouched
+[[ $calls != *"io_systemctl|start|$timer"* ]] || bad "the timer was armed before the image was checked"
+no_leak
+t "lock on without a saved identity"
+all=""
+ctr_pi
+put lockon 1
+drop "f:$sd/state/tailscaled.state"
+refused tailnet-lock
+t "lock on with a saved identity passes"
+ctr_pi
+put lockon 1
+check
+exits 0
+t "an earlier rollback-failed blocks"
+all=""
+ctr_pi
+put "f:$sd/change/state" rollback-failed
+put "f:$sd/change/id" 0123456789abcdef
+apply
+exits 10
+says 'preflight fail rollback-failed'
+untouched
+
+for v in "--statedir=/x" "--port 1 --state=mem:" '--verbose 1' '--port' '--port=0x1' '--port 1;reboot' '$(reboot)'; do
+	t "extra args refused: $v"
+	all=""
+	ctr_pi
+	IN[OPI_TS_TAILSCALED_EXTRA_ARGS]=$v
+	refused extra-args
+done
+for v in "--port 8806" "--port=8806" "--verbose=2" "--port=8806 --verbose=1"; do
+	t "extra args accepted: $v"
+	ctr_pi
+	IN[OPI_TS_TAILSCALED_EXTRA_ARGS]=$v
+	check
+	exits 0
+done
+
+# --- inputs are validated again on the device (AC-018) ----------------------------------------------
+bad_input() { # NAME VALUE
+	t "input $1='${2//$'\n'/\\n}'"
+	all=""
+	ctr_pi
+	IN[$1]=$2
+	apply
+	exits 10
+	says "preflight fail input $1"
+	untouched
+	no_leak
+	[[ $all != *evil* ]] || bad "the value was printed"
+}
+for v in "" tskey-auth-evil "tskey-client-evil x" $'tskey-client-evil\nx' evil; do bad_input TAILSCALE_OAUTH_CLIENT_SECRET "$v"; done
+for v in "" evil 'tag:' 'tag:a,,tag:b' 'tag:a b' 'tag:evil",x' $'tag:a\nevil'; do bad_input OPI_TS_TAGS "$v"; done
+for v in evil $net.63.0.1 $net.128.0.1 $net.64.256.1 $net.64.0 "$ip2;evil"; do bad_input OPI_TS_IP "$v"; done
+for v in evil $net.64.0.0 $net.64.0.0/33 "$lan,evil" "$lan\"],evil"; do bad_input OPI_TS_ROUTES "$v"; done
+for v in -evil 'evil host' 'evil"' evil.example "$(printf 'a%.0s' {1..64})"; do bad_input OPI_TS_HOSTNAME "$v"; done
+for v in 2 yes evil; do bad_input OPI_TS_EXIT_NODE "$v"; done
+for v in 0 65536 41641x evil; do bad_input OPI_TS_PORT "$v"; done
+for v in "" "$repo:latest" "$repo:1.106.7" "$repo@sha256:$hex_a" "docker.io/evil/tailscale:1.106.7@sha256:$hex_a" \
+	"$repo-evil:1.106.7@sha256:$hex_a" "sudtanj/tailscale:1.106.7@sha256:$hex_a" "$repo:1.106.7@sha256:${hex_a^^}" \
+	"$repo:1.106.7@sha256:${hex_a:1}" "$repo:1.106.7@sha256:${hex_a}a" "$repo:1.106@sha256:$hex_a" \
+	"$repo:1.1060.7@sha256:$hex_a" "$img " " $img" "$img"$'\n' "$img x"; do
+	bad_input IMAGE "$v"
+done
+for v in "" 1.106 evil '1.106.7;evil'; do bad_input VERSION "$v"; done
+# the tag of the image must be the requested version, whatever else is valid
+for v in 1.106.6 2.106.7; do bad_input VERSION "$v"; done
+t "image tag and version differ"
+all=""
+ctr_pi
+IN[IMAGE]=$img_old
+check
+exits 10
+says 'preflight fail input VERSION'
+no_writes
+[[ $calls != *io_manifest* ]] || bad "the registry was asked about a mismatched image"
+t "image_re is the pin shape"
+want_re='^docker\.io/sudtanj/tailscale:[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}@sha256:[0-9a-f]{64}$'
+got=$(PATH='' "$BASH" -c 'source "$1"; printf %s "$image_re"' _ "$script" 2>&1)
+[[ $got == "$want_re" ]] || bad "image_re is $got"
+for v in "" evil "$client;evil" "$client evil"; do
+	t "client address '$v'"
+	all=""
+	ctr_pi
+	run apply "$v"
+	exits 10
+	says 'preflight fail input CLIENT_ADDR'
+	untouched
+done
+t "optional values empty use their defaults"
+ctr_pi
+for k in OPI_TS_IP OPI_TS_ROUTES OPI_TS_HOSTNAME OPI_TS_TAILSCALED_EXTRA_ARGS OPI_TS_EXIT_NODE OPI_TS_PORT; do IN[$k]=""; done
+apply
+exits 0
+change
+exits 0
+[[ $(get "f:$sd/tailscaled.json") == *"\"Hostname\": \"$host\""* ]] || bad "the hostname default is io_hostname"
+[[ $(get "f:$sd/tailscaled.json") == *'"AdvertiseExitNode": true'* ]] || bad "the exit node default is on"
+[[ $calls == *"|--port=41641"* ]] || bad "the port default is 41641"
+[[ $(get "f:$sd/tailscaled.json") != *ServerURL* ]] || bad "ServerURL only when control_url is set"
+[[ $calls != *io_manifest* ]] || bad "apply does not ask io_manifest"
+
+# --- versions (AC-009, AC-033) ----------------------------------------------------------------------
+t "older than the running one"
+all=""
+ctr_pi
+IN[IMAGE]=$img_older IN[VERSION]=1.106.0
+refused downgrade
+t "equal version, another digest, replaces"
+ctr_pi
+deploy "$img" 1.106.7
+IN[IMAGE]=$img_same
+check
+exits 0
+says 'change replace'
+t "the previous confirmed digest is accepted, any other older one refused"
+all=""
+ctr_pi
+deploy "$img_old" 1.106.1
+deploy "$img" 1.106.7
+IN[IMAGE]=$img_older IN[VERSION]=1.106.0
+apply
+exits 10
+says 'preflight fail downgrade'
+untouched
+IN[IMAGE]=$img_old IN[VERSION]=1.106.1
+check
+exits 0
+says 'preflight pass'
+apply
+exits 0
+change
+exits 0
+confirm
+exits 0
+new_setup "$img_old"
+no_leak
+t "confirm removes all but the current and previous confirmed image"
+ctr_pi
+deploy "$img" 1.106.7
+deploy "$img_same" 1.106.7
+[[ -n $(get "img:$img") && -n $(get "img:$img_same") && -z $(get "img:$img_old") ]] || bad "images left: $(io_images)"
+
+# --- takeover and replace, the happy path, and a converged Pi (AC-010, invariant 4) -----------------
+for pi in host_pi ctr_pi; do
+	t "apply and confirm on $pi"
+	all=""
+	$pi
+	apply
+	exits 0
+	says 'preflight pass'
+	load
+	[[ -n ${W[deadline]-} && -n ${W[enabled:opi-tailscale-boot]-} ]] || bad "the timer and the boot unit must be armed by apply"
+	[[ -n ${W[active:opi-tailscale-change]-} ]] || bad "apply must start the change unit"
+	(($(idx "io_pull|$img") > 0 && $(idx "io_docker_run|--rm|*") < $(idx "io_systemctl*$timer*"))) ||
+		bad "the image is pulled and checked before the timer is armed"
+	[[ ${W[m:$sd/change/env]-} == 600 && ${W[f:$sd/change/env]-} == *"$secret"* ]] || bad "change/env holds the secret, mode 600"
+	[[ ${W[d:$sd]-} == 700 ]] || bad "$sd must be mode 700"
+	[[ $(cid) =~ ^[0-9a-f]{16}$ ]] || bad "change/id: $(cid)"
+	change
+	exits 0
+	is_state awaiting-confirm
+	new_setup "$img"
+	load
+	if [[ $pi == host_pi ]]; then
+		[[ -n ${W[masked:tailscaled]-} ]] || bad "the host tailscaled must be masked"
+		[[ ${W[f:$hs]-} == host-node-key ]] || bad "the host state file is kept until confirmation"
+		[[ ${W[f:$sd/state/tailscaled.state]-} == host-node-key ]] || bad "the node identity was not taken over"
+	else
+		local_prev=0
+		for k in "${!W[@]}"; do [[ $k == cimg:* && $k != cimg:tailscale && ${W[$k]} == "$img_old" ]] && local_prev=1; done
+		((local_prev)) || bad "the previous container is kept until confirmation"
+	fi
+	[[ -n ${W[img:$img]-} ]] || bad "the image was not pulled"
+	status
+	exits 0
+	says "state awaiting-confirm change $(cid)"
+	confirm
+	exits 0
+	says "state confirmed change $(cid)"
+	is_state confirmed
+	env_gone
+	load
+	[[ ! -v W[f:$sd/change/tailscaled.state.prev] ]] || bad "tailscaled.state.prev must be deleted at confirmed"
+	[[ -z ${W[deadline]-} && -z ${W[enabled:opi-tailscale-boot]-} ]] || bad "confirm leaves the timer and boot unit disarmed"
+	[[ ${W[f:$sd/confirmed]-} == *"$hex_a"* ]] || bad "confirmed lacks the digest"
+	[[ -z ${W[sshon]-} && ${W[f:$sd/tailscaled.json]} == *'"RunSSHServer": false'* ]] ||
+		bad 'the config must hold "RunSSHServer": false'
+	[[ ${W[f:$sd/tailscaled.json]} != *AuthKey* ]] || bad "a node with state gets no auth key"
+	[[ $calls != *io_api_authkey* ]] || bad "a node with state mints no key"
+	if [[ $pi == ctr_pi ]]; then
+		load
+		for k in "${!W[@]}"; do [[ $k != ctr:* || $k == ctr:tailscale ]] || bad "leftover container ${k#ctr:}"; done
+	fi
+	no_leak
+
+	t "second apply on a converged $pi changes nothing"
+	apply
+	exits 0
+	says 'change none'
+	untouched
+	[[ $calls != *io_api_authkey* && $calls != *"io_docker_run|-d"* && $calls != *opi-tailscale-change* ]] ||
+		bad "a converged Pi was changed: $(grep_calls io_docker_run)$(grep_calls io_api_)"
+	check
+	says 'change none'
+	no_writes
+done
+
+t "a changed setting replaces the container"
+ctr_pi
+deploy "$img" 1.106.7
+IN[OPI_TS_PORT]=41000
+check
+says 'change replace'
+
+t "a new node logs in with a one-off key that leaves no trace"
+all=""
+base_world
+save
+inputs
+deploy "$img" 1.106.7
+load
+[[ -n ${W[sawkey]-} ]] || bad "the key never reached the config"
+for k in "${!W[@]}"; do [[ $k != f:* || ${W[$k]} != *"$authkey"* ]] || bad "the auth key stays in ${k#f:}"; done
+no_leak
+
+# --- the daemon flags and the pre-change check (FR-006) ---------------------------------------------
+t "exact docker run flags"
+ctr_pi
+IN[OPI_TS_TAILSCALED_EXTRA_ARGS]="--port 8806"
+apply
+pre=$(grep_calls 'io_docker_run|')
+[[ $pre == "io_docker_run|--rm|--network|none|--cap-drop|ALL|--read-only|$img|--version; " ]] ||
+	bad "pre-change check: $pre"
+change
+want="io_docker_run|-d|--name|tailscale|--label|tailscale-docker.spec=SPEC|--restart|unless-stopped|--network|host"
+want+="|--device|/dev/net/tun:/dev/net/tun|--cap-drop|ALL|--cap-add|NET_ADMIN|--cap-add|NET_RAW"
+want+="|--security-opt|no-new-privileges|--read-only|--tmpfs|/tmp:rw,noexec,nosuid,nodev,size=16m"
+want+="|-v|$sd/state:/var/lib/tailscale|-v|/run/tailscale:/var/run/tailscale"
+want+="|-v|$sd/tailscaled.json:/etc/tailscale/tailscaled.json:ro|--oom-score-adj|-500|--cpu-shares|512"
+want+="|--memory|128m|--memory-swap|128m|--pids-limit|64|--log-driver|json-file|--log-opt|max-size=1m"
+want+="|--log-opt|max-file=1|-e|GOMEMLIMIT=96MiB|-e|TS_TAILSCALED_EXTRA_ARGS=--port 8806"
+want+="|$img|--config=/etc/tailscale/tailscaled.json|--port=41641"
+got=$(grep_calls 'io_docker_run|-d')
+got=${got%; }
+[[ $got =~ tailscale-docker\.spec=([A-Za-z0-9]+) ]] && got=${got/"spec=${BASH_REMATCH[1]}"/spec=SPEC}
+[[ $got == "$want" ]] || bad "daemon flags differ
+ want $want
+ got  $got"
+
+# --- generated units and run.sh ---------------------------------------------------------------------
+t "units"
+ctr_pi
+apply
+load
+u=/etc/systemd/system/opi-tailscale
+[[ ${W[f:$u-change.service]-} == *RuntimeMaxSec=280* && ${W[f:$u-change.service]-} == *"$sd/run.sh change"* ]] ||
+	bad "change unit: ${W[f:$u-change.service]-missing}"
+[[ ${W[f:$u-rollback.service]-} == *"$sd/run.sh rollback"* ]] || bad "rollback service"
+[[ ${W[f:$u-rollback.timer]-} == *OnActiveSec=300* ]] || bad "timer: ${W[f:$u-rollback.timer]-missing}"
+[[ ${W[f:$u-rollback.timer]-} != *OnCalendar* ]] || bad "the timer must be monotonic"
+[[ ${W[f:$u-boot.service]-} == *"$sd/run.sh rollback"* && ${W[f:$u-boot.service]-} == *WantedBy=* ]] || bad "boot unit"
+t "no secret in units, run.sh or any file but change/env"
+for k in "${!W[@]}"; do
+	[[ $k != f:* || $k == "f:$sd/change/env" || ${W[$k]} != *"$secret"* ]] || bad "the secret is in ${k#f:}"
+done
+for k in "f:$u-change.service" "f:$u-rollback.service" "f:$u-rollback.timer" "f:$u-boot.service"; do
+	for v in "$host" sentineltag "${lan%/*}" "$ip"; do [[ ${W[$k]-} != *"$v"* ]] || bad "${k#f:} holds $v"; done
+done
+t "run.sh parses and runs main"
+run_sh=
+[[ ${W[f:$sd/run.sh]-} != @side ]] || run_sh=$(<"$world.runsh")
+[[ -n $run_sh ]] || bad "apply wrote no $sd/run.sh"
+[[ $run_sh != *"$secret"* ]] || bad "run.sh holds the secret"
+printf '%s\n' "$run_sh" >"$dir/$id.runsh"
+"$BASH" -n "$dir/$id.runsh" || bad "run.sh does not parse"
+[[ $run_sh == *'main ()'* && $run_sh == *'main "$@"'* ]] || bad 'run.sh must define main and call main "$@"'
+
+
+# --- daemon never ready (AC-011) --------------------------------------------------------------------
+for pi in host_pi ctr_pi; do
+	t "daemon never ready on $pi"
+	all=""
+	$pi
+	put "badimg:$img" 1
+	apply
+	exits 0
+	change
+	exits 11
+	is_state rolled-back
+	env_gone
+	if [[ $pi == host_pi ]]; then old_host; else old_ctr; fi
+	load
+	((${W[slept]:-0} < 280)) || bad "the readiness wait (${W[slept]} s) is over the unit's 280 s"
+	status
+	exits 11
+	says "state rolled-back change $(cid)"
+	no_leak
+done
+for f in nolink nonft badroutes nosysctl; do
+	t "local check $f fails before awaiting-confirm"
+	ctr_pi
+	put "$f" 1
+	apply
+	change
+	exits 11
+	is_state rolled-back
+	old_ctr
+done
+
+# --- the deadline (AC-012, invariant 3) -------------------------------------------------------------
+for pi in host_pi ctr_pi; do
+	t "$pi confirmed at 299 s stays"
+	$pi
+	apply
+	change
+	tick 299
+	is_state awaiting-confirm
+	confirm
+	exits 0
+	tick 2
+	is_state confirmed
+	new_setup "$img"
+	rollback
+	exits 0
+	is_state confirmed
+	new_setup "$img"
+
+	t "$pi not confirmed by 301 s rolls back although the daemon is Running"
+	all=""
+	$pi
+	apply
+	change
+	tick 301
+	is_state rolled-back
+	env_gone
+	confirm
+	exits 11
+	is_state rolled-back
+	if [[ $pi == host_pi ]]; then old_host; else old_ctr; fi
+	no_leak
+done
+
+# --- a failure after each step of change (AC-011, AC-013, invariant 2) ------------------------------
+# the six pi x failure kinds run side by side, each with its own fake Pi: run one after another they take minutes
+sweep() { # pi how
+	local n=0
+	world=$dir/$id.world.$1.$2 log=$dir/$id.log.$1.$2 outf=$dir/$id.out.$1.$2
+	WORLD=$world LOG=$log
+	while ((n < 60)); do
+		((n++))
+		t "$1: step $n of change, $2"
+		$1
+		apply
+		FAIL_AT=$n FAIL_HOW=$2
+		change
+		unset FAIL_AT FAIL_HOW
+		((${W[steps]:-0} >= n)) || break
+		tick 301
+		load
+		case $(state) in
+		rolled-back)
+			env_gone
+			if [[ $1 == host_pi ]]; then old_host; else old_ctr; fi
+			;;
+		rollback-failed) env_gone ;;
+		*) bad "ended in state '$(state)'" ;;
+		esac
+	done
+	t "$1: change has a sane number of steps ($2)"
+	((n > 2 && n < 60)) || bad "$n"
+	exit "$fail"
+}
+pids=()
+for pi in host_pi ctr_pi; do
+	for how in skip after die; do
+		sweep "$pi" "$how" &
+		pids+=($!)
+	done
+done
+for p in "${pids[@]}"; do wait "$p" || fail=1; done
+
+# --- power loss, a stuck unit, a failed rollback (AC-013) -------------------------------------------
+for pi in host_pi ctr_pi; do
+	for at in 2 4 6; do
+		t "$pi: reboot after step $at"
+		$pi
+		apply
+		FAIL_AT=$at FAIL_HOW=die
+		change
+		unset FAIL_AT FAIL_HOW
+		boot
+		is_state rolled-back
+		env_gone
+		if [[ $pi == host_pi ]]; then old_host; else old_ctr; fi
+	done
+	t "$pi: reboot while awaiting confirmation"
+	$pi
+	apply
+	change
+	boot
+	is_state rolled-back
+	if [[ $pi == host_pi ]]; then old_host; else old_ctr; fi
+done
+t "rollback stops a stuck change unit before it takes the lock"
+ctr_pi
+apply
+put stuck 1
+rollback
+exits 11
+a=$(idx 'io_systemctl|*stop*opi-tailscale-change*') b=$(idx 'io_lock')
+((a > 0 && b > a)) || bad "stop at call $a, lock at call $b"
+old_ctr
+t "arming the timer fails: nothing is changed"
+ctr_pi
+put nounit:opi-tailscale-rollback.timer 1
+apply
+[[ $rc != 0 ]] || bad "apply must fail"
+untouched
+[[ -z $(get active:opi-tailscale-change) ]] || bad "the change unit was started without a timer"
+env_gone
+for pi in host_pi ctr_pi; do
+	t "$pi: rollback fails"
+	all=""
+	$pi
+	apply
+	change
+	put nostart 1
+	tick 301
+	is_state rollback-failed
+	env_gone
+	load
+	[[ -v W[f:$sd/change/tailscaled.state.prev] ]] || bad "the saved state must stay"
+	status
+	exits 12
+	apply
+	exits 10
+	says 'preflight fail rollback-failed'
+	no_leak
+done
+
+# --- confirm (AC-012) -------------------------------------------------------------------------------
+t "confirm: rename and sync before the timer is disarmed"
+ctr_pi
+apply
+change
+confirm
+w=$(idx "io_write|$sd/change/state.tmp|*") m=$(idx "io_mv|$sd/change/state.tmp|$sd/change/state")
+s1=0 s2=0 n=0
+while IFS= read -r l; do
+	((n++))
+	[[ $l != io_sync ]] && continue
+	((n > w && n < m)) && s1=$n
+	((n > m && s2 == 0)) && s2=$n
+done <<<"$calls"
+d=$(idx "io_systemctl|*@(stop|disable)*opi-tailscale-rollback.timer*")
+((w > 0 && m > w && s1 > 0 && s2 > 0 && d > s2)) || bad "write $w sync $s1 rename $m sync $s2 disarm $d"
+(($(idx io_lock) > 0 && $(idx io_lock) < w)) || bad "confirm takes the lock first"
+t "confirm with a wrong ID"
+ctr_pi
+apply
+change
+confirm 0123456789abcdef
+exits 13
+is_state awaiting-confirm
+[[ -n $(get deadline) ]] || bad "a wrong ID disarmed the timer"
+for v in "" evil "$(cid)x" '../../x'; do
+	confirm "$v"
+	[[ $rc != 0 ]] || bad "confirm '$v' succeeded"
+	is_state awaiting-confirm
+done
+silent_on evil
+t "confirm while still changing"
+ctr_pi
+apply
+confirm
+[[ $rc != 0 ]] || bad "confirmed a change that has not finished"
+is_state changing
+t "status with no change"
+ctr_pi
+status
+exits 0
+says 'state idle'
+no_writes
+
+# --- two runs (AC-015, AC-027) ----------------------------------------------------------------------
+for phase in changing awaiting-confirm; do
+	for mode in apply settings ip; do
+		t "$mode while a change is $phase"
+		ctr_pi
+		apply
+		[[ $phase == changing ]] || change
+		first=$(cid)
+		run "$mode" "$client"
+		exits 13
+		says "state $phase change $first"
+		[[ $(cid) == "$first" && $(state) == "$phase" ]] || bad "the second run changed the record"
+		untouched
+		[[ $calls != *"io_write|$sd/change/"* && $calls != *"io_systemctl|start|"* ]] || bad "the second run started something"
+	done
+done
+t "apply while another holds the lock"
+ctr_pi
+put lock_busy 1
+apply
+exits 13
+no_writes
+
+# --- tags, routes and the address (AC-014, AC-024, AC-025) ------------------------------------------
+# tagged_pi: an image change already confirmed; the next phase asks for another tag, approval and address
+tagged_pi() {
+	ctr_pi
+	deploy "$img" 1.106.7
+	put approved "$lan"
+	IN[OPI_TS_TAGS]=tag:newtag
+	all=""
+}
+t "settings change is kept after its own confirm"
+tagged_pi
+first=$(cid)
+settings
+exits 0
+says 'change settings'
+[[ $(cid) != "$first" ]] || bad "settings needs its own change ID"
+change
+is_state awaiting-confirm
+confirm
+exits 0
+[[ $(get tags) == tag:newtag && $(get approved) == *"$lan"* && $(get approved) == *0.0.0.0/0* && $(get approved) == *::/0* ]] ||
+	bad "tags $(get tags) routes $(get approved)"
+env_gone
+settings
+says 'change none'
+[[ $calls != *_set* ]] || bad "converged settings called the API"
+no_leak
+t "settings change without confirm is restored"
+tagged_pi
+settings
+change
+tick 301
+is_state rolled-back
+[[ $(get tags) == "$tag" && $(get approved) == "$lan" ]] || bad "tags $(get tags) routes $(get approved)"
+new_setup "$img"
+env_gone
+no_leak
+t "settings with a failing API"
+tagged_pi
+put apidown 1
+settings
+change
+status
+[[ $all == *'opi-tailscale: warn api-failed'* ]] || bad "no warn api-failed"
+new_setup "$img"
+no_leak
+t "an untagged node is not tagged"
+tagged_pi
+drop tags
+settings
+exits 0
+says 'warn untagged-node'
+[[ $calls != *io_api_tags_set* ]] || bad "tagged an untagged node"
+no_leak
+
+# ip_pi: converged apart from the address
+ip_pi() {
+	ctr_pi
+	deploy "$img" 1.106.7
+	IN[OPI_TS_IP]=$ip2
+	all=""
+}
+t "apply does not touch the address"
+ip_pi
+apply
+[[ $calls != *io_api_ip_set* && $(get ip) == "$ip" ]] || bad "apply changed the address"
+t "IP change is kept after its own confirm"
+ip_pi
+ipmode
+exits 0
+says 'change ip'
+change
+[[ $(get ip) == "$ip2" ]] || bad "the address was not changed"
+is_state awaiting-confirm
+confirm
+exits 0
+tick 301
+[[ $(get ip) == "$ip2" ]] || bad "a confirmed address was reverted"
+no_leak
+t "IP change without confirm restores the address"
+ip_pi
+ipmode
+change
+tick 301
+is_state rolled-back
+[[ $(get ip) == "$ip" ]] || bad "address is $(get ip)"
+env_gone
+no_leak
+t "address taken by another machine"
+ip_pi
+put "holder:$ip2" "nOTHER othername true"
+ipmode
+says 'warn ip-taken'
+says 'change none'
+[[ $calls != *io_api_ip_set* && $calls != *io_api_delete* && $(get ip) == "$ip" ]] || bad "touched the other machine"
+silent_on othername
+no_leak
+for holder in "nOTHER othername false" "nOTHER $host true"; do
+	t "address held by '$holder' is left alone"
+	ip_pi
+	put "holder:$ip2" "$holder"
+	ipmode
+	says 'warn ip-taken'
+	[[ $calls != *io_api_delete* ]] || bad "deleted a machine that is not this Pi's offline leftover"
+done
+t "this Pi's offline leftover is removed"
+ip_pi
+put "holder:$ip2" "nOLD $host false"
+ipmode
+change
+[[ $(get deleted) == " nOLD" && $(get ip) == "$ip2" ]] || bad "deleted '$(get deleted)', ip $(get ip)"
+t "API refuses the address"
+ip_pi
+put iprefused 1
+ipmode
+change
+seen=$out
+status
+seen+=$'\n'$out
+[[ $seen == *'opi-tailscale: warn ip-refused'* ]] || bad "ip-refused reaches neither the unit's output nor status"
+[[ $seen == *'warn ip-refused'* && $out == *'warn ip-refused'* ]] || bad "status must report ip-refused: the journal is not read"
+[[ $(get ip) == "$ip" ]] || bad "address changed"
+no_leak
+t "a node ID that does not match the pattern is never used"
+ip_pi
+put node 'evil/../x'
+ipmode
+change
+[[ $calls != *evil* ]] || bad "an unchecked node ID reached an io_* call: $(grep_calls evil)"
+
+# --- warnings (AC-028, AC-029) ----------------------------------------------------------------------
+while IFS=' ' read -r key value warn; do
+	t "warn $warn ($key)"
+	all=""
+	host_pi
+	put "$key" "$value"
+	check
+	says "warn $warn"
+	exits 0
+	apply
+	says "warn $warn"
+	change
+	exits 0
+	[[ $(get "f:$sd/tailscaled.json") == *'"RunSSHServer": false'* ]] || bad "SSH must be off"
+	no_leak
+done <<'EOF'
+serve {"TCP":{"443":{"HTTPS":true}}} serve-configured
+ssh true ssh-enabled
+quad100 1 quad100-dns
+EOF
+t "no warning on a clean host"
+host_pi
+check
+silent_on warn
+
+# --- the secret and the terminal states -------------------------------------------------------------
+t "the OAuth secret is not exported to commands"
+ctr_pi
+printf '%s\n' 'io_arch() { [[ ${OPI_IN_TAILSCALE_OAUTH_CLIENT_SECRET@a} != *x* ]] || echo EXPORTED >>"$LOG"; echo aarch64; }' >"$dir/$id.probe"
+saved=$(<"$stubs")
+printf '%s\n%s\n' "$saved" "$(<"$dir/$id.probe")" >"$stubs"
+apply
+printf '%s\n' "$saved" >"$stubs"
+[[ $calls != *EXPORTED* ]] || bad "child processes inherit the secret"
+
+# --- hostile command output (AC-016, invariant 5) ---------------------------------------------------
+# run() checks every line against the grammar
+for pi in host_pi ctr_pi; do
+	t "hostile output on $pi"
+	all=""
+	$pi
+	put hostile 1
+	check
+	apply
+	change
+	status
+	confirm
+	tick 301
+	settings
+	ipmode
+	rollback
+	no_leak
+done
+for k in hostver sshd-junk; do
+	t "garbage from $k"
+	all=""
+	host_pi
+	put hostver $'::add-mask::sentinel-hostile\n##[error]sentinel-hostile'
+	check
+	says 'version deployed unknown'
+	no_leak
+done
+
+# --- the file itself --------------------------------------------------------------------------------
+t "sourcing runs nothing"
+: >"$log"
+got=$(LOG=$log WORLD=$world PATH='' "$BASH" -c 'source "$1"; command_not_found_handle() { echo "ran $1"; }; declare -F main' _ "$script" 2>&1)
+[[ $got == main ]] || bad "sourcing printed: $got"
+t "bash -s runs main"
+# every input valid and no command available: the first device check refuses
+got=$(OPI_IN_OPI_TS_TAGS=$tag OPI_IN_OPI_TS_HOSTNAME=$host OPI_IN_IMAGE=$img OPI_IN_VERSION=1.106.7 PATH='' \
+	"$BASH" -s -- check "$client" <"$script" 2>&1)
+rc=$?
+out=$got
+[[ $rc == 10 && $got == 'opi-tailscale: preflight fail arch' ]] || bad "exit $rc: $got"
+t "shape"
+[[ ! -x $script ]] || bad "mode must be 644: the job sends the file on stdin"
+src=$(<"$script")
+last=""
+while IFS= read -r l; do
+	[[ -z ${l//[[:space:]]/} ]] || last=$l
+	[[ $l =~ ^[[:space:]]*# ]] && continue
+	[[ $l =~ (^|[[:space:];])set[[:space:]]+-[a-z]*x ]] && bad "set -x: $l"
+done <<<"$src"
+[[ $last == 'fi' && $src == *'main "$@" </dev/null'* ]] || bad 'the file must end with the guarded main "$@" </dev/null'
+[[ $src != *'BASH_XTRACEFD'* ]] || bad "no tracing"
+
+((fail)) || echo "ok opi-tailscale: fake Pi scenarios passed"
+exit "$fail"

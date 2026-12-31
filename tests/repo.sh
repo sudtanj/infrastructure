@@ -661,6 +661,23 @@ feiyi_smoke_rules() {
 	[[ $text == *'--version'* && $text == *sha256sum* && $text == *'--help'* && $text == *'sh -n'* ]] || add "$name" feiyi-smoke-text "smoke checks both --version outputs, the feiyi sha256sum, feiyi --help and sh -n of the scripts"
 }
 
+# --- 022 S5: the job opi-apply of ci.yml, the second bare hosted job there ------------------------------------
+# opi_apply_rules NAME JOBTEXT PERM_READ PERM_OTHER IMAGE IF TIMEOUT: the real apply of scripts/opi/tailscale.sh
+# (FR-027, AC-031). It needs systemd and a Docker daemon, so it has no container; it holds no secret.
+opi_apply_rules() {
+	local name=$1 text=$2
+	[[ -n $3 && -z $4 ]] || add "$name" opi-perms "the opi-apply job needs permissions: contents: read and nothing else"
+	[[ -z $5 && $text != *container:* ]] || add "$name" opi-container "the opi-apply job runs on the bare hosted runner with no container:"
+	[[ -z $6 ]] || add "$name" opi-if "the opi-apply job has no job-level if:, tests never skip"
+	[[ $7 == 20 ]] || add "$name" opi-timeout "the opi-apply job needs timeout-minutes: 20"
+	any_line '^    runs-on: ubuntu-24\.04[[:space:]]*$' "$text" || add "$name" opi-runner "the opi-apply job needs runs-on: ubuntu-24.04"
+	[[ $text == *environment:* ]] && add "$name" opi-env "the opi-apply job uses no environment:"
+	[[ $text == *GH_TOKEN* || $text == *github.token* ]] && add "$name" opi-token "the opi-apply job holds no token"
+	[[ $text == *continue-on-error* ]] && add "$name" opi-continue "a failed scenario must fail the job"
+	any_line '^ +(- )?(run: )?sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/opi-apply\.sh[[:space:]]*$' "$text" ||
+		add "$name" opi-run "the opi-apply job must run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/opi-apply.sh"
+}
+
 # --- spec 021: only the reviewed opi-health workflow may join the tailnet ------------------------------------
 # check_tailnet_name PATH TEXT: no other file may name the tailnet switch or its token, in any case.
 check_tailnet_name() {
@@ -827,6 +844,9 @@ scan_workflow() {
 		if ((is_ci)) && [[ $job == scope ]]; then
 			[[ $line == *secrets.* ]] && add "$name:$n" scope-secrets "the scope job reads no secrets. context"
 			[[ $line == *GH_TOKEN* ]] && add "$name:$n" scope-token "the scope job has no GH_TOKEN"
+		fi
+		if ((is_ci)) && [[ $job == opi-apply ]]; then
+			[[ ${line,,} =~ $re_secrets_word ]] && add "$name:$n" opi-secrets "the opi-apply job reads no secret"
 		fi
 		[[ $line == *pull_request_target* ]] && add "$name:$n" pull-request-target "pull_request_target is not allowed"
 		[[ $line == *pull_request_target* || $line == *workflow_run* ]] && add "$name:$n" wf-triggers "pull_request_target and workflow_run are not allowed in any workflow"
@@ -1118,6 +1138,9 @@ scan_workflow() {
 			if ((is_ci)) && [[ $j == scope ]]; then
 				# 007 amendment D10: the job scope of ci.yml, and only it, runs on a bare hosted runner
 				:
+			elif ((is_ci)) && [[ $j == opi-apply ]]; then
+				# 022 constitution amendment: job opi-apply of ci.yml needs systemd and Docker
+				:
 			elif ((is_fv)) && [[ $j == check ]]; then
 				# 007 constitution amendment: job check of feiyi-versions.yml has no container (it needs curl, gh, git, gpg)
 				:
@@ -1140,6 +1163,11 @@ scan_workflow() {
 			jt=""
 			for ((k = 0; k <= ${f_steps[$j]:-0}; k++)); do jt+=${f_stext[$j:$k]:-}; done
 			scope_rules "$name" "$jt" "${f_env[$j]:-}" "${f_perm_read[$j]:-}" "${f_perm_other[$j]:-}" "$v" "${f_if[$j]:-}"
+		fi
+		if ((is_ci)) && [[ $j == opi-apply ]]; then
+			jt=""
+			for ((k = 0; k <= ${f_steps[$j]:-0}; k++)); do jt+=${f_stext[$j:$k]:-}; done
+			opi_apply_rules "$name" "$jt" "${f_perm_read[$j]:-}" "${f_perm_other[$j]:-}" "$v" "${f_if[$j]:-}" "${f_timeout[$j]:-}"
 		fi
 		if [[ -n ${f_self[$j]:-} ]]; then
 			v=${f_timeout[$j]:-}
@@ -1219,6 +1247,7 @@ scan_workflow() {
 	fi
 	if ((is_ci)); then
 		[[ -n ${seen[scope]:-} ]] || add "$name" scope-job "ci.yml needs a job named scope (FR-009)"
+		[[ -n ${seen[opi-apply]:-} ]] || add "$name" opi-job "ci.yml needs a job named opi-apply (022 FR-027)"
 		((wf_dispatch)) || add "$name" ci-dispatch "ci.yml needs a workflow_dispatch trigger (FR-009, AC-022)"
 	fi
 	if ((is_fv)); then
@@ -1305,7 +1334,12 @@ fi
 constitution=.specify/memory/constitution.md
 if [[ -f $constitution ]]; then
 	ctext=$(<"$constitution")
-	for f in '**Version**: 2.1.0' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
+	# 022 S3 and S5 each bump the minor version; whichever merges second takes the next one
+	[[ $ctext =~ \*\*Version\*\*:\ 2\.([2-9]|[1-9][0-9]+)\.[0-9]+ ]] ||
+		msgs+=("FAIL $constitution: [constitution] the version must be 2.2.0 or later (022 S5)")
+	[[ $ctext == *'opi-apply'* ]] ||
+		msgs+=("FAIL $constitution: [constitution] must name the container-less exception for job opi-apply (022 FR-023)")
+	for f in 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
 		'.github/workflows/opi-health.yml' 'tests/golden/opi-health.yml' 'Loki'; do
 		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 2.1.0 amendment must mention: $f (021 FR-013, FR-014)")
 	done
@@ -2393,8 +2427,24 @@ IFS= read -r -d '' scope_job <<EOF
           [[ \$changed == \$'docker-images/feiyi/tags\ndocker-images/feiyi/versions.env' ]]
 EOF
 scope_job+=$'\n'
+# 022 S5: the job opi-apply, the only other job of ci.yml without a container
+IFS= read -r -d '' opi_job <<EOF
+
+  opi-apply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the real apply against a throwaway control server
+        run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/opi-apply.sh
+EOF
+opi_job+=$'\n'
 ci_base=${base/"  schedule:"/"  workflow_dispatch:
-  schedule:"}$scope_job
+  schedule:"}$scope_job$opi_job
 ci_run() {
 	clear_state
 	scan_workflow "$ci_workflow" <<<"$1"
@@ -2450,6 +2500,36 @@ if [[ "$(joined)" != *"[image-job-name]"* ]]; then
 	echo "FAIL self-test: scope in the image workflow should fail with [image-job-name], got: ${msgs[*]:-nothing}"
 	st_fail=1
 fi
+# the opi-apply job's own rules (022 FR-023, FR-027)
+omut() { # name tag old new (in the opi-apply job only)
+	local t=${opi_job/"$3"/"$4"}
+	if [[ $t == "$opi_job" ]]; then
+		echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"
+		st_fail=1
+		return
+	fi
+	ci_fail "$1" "$2" "${ci_base/"$opi_job"/"$t"}"
+}
+ci_fail "ci.yml without an opi-apply job" opi-job "${ci_base/"$opi_job"/}"
+ci_fail "another name for the opi-apply job" pin "${ci_base/  opi-apply:/  opi-apply2:}"
+ci_fail "opi-apply is defined twice" yaml "$ci_base$opi_job"
+must_fail "opi-apply without a container in another workflow file" pin "$no_vm$opi_job"
+omut "opi-apply on ubuntu-latest" opi-runner "runs-on: ubuntu-24.04" "runs-on: ubuntu-latest"
+omut "opi-apply self-hosted" opi-runner "runs-on: ubuntu-24.04" "runs-on: self-hosted"
+omut "opi-apply with contents: write" opi-perms "contents: read" "contents: write"
+omut "opi-apply with an extra permission" opi-perms "contents: read" $'contents: read\n      packages: write'
+omut "opi-apply without permissions" opi-perms $'    permissions:\n      contents: read\n' ""
+omut "opi-apply reads the Bitwarden token" opi-secrets "    steps:" $'    env:\n      T: ${{ secrets.BWS_ACCESS_TOKEN }}\n    steps:'
+omut "opi-apply reads all secrets" opi-secrets "    steps:" $'    env:\n      T: ${{ toJSON(secrets) }}\n    steps:'
+omut "opi-apply with the workflow token" opi-token "    steps:" $'    env:\n      GH_TOKEN: ${{ github.token }}\n    steps:'
+omut "opi-apply without a timeout" opi-timeout $'    timeout-minutes: 20\n' ""
+omut "opi-apply timeout 30" opi-timeout "timeout-minutes: 20" "timeout-minutes: 30"
+omut "opi-apply in a container" opi-container "    steps:" $'    container:\n      image: docker.io/sudtanj/dilu-runner@sha256:'"$d1"$'\n    steps:'
+omut "opi-apply in an environment" opi-env "    steps:" $'    environment: vm\n    steps:'
+omut "opi-apply with a job-level if:" opi-if "    steps:" $'    if: github.event_name == \'push\'\n    steps:'
+omut "opi-apply that cannot fail" opi-continue "    steps:" $'    continue-on-error: true\n    steps:'
+omut "opi-apply runs something else" opi-run "tests/integration/opi-apply.sh" "tests/opi-tailscale.sh"
+omut "opi-apply ignores the harness result" opi-run "tests/integration/opi-apply.sh" "tests/integration/opi-apply.sh || true"
 # the scope job's own rules (AC-020, D9)
 cmut "scope runs on ubuntu-latest" scope-runner "    runs-on: ubuntu-24.04
     timeout-minutes: 5" "    runs-on: ubuntu-latest
