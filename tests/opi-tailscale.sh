@@ -378,7 +378,7 @@ io_sysctl_apply() {
 	done_step
 }
 io_default_iface() { rec io_default_iface; out end0; }
-io_legacy_drop() { rec io_legacy_drop; }
+io_legacy_drop() { rec io_legacy_drop; [[ -z ${W[legacy]-} ]] || out "${W[legacy]}"; }
 io_iptables() { step io_iptables "$@" || return 1; done_step; }
 io_lock() {
 	rec io_lock
@@ -1025,6 +1025,39 @@ printf '%s\n' "$run_sh" >"$dir/$id.runsh"
 "$BASH" -n "$dir/$id.runsh" || bad "run.sh does not parse"
 [[ $run_sh == *'main ()'* && $run_sh == *'main "$@"'* ]] || bad 'run.sh must define main and call main "$@"'
 
+
+# --- the legacy firewall, the CLI wrapper and identity recovery (FR-010) -----------------------------
+t "a legacy FORWARD DROP policy lets tailscale0 through, now and after a reboot"
+ctr_pi
+put legacy /usr/sbin/iptables-legacy
+apply
+change
+is_state awaiting-confirm
+for v in '-i' '-o'; do
+	[[ $calls == *"io_iptables|/usr/sbin/iptables-legacy|-w|10|-A|ts-docker-forward|$v|tailscale0|-j|ACCEPT"* ]] || bad "no $v rule"
+done
+[[ $(get "f:$sd/forward-rules") == *'ts-docker-forward -i tailscale0'* ]] || bad "no rules script for the boot unit"
+[[ $calls == *'io_systemctl|enable|tailscale-docker-forward.service'* ]] || bad "the forward unit is not enabled"
+
+t "a host without the CLI gets the wrapper"
+ctr_pi
+put missing:tailscale 1
+apply
+change
+[[ $(get f:/usr/local/bin/tailscale) == *'docker exec -i tailscale tailscale'* ]] || bad "no wrapper"
+
+t "a logged out node tries the saved identity, then a new key, then rolls back"
+all=""
+ctr_pi
+put "f:$hs.moved-to-docker" original-node-key
+put logged_out 1
+apply
+change
+[[ $calls == *"io_cp|$hs.moved-to-docker|$sd/state/tailscaled.state"* ]] || bad "the saved identity was not tried"
+[[ $calls == *io_api_authkey* ]] || bad "no new key was minted"
+is_state rolled-back
+old_ctr
+no_leak
 
 # --- daemon never ready (AC-011) --------------------------------------------------------------------
 for pi in host_pi ctr_pi; do
