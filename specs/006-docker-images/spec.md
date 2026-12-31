@@ -136,7 +136,7 @@ The owner creates `docker-images/<name>/Dockerfile` (and optionally `smoke.sh`).
 - **FR-008**: The `build` job MUST run on every event, read no secret, use no environment, and exit green on an empty selection.
 - **FR-009**: On `main`, the `build` job MUST save each passed image and its image ID as a one-day artifact. The `publish` job MUST run only on `main`, only when that artifact has images, and MUST load each image and check its ID against the recorded one. The ID check detects a corrupt or truncated artifact; it is not a defence against a hostile one, because only `main`-branch code produces the artifact and that is the trust anchor. Publish tags the push ref from the verified ID, not from a tag in the tar.
 - **FR-010**: `publish` MUST push `docker.io/sudtanj/<name>:sha-<first 12 characters of the commit>` and no other tag, verify each pushed digest against the registry, log out, remove its Docker config, inspect each digest anonymously, and write the digests to the step summary.
-- **FR-011**: Only `publish` MAY read `BWS_ACCESS_TOKEN`, only in the login step, from the environment `docker-hub` restricted to `main`. The Docker Hub token MUST come from the single Bitwarden key `DOCKERHUB_TOKEN` and MUST NOT appear in any log, summary or file in the workspace.
+- **FR-011**: Only `publish` MAY read `BWS_ACCESS_TOKEN`, only in the login step, the repository secret shared with the other workflows, in the job gated by the environment `docker-hub` restricted to `main`. The Docker Hub token MUST come from the one Bitwarden secret keyed `DOCKERHUB_TOKEN` and MUST NOT appear in any log, summary or file in the workspace.
 - **FR-012**: `publish` MUST NOT run a `Dockerfile` build, a `smoke.sh` or any repository script other than the login script.
 - **FR-013**: Jobs MUST hold only `contents: read`, check out with `persist-credentials: false`, pin every action by commit SHA, and receive image names only through quoted environment variables, never by expression substitution into a script.
 - **FR-014**: The workflow MUST NOT publish to ghcr.io and MUST NOT redeploy the VM.
@@ -161,7 +161,7 @@ The owner creates `docker-images/<name>/Dockerfile` (and optionally `smoke.sh`).
 
 ## Assumptions
 
-- The owner does these once before the merge, listed in [quickstart.md](./quickstart.md): the `docker-hub` environment, a Bitwarden project holding only `DOCKERHUB_TOKEN` with a read-only machine account, an account-wide Read and Write Docker Hub token without Delete, the Docker Hub repository `sudtanj/gh-runner` created public, a branch ruleset on `main`, Dependabot auto-merge off, and approval required for fork pull request workflows.
+- The owner does these once before the merge, listed in [quickstart.md](./quickstart.md): the `docker-hub` environment, the Bitwarden secret `DOCKERHUB_TOKEN`, readable by the shared `BWS_ACCESS_TOKEN` account, an account-wide Read and Write Docker Hub token without Delete, the Docker Hub repository `sudtanj/gh-runner` created public, a branch ruleset on `main`, Dependabot auto-merge off, and approval required for fork pull request workflows.
 - Images carry only content that is already public in this repository. The one-day build artifact is readable by anyone who can read the repository's runs, which is acceptable for that reason.
 - Only `gh-runner` exists today.
 - Specs `001` and `002` stay as written, as history.

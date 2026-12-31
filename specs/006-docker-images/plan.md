@@ -19,7 +19,7 @@ Review status: the critic, security and devops reviews were merged by the coordi
 
 **Language**: bash. `detect-images.sh` is about 30 lines of builtins plus `git`, and testable with a stub `git` function.
 
-**Secrets**: Bitwarden key `DOCKERHUB_TOKEN` (one key, no fallback). `BWS_ACCESS_TOKEN` lives only in the `docker-hub` environment.
+**Secrets**: Bitwarden key `DOCKERHUB_TOKEN` (one key, no fallback). `BWS_ACCESS_TOKEN` is the shared repository secret; only the login step reads it.
 
 **Dependencies**: `docker` with `buildx`, `git` and `jq` (login script) from the hosted runner image; `actions/checkout`, `docker/setup-buildx-action` (build only), `actions/upload-artifact`, `actions/download-artifact`, all pinned by SHA. `docker/login-action` is dropped.
 
@@ -33,7 +33,7 @@ Review status: the critic, security and devops reviews were merged by the coordi
 |------|--------|
 | I. dilu-runner by digest | Exception, amended below: both image jobs run without a container. |
 | II. Only `BWS_ACCESS_TOKEN` | Pass. One secret, one step. |
-| III. Nothing private in logs | Pass. All values from the Bitwarden list are masked; the token goes in on stdin. |
+| III. Nothing private in logs | Pass. Only the `DOCKERHUB_TOKEN` value is masked and no other value is printed; the token goes in on stdin. |
 | IV. Simplicity | Pass. Two scripts, one workflow. |
 | V. Tests | Pass. AC-to-test table below. |
 | VI. Public repo | Pass. Only the public namespace `sudtanj` and the public ghcr digest in PR 2 notes appear. |
@@ -240,7 +240,7 @@ Invariants qa checks: the only tag pushed is `sha-<12>`; no push step precedes t
 3. Success is the summary digest plus the passed anonymous inspect. On failure: fix, then dispatch on `main` with an empty input or the image name.
 4. Only then open PR 2 (outside this pull request's acceptance).
 
-Rollback: revert PR 1 (restores `images/`, `runner-image.yml` and the ghcr publish; the VM never left ghcr). Remove the environment secret to disable publishing without a revert. Pushed Hub tags stay.
+Rollback: revert PR 1 (restores `images/`, `runner-image.yml` and the ghcr publish; the VM never left ghcr). Delete `DOCKERHUB_TOKEN` from Bitwarden to disable publishing without a revert. Pushed Hub tags stay.
 
 ## Open risks
 

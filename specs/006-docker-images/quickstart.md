@@ -28,7 +28,7 @@ Expected: each script ends with an `ok` line.
 
 Run the workflow from `main` with `workflow_dispatch`, leaving `image` empty to rebuild all images or naming one folder. Check the step that failed:
 
-- login: the environment secret, the Bitwarden account (exactly one readable secret keyed `DOCKERHUB_TOKEN`) or the Hub token.
+- login: the repository secret `BWS_ACCESS_TOKEN`, the Bitwarden secret keyed `DOCKERHUB_TOKEN` (missing or duplicated) or the Hub token.
 - push: the repository exists and the token has Write scope.
 - anonymous inspect: the Docker Hub repository is private; make it public.
 
