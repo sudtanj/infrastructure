@@ -52,8 +52,14 @@ export DEBIAN_FRONTEND=noninteractive
 curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
 curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
 apt-get update -qq
-# the packaged daemon has the image's version, so the takeover is never a downgrade
-apt-get install -y -qq "tailscale=$ver" nftables openssh-server >/dev/null
+# the newest packaged daemon not newer than the image, so the takeover is never a downgrade. A release can reach
+# the image build before the apt repository.
+host_ver=""
+for v in $(apt-cache madison tailscale | awk '{print $3}' | sort -V); do
+	[[ $(printf '%s\n%s\n' "$v" "$ver" | sort -V | head -n1) != "$v" ]] || host_ver=$v
+done
+[[ -n $host_ver ]] || fail "no packaged tailscale at or below $ver"
+apt-get install -y -qq "tailscale=$host_ver" nftables openssh-server >/dev/null
 printf 'PasswordAuthentication yes\n' >/etc/ssh/sshd_config.d/00-opi-apply.conf
 ssh-keygen -A >/dev/null
 mkdir -p /run/sshd

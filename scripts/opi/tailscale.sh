@@ -986,4 +986,6 @@ main() {
 	*) return 10 ;;
 	esac
 }
-if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then main "$@" </dev/null; fi
+if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then
+	main "$@" </dev/null
+fi
