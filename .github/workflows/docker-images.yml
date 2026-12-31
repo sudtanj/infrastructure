@@ -1,4 +1,6 @@
 name: docker images
+# tailscale-bump.sh reads this title to tell which image a dispatch asked for; empty keeps the default title.
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('docker images {0}', inputs.image || 'all') || '' }}
 
 on:
   push:

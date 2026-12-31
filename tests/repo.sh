@@ -44,6 +44,7 @@ image_workflow=.github/workflows/docker-images.yml
 ci_workflow=.github/workflows/ci.yml
 feiyi_workflow=.github/workflows/feiyi-versions.yml
 feiyi_dir=docker-images/feiyi
+tailscale_workflow=.github/workflows/tailscale-versions.yml
 login_script=scripts/ci/dockerhub-login.sh
 api_script=scripts/ci/gh-runner-api.sh
 re_dr='^[[:space:]]*DILU_RUNNER:[[:space:]]+(.*)$'
@@ -419,9 +420,12 @@ scope_rules() {
 	[[ $text == *secrets.* ]] && add "$name" scope-secrets "the scope job reads no secrets. context"
 	[[ $text == *GH_TOKEN* ]] && add "$name" scope-token "the scope job has no GH_TOKEN"
 	[[ $text == *id-token* ]] && add "$name" id-token "no id-token permission is allowed"
-	[[ $text == *scripts/* ]] && add "$name" scope-script "the scope job runs no repository script: the diff command and the allowed files stay inline"
+	# the pin file is a path in the inline list, not a script the job runs
+	[[ ${text//scripts\/opi\/tailscale.image/} == *scripts/* ]] && add "$name" scope-script "the scope job runs no repository script: the diff command and the allowed files stay inline"
 	for needle in 'fetch-depth: 0' 'persist-credentials: false' 'HEAD_REF: ${{ github.head_ref || github.ref_name }}' 'bot/feiyi-versions' \
-		'git diff --name-only origin/main...HEAD' 'docker-images/feiyi/tags' 'docker-images/feiyi/versions.env'; do
+		'git diff --name-only --no-renames origin/main...HEAD' 'docker-images/feiyi/tags' 'docker-images/feiyi/versions.env' \
+		'bot/tailscale-version' 'docker-images/tailscale/versions.env' 'docker-images/tailscale/go.mod' 'docker-images/tailscale/go.sum' \
+		'docker-images/tailscale/tags' 'bot/tailscale-image' 'scripts/opi/tailscale.image'; do
 		[[ $text == *"$needle"* ]] || add "$name" scope-text "the scope job is missing: $needle"
 	done
 }
@@ -516,6 +520,65 @@ feiyi_wf_rules() {
 	pos_of 'scripts/ci/feiyi-resolve.sh' "$text" && pos_r=$REPLY
 	pos_of 'scripts/ci/feiyi-propose.sh' "$text" && pos_p=$REPLY
 	((pos_b >= 0 && pos_r > pos_b && pos_p > pos_r)) || add "$name" fv-steps "the steps run feiyi-backstop.sh, then feiyi-resolve.sh, then feiyi-propose.sh, in that order"
+}
+
+# tv_wf_rules NAME TEXT: the daily tailscale bump workflow (022 S3). TEXT is the whole file.
+tv_wf_rules() {
+	local name=$1 l code="" on="" in_on=0 in_perm=0 perms="" p n n_perm_key=0 n_top=0 n_jobs=0 in_jobs=0 jif="" jto=""
+	while IFS= read -r l; do
+		l=${l%$'\r'}
+		[[ $l =~ ^[[:space:]]*(#.*)?$ ]] && continue
+		code+=$l$'\n'
+		if [[ $l != ' '* ]]; then
+			in_on=0 in_jobs=0
+			[[ $l == on: ]] && { in_on=1; continue; }
+			[[ $l == jobs: ]] && in_jobs=1
+		fi
+		((in_on)) && on+=$l$'\n'
+		((in_jobs)) && [[ $l =~ ^\ \ [^\ ] ]] && ((n_jobs++))
+		if ((in_perm)); then
+			if [[ $l == '      '* ]]; then perms+=${l#'      '}$'\n'; else in_perm=0; fi
+		fi
+		[[ $l == *permissions* ]] && ((n_perm_key++))
+		[[ $l == 'permissions: {}' ]] && ((n_top++))
+		[[ $l == '    permissions:' ]] && in_perm=1
+		[[ $l =~ ^\ \ \ \ if:[[:space:]]+(.*)$ ]] && jif=${BASH_REMATCH[1]}
+		[[ $l =~ ^\ \ \ \ timeout-minutes:[[:space:]]*(.*)$ ]] && jto=${BASH_REMATCH[1]}
+		[[ $l =~ ^[[:space:]]*environment: ]] && add "$name" tv-env "no environment:"
+		[[ $l =~ ^[[:space:]]*(container|services): ]] && add "$name" tv-container "job check runs on the bare hosted runner"
+		[[ $l == *continue-on-error* ]] && add "$name" tv-continue "a failed bump must turn the run red"
+	done <<<"$2"
+	local cron="  schedule:"$'\n'"    - cron: '43 4 * * *'"$'\n' disp="  workflow_dispatch:"$'\n'
+	[[ $on == "$cron$disp" || $on == "$disp$cron" ]] || add "$name" tv-trigger "on: is exactly the cron '43 4 * * *' and workflow_dispatch"
+	((n_top == 1 && n_perm_key == 2)) || add "$name" tv-perms "permissions: {} on the workflow and one permissions: block on the job"
+	n=0
+	while IFS= read -r p; do
+		[[ -n $p ]] || continue
+		((n++))
+		[[ $p == 'contents: write' || $p == 'pull-requests: write' || $p == 'actions: write' ]] || add "$name" tv-perms "unexpected job permission: $p"
+	done <<<"$perms"
+	for p in 'contents: write' 'pull-requests: write' 'actions: write'; do
+		[[ $'\n'$perms == *$'\n'"$p"$'\n'* ]] || add "$name" tv-perms "job permissions must include $p"
+	done
+	((n == 3)) || add "$name" tv-perms "exactly three job permissions, found $n"
+	((n_jobs == 1)) && [[ $code == *$'\n  check:\n'* ]] || add "$name" tv-job "one job, named check"
+	unwrap_expr "$jif"
+	[[ $REPLY == "github.ref == 'refs/heads/main'" ]] || add "$name" tv-if "job check needs exactly: if: github.ref == 'refs/heads/main'"
+	[[ $jto == 20 ]] || add "$name" tv-timeout "job check needs timeout-minutes: 20"
+	[[ $code == *$'\n    runs-on: ubuntu-24.04\n'* ]] || add "$name" tv-runner "job check needs runs-on: ubuntu-24.04"
+	[[ $code == *'group: tailscale-versions'$'\n'* && $code == *'cancel-in-progress: false'* ]] ||
+		add "$name" tv-concurrency "concurrency group tailscale-versions with cancel-in-progress: false"
+	[[ $code == *secrets* ]] && add "$name" tv-secrets "the workflow holds no secret; the token is github.token"
+	# what the script gets in production
+	[[ $code == *'GH_TOKEN: ${{ github.token }}'* ]] || add "$name" tv-env-vars "the script step needs GH_TOKEN: \${{ github.token }}"
+	[[ $code == *'REPO: ${{ github.repository }}'* ]] || add "$name" tv-env-vars "the script step needs REPO: \${{ github.repository }}"
+	[[ $code == *' WORK: ${{ runner.temp }}'* ]] || add "$name" tv-env-vars "the script step needs WORK under \${{ runner.temp }}"
+	[[ $code == *'mkdir -p "$WORK"'* ]] || add "$name" tv-env-vars "WORK must be created before the script runs"
+	[[ $code == *'gh auth setup-git'* ]] || add "$name" tv-git-auth "git push needs gh auth setup-git (the checkout keeps no credential)"
+	[[ $code == *scripts/ci/tailscale-bump.sh* ]] || add "$name" tv-script "the job must run scripts/ci/tailscale-bump.sh"
+	for p in 'pr merge' '--auto' '/merge' mergePullRequest enablePullRequestAutoMerge io_gh_pr_merge_auto 'git merge'; do
+		[[ $2 != *"$p"* ]] || add "$name" tv-merge "the bump workflow never merges: $p"
+	done
 }
 
 # curl_rules NAME TEXT STRICT: every curl in a script carries the six hardening flags (FR-007, L-1, invariant 10). STRICT=1
@@ -790,9 +853,10 @@ scan_workflow() {
 	local step_uses="" cron skip
 	local secret_re='secrets\.(BWS_ACCESS_TOKEN)([^A-Za-z0-9_]|$)'
 	# 007: is_fv is the checker workflow, is_ci the ci workflow, pr_paths and push_paths the paths: filters
-	local is_fv=0 is_ci=0 pr_paths=0 push_paths=0 push_inputs=0 vline fulltext=""
+	local is_tv=0 is_fv=0 is_ci=0 pr_paths=0 push_paths=0 push_inputs=0 vline fulltext=""
 	[[ $name == "$image_workflow" ]] && is_img=1
 	[[ $name == "$feiyi_workflow" ]] && is_fv=1
+	[[ $name == "$tailscale_workflow" ]] && is_tv=1
 	[[ $name == "$ci_workflow" ]] && is_ci=1
 	# ck_flush: closes the checkout step being read; one without persist-credentials: false is bad.
 	ck_flush() {
@@ -881,6 +945,7 @@ scan_workflow() {
 			[[ $line == *'${{'* ]] && add "$name:$n" image-run-expr "no \${{ }} inside a run: block of the image workflow (FR-013)"
 		fi
 		if { ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; } && [[ $line == *'${{'* ]]; then
+			((is_tv)) && add "$name:$n" tv-run-expr "no \${{ }} inside a run: block of the bump workflow"
 			((is_fv)) && add "$name:$n" fv-run-expr "no \${{ }} inside a run: block of the checker workflow (FR-006)"
 			((is_ci)) && [[ $job == scope ]] && add "$name:$n" scope-run-expr "no \${{ }} inside a run: block of the scope job"
 		fi
@@ -1144,6 +1209,9 @@ scan_workflow() {
 			elif ((is_fv)) && [[ $j == check ]]; then
 				# 007 constitution amendment: job check of feiyi-versions.yml has no container (it needs curl, gh, git, gpg)
 				:
+			elif ((is_tv)) && [[ $j == check ]]; then
+				# 022 constitution amendment: job check of tailscale-versions.yml has no container (it needs docker, gh, git, jq)
+				:
 			elif ((is_img)) && [[ $j == build || $j == publish ]]; then
 				img_job=1
 			elif ((is_img)); then
@@ -1253,6 +1321,9 @@ scan_workflow() {
 	if ((is_fv)); then
 		feiyi_wf_rules "$name" "$fulltext"
 	fi
+	if ((is_tv)); then
+		tv_wf_rules "$name" "$fulltext"
+	fi
 }
 
 # cross_check: rules that span files.
@@ -1330,18 +1401,22 @@ if [[ -f $feiyi_dir/.dockerignore ]]; then
 		any_line "^$f\$" "$(<"$feiyi_dir/.dockerignore")" || msgs+=("FAIL $feiyi_dir/.dockerignore: [feiyi-files] must list $f")
 	done
 fi
+# --- 022 S3: the daily tailscale bump ------------------------------------------------------------------------
+[[ -f $tailscale_workflow ]] || msgs+=("FAIL $tailscale_workflow: [tv-workflow] the bump workflow does not exist yet (022 S3)")
+if [[ ! -f scripts/ci/tailscale-bump.sh ]]; then
+	msgs+=("FAIL scripts/ci/tailscale-bump.sh: [tailscale-script] the script does not exist yet (022 S3)")
+elif [[ ! -x scripts/ci/tailscale-bump.sh ]]; then
+	msgs+=("FAIL scripts/ci/tailscale-bump.sh: [exec-bit] the script must have mode 755")
+fi
 # FR-012 and spec 021 FR-013, FR-014, FR-017: the constitution and the docs carry the amendments
 constitution=.specify/memory/constitution.md
 if [[ -f $constitution ]]; then
 	ctext=$(<"$constitution")
-	# 022 S3 and S5 each bump the minor version; whichever merges second takes the next one
-	[[ $ctext =~ \*\*Version\*\*:\ 2\.([2-9]|[1-9][0-9]+)\.[0-9]+ ]] ||
-		msgs+=("FAIL $constitution: [constitution] the version must be 2.2.0 or later (022 S5)")
 	[[ $ctext == *'opi-apply'* ]] ||
 		msgs+=("FAIL $constitution: [constitution] must name the container-less exception for job opi-apply (022 FR-023)")
-	for f in 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
+	for f in '**Version**: 2.3.0' 'tailscale-versions.yml' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
 		'.github/workflows/opi-health.yml' 'tests/golden/opi-health.yml' 'Loki'; do
-		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 2.1.0 amendment must mention: $f (021 FR-013, FR-014)")
+		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 2.3.0 amendment must mention: $f (021 FR-013, FR-014; 022 S3, S5)")
 	done
 fi
 [[ $(<.specify/templates/plan-template.md) == *'Only the CI secrets Principle II names'* ]] ||
@@ -2423,8 +2498,11 @@ IFS= read -r -d '' scope_job <<EOF
           HEAD_REF: \${{ github.head_ref || github.ref_name }}
         run: |
           [[ \$HEAD_REF == bot/feiyi-versions ]] || exit 0
-          changed=\$(git diff --name-only origin/main...HEAD)
+          changed=\$(git diff --name-only --no-renames origin/main...HEAD)
           [[ \$changed == \$'docker-images/feiyi/tags\ndocker-images/feiyi/versions.env' ]]
+          bump='docker-images/tailscale/versions.env docker-images/tailscale/go.mod docker-images/tailscale/go.sum docker-images/tailscale/tags'
+          [[ \$HEAD_REF != bot/tailscale-version ]] || for f in \$changed; do [[ \$bump == *\$f* ]]; done
+          [[ \$HEAD_REF != bot/tailscale-image || \$changed == scripts/opi/tailscale.image ]]
 EOF
 scope_job+=$'\n'
 # 022 S5: the job opi-apply, the only other job of ci.yml without a container
@@ -2592,15 +2670,15 @@ cmut "scope with a job-level if" scope-if "    runs-on: ubuntu-24.04
     runs-on: ubuntu-24.04
     timeout-minutes: 5"
 cmut "scope with an expression in the run block" scope-run-expr "[[ \$HEAD_REF == bot/feiyi-versions ]] || exit 0" "[[ \${{ github.head_ref }} == bot/feiyi-versions ]] || exit 0"
-cmut "scope runs a repository script" scope-script "          changed=\$(git diff --name-only origin/main...HEAD)" "          bash scripts/ci/scope.sh
-          changed=\$(git diff --name-only origin/main...HEAD)"
+cmut "scope runs a repository script" scope-script "          changed=\$(git diff --name-only --no-renames origin/main...HEAD)" "          bash scripts/ci/scope.sh
+          changed=\$(git diff --name-only --no-renames origin/main...HEAD)"
 cmut "scope without a full history" scope-text "          fetch-depth: 0
 " ""
 cmut "scope checkout without persist-credentials false" persist-credentials "          fetch-depth: 0
           persist-credentials: false" "          fetch-depth: 0"
 cmut "scope that does not read HEAD_REF the safe way" scope-text "          HEAD_REF: \${{ github.head_ref || github.ref_name }}" "          X: 1"
 cmut "scope without the bot branch name" scope-text "bot/feiyi-versions" "bot/other"
-cmut "scope without the diff command" scope-text "git diff --name-only origin/main...HEAD" "git diff --name-only HEAD"
+cmut "scope without the diff command" scope-text "git diff --name-only --no-renames origin/main...HEAD" "git diff --name-only --no-renames HEAD"
 cmut "scope without the tags path" scope-text "docker-images/feiyi/tags" "docker-images/feiyi/tagz"
 cmut "scope without the versions.env path" scope-text "docker-images/feiyi/versions.env" "docker-images/feiyi/versions.txt"
 cmut "scope with id-token" id-token "    permissions:
@@ -2616,6 +2694,128 @@ cmut "scope with id-token" id-token "    permissions:
         with:
           fetch-depth: 0"
 cmut "ci.yml reads vars.FEIYI_AUTOMERGE (only the checker may)" vars "          HEAD_REF: \${{ github.head_ref || github.ref_name }}" "          HEAD_REF: \${{ vars.FEIYI_AUTOMERGE }}"
+
+# 022 S3: each tailscale branch of the scope job
+for x in bot/tailscale-version docker-images/tailscale/versions.env docker-images/tailscale/go.mod \
+	docker-images/tailscale/go.sum docker-images/tailscale/tags bot/tailscale-image scripts/opi/tailscale.image; do
+	cmut "scope without $x" scope-text "$x" "other"
+done
+cmut "scope runs a script next to the pin path" scope-script "          bump='" "          bash scripts/opi/tailscale.sh
+          bump='"
+
+# --- 022 S3: the daily tailscale bump workflow ----------------------------------------------------------------
+IFS= read -r -d '' tv_base <<EOT
+name: tailscale versions
+
+on:
+  schedule:
+    - cron: '43 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: tailscale-versions
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Let git push with the workflow token
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: gh auth setup-git
+      - name: Propose the bumps
+        env:
+          GH_TOKEN: \${{ github.token }}
+          REPO: \${{ github.repository }}
+          WORK: \${{ runner.temp }}/bump
+        run: |
+          mkdir -p "\$WORK"
+          scripts/ci/tailscale-bump.sh
+EOT
+tv_run() {
+	clear_state
+	scan_workflow "$tailscale_workflow" <<<"$1"
+	cross_check
+}
+tv_pass() {
+	tv_run "$2"
+	if ((${#msgs[@]})); then
+		echo "FAIL self-test: $1 should pass but got:"
+		joined
+		st_fail=1
+	fi
+}
+tvm() { # name tag old new
+	local t=${tv_base/"$3"/"$4"}
+	if [[ $t == "$tv_base" ]]; then
+		echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"
+		st_fail=1
+		return
+	fi
+	tv_run "$t"
+	if [[ "$(joined)" != *"[$2]"* ]]; then
+		echo "FAIL self-test: $1 should fail with [$2], got: ${msgs[*]:-nothing}"
+		st_fail=1
+	fi
+}
+tv_pass "good bump workflow" "$tv_base"
+tv_pass "good bump workflow, CRLF" "${tv_base//$'\n'/$'\r\n'}"
+tvm "another cron" tv-trigger "'43 4 * * *'" "'43 5 * * *'"
+tvm "a second cron" tv-trigger "    - cron: '43 4 * * *'" "    - cron: '43 4 * * *'
+    - cron: '13 9 * * *'"
+tvm "no dispatch" tv-trigger "  workflow_dispatch:
+" ""
+tvm "a pull_request trigger" tv-trigger "  workflow_dispatch:" "  workflow_dispatch:
+  pull_request:"
+tvm "a push trigger" tv-trigger "  workflow_dispatch:" "  workflow_dispatch:
+  push:"
+tvm "workflow permissions with a scope" tv-perms "permissions: {}" "permissions:
+  contents: read"
+tvm "an extra job permission" tv-perms "      actions: write" "      actions: write
+      packages: write"
+tvm "no actions permission" tv-perms "      actions: write
+" ""
+tvm "contents read" tv-perms "contents: write" "contents: read"
+tvm "a secret" tv-secrets "          REPO: \${{ github.repository }}" "          REPO: \${{ github.repository }}
+          T: \${{ secrets.BWS_ACCESS_TOKEN }}"
+tvm "a container" tv-container "    timeout-minutes: 20" "    timeout-minutes: 20
+    container: ubuntu:24.04"
+tvm "an environment" tv-env "    timeout-minutes: 20" "    timeout-minutes: 20
+    environment: vm"
+tvm "no main guard" tv-if "    if: github.ref == 'refs/heads/main'
+" ""
+tvm "a weakened guard" tv-if "refs/heads/main'" "refs/heads/main' || true"
+tvm "timeout 30" tv-timeout "timeout-minutes: 20" "timeout-minutes: 30"
+tvm "no concurrency group" tv-concurrency "group: tailscale-versions" "group: other"
+tvm "cancel in progress" tv-concurrency "cancel-in-progress: false" "cancel-in-progress: true"
+tvm "a second job" tv-job "  check:" "  other:
+    runs-on: ubuntu-24.04
+  check:"
+tvm "another job name without a container" pin "  check:" "  bump:"
+tvm "no GH_TOKEN" tv-env-vars "          GH_TOKEN: \${{ github.token }}
+          REPO:" "          REPO:"$'\n'
+tvm "no REPO" tv-env-vars "          REPO: \${{ github.repository }}
+" ""
+tvm "no WORK" tv-env-vars "          WORK: \${{ runner.temp }}/bump
+" ""
+tvm "no git auth" tv-git-auth "gh auth setup-git" "true"
+tvm "an expression in run" tv-run-expr 'mkdir -p "$WORK"' 'mkdir -p "$WORK" ${{ github.sha }}'
+tvm "continue-on-error" tv-continue "        run: |" "        continue-on-error: true
+        run: |"
+tvm "a merge step" tv-merge "          scripts/ci/tailscale-bump.sh" "          scripts/ci/tailscale-bump.sh
+          gh pr merge 1 --auto"
 
 # --- the checker workflow (FR-006, D1) -------------------------------------------------------------------------
 read -r -d '' fv_base <<EOF

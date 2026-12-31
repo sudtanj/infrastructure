@@ -143,7 +143,7 @@ The owner dispatches `opi-tailscale` from `main`. No other event starts it.
 | AC-018 | WHEN a required Bitwarden key is missing or malformed, THE SYSTEM SHALL end red before connecting and name the key; WHEN an optional one is empty, THE SYSTEM SHALL use its default | Stub |
 | AC-019 | WHEN the owner first runs `apply`, THE SYSTEM SHALL keep the same node identity and address (unless `OPI_TS_IP` asks for another), with exit node and routes approved | Live |
 | AC-020 | WHEN the image is built, THE SYSTEM SHALL run each subcommand, flag and daemon mode of the parity table against it, and SHALL publish nothing when one fails | CI |
-| AC-021 | WHEN a newer stable release, Go patch or base digest exists, THE SYSTEM SHALL open or update one pull request; WHEN the published image differs from the Pi's pin, another. WHEN verification fails, THE SYSTEM SHALL push nothing and end red | Stub |
+| AC-021 | WHEN a newer stable release, Go patch or base digest exists, THE SYSTEM SHALL open or update one pull request; WHEN the published image differs from the Pi's pin, another. WHEN verification of a step fails, THE SYSTEM SHALL push nothing for that step and end red; the other step still runs | Stub |
 | AC-022 | WHEN a joined step sets `DILU_TAILNET_PASS_KEY=1`, `dilu-env` SHALL pass the OAuth secret to the command, masked; without the flag it SHALL withhold it | dilu CI |
 | AC-023 | WHEN any event other than a dispatch on `main` occurs, THE SYSTEM SHALL start no step that contacts the Pi | CI fixtures |
 | AC-024 | WHEN the IP change succeeds, THE SYSTEM SHALL keep it only after its own confirmation, and SHALL restore the old address without one | Stub |

@@ -48,6 +48,10 @@ promise of support or stable interfaces.
   systemd and a Docker daemon to run `scripts/opi/tailscale.sh` for real. It runs on a bare `ubuntu-24.04`
   hosted runner, holds no secret, has `permissions: contents: read`, joins no real tailnet and reaches no
   device. `tests/repo.sh` enforces each point and allows this job name only.
+- Exception: job `check` of `.github/workflows/tailscale-versions.yml` runs without a job container, because
+  it needs `docker`, `gh`, `git` and `jq`. It holds no secret but `github.token` with `contents`,
+  `pull-requests` and `actions` write, runs only from `main` on a schedule or a manual start, and has no
+  pull request trigger. It never merges: its pull requests wait for a person.
 
 Rationale: one small, known image makes every job reproducible and keeps secret handling in one
 audited place, whichever CI vendor runs it.
@@ -151,4 +155,4 @@ every push.
   Complexity Tracking entry blocks merge.
 - Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 2.2.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-31
+**Version**: 2.3.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-31
