@@ -22,12 +22,12 @@ promise of support or stable interfaces.
   which MUST equal `tests/golden/opi-health.yml`. The script it sends to the device, `scripts/opi/health.sh`,
   MUST equal `tests/golden/health.sh`. Changing either means changing it and its golden copy in one reviewed
   pull request. `tests/repo.sh` checks that each pair matches and that no file under `.github`, `scripts` or
-  `actions` literally names the tailnet switch or its token, except `opi-health.yml`; review judges the
-  content of the golden files. A text check cannot stop names built at runtime, so review and the `main`-only
-  environment are the real controls. A joined step keeps Loki shipping on, workflow text holds no tailnet name
+  `actions` literally names the tailnet switch, except `opi-health.yml`; review judges the
+  content of the golden files. A text check cannot stop names built at runtime, so review is the real control.
+  A joined step keeps Loki shipping on, workflow text holds no tailnet name
   or address, and a self-hosted runner's repository never gets the token.
-- A workflow declares an environment only as `environment: vm`, `environment: docker-hub` or, in
-  `opi-health.yml` alone, `environment: tailnet`, and the only job-level `uses:` allowed is
+- A workflow declares an environment only as `environment: vm` or `environment: docker-hub`, and the only
+  job-level `uses:` allowed is
   `./.github/workflows/gcp-vm-run.yml`.
 - Exception: the jobs of `.github/workflows/docker-images.yml` (`build` and `publish`) run without a job
   container, on a GitHub-hosted runner, because dilu-runner has no Docker daemon or git. Every action is
@@ -50,19 +50,16 @@ audited place, whichever CI vendor runs it.
 
 ### II. CI Secrets
 
-- The CI vendor holds exactly two secrets: `BWS_ACCESS_TOKEN`, the access token of a Bitwarden Secrets
-  Manager machine account, and `TAILNET_BWS_ACCESS_TOKEN`, the token of a second, read-only machine
-  account for the tailnet. Every other secret and setting comes from Bitwarden at run time, by key.
-- `TAILNET_BWS_ACCESS_TOKEN` MUST be stored only as a secret of the `tailnet` environment, whose custom
-  branch policy lists `main` only and which has a required reviewer. Only the joined job (Principle I) may
-  read it. The reason: any pull request from the same repository can use a repository secret.
-- Each pipeline MUST use its own machine account, read-only and scoped to the secrets the job
-  needs.
+- The CI vendor holds exactly one secret: `BWS_ACCESS_TOKEN`, the access token of a Bitwarden Secrets
+  Manager machine account. Every other secret and setting comes from Bitwarden at run time, by key.
+- The joined job (Principle I) reads that secret, runs only from `main` and needs no approval. Any workflow
+  that can read `BWS_ACCESS_TOKEN` can read the Pi credentials; the owner accepted this on 2026-12-31.
+- A machine account MUST be read-only and scoped to the secrets its jobs need.
 - A secret MUST NOT be committed in any file, including examples, fixtures and specs. Docs name
   a secret by its Bitwarden key, never by value.
 
-Rationale: a public repo can show its whole setup only if every value lives outside it, and each CI
-token means one more value to rotate and audit.
+Rationale: a public repo can show its whole setup only if every value lives outside it, and one
+token means one value to rotate and audit.
 
 ### III. Nothing Private in Public Logs
 
@@ -150,4 +147,4 @@ every push.
   Complexity Tracking entry blocks merge.
 - Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 2.0.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-30
+**Version**: 2.1.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-31

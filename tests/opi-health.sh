@@ -827,8 +827,8 @@ done
 
 t "golden: the lines that guard the joined job"
 for l in "    if: github.ref == 'refs/heads/main' && contains(fromJSON('[\"push\",\"schedule\",\"workflow_dispatch\"]'), github.event_name)" \
-	'    environment: tailnet' '    timeout-minutes: 5' '      group: opi-health' '      cancel-in-progress: false' \
-	'          BWS_ACCESS_TOKEN: ${{ secrets.TAILNET_BWS_ACCESS_TOKEN }}' '          DILU_TAILNET: "1"' \
+	'    timeout-minutes: 5' '      group: opi-health' '      cancel-in-progress: false' \
+	'          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}' '          DILU_TAILNET: "1"' \
 	'          OPI_PROBE: ${{ inputs.probe }}' \
 	'        shell: dilu-env bash --noprofile --norc -euo pipefail {0}' \
 	'          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?"'; do
