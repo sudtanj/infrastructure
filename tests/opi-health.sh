@@ -739,6 +739,22 @@ for v in "$lan" opi-host; do
 	refused "OPI_SSH_HOST_KEY is unset and the Pi address is not a Tailscale address"
 done
 
+# without a pin, the service range and the IPv6 prefix are judged on OPI_TS_IP too
+t "job: no host key, OPI_TS_IP in the service range refused"
+nokey "$ip"
+E[OPI_TS_IP]=$net.100.100.100
+refused "OPI_SSH_HOST_KEY is unset and the Pi address is not a Tailscale address"
+t "job: no host key, a LAN OPI_TS_IP is not rescued by an IPv6 fallback"
+nokey "$ula::1"
+E[OPI_TS_IP]=$lan
+refused "OPI_SSH_HOST_KEY is unset and the Pi address is not a Tailscale address"
+t "job: no host key, IPv6 OPI_TS_IP wins over a LAN IP"
+nokey "$lan"
+E[OPI_TS_IP]=$ula::1
+jrun
+expect 0 "$good"
+called $'arg --host\narg '"$ula::1"
+
 # the edges of fd7a:115c:a1e0::/48, and spellings dilu-ssh or the shell could read as something else
 for v in "fd7a:115c:a1df:ffff::1" "fd7a:115c:a1e00::1" "$ula" "$ula:" "FD7A:115C:A1E0::1" "$ula::1%tailscale0" \
 	"$ula::1/128" "[$ula::1]" " $ula::1" "$ula::1 " "::ffff:$ip" "101.64.0.1" "$net.064.0.1" "$net.64.0.256" "$ip"$'\n'; do
