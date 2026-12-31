@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 # Checks scripts/opi/health.sh (specs/021-opi-tailnet-test, plan step 2): FR-008 to FR-010, FR-012 (kernel),
-# AC-008, AC-011 and plan invariant 6. A copy with /proc/ rewritten to flat scratch files runs the way the
+# AC-008, AC-011 and plan invariant 6, and the job block of plan step 4. A copy with /proc/ rewritten to flat scratch files runs the way the
 # Pi runs it, on stdin of a child bash, with an empty PATH and device commands as functions from a BASH_ENV
 # stub file. The real uname, df, docker and tailscale are live checks only.
 set -uo pipefail
@@ -497,5 +497,328 @@ for l in "${L[@]}"; do
 	done
 done
 
-((fail)) || echo "ok opi-health: field lines, patterns and read-only calls of $script"
+# --- the job block (plan step 4) --------------------------------------------------------------------
+# The first run: block of the golden workflow, run the way the job runs it, from the repository root with an
+# empty PATH and dilu-ssh as a function. It reads the golden copy so that deleting the workflow stays green.
+golden=tests/golden/opi-health.yml
+jobfile=$dir/$id.job
+jstubs=$dir/$id.jstubs
+stdinf=$dir/$id.stdin
+mapfile -t G <"$golden" || exit 1
+
+# run_block N: REPLY is the dedented text of the Nth "run: |" block of the golden file.
+run_block() {
+	local l n=0 take=0
+	REPLY=
+	for l in "${G[@]}"; do
+		if [[ $l == '        run: |' ]]; then
+			take=$((++n == $1))
+		elif ((take)) && [[ -z $l || $l == '          '* ]]; then
+			REPLY+=${l:10}$'\n'
+		else
+			take=0
+		fi
+	done
+}
+run_block 1
+printf '%s' "$REPLY" >"$jobfile"
+
+cat_stub='dilu-ssh() {
+	local x=
+	IFS= read -r -d "" x || true
+	printf "%s" "$x" >"$STUB_STDIN"
+	{
+		echo CALL
+		printf "arg %s\n" "$@"
+		printf "pw %s\nkey %s\n" "${DILU_SSH_PASSWORD-}" "${DILU_SSH_HOST_KEY-}"
+		[[ ${DILU_SSH_PASSWORD@a} == *x* && ${DILU_SSH_HOST_KEY@a} == *x* ]] || echo NOTEXPORTED
+		[[ ! -v OPI_SSH_PASSWORD ]] || echo PASSWORDLEFT
+	} >>"$STUB_LOG"
+	[[ -z ${S_ssh-} ]] || printf "%s\n" "$S_ssh"
+	[[ -z ${S_err-} ]] || printf "%s\n" "$S_err" >&2
+	return "${RC_ssh:-0}"
+}'
+printf '%s\n' "$cat_stub" >"$jstubs"
+
+net=100
+ip=$net.101.102.103
+user=pimarker
+pass=password-marker
+key='ssh-ed25519 AAAAkeymarker'
+fields=('kernel Linux 6.1.31-sun50iw9 aarch64' 'uptime 12345' 'disk used 31% free 20000 MiB'
+	'memory total 1000 MiB available 500 MiB' 'containers running 2 total 3' 'tailscale state Running online yes')
+printf -v good 'opi-health: %s\n' "${fields[@]}"
+good=${good%$'\n'}
+
+declare -A E=()
+jreset() {
+	E=([OPI_TAILSCALE_IP]=$ip [OPI_SSH_USER]=$user [OPI_SSH_PASSWORD]=$pass [OPI_SSH_HOST_KEY]=$key)
+	S_ssh=$good S_err= RC_ssh=0
+}
+# jrun: sets jrc, jout and jlog; every run may call dilu-ssh at most once, without the Bitwarden password name.
+jrun() {
+	local k
+	: >"$log"
+	: >"$stdinf"
+	(
+		unset ALL_PROXY all_proxy TAILSCALE_OAUTH_CLIENT_SECRET OPI_PROBE OPI_TAILSCALE_IP OPI_SSH_USER \
+			OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT
+		for k in "${!E[@]}"; do export "$k=${E[$k]}"; done
+		export STUB_LOG=$log STUB_STDIN=$stdinf BASH_ENV=$jstubs S_ssh S_err RC_ssh
+		PATH='' "$BASH" --noprofile --norc -euo pipefail "$jobfile"
+	) >"$outf" 2>&1
+	jrc=$?
+	jout=$(<"$outf")
+	jlog=$(<"$log")
+	[[ ${jlog#*CALL} != *CALL* ]] || bad "dilu-ssh called more than once"
+	[[ $jlog != *PASSWORDLEFT* ]] || bad "dilu-ssh saw OPI_SSH_PASSWORD"
+	[[ $jlog != *NOTEXPORTED* ]] || bad "the DILU_SSH_* variables are not exported"
+}
+# expect RC OUTPUT: the whole console text, so anything extra (a value, device text) fails.
+expect() {
+	[[ $jrc == "$1" ]] || bad "exit $jrc, expected $1; output: $jout"
+	[[ $jout == "$2" ]] || bad "output should be '$2', got '$jout'"
+}
+called() { [[ $'\n'$jlog$'\n' == *$'\n'"$1"$'\n'* ]] || bad "dilu-ssh call lacks: $1; got: $jlog"; }
+nocall() { [[ -z $jlog ]] || bad "dilu-ssh was called: $jlog"; }
+# refused MESSAGE: a failed check prints its one line, which names the variable only, and calls nothing.
+refused() {
+	jrun
+	expect 1 "opi-health: $1"
+	nocall
+}
+
+t "job: success"
+jreset
+jrun
+expect 0 "$good"
+called $'arg --host\narg '"$ip"$'\narg --port\narg 22\narg --user\narg '"$user"$'\narg --command\narg timeout -k 5 60 bash -s'
+called "pw $pass"
+called "key $key"
+IFS= read -r -d '' want_stdin <"$script"
+sent=
+IFS= read -r -d '' sent <"$stdinf"
+[[ $sent == "$want_stdin" ]] || bad "stdin of dilu-ssh is not $script"
+
+t "job: health.sh output passes unchanged"
+reset
+run
+jreset
+S_ssh=$out
+jrun
+expect 0 "$out"
+
+t "job: the image did not join"
+jreset
+E[TAILSCALE_OAUTH_CLIENT_SECRET]=oauth-marker
+refused "this image did not join the tailnet"
+for v in ALL_PROXY all_proxy; do
+	t "job: $v set"
+	jreset
+	E[$v]=socks5://proxy-marker:1055
+	refused "ALL_PROXY is set; the join is not in TUN mode"
+done
+
+for rc in 124 200 201 202 203 205 206; do
+	t "job: exit $rc with all six lines"
+	jreset
+	RC_ssh=$rc
+	jrun
+	expect 1 "$good"$'\n'"opi-health: dilu-ssh exited $rc"
+	called CALL
+done
+
+for v in "$net.63.255.255" "$net.128.0.0" "101.64.0.1" "$net.064.0.1" "$net.64.00.1" "$net.64.0.256" "$net.64.256.0" \
+	"$net.256.0.1" "$net.64.0" "$ip.1" " $ip" "$ip"$'\n' opi-host ""; do
+	t "job: address '$v' refused"
+	jreset
+	E[OPI_TAILSCALE_IP]=$v
+	refused "OPI_TAILSCALE_IP is not a tailnet IPv4 address"
+done
+for v in "$net.64.0.0" "$net.127.255.255"; do
+	t "job: address $v accepted"
+	jreset
+	E[OPI_TAILSCALE_IP]=$v
+	jrun
+	expect 0 "$good"
+	called "arg $v"
+done
+
+long=$(printf 'a%.0s' {1..32})
+for v in Pi 'pi user' -pi 1pi "${long}a" ""; do
+	t "job: user '$v' refused"
+	jreset
+	E[OPI_SSH_USER]=$v
+	refused "OPI_SSH_USER is not a plain user name"
+done
+for v in _pi "$long"; do
+	t "job: user $v accepted"
+	jreset
+	E[OPI_SSH_USER]=$v
+	jrun
+	expect 0 "$good"
+done
+
+for v in 0 65536 022 -1 ssh '22 ' 100000; do
+	t "job: port '$v' refused"
+	jreset
+	E[OPI_SSH_PORT]=$v
+	refused "OPI_SSH_PORT is not a port number"
+done
+for v in 1 65535 ""; do
+	t "job: port '$v'"
+	jreset
+	E[OPI_SSH_PORT]=$v
+	jrun
+	expect 0 "$good"
+	called $'arg --port\narg '"${v:-22}"
+done
+
+t "job: empty host key"
+jreset
+E[OPI_SSH_HOST_KEY]=
+refused "OPI_SSH_HOST_KEY is empty"
+t "job: no host key"
+jreset
+unset 'E[OPI_SSH_HOST_KEY]'
+refused "OPI_SSH_HOST_KEY is empty"
+
+t "job: device text is dropped"
+jreset
+lan=192
+lan+=.168.1.5
+mail=someone
+mail+=@example.test
+S_ssh=$'Welcome to sentinel-node\n::add-mask::sentinel\n##[error]sentinel\n'"$lan $mail"$'\n''opi-health: hostname sentinel'$'\n'
+S_ssh+="opi-health: uptime sentinel"$'\n'"opi-health: kernel Linux 6.1.${pad:0:63} aarch64"$'\n'
+S_ssh+="$good"$'\n'"opi-health: kernel Linux 9.9.9 x86_64"$'\n'"opi-health: uptime 1 $mail"
+S_err=$'stderr-sentinel\ndilu-ssh: remote exit 205'
+jrun
+expect 0 "$good"
+
+# filler N: N lines of device noise
+filler() {
+	local i
+	REPLY=
+	for ((i = 0; i < $1; i++)); do REPLY+=$'noise\n'; done
+}
+missing=""
+for f in "${fields[@]}"; do missing+="opi-health: missing ${f%% *}"$'\n'; done
+missing=${missing%$'\n'}
+
+t "job: a line over 120 characters is dropped"
+jreset
+printf -v big 'x%.0s' {1..200}
+S_ssh="opi-health: uptime $big"$'\n'"$good"
+jrun
+expect 0 "$good"
+t "job: the first 40 lines are read"
+jreset
+filler 34
+S_ssh=$REPLY$good
+jrun
+expect 0 "$good"
+t "job: line 41 is cut"
+jreset
+filler 35
+S_ssh=$REPLY$good
+jrun
+expect 1 "${good%$'\n'*}"$'\n'"opi-health: missing tailscale"
+printf -v big 'x%.0s' {1..100000}
+for rc in 0 203; do
+	t "job: output past 8192 characters is cut and exit $rc survives"
+	jreset
+	S_ssh=$big$'\n'$good RC_ssh=$rc
+	jrun
+	tail=
+	((rc == 0)) || tail=$'\n'"opi-health: dilu-ssh exited $rc"
+	expect 1 "$missing$tail"
+	jreset
+	S_ssh=$good$'\n'$big RC_ssh=$rc
+	jrun
+	expect $((rc != 0)) "$good$tail"
+done
+
+for i in "${!fields[@]}"; do
+	k=${fields[i]%% *}
+	t "job: $k missing"
+	jreset
+	S_ssh=${good/"opi-health: ${fields[i]}"/}
+	jrun
+	expect 1 "${good/"opi-health: ${fields[i]}"/"opi-health: missing $k"}"
+	t "job: $k unavailable"
+	jreset
+	S_ssh=${good/"${fields[i]}"/"$k unavailable"}
+	jrun
+	case $k in
+	containers | tailscale) expect 0 "$S_ssh" ;;
+	*) expect 1 "${S_ssh/"$k unavailable"/"$k unavailable"$'\n'"opi-health: required $k unavailable"}" ;;
+	esac
+done
+
+t "job: probe"
+jreset
+E[OPI_PROBE]=true
+jrun
+expect 0 "opi-health: probe, dilu-ssh exit 0"
+called 'arg true'
+t "job: probe keeps the status"
+jreset
+E[OPI_PROBE]=true RC_ssh=7
+jrun
+expect 7 "opi-health: probe, dilu-ssh exit 7"
+t "job: probe false runs the script"
+jreset
+E[OPI_PROBE]=false
+jrun
+expect 0 "$good"
+called 'arg timeout -k 5 60 bash -s'
+
+err='dilu-ssh: error[tunnel]: could not connect'
+t "job: a tool error line is printed on 203"
+jreset
+S_ssh= S_err=$err RC_ssh=203
+jrun
+expect 1 "$err"$'\n'"$missing"$'\n'"opi-health: dilu-ssh exited 203"
+t "job: a tool error line with probe"
+jreset
+E[OPI_PROBE]=true S_ssh= S_err=$err RC_ssh=203
+jrun
+expect 203 "$err"$'\n'"opi-health: probe, dilu-ssh exit 203"
+t "job: no tool error line outside 200 to 207"
+jreset
+S_ssh= S_err=$err RC_ssh=1
+jrun
+expect 1 "$missing"$'\n'"opi-health: dilu-ssh exited 1"
+for v in 'dilu-ssh: error[tunnel]: sentinel.lan' 'dilu-ssh: error[tunnel]: "sentinel"' "dilu-ssh: error[tunnel]: $lan"; do
+	t "job: tool error detail refused: $v"
+	jreset
+	S_ssh= S_err=$v RC_ssh=203
+	jrun
+	expect 1 "$missing"$'\n'"opi-health: dilu-ssh exited 203"
+done
+
+t "golden: the lines that guard the joined job"
+for l in "    if: github.ref == 'refs/heads/main' && contains(fromJSON('[\"push\",\"schedule\",\"workflow_dispatch\"]'), github.event_name)" \
+	'    environment: tailnet' '    timeout-minutes: 5' '      cancel-in-progress: false' \
+	'        shell: dilu-env bash --noprofile --norc -euo pipefail {0}' \
+	'          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?"'; do
+	found=0
+	for g in "${G[@]}"; do [[ $g != "$l" ]] || found=1; done
+	((found)) || bad "golden file lacks the line: $l"
+done
+
+t "golden: the cleanup step is the one from the dilu README"
+IFS= read -r -d '' cleanup <<'CLEANUP'
+n=0
+for f in /proc/[0-9]*/cmdline; do
+  mapfile -d '' a 2>/dev/null <"$f" || continue
+  if [[ " ${a[*]} " == *"/dilu-env --dilu-run "* ]]; then p=${f%/cmdline}; kill -TERM "${p#/proc/}" && n=1; fi
+done
+if ((n)); then read -r -t 15 <> <(:) || true; fi
+CLEANUP
+run_block 2
+[[ $REPLY == "$cleanup" ]] || bad "cleanup text differs: $REPLY"
+
+((fail)) || echo "ok opi-health: field lines, patterns and read-only calls of $script, job block of $golden"
 exit "$fail"

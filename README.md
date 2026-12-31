@@ -10,13 +10,14 @@ defaults, names and limits chosen for one owner, and no promise of support or st
 Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.com/r/sudtanj/dilu-runner)
 ([source](https://github.com/sudtanj/dilu)), pinned by digest. The two jobs in
 `docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of `feiyi-versions.yml` and job `scope` of `ci.yml` are the others (they need `git` and `gh`). The image has static bash 5.3,
-the Bitwarden Secrets Manager CLI `bws`, `dilu-env` and `dilu-gcp-ssh`, and nothing else: no
+the Bitwarden Secrets Manager CLI `bws`, `dilu-env`, `dilu-gcp-ssh`, `dilu-ssh` and the Tailscale binary
+that `dilu-env` runs to join a tailnet, and nothing else: no
 coreutils, no package manager, no `curl` or `git`. Scripts here use bash builtins. The `vm-setup`
 job (feature `001-ci-vm-iap`) runs `scripts/gcp-vm/setup.sh` on a GCP VM with `dilu-gcp-ssh`, which
 does IAP SSH with OS Login without `gcloud` or `ssh`. It runs on `main` only, in the `vm`
 environment, through `dilu-env`, with `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_ZONE` and `GCP_VM_NAME`
 loaded from Bitwarden. It also runs once a week on a schedule. The `test` job checks that the
-pinned image contains `dilu-gcp-ssh`.
+pinned image contains `dilu-gcp-ssh` and `dilu-ssh`.
 
 ### The self-hosted runner (feature `002-vm-gh-runner`)
 
@@ -223,12 +224,108 @@ The owner sets these in the repository settings; the tests cannot read them:
 - Ruleset on `main`: pull request required, `test` check required, no bypass, no force push or deletion.
 - `GH_TOKEN` has Administration read and write on the `GH_RUNNER_REPO` repository. The service account has IAP SSH rights only.
 
+### Orange Pi health check (feature `021-opi-tailnet-test`)
+
+The `opi-health` workflow joins your tailnet from `dilu-runner`, logs in to an Orange Pi with `dilu-ssh`
+(password, pinned host key) and runs `scripts/opi/health.sh` there. The script reads only. The job prints
+these lines and drops everything else the device sends:
+
+| Field | Content |
+|---|---|
+| `kernel` | system, release, machine |
+| `uptime` | whole seconds |
+| `disk` | root filesystem percent used and MiB free |
+| `memory` | total and available MiB |
+| `containers` | running and total |
+| `tailscale` | backend state, online yes or no |
+
+`unavailable` in `containers` or `tailscale` means unknown, not healthy, and the run can still be green.
+The other four fields are required.
+
+To run it:
+
+1. Open Actions, pick `opi-health`, keep the ref on `main`, tick `probe` the first time, then approve the
+   `tailnet` environment. `probe` logs in and runs `true`.
+2. Check that the console shows `dilu-env: output goes to Grafana Loki only` and no `opi-health:` line.
+3. Run it again without `probe`. Read the fields in Grafana Loki, filtering by the run id the console prints.
+
+A failed check, a missing field or a `dilu-ssh` failure ends the step with 1 and prints
+`opi-health: dilu-ssh exited N` when the login or script failed. A `probe` run exits with the `dilu-ssh`
+status itself. `N` is 124 (the script passed 60 s) or `dilu-ssh`'s 200 to 207: 200 usage, 201 password
+refused, 202 host key differs from the pin, 203 could not connect, 204 SSH handshake or exec, 205 no
+status, 206 connection lost, 207 bug. Exits 64 to 70 come from `dilu-env` (69: the tailnet join failed).
+
+**Owner setup**, before the first run, together with the owner setup in the
+[dilu README](https://github.com/sudtanj/dilu#owner-setup):
+
+1. Tailscale: save the current policy first, since restoring it is the rollback. Add `tag:ci` to `tagOwners`
+   and to the existing OAuth client, which needs the `auth_keys` write scope. Add explicit grants and
+   policy `tests` before you remove or narrow any rule whose source is `*`. Grant `tag:ci` the Pi's tailnet
+   IP on `tcp:22` and nothing wider. Keep a grant and a test for any other runner that reaches the Pi over
+   SSH. Keep Tailnet Lock off.
+2. Pi: use a dedicated non-root account with a distinctive name (`dilu-env` masks values of 4 characters or
+   more) and a long password used nowhere else. Set `PasswordAuthentication yes` in `sshd`. Turn Tailscale
+   SSH off, or run `sshd` on another port and grant that port. Give the account no Docker access, which
+   equals root; `containers` then reads `unavailable`. Run `cat /etc/ssh/ssh_host_ed25519_key.pub` on the
+   Pi and store that one line as `OPI_SSH_HOST_KEY`. Check `uname -r` against the `kernel` pattern in the
+   script. If you turn off node key expiry for the Pi, delete it under Machines when it is lost, sold or
+   reinstalled.
+3. Bitwarden: create a machine account for the tailnet that no other workflow uses. Store
+   `OPI_TAILSCALE_IP`, `OPI_SSH_USER`, `OPI_SSH_PASSWORD`, `OPI_SSH_HOST_KEY` and optionally `OPI_SSH_PORT`
+   (default 22) in a project that only this account reads; the account behind `BWS_ACCESS_TOKEN` must not.
+   Put `TAILSCALE_OAUTH_CLIENT_SECRET` in a project that does not hold `GCP_SA_KEY`. The tailnet account
+   also reads the three `DILU_LOKI_` keys, and no project with `DOCKERHUB_TOKEN` or the VM's credentials.
+4. GitHub: create the environment `tailnet` with a custom branch policy that lists `main` only and yourself
+   as required reviewer, then store the account's token there as `TAILNET_BWS_ACCESS_TOKEN`, never as a
+   repository secret. Do this before any run names the environment, because GitHub creates a missing one
+   with no protection. Check the policy with
+   `gh api repos/<owner>/<repo>/environments/tailnet/deployment-branch-policies`. Limit the `docker-hub`
+   environment to `main` too.
+5. Before the first run, check in Bitwarden that the tailnet account can read `DILU_LOKI_URL`,
+   `DILU_LOKI_USER` and `DILU_LOKI_TOKEN`. If it cannot, the fields are printed in the public console.
+
+To change the workflow or the script, change the file and its golden copy (`tests/golden/opi-health.yml`,
+`tests/golden/health.sh`) in one pull request. `tests/repo.sh` fails when a pair differs.
+
+**Revoking access.** A holder of the OAuth secret can create reusable, non-ephemeral keys for every tag the
+client holds, and those keys can outlive the secret. Remove `tag:ci` from the OAuth client, revoke every
+auth key it created for `tag:ci`, remove all `tag:ci` devices and rotate the tailnet account's token. If
+the secret leaked, rotate the client secret and update `TAILSCALE_OAUTH_CLIENT_SECRET` in Bitwarden; the VM
+reads it only on its next fresh login.
+
+**Rollback.**
+
+- To stop the check, disable `opi-health`, then revoke the tailnet account's read access. Keep the OAuth
+  secret, which the VM uses.
+- To pin an image older than the first one with the tailnet join, delete
+  `.github/workflows/opi-health.yml` and remove the `dilu-ssh` check from `ci.yml` in the same commit. An
+  older image ignores `DILU_TAILNET`, hands the OAuth secret to the step and has no `dilu-ssh`.
+- For a fault in a newer image, pin the previous digest everywhere, including the workflow and its golden
+  copy.
+
+**Risks.**
+
+- Any pull request from this repository can read `TAILSCALE_OAUTH_CLIENT_SECRET` through
+  `BWS_ACCESS_TOKEN`, join as `tag:ci` and try passwords on the Pi's SSH port. The owner accepted this. It
+  would not get the `OPI_*` values.
+- The OAuth client can create devices with every tag it holds, including the VM's, so a leak reaches as far
+  as those tags do.
+- The job runs as root to get TUN mode.
+- The tests compare text. A branch can edit the workflow, the script, their golden copies and the guard
+  together, so review and the `main`-only environment are the controls.
+- Password SSH gives CI whatever the account can do. Only the script is read-only.
+- The GCP jobs share the image digest, so a fault in a new image breaks them too.
+- A public run history shows when the check ran and whether it passed.
+- A one-word lowercase host name used as a kernel release suffix passes the `kernel` pattern.
+
 ## Layout
 
 - `.github/workflows/ci.yml`: syntax-checks every `*.sh`, runs `tests/*.sh` inside dilu-runner and,
   on `main`, runs the `vm-setup` job.
 - `.github/workflows/gcp-vm-run.yml`: manual dispatch (or a call from another workflow) of chosen `scripts/gcp-vm/` scripts, `main` only.
 - `.github/workflows/gcp-vm-tailscale-update.yml`: weekly schedule and manual dispatch; calls `gcp-vm-run` with `tailscale` only.
+- `.github/workflows/opi-health.yml`: manual Orange Pi health check over the tailnet, `main` only. Its copy in
+  `tests/golden/opi-health.yml` must match it.
 - `tests/repo.sh`: fails if a workflow job is not pinned to the same dilu-runner digest, if a
   workflow reads a secret the constitution does not name, if any other workflow, script or action names
   the switch or token reserved for `opi-health.yml`, if `scripts/opi/health.sh` differs from
@@ -242,7 +339,7 @@ The owner sets these in the repository settings; the tests cannot read them:
   a stub `gcloud`.
 - `scripts/opi/health.sh`: a read-only health check for an Orange Pi, run on the device with its own tools.
   It prints one line each for kernel, uptime, root disk, memory, containers and Tailscale state.
-  `tests/opi-health.sh` runs it against stubs. A change to it needs the same change in `tests/golden/health.sh`.
+  `tests/opi-health.sh` runs it, and the job block of `opi-health`, against stubs. A change to it needs the same change in `tests/golden/health.sh`.
 - `scripts/gcp-vm/setup.sh`: the idempotent presetup the `vm-setup` job streams to the VM over IAP SSH.
 - `scripts/gcp-vm/tailscale.sh` and `scripts/gcp-vm/feiyi.sh`: run by `gcp-vm-run` only. The first joins the VM to the tailnet, the second runs the feiyi daemon in Docker.
 - `scripts/gcp-vm/runner.sh`: the second stream. Swap, firewall rules, image pull, registration and the
