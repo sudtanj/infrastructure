@@ -9,7 +9,7 @@ defaults, names and limits chosen for one owner, and no promise of support or st
 
 Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.com/r/sudtanj/dilu-runner)
 ([source](https://github.com/sudtanj/dilu)), pinned by digest. The two jobs in
-`docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of `feiyi-versions.yml` and job `scope` of `ci.yml` are the others (they need `git` and `gh`). The image has static bash 5.3,
+`docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of `feiyi-versions.yml` and job `scope` of `ci.yml` are the others (they need `git` and `gh`), and so is job `opi-apply` of `ci.yml` (it needs systemd and Docker). The image has static bash 5.3,
 the Bitwarden Secrets Manager CLI `bws`, `dilu-env`, `dilu-gcp-ssh`, `dilu-ssh` and the Tailscale binary
 that `dilu-env` runs to join a tailnet, and nothing else: no
 coreutils, no package manager, no `curl` or `git`. Scripts here use bash builtins. The `vm-setup`
@@ -125,6 +125,10 @@ and a run in progress on `main` is never cancelled.
 amd64 runner, pushes `sha-<commit>-amd64` and `sha-<commit>-arm64`, and joins the two by digest into
 `sha-<commit>` and the version tag. A version tag never points at one platform. Each publish writes the
 manifest digest to the run artifact `tailscale-digest`. Details in `docker-images/tailscale/README.md`.
+
+`scripts/opi/tailscale.sh` deploys that image on the Orange Pi and rolls itself back unless confirmed within five
+minutes. No workflow runs it on the Pi yet. The `opi-apply` job runs its `apply` on a throwaway CI runner against
+a local control server.
 
 ### Run VM scripts by hand (features `008-vm-run` and `009-gcp-vm-init`)
 
