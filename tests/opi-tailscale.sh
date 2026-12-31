@@ -1761,7 +1761,7 @@ got=$(real 'docker() { case $1 in ps) echo c1 ;; inspect) echo "[\"100.100.100.1
 got=$(real 'docker() { case $1 in ps) echo c1 ;; inspect) echo "[\"192.0.2.1\"]" ;; esac; }; io_quad100_dns || echo no')
 [[ $got == no || -r /etc/docker/daemon.json ]] || bad "got: $got"
 t "io_free_mb reads the available column of the nearest existing path"
-got=$(real 'df() { local a=1; [[ ${*: -1} != /var/lib ]] || a=199; echo header; echo "/dev/x 900 700 $a 80% /"; }; io_free_mb /var/lib/no/such/dir')
+got=$(real 'df() { local a=1; [[ ${*: -1} != '"$root"' ]] || a=199; echo header; echo "/dev/x 900 700 $a 80% /"; }; io_free_mb '"$root"'/no/such/dir')
 [[ $got == 199 ]] || bad "got: $got"
 t "io_pull tries three times"
 got=$(real 'n=0; docker() { ((n++)); return 1; }; sleep() { :; }; io_pull x; echo "$? $n"')
