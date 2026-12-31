@@ -112,6 +112,37 @@ q=$(io_gh() { printf '%s ' "$@"; } && io_codex_releases)
 [[ $q == "api graphql "* && $q == *'name: "codex-x86_64-unknown-linux-musl.tar.gz"'* ]] ||
 	bad "unexpected gh call: $(printf '%q' "$q")"
 
+# the wrapper's --jq filter over a canned GraphQL answer. dilu-runner may lack jq: then the skip is printed.
+t AC-012 "io_codex_releases: lines from a GraphQL answer"
+if command -v jq >/dev/null; then
+	gql() ( # JSON: runs the real wrapper, io_gh being jq over JSON with the filter the wrapper passes
+		set -o pipefail
+		json=$1
+		io_gh() {
+			while (($# > 1)) && [[ $1 != --jq ]]; do shift; done
+			printf '%s' "$json" | jq -r "$2"
+		}
+		io_codex_releases
+	)
+	hex=$(printf '%064d' 7)
+	node() { # tag draft prerelease assets
+		printf '{"tagName":"%s","isDraft":%s,"isPrerelease":%s,"publishedAt":"2026-01-02T03:04:05Z","releaseAssets":{"nodes":[%s]}}' "$1" "$2" "$3" "$4"
+	}
+	page() { printf '{"data":{"repository":{"releases":{"nodes":[%s]}}}}' "$1"; }
+	out=$(gql "$(page "$(node rust-v1.2.3 false false "{\"digest\":\"sha256:$hex\"}"),$(node rust-v1.3.0 true false ""),$(node rust-v1.2.4-alpha.1 false true ""),$(node rust-v1.2.2 false false '{"digest":null}')")") ||
+		bad "a good answer must succeed"
+	want="rust-v1.2.3 0 1767323045 $hex"$'\nrust-v1.2.4-alpha.1 1 1767323045 -\nrust-v1.2.2 0 1767323045 -'
+	[[ $out == "$want" ]] || bad "got $(printf '%q' "$out"), want $(printf '%q' "$want")"
+	for json in '{"data":null}' '{"data":{"repository":null}}' '{"errors":[{"message":"timeout"}]}' '<html>' \
+		"$(page "$(node rust-v1.2.3 false false "" | jq -c '.publishedAt = null')")"; do
+		gql "$json" >/dev/null 2>&1 && bad "this answer must fail the wrapper: $json"
+	done
+	unset -f gql node page
+else
+	echo "skip $cur_ac $cur_name: no jq"
+fi
+(io_gh() { return 1; } && io_codex_releases) && bad "a failed gh call must fail the wrapper"
+
 H=3600
 hx() { # char: 64 copies
 	local s
