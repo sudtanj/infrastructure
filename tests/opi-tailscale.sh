@@ -1831,7 +1831,7 @@ env_gone
 
 # --- IPv6 routes must be written the way tailscale reports them ---------------------------------------
 for v in FD00::/64 fd00:0::/64 fd00:0db8::/32 fd00:0:0:0:0:0:0:1/128 fd00::0:1/128 \
-	2001:db8:0:0:1::1/128 2001:db8::0:1:0:0:1/128 1:2:3:4:5:6:7/128 1:2:3:4:5:6:7::8/128; do
+	2001:db8:0:0:1::1/128 2001:db8::0:1:0:0:1/128 1:2:3:4:5:6:7/128 1:2:3:4:5:6:7::8/128 1:2:3:4:5:6:7::/128; do
 	bad_input OPI_TS_ROUTES "$v"
 done
 for v in ::/0 fd00::/8 fd00:0:0:1::/64 fd00::1/128 2001:db8::1:0:0:1/128 2001:db8:0:1:1:1:1:1/128 2001:0:0:1::1/128 "$lan,fd00::/64"; do
@@ -1952,6 +1952,16 @@ rollback
 exits 12
 [[ $(get ctr:tailscale) == running && $(get ctr:tailscale-previous) != running ]] ||
 	bad "new $(get ctr:tailscale), previous $(get ctr:tailscale-previous)"
+
+t "a previous container left by an earlier run is not what a rollback brings back"
+ctr_pi
+put ctr:tailscale-previous exited
+put cimg:tailscale-previous "$img_same"
+apply
+# the change unit never ran, so nothing renamed the running container
+tick 301
+is_state rolled-back
+old_ctr
 
 # --- the status the daemon reports can lag behind the control server ----------------------------------
 t "tags that were set are written back although the daemon still reports the old ones"
