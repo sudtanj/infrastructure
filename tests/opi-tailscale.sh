@@ -231,6 +231,8 @@ io_ctr_start() {
 	[[ -n ${W[ctr:$1]-} && -z ${W[nostart]-} ]] || return 1
 	[[ -z ${W[active:tailscaled]-} ]] || W[twice]=1
 	W[ctr:$1]=running
+	# an auth key in the config logs a logged out node in
+	[[ -z ${W[keyworks]-} || ${W[f:/var/lib/tailscale-docker/tailscaled.json]-} != *AuthKey* ]] || unset 'W[deadkey]'
 	done_step
 }
 io_ctr_rm() {
@@ -267,16 +269,17 @@ io_ts() {
 	case "$*" in
 	"status --json --peers=false")
 		[[ $d == ready ]] && v=Running || v=Starting
-		[[ -z ${W[logged_out]-} ]] || v=NeedsLogin
+		local key=${W[f:/var/lib/tailscale-docker/state/tailscaled.state]-none}
+		[[ -z ${W[logged_out]-} && ${W[deadkey]-} != "$key" ]] || v=NeedsLogin
 		local tags=
 		[[ -z ${W[tags]-} ]] || tags="\"Tags\": [\"${W[tags]//,/\",\"}\"],"
 		out "{
   \"BackendState\": \"$v\",
   \"Self\": {
-    \"ID\": \"${W[node]}\",
+    \"ID\": \"${W[node:$key]-${W[node]}}\",
     \"HostName\": \"${W[hostname]}\",
     $tags
-    \"TailscaleIPs\": [\"${W[ip]}\"],
+    \"TailscaleIPs\": [\"${W[ip:$key]-${W[ip]}}\"],
     \"Online\": true
   }
 }"
@@ -284,7 +287,10 @@ io_ts() {
 	version)
 		if [[ ${W[ctr:tailscale]-} == running ]]; then out "$(ver_of "${W[cimg:tailscale]}")"; else out "${W[hostver]}"; fi
 		;;
-	"ip -4") out "${W[ip]}" ;;
+	"ip -4")
+		local key=${W[f:/var/lib/tailscale-docker/state/tailscaled.state]-none}
+		out "${W[ip:$key]-${W[ip]}}"
+		;;
 	"get ssh") out "${W[ssh]:-false}" ;;
 	"get advertise-routes")
 		if [[ ${W[ctr:tailscale]-} == running ]]; then out "${W[badroutes]-${W[croutes:tailscale]}}"; else out ""; fi
@@ -452,7 +458,7 @@ api() {
 io_api_authkey() { api io_api_authkey "$@" || return 1; out "$AUTHKEY_SENTINEL"; done_step; }
 io_api_tags_set() { api io_api_tags_set "$@" || return 1; W[tags]=$2; done_step; }
 io_api_routes_get() { api io_api_routes_get "$@" || return 1; out "${W[approved]-}"; }
-io_api_routes_set() { api io_api_routes_set "$@" || return 1; W[approved]=$2; done_step; }
+io_api_routes_set() { api io_api_routes_set "$@" || return 1; [[ -n ${W[noapprove]-} ]] || W[approved]=$2; done_step; }
 io_api_ip_set() {
 	api io_api_ip_set "$@" || return 1
 	[[ -z ${W[iprefused]-} ]] || return 22
@@ -1059,6 +1065,190 @@ is_state rolled-back
 old_ctr
 no_leak
 
+# --- identity recovery that succeeds (FR-010, FR-015) ------------------------------------------------
+t "a logged out node comes back with the saved identity, no key"
+all=""
+ctr_pi
+put "f:$hs.moved-to-docker" original-node-key
+put deadkey ctr-node-key
+apply
+change
+exits 0
+is_state awaiting-confirm
+[[ $(get "f:$sd/state/tailscaled.state") == original-node-key ]] || bad "the saved identity is not in use"
+[[ $calls != *io_api_authkey* ]] || bad "a key was minted although the saved identity works"
+confirm
+exits 0
+[[ -z $(get "f:$sd/state/tailscaled.state.before-recovery") ]] || bad "the copy of the dead node key stays"
+[[ -z $(get deleted) ]] || bad "a machine was deleted although no address was asked for"
+no_leak
+
+t "a logged out node without a saved identity logs in with a new key"
+all=""
+ctr_pi
+put deadkey ctr-node-key
+put keyworks 1
+apply
+change
+exits 0
+is_state awaiting-confirm
+[[ $calls == *io_api_authkey* && -n $(get sawkey) ]] || bad "no new key reached the config"
+[[ $(get "f:$sd/tailscaled.json") != *AuthKey* ]] || bad "the auth key stays in the config"
+no_leak
+
+t "the saved identity that holds the wanted address is recovered; the replaced machine goes at confirm"
+all=""
+ctr_pi
+put "f:$hs.moved-to-docker" original-node-key
+put "ip:original-node-key" "$ip2"
+put "node:original-node-key" nORIGINAL
+IN[OPI_TS_IP]=$ip2
+apply
+change
+exits 0
+is_state awaiting-confirm
+[[ $(get "f:$sd/state/tailscaled.state") == original-node-key ]] || bad "the saved identity is not in use"
+[[ -z $(get deleted) ]] || bad "deleted before the confirmation"
+confirm
+[[ $(get deleted) == " $node" ]] || bad "deleted '$(get deleted)', expected the replaced node"
+no_leak
+
+t "a saved identity with another address is put back"
+all=""
+ctr_pi
+put "f:$hs.moved-to-docker" original-node-key
+IN[OPI_TS_IP]=$ip2
+apply
+change
+exits 0
+is_state awaiting-confirm
+[[ $(get "f:$sd/state/tailscaled.state") == ctr-node-key ]] || bad "the running identity was not put back"
+confirm
+[[ -z $(get deleted) ]] || bad "deleted '$(get deleted)'"
+no_leak
+
+# --- kernel settings (FR-010) ------------------------------------------------------------------------
+conf=/etc/sysctl.d/99-tailscale.conf
+t "accept_ra and strict rp_filter are loosened, and stay so on the next deploy"
+ctr_pi
+put sys:net.ipv6.conf.all.forwarding 0
+put sys:net.ipv6.conf.end0.accept_ra 1
+put sys:net.ipv4.conf.all.rp_filter 1
+deploy "$img" 1.106.7
+IN[OPI_TS_PORT]=41000
+deploy "$img" 1.106.7
+for v in 'net.ipv6.conf.end0.accept_ra = 2' 'net.ipv4.conf.all.rp_filter = 2' 'net.ipv4.ip_forward = 1' \
+	'net.ipv6.conf.all.forwarding = 1'; do
+	[[ $'\n'$(get "f:$conf")$'\n' == *$'\n'"$v"$'\n'* ]] || bad "sysctl file lacks '$v'"
+done
+t "accept_ra 0 and loose rp_filter are left alone"
+ctr_pi
+put sys:net.ipv6.conf.end0.accept_ra 0
+put sys:net.ipv4.conf.all.rp_filter 2
+apply
+change
+[[ $(get "f:$conf") == *ip_forward* && $(get "f:$conf") != *accept_ra* && $(get "f:$conf") != *rp_filter* ]] ||
+	bad "sysctl file: $(get "f:$conf")"
+t "no exit node and no routes: no kernel setting and no firewall rule"
+ctr_pi
+IN[OPI_TS_EXIT_NODE]=0 IN[OPI_TS_ROUTES]=""
+put legacy /usr/sbin/iptables-legacy
+apply
+change
+is_state awaiting-confirm
+[[ $calls != *io_sysctl_apply* && $calls != *io_iptables* && $calls != *io_legacy_drop* ]] || bad "forwarding was set up"
+
+# --- the generated firewall script and CLI wrapper, executed -----------------------------------------
+t "the boot firewall script inserts its jump once"
+ctr_pi
+put legacy fakeipt
+apply
+change
+rules=$(get "f:$sd/forward-rules")
+got=$("$BASH" -c 'jumped=0 n=0
+fakeipt() {
+	case "$*" in
+	*-C\ FORWARD*) ((jumped)) ;;
+	*-I\ FORWARD*) jumped=1; ((n++)); : ;;
+	*) : ;;
+	esac
+}
+( eval "$1" ) || echo first-failed
+jumped=0 n=0
+eval "${1%$'\''\nexit $rc'\''}"
+eval "${1%$'\''\nexit $rc'\''}"
+echo "inserts $n rc $rc"' _ "$rules" 2>&1)
+[[ $got == 'inserts 1 rc 0' ]] || bad "got: $got"
+"$BASH" -c 'fakeipt() { [[ $* != *-A\ * ]]; }; eval "$1"' _ "$rules" && bad "a failed rule must fail the unit"
+t "the wrapper runs the CLI in the container, through sudo when not root"
+ctr_pi
+put missing:tailscale 1
+apply
+change
+wrapper=$(get f:/usr/local/bin/tailscale)
+for uid in 0 1000; do
+	got=$("$BASH" -c 'exec() { echo "$*"; exit 0; }; id() { echo "$U"; }; U=$1 w=$2; set -- status; eval "$w"' _ "$uid" "$wrapper" 2>&1)
+	want='docker exec -i tailscale tailscale status'
+	((uid == 0)) || want="sudo $want"
+	[[ $got == "$want" ]] || bad "uid $uid runs: $got"
+done
+
+# --- routes the control server does not approve ------------------------------------------------------
+t "unapproved routes are reported by status"
+all=""
+ctr_pi
+deploy "$img" 1.106.7
+put noapprove 1
+settings
+exits 0
+says 'change settings'
+change
+is_state awaiting-confirm
+status
+says 'warn routes-not-approved'
+no_leak
+
+# --- rollback restores the files the new daemon rewrote (AC-011, AC-012) -----------------------------
+for pi in host_pi ctr_pi; do
+	t "$pi: rollback brings back the old node state and config"
+	$pi
+	json=$(get "f:$sd/tailscaled.json")
+	apply
+	change
+	put "f:$sd/state/tailscaled.state" rewritten-by-the-new-daemon
+	tick 301
+	is_state rolled-back
+	load
+	if [[ $pi == host_pi ]]; then
+		[[ ! -v W[f:$sd/state/tailscaled.state] && ! -v W[f:$sd/tailscaled.json] ]] || bad "the container's state or config stays on a host install"
+	else
+		[[ ${W[f:$sd/state/tailscaled.state]-} == ctr-node-key ]] || bad "the old node state is not back"
+		[[ ${W[f:$sd/tailscaled.json]-} == "$json" ]] || bad "the old config is not back: ${W[f:$sd/tailscaled.json]-missing}"
+	fi
+done
+
+# --- what a damaged or half finished record may not do (FR-013, FR-022) ------------------------------
+t "power loss right after the confirmation: the boot unit drops the secret and keeps the change"
+ctr_pi
+apply
+change
+put "f:$sd/change/state" confirmed
+rollback
+exits 0
+env_gone
+is_state confirmed
+new_setup "$img"
+t "a damaged change record prints nothing outside the grammar"
+all=""
+ctr_pi
+put "f:$sd/change/state" confirmed
+put "f:$sd/change/id" sentinel-hostile
+put "f:$sd/change/warn" $'sentinel-hostile\napi-failed\n::add-mask::sentinel-hostile'
+status
+says 'state confirmed'
+says 'warn api-failed'
+silent_on sentinel
+
 # --- daemon never ready (AC-011) --------------------------------------------------------------------
 for pi in host_pi ctr_pi; do
 	t "daemon never ready on $pi"
@@ -1510,6 +1700,72 @@ want=$'tskey-auth-abc-DEF\n::/0,0.0.0.0/0\nholder nA a true\nholder nB b false\n
 [[ $got == "$want" ]] || bad "got: ${got//$'\n'/ | }"
 calls=$(<"$log")
 [[ $calls == *'curl '* && $calls != *"$secret"* && $calls != *tok-1* ]] || bad "a credential is a curl argument"
+
+t "API calls: requests of the changing calls, empty routes and failures"
+: >"$log"
+got=$(PATH='' "$BASH" -c '
+source "$1"
+log=$2
+timeout() { shift; "$@"; }
+mktemp() { echo "$log.hdr"; }
+rm() { :; }
+curl() {
+	[[ ${*: -1} != */oauth/token ]] || { echo "{\"access_token\":\"tok-1\"}"; return "${LOGIN:-0}"; }
+	local a m= body=
+	while (($#)); do
+		case $1 in
+		-X) m=$2; shift ;;
+		--data-binary) body=$2; shift ;;
+		esac
+		a=$1
+		shift
+	done
+	printf "%s\n" "$m ${a#*/api/v2} $body" >>"$log"
+	[[ $a != */routes || $m != GET ]] || echo "{\"enabledRoutes\": $ROUTES}"
+	[[ $a != */devices ]] || echo "{\"message\": \"no\"}"
+	return "${RC:-0}"
+}
+secret=$3
+io_api_authkey tag:a,tag:b
+io_api_tags_set n1 tag:a,tag:b
+io_api_routes_set n1 ::/0,0.0.0.0/0
+io_api_routes_set n1 ""
+io_api_ip_set n1 100.64.0.9
+io_api_delete n1
+for ROUTES in "[]" null; do v=$(io_api_routes_get n1); echo "routes $? [$v]"; done
+io_api_ip_holder 100.64.0.1 || echo "no holder list"
+RC=22 io_api_delete n1 || echo "delete failed"
+LOGIN=22 io_api_delete n2 || echo "login failed"
+' _ "$script" "$log" "$secret" 2>&1)
+want=$'routes 0 []\nroutes 0 []\nno holder list\ndelete failed\nlogin failed'
+[[ $got == "$want" ]] || bad "got: ${got//$'\n'/ | }"
+calls=$(<"$log")
+for v in 'POST /tailnet/-/keys {"capabilities": {"devices": {"create": {"reusable": false, "ephemeral": false, "preauthorized": true, "tags": ["tag:a", "tag:b"]}}}, "expirySeconds": 3600, "description": "opi-tailscale"}' \
+	'POST /device/n1/tags {"tags": ["tag:a", "tag:b"]}' 'POST /device/n1/routes {"routes": ["::/0", "0.0.0.0/0"]}' \
+	'POST /device/n1/routes {"routes": []}' 'POST /device/n1/ip {"ipv4": "100.64.0.9"}' 'DELETE /device/n1 '; do
+	[[ $'\n'$calls$'\n' == *$'\n'"$v"$'\n'* ]] || bad "no request: $v"
+done
+[[ $calls != *n2* ]] || bad "a request was sent without a token"
+
+# --- real device commands, with the programs faked ---------------------------------------------------
+# real SCRIPT: runs SCRIPT after sourcing the real file; timeout just runs its command
+real() {
+	PATH='' "$BASH" -c 'source "$1"; timeout() { shift; "$@"; }; eval "$2"' _ "$script" "$1" 2>&1
+}
+t "io_images lists only this image, by digest when it has one"
+got=$(real 'docker() { printf "%s\n" "sudtanj/tailscale <none> sha256:aa" "sudtanj/tailscale 1.2.3 <none>" "evil/other 1 sha256:bb"; }; io_images')
+[[ $got == $'docker.io/sudtanj/tailscale@sha256:aa\ndocker.io/sudtanj/tailscale:1.2.3' ]] || bad "got: $got"
+t "io_quad100_dns sees a container that resolves through 100.100.100.100"
+got=$(real 'docker() { case $1 in ps) echo c1 ;; inspect) echo "[\"100.100.100.100\"]" ;; esac; }; io_quad100_dns && echo yes')
+[[ $got == yes ]] || bad "got: $got"
+got=$(real 'docker() { case $1 in ps) echo c1 ;; inspect) echo "[\"192.0.2.1\"]" ;; esac; }; io_quad100_dns || echo no')
+[[ $got == no || -r /etc/docker/daemon.json ]] || bad "got: $got"
+t "io_free_mb reads the available column of the nearest existing path"
+got=$(real 'df() { local a=1; [[ ${*: -1} != /var/lib ]] || a=199; echo header; echo "/dev/x 900 700 $a 80% /"; }; io_free_mb /var/lib/no/such/dir')
+[[ $got == 199 ]] || bad "got: $got"
+t "io_pull tries three times"
+got=$(real 'n=0; docker() { ((n++)); return 1; }; sleep() { :; }; io_pull x; echo "$? $n"')
+[[ $got == '1 3' ]] || bad "got: $got"
 
 # --- the file itself --------------------------------------------------------------------------------
 t "sourcing runs nothing"
