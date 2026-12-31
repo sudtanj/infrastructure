@@ -17,7 +17,7 @@ Evidence:
 - This repository has no path to the device. `gcp-vm-run` reaches one GCP VM through `dilu-gcp-ssh`, which speaks IAP and nothing else.
 - `infrastructure-tools` reaches the device with `orangepi-bash-script-runner.yaml`. That workflow runs on a bare hosted runner, installs Tailscale and `sshpass` there, keeps its values as GitHub secrets and turns host key checking off. Constitution principles I and II and `tests/repo.sh` reject each of these here.
 - Dilu is adding the two missing parts: a tailnet join inside `dilu-env` (`DILU_TAILNET=1`) and a password SSH client (`dilu-ssh`).
-- The owner already keeps `OPI_TAILSCALE_IP`, `OPI_SSH_USER`, `OPI_SSH_PASSWORD` and the optional `OPI_SSH_PORT` in Bitwarden. `OPI_SSH_HOST_KEY`, the Pi's SSH host key, is optional.
+- The owner already keeps `OPI_TAILSCALE_IP`, `OPI_TS_IP`, `OPI_SSH_USER`, `OPI_SSH_PASSWORD` and the optional `OPI_SSH_PORT` in Bitwarden. `OPI_SSH_HOST_KEY`, the Pi's SSH host key, is optional.
 
 **Announcement.** Start `opi-health` from the Actions tab. A job in `dilu-runner` joins your tailnet, checks the Orange Pi's host key when you stored one, logs in with its password, and reports kernel, uptime, root disk, memory, container counts and Tailscale state. It changes nothing on the device and prints no address, name or account. When the run is green, CI reached the Pi and collected the kernel, uptime, disk and memory. `containers` or `tailscale` reading `unavailable` means unknown, not healthy.
 
@@ -113,7 +113,7 @@ A later edit that would give an unsafe job the tailnet fails `tests/repo.sh` bef
 | Wrong password or user | One attempt, red run. The job does not retry, so the device's login limiter is not tripped. |
 | Tailnet join fails | `dilu-env` exits 69 and the script does not run. The dilu README lists what to check. |
 | ACL denies, or the SSH port is not the granted one | Looks like an offline Pi: the connection fails. The owner checks the grant and the port. |
-| `OPI_TAILSCALE_IP` is not an address FR-006 allows | The job fails before any connection and names the key. A public or LAN value would send the password outside the tailnet. |
+| The target address is not one FR-006 allows | The job fails before any connection. A public or LAN value would send the password outside the tailnet. |
 | Host key differs from the pin, or the Pi was reinstalled | `dilu-ssh` exits 202 before the password is sent. The owner stores the new key. Without a pin, `dilu-ssh` does not compare host keys. |
 | Old image without the tailnet join | The first line of the job sees the OAuth secret and fails. Nothing is sent. |
 | `ALL_PROXY` is set | The join is not in TUN mode. The job fails before the login. |
@@ -140,13 +140,13 @@ A later edit that would give an unsafe job the tailnet fails `tests/repo.sh` bef
 
 - **FR-001**: `.github/workflows/opi-health.yml` MUST trigger on `workflow_dispatch` and on no other event, with one boolean input `probe`, default false, which runs `true` on the device instead of the health script.
 - **FR-002**: The workflow MUST hold one job with: the `if:` line `github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name)`, `runs-on: ubuntu-24.04`, no `environment`, `permissions: contents: read`, `timeout-minutes: 5`, a concurrency group of its own with `cancel-in-progress: false`, the digest-pinned `dilu-runner` with `options: --user 0 --cap-add=NET_ADMIN --device=/dev/net/tun`, no job-level `env`, `services`, `volumes` or `defaults`, no `${{` in a `run:` block, and only these steps: a SHA-pinned checkout with `persist-credentials: false` and no `ref` or `repository`, one joined `dilu-env` step, the cleanup step.
-- **FR-003**: The joined step MUST use `shell: dilu-env bash --noprofile --norc -euo pipefail {0}` and set `BWS_ACCESS_TOKEN` from `secrets.BWS_ACCESS_TOKEN`, `DILU_TAILNET: "1"` and `DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"`. Its first line MUST fail the run when `TAILSCALE_OAUTH_CLIENT_SECRET` is visible to the command. The cleanup step MUST follow it directly, with the `if: always()` text from the dilu README unchanged.
+- **FR-003**: The joined step MUST use `shell: dilu-env bash --noprofile --norc -euo pipefail {0}` and set `BWS_ACCESS_TOKEN` from `secrets.BWS_ACCESS_TOKEN`, `DILU_TAILNET: "1"` and `DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_TS_IP? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"`. Its first line MUST fail the run when `TAILSCALE_OAUTH_CLIENT_SECRET` is visible to the command. The cleanup step MUST follow it directly, with the `if: always()` text from the dilu README unchanged.
 - **FR-004**: Every `dilu-runner` pin in the repository MUST move in one change, containing nothing else but a `dilu-ssh` presence check, to a released digest that has both the tailnet join and `dilu-ssh`.
 
 **Login**
 
 - **FR-005**: The job MUST reach the device only through `dilu-ssh`, MUST pass the password and the pin as `DILU_SSH_PASSWORD` and `DILU_SSH_HOST_KEY` assignments on that call and never as an argument or file, MUST unset `OPI_SSH_PASSWORD` before the call, and MUST make one login attempt per run. It MUST install nothing.
-- **FR-006**: Before connecting, the job MUST check that `ALL_PROXY` is unset, that `OPI_TAILSCALE_IP` is an IPv4 address in the Tailscale range (`100.64.0.0/10`) when `OPI_SSH_HOST_KEY` is set, or else such an address outside `100.100.100.0/24` or an address in `fd7a:115c:a1e0::/48`, that `OPI_SSH_USER` matches `^[a-z_][a-z0-9_-]{0,31}$`, that the port is a number from 1 to 65535 (22 when the key is absent or empty) and nothing more about `OPI_SSH_HOST_KEY`, which may be absent or empty. A failed check MUST name the variable and not its value.
+- **FR-006**: Before connecting, the job MUST check that `ALL_PROXY` is unset, that the target address is an IPv4 address in the Tailscale range (`100.64.0.0/10`) when `OPI_SSH_HOST_KEY` is set, or else such an address outside `100.100.100.0/24` or an address in `fd7a:115c:a1e0::/48`, that `OPI_SSH_USER` matches `^[a-z_][a-z0-9_-]{0,31}$`, that the port is a number from 1 to 65535 (22 when the key is absent or empty) and nothing more about `OPI_SSH_HOST_KEY`, which may be absent or empty. The target address is `OPI_TS_IP`, or `OPI_TAILSCALE_IP` when `OPI_TS_IP` is absent or empty, because `OPI_TAILSCALE_IP` may be a MagicDNS name or a LAN IP; the same value MUST be the `dilu-ssh --host` argument. A failed check MUST name the variable, or "the Pi address" for the target address, and not its value.
 - **FR-007**: The job MUST pin the Pi's SSH host key when `OPI_SSH_HOST_KEY`, one `authorized_keys` line, is set, and the README MUST say how to get it. Without it, the tailnet's WireGuard peer identity authenticates the Pi.
 
 **Health script**
@@ -193,7 +193,7 @@ A later edit that would give an unsafe job the tailnet fails `tests/repo.sh` bef
 | AC-003 | WHEN the join fails or the image cannot join, THE SYSTEM SHALL not attempt a login and SHALL end red | Dilu's AC 7; Script |
 | AC-004 | WHEN the Pi is offline or the ACL denies the port, THE SYSTEM SHALL end red within 5 minutes and print no address | Live |
 | AC-005 | WHEN the password or the host key is wrong, THE SYSTEM SHALL call `dilu-ssh` once, end red and print neither password nor user | Script; live |
-| AC-006 | WHEN `OPI_TAILSCALE_IP` falls outside the ranges FR-006 allows, or another check in FR-006 fails, THE SYSTEM SHALL exit non-zero before calling `dilu-ssh` and name the variable | Script, including both edges of the range and ports 0, 1, 65535 and 65536 |
+| AC-006 | WHEN the target address falls outside the ranges FR-006 allows, or another check in FR-006 fails, THE SYSTEM SHALL exit non-zero before calling `dilu-ssh` and name the variable | Script, including both edges of the range and ports 0, 1, 65535 and 65536 |
 | AC-007 | WHEN `OPI_SSH_PORT` is absent or empty, THE SYSTEM SHALL use port 22 | Script |
 | AC-008 | WHEN a device command fails, is missing or returns unexpected text, THE SYSTEM SHALL report that field as `unavailable` | Script, one case per field, with 80 and 81 character values |
 | AC-009 | WHEN a required field is `unavailable` or a field line is missing, THE SYSTEM SHALL end red and name the field; WHEN only `containers` or `tailscale` is `unavailable`, THE SYSTEM SHALL end green | Script |
@@ -242,7 +242,7 @@ Do all of this, and dilu's own owner setup, before the workflow merges. The `doc
 - `dilu-ssh` behaves as dilu's plan at `41b6eac` says: both variables required, stdin forwarded, remote status 0 to 199 passed through, 200 to 255 reported as 205, connect attempts of 10 s retried for up to 30 s, 15 s handshake. A result is an exit of 0 to 63 with no `error[` or `interrupted` line.
 - The Pi runs Linux with bash and a `timeout` command.
 - With the Loki keys readable, `dilu-env` sends the step output to Grafana Loki and the Actions page shows only its status lines. The owner reads the fields in Loki by run id. The job cannot check that shipping is on.
-- `OPI_TAILSCALE_IP` is the Pi's own tailnet address, not a LAN address behind a subnet router, since the join accepts no routes.
+- The target address (FR-006) is the Pi's own tailnet address, not a LAN address behind a subnet router, since the join accepts no routes.
 - Feature number 021 is the one the owner chose.
 
 ## Dependencies

@@ -561,7 +561,7 @@ jrun() {
 	: >"$log"
 	: >"$stdinf"
 	(
-		unset ALL_PROXY all_proxy TAILSCALE_OAUTH_CLIENT_SECRET OPI_PROBE OPI_TAILSCALE_IP OPI_SSH_USER \
+		unset ALL_PROXY all_proxy TAILSCALE_OAUTH_CLIENT_SECRET OPI_PROBE OPI_TAILSCALE_IP OPI_TS_IP OPI_SSH_USER \
 			OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT
 		for k in "${!E[@]}"; do export "$k=${E[$k]}"; done
 		export STUB_LOG=$log STUB_STDIN=$stdinf BASH_ENV=$jstubs S_ssh S_err RC_ssh
@@ -633,7 +633,7 @@ for v in "$net.63.255.255" "$net.128.0.0" "101.64.0.1" "$net.064.0.1" "$net.64.0
 	t "job: address '$v' refused"
 	jreset
 	E[OPI_TAILSCALE_IP]=$v
-	refused "OPI_TAILSCALE_IP is not a tailnet IPv4 address"
+	refused "the Pi address is not a tailnet IPv4 address"
 done
 for v in "$net.64.0.0" "$net.127.255.255"; do
 	t "job: address $v accepted"
@@ -698,19 +698,69 @@ for v in "$net.63.255.255" "$net.128.0.0" "$net.100.100.0" "$net.100.100.100" "$
 	"fd7a:115c:a1e1::1" "fe80::1" "$ula::1"$'\n' "$ula::g" opi-host ""; do
 	t "job: no host key, address '$v' refused"
 	nokey "$v"
-	refused "OPI_SSH_HOST_KEY is unset and OPI_TAILSCALE_IP is not a Tailscale address"
+	refused "OPI_SSH_HOST_KEY is unset and the Pi address is not a Tailscale address"
 done
 t "job: with a host key an IPv6 address is refused"
 jreset
 E[OPI_TAILSCALE_IP]=$ula::1
-refused "OPI_TAILSCALE_IP is not a tailnet IPv4 address"
+refused "the Pi address is not a tailnet IPv4 address"
+
+# OPI_TS_IP wins over OPI_TAILSCALE_IP, which may be a MagicDNS name or a LAN IP
+pinned=$net.104.105.106
+for v in opi-host "$lan" "$ip"; do
+	t "job: OPI_TS_IP wins over '$v'"
+	jreset
+	E[OPI_TAILSCALE_IP]=$v E[OPI_TS_IP]=$pinned
+	jrun
+	expect 0 "$good"
+	[[ $jlog == "${want_call/"arg $ip"/"arg $pinned"}" ]] || bad "--host should be exactly OPI_TS_IP, got: $jlog"
+	t "job: no host key, OPI_TS_IP wins over '$v'"
+	nokey "$v"
+	E[OPI_TS_IP]=$pinned
+	jrun
+	expect 0 "$good"
+	called $'arg --host\narg '"$pinned"
+done
+t "job: empty OPI_TS_IP falls back"
+jreset
+E[OPI_TS_IP]=
+jrun
+expect 0 "$good"
+called $'arg --host\narg '"$ip"
+# a bad OPI_TS_IP fails the run; a good OPI_TAILSCALE_IP does not rescue it
+for v in "$lan" opi-host; do
+	t "job: OPI_TS_IP '$v' refused"
+	jreset
+	E[OPI_TS_IP]=$v
+	refused "the Pi address is not a tailnet IPv4 address"
+	t "job: no host key, OPI_TS_IP '$v' refused"
+	nokey "$ip"
+	E[OPI_TS_IP]=$v
+	refused "OPI_SSH_HOST_KEY is unset and the Pi address is not a Tailscale address"
+done
+
+# without a pin, the service range and the IPv6 prefix are judged on OPI_TS_IP too
+t "job: no host key, OPI_TS_IP in the service range refused"
+nokey "$ip"
+E[OPI_TS_IP]=$net.100.100.100
+refused "OPI_SSH_HOST_KEY is unset and the Pi address is not a Tailscale address"
+t "job: no host key, a LAN OPI_TS_IP is not rescued by an IPv6 fallback"
+nokey "$ula::1"
+E[OPI_TS_IP]=$lan
+refused "OPI_SSH_HOST_KEY is unset and the Pi address is not a Tailscale address"
+t "job: no host key, IPv6 OPI_TS_IP wins over a LAN IP"
+nokey "$lan"
+E[OPI_TS_IP]=$ula::1
+jrun
+expect 0 "$good"
+called $'arg --host\narg '"$ula::1"
 
 # the edges of fd7a:115c:a1e0::/48, and spellings dilu-ssh or the shell could read as something else
 for v in "fd7a:115c:a1df:ffff::1" "fd7a:115c:a1e00::1" "$ula" "$ula:" "FD7A:115C:A1E0::1" "$ula::1%tailscale0" \
 	"$ula::1/128" "[$ula::1]" " $ula::1" "$ula::1 " "::ffff:$ip" "101.64.0.1" "$net.064.0.1" "$net.64.0.256" "$ip"$'\n'; do
 	t "job: no host key, address '$v' refused"
 	nokey "$v"
-	refused "OPI_SSH_HOST_KEY is unset and OPI_TAILSCALE_IP is not a Tailscale address"
+	refused "OPI_SSH_HOST_KEY is unset and the Pi address is not a Tailscale address"
 done
 t "job: with a host key the service range is still accepted"
 jreset
@@ -891,7 +941,7 @@ for l in "    if: github.ref == 'refs/heads/main' && contains(fromJSON('[\"push\
 	'          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}' '          DILU_TAILNET: "1"' \
 	'          OPI_PROBE: ${{ inputs.probe }}' \
 	'        shell: dilu-env bash --noprofile --norc -euo pipefail {0}' \
-	'          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"'; do
+	'          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_TS_IP? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"'; do
 	found=0
 	for g in "${G[@]}"; do [[ $g != "$l" ]] || found=1; done
 	((found)) || bad "golden file lacks the line: $l"
