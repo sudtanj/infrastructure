@@ -225,10 +225,10 @@ The job never merges, never calls a merge API and never edits `features.txt` or 
 ^opi-tailscale: change (none|takeover|replace|settings|ip)$
 ^opi-tailscale: version (deployed|target) ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)$
 ^opi-tailscale: state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?$
-^opi-tailscale: warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed)$
+^opi-tailscale: warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed|settings-not-applied)$
 ```
 
-Exit: 0 success, 10 preflight refusal, 11 rolled back, 12 rollback failed, 13 busy.
+Exit: 0 success, 1 when `apply` on a converged node could not reapply its kernel settings or firewall rules (`warn settings-not-applied`), 10 preflight refusal, 11 rolled back, 12 rollback failed, 13 busy.
 
 **Preflight**: `uname -m` is `aarch64`; `curl`, `flock`, `nft`, `sshd` present; systemd; TUN; Docker answers and reports a memory limit capability; 200 MB free on both Docker's data root and `/var/lib` (199 fails); no `rollback-failed` record (`fail rollback-failed` blocks a new `apply`); inputs valid; `sshd -T -C user=$SUDO_USER,host=<client>,addr=<client>` reports `passwordauthentication yes`; `tailscale lock status` on the running daemon succeeds (error means fail), and when the lock is on, a saved identity exists; the target is not older than the deployed version, except the one digest confirmed before the current one. `check` uses `docker manifest inspect` for the image, pulls nothing and writes nothing.
 

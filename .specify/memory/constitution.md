@@ -44,6 +44,10 @@ promise of support or stable interfaces.
   runner with `permissions: contents: read` and no secret, because it needs `git` and a full history that
   dilu-runner lacks. The 002 FR-021 rule is amended with them: `workflow_dispatch` is allowed in a workflow
   that holds `vm-setup` only when the `vm-setup` job's `if:` excludes dispatch events.
+- Exception: job `opi-apply` of `.github/workflows/ci.yml` runs without a job container, because it needs
+  systemd and a Docker daemon to run `scripts/opi/tailscale.sh` for real. It runs on a bare `ubuntu-24.04`
+  hosted runner, holds no secret, has `permissions: contents: read`, joins no real tailnet and reaches no
+  device. `tests/repo.sh` enforces each point and allows this job name only.
 - Exception: job `check` of `.github/workflows/tailscale-versions.yml` runs without a job container, because
   it needs `docker`, `gh`, `git` and `jq`. It holds no secret but `github.token` with `contents`,
   `pull-requests` and `actions` write, runs only from `main` on a schedule or a manual start, and has no
@@ -151,4 +155,4 @@ every push.
   Complexity Tracking entry blocks merge.
 - Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 2.2.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-31
+**Version**: 2.3.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-31

@@ -95,6 +95,21 @@ jobs:
           printf 'changed: %q\n' "$changed"
           exit 1
 
+  # The real apply of the Pi deploy script against a throwaway control server (specs/022-opi-tailscale, S5). It
+  # needs systemd and a Docker daemon, so it has no container; it holds no secret and reaches no device.
+  opi-apply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the real apply against a throwaway control server
+        run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/opi-apply.sh
+
   vm-setup:
     needs: test
     if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
