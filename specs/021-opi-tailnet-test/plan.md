@@ -39,7 +39,7 @@ A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runne
 | Gate | Result |
 |------|--------|
 | I. Runs in dilu-runner by digest | Pass in all three PRs |
-| II. Only `BWS_ACCESS_TOKEN` on CI | Violated, amended to 2.0.0 in PR A (see Complexity Tracking) |
+| II. Only `BWS_ACCESS_TOKEN` on CI | Violated, amended to 2.0.0 in PR A; that row was removed on 2026-12-31 when the second token was dropped |
 | III. Nothing private in public logs | Pass: `dilu-env` masks, and the job prints only pattern-matched fields and fixed messages |
 | IV. Simplicity | Rows in Complexity Tracking |
 | V. Every acceptance criterion has a test | Pass: AC table below. AC-001, 002, 004, 012 need a live run |

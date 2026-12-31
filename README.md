@@ -178,9 +178,8 @@ unit, sysctl or DNS write, and no `tailscale set` or `tailscale up`. If it canno
 skips and exits 0. A manual `gcp-vm-run` with `tailscale` ticked still converges in full. To run the weekly
 check now, open Actions, pick `gcp-vm-tailscale-update`, click Run workflow on `main`.
 
-The caller sets `secrets: inherit` so the called job can read `BWS_ACCESS_TOKEN`. That token lives only in the
-`vm` environment, and GitHub's docs don't say whether `inherit` covers environment-only secrets. If a run fails
-at `dilu-env` with an empty token, add a repository-level copy of `BWS_ACCESS_TOKEN`.
+The caller sets `secrets: inherit` so the called job can read `BWS_ACCESS_TOKEN`. The `vm` environment has
+its own copy, and a repository-level copy also exists (`opi-health` uses it).
 
 - A failed scheduled run emails the person who last changed the cron line. That email is the alert; there is no other.
 - The `vm-setup` group holds one running and one pending job. If a second job queues while the Sunday run is
