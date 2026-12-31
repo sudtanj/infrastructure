@@ -6,9 +6,11 @@ Nothing here was built or run.
 
 **Amendment 2026-12-31**: the job uses the repository secret `BWS_ACCESS_TOKEN`, names no environment and needs no approval. Any workflow that can read `BWS_ACCESS_TOKEN` can read the Pi credentials; the owner accepted this on 2026-12-31.
 
+**Amendment 2026-12-31 (host key)**: `OPI_SSH_HOST_KEY` is optional. Without it the tailnet's WireGuard peer identity authenticates the Pi, and the job accepts only a Tailscale address (spec FR-006). Owner decision 2026-12-31.
+
 ## Summary
 
-A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runner`, sends `scripts/opi/health.sh` to the Orange Pi with `dilu-ssh` and a pinned host key, and prints only the lines that match six field patterns. It ships in three pull requests, each green on its own:
+A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runner`, sends `scripts/opi/health.sh` to the Orange Pi with `dilu-ssh` (host key pinned when stored), and prints only the lines that match six field patterns. It ships in three pull requests, each green on its own:
 
 | PR | Content | Waits for |
 |---|---|---|
@@ -24,7 +26,7 @@ A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runne
 
 **Language/Version**: bash builtins in the job and tests. `health.sh` runs on the device and uses its `uname`, `df`, `timeout`, `docker` and `tailscale`.
 
-**Secrets**: `TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?`, plus the `DILU_LOKI_*` keys that `dilu-env` reads itself.
+**Secrets**: `TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?`, plus the `DILU_LOKI_*` keys that `dilu-env` reads itself.
 
 **Primary Dependencies**: `dilu-ssh` (dilu `docs/plans/dilu-ssh/plan.md`, commit `41b6eac`) and the `DILU_TAILNET` join (dilu pull request 8). Neither is released.
 
@@ -54,7 +56,7 @@ A `workflow_dispatch` workflow, `opi-health`, joins the tailnet from `dilu-runne
 | Job logic | Inline `run:` block. Tests extract it from the golden file and run it with a stubbed `dilu-ssh` | A second script such as `scripts/opi/run.sh`: the spec allows one script, and the block would still need guarding |
 | Tests read the golden file | So that a rollback can delete the workflow and stay green | Reading the workflow |
 | Field patterns | Written twice, in `health.sh` and the job block; one test feeds the script's output through the block | A shared file that would have to be sent or parsed |
-| Host key | Required: `OPI_SSH_HOST_KEY` mapped to `DILU_SSH_HOST_KEY` | No pin: in userspace mode tailscale's SOCKS proxy dials a non-peer address outside the tunnel, and the revised `dilu-ssh` refuses to run without one |
+| Host key | Optional: `OPI_SSH_HOST_KEY` mapped to `DILU_SSH_HOST_KEY`; without it, only a Tailscale address reached in TUN mode (owner decision 2026-12-31) | Required pin: Bitwarden holds none. No pin for any address: a non-tailnet address has no WireGuard peer identity |
 | Password input | Assignment prefix on the `dilu-ssh` call; `dilu-env` does not load `DILU_*` names from Bitwarden | A `--password-env` flag: rejected by dilu |
 | First dispatch | A boolean input `probe` runs `true` on the Pi instead of the script, so the owner can see whether the console shows the fields' route (Loki only) before any field exists | A written manual check alone: the first dispatch would already print the fields if the Loki keys were unreadable |
 | Checkout bumps | `[golden]` ignores the SHA and version comment on the one `actions/checkout` line; `sha-pin` still requires a 40-character SHA | Byte for byte on that line: every Dependabot bump would be red |
@@ -101,7 +103,7 @@ The `\|` above is Markdown escaping; the code uses `|`. `containers` uses `docke
 DILU_SSH_PASSWORD=... DILU_SSH_HOST_KEY=... dilu-ssh --host IP [--port P] --user U --command CMD < script
 ```
 
-Both variables are required; the pin is one `authorized_keys` line. Exit: 0 to 199 is the remote status; 200 usage (also a missing pin), 201 auth, 202 hostkey, 203 tunnel, 204 ssh, 205 status (also a remote 200 to 255), 206 lost, 207 internal. Each connect attempt has 10 s and is retried 2 s apart for up to 30 s. A run is a result only on exit 0 to 63 with no `dilu-ssh: error[` or `dilu-ssh: interrupted` line. The job is green only on exit 0, which is stricter. `health.sh` exits 0; the wrapping `timeout` gives 124 or 137, which count as failures. The step needs `--user 0 --cap-add=NET_ADMIN --device=/dev/net/tun` (TUN; dilu's default example is proxy mode, which this job rejects).
+The password is required. The pin is one `authorized_keys` line, and `dilu-ssh` accepts an empty or unset one only for a Tailscale address reached through the tailnet. Exit: 0 to 199 is the remote status; 200 usage (also a missing pin for another address), 201 auth, 202 hostkey, 203 tunnel, 204 ssh, 205 status (also a remote 200 to 255), 206 lost, 207 internal. Each connect attempt has 10 s and is retried 2 s apart for up to 30 s. A run is a result only on exit 0 to 63 with no `dilu-ssh: error[` or `dilu-ssh: interrupted` line. The job is green only on exit 0, which is stricter. `health.sh` exits 0; the wrapping `timeout` gives 124 or 137, which count as failures. The step needs `--user 0 --cap-add=NET_ADMIN --device=/dev/net/tun` (TUN; dilu's default example is proxy mode, which this job rejects).
 
 Host prerequisites on the Pi: Tailscale SSH off (or `sshd` on another port), `PasswordAuthentication yes`, and a distinctive non-root user name, because `dilu-env` masks values of 4 characters or more and a common name would mangle tool lines.
 
@@ -215,7 +217,7 @@ jobs:
         env:
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
           DILU_TAILNET: "1"
-          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?"
+          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"
           OPI_PROBE: ${{ inputs.probe }}
         run: |
           [[ -z ${TAILSCALE_OAUTH_CLIENT_SECRET:-} ]] || { echo "opi-health: this image did not join the tailnet"; exit 1; }
@@ -223,18 +225,24 @@ jobs:
           LC_ALL=C
           [[ -z ${ALL_PROXY:-}${all_proxy:-} ]] || fail "ALL_PROXY is set; the join is not in TUN mode"
           o='(0|[1-9][0-9]{0,2})'
+          v4=
           [[ $OPI_TAILSCALE_IP =~ ^100\.$o\.$o\.$o$ ]] &&
-            ((BASH_REMATCH[1] >= 64 && BASH_REMATCH[1] <= 127 && BASH_REMATCH[2] <= 255 && BASH_REMATCH[3] <= 255)) ||
-            fail "OPI_TAILSCALE_IP is not a tailnet IPv4 address"
+            ((BASH_REMATCH[1] >= 64 && BASH_REMATCH[1] <= 127 && BASH_REMATCH[2] <= 255 && BASH_REMATCH[3] <= 255)) && v4=1
+          if [[ -n ${OPI_SSH_HOST_KEY:-} ]]; then
+            [[ $v4 ]] || fail "OPI_TAILSCALE_IP is not a tailnet IPv4 address"
+          else
+            # no pin: only the tailnet's WireGuard peer identity authenticates the Pi
+            [[ ($v4 && $OPI_TAILSCALE_IP != 100.100.100.*) || $OPI_TAILSCALE_IP =~ ^fd7a:115c:a1e0:[0-9a-f:]{1,24}$ ]] ||
+              fail "OPI_SSH_HOST_KEY is unset and OPI_TAILSCALE_IP is not a Tailscale address"
+          fi
           [[ $OPI_SSH_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail "OPI_SSH_USER is not a plain user name"
           port=${OPI_SSH_PORT:-22}
           [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || fail "OPI_SSH_PORT is not a port number"
-          [[ -n ${OPI_SSH_HOST_KEY:-} ]] || fail "OPI_SSH_HOST_KEY is empty"
           cmd='timeout -k 5 60 bash -s'
           [[ ${OPI_PROBE:-} != true ]] || cmd=true
           pw=$OPI_SSH_PASSWORD
           unset OPI_SSH_PASSWORD
-          exec {fd}< <(DILU_SSH_PASSWORD=$pw DILU_SSH_HOST_KEY=$OPI_SSH_HOST_KEY dilu-ssh --host "$OPI_TAILSCALE_IP" \
+          exec {fd}< <(DILU_SSH_PASSWORD=$pw DILU_SSH_HOST_KEY=${OPI_SSH_HOST_KEY:-} dilu-ssh --host "$OPI_TAILSCALE_IP" \
             --port "$port" --user "$OPI_SSH_USER" --command "$cmd" < scripts/opi/health.sh 2>&1)
           pid=$!
           out=
@@ -305,7 +313,7 @@ The bounded read keeps at most 8192 characters and drains the rest, so `dilu-ssh
 
 Job tests, appended to `tests/opi-health.sh`: extract the first `run: |` block from the golden file, dedent it, run it with `bash --noprofile --norc -euo pipefail` from the repository root with a stubbed `dilu-ssh` that logs each call, its arguments, the two `DILU_SSH_*` variables, whether `OPI_SSH_PASSWORD` is still set, and its stdin. Use marker values.
 
-Cases: success, with stdin equal to `health.sh`, and `OPI_SSH_PASSWORD` unset in the call; `health.sh` output under the step 2 stubs passes unchanged; `TAILSCALE_OAUTH_CLIENT_SECRET` set gives the "did not join" line and no call; `ALL_PROXY` and `all_proxy` set fail with no call; exit 200, 201, 202, 203, 205 and 124 with all six lines still fail, one call each, no password or user in output; address edges `100.63.255.255` fail, `100.64.0.0` pass, `100.127.255.255` pass, `100.128.0.0` fail, leading zero, 256, a name, empty, trailing newline; users with uppercase, space, leading `-`, 33 characters; ports 0, 1, 65535, 65536, `022`, text; port absent and empty give `--port 22`; empty host key fails with no call; a banner, host name, address, email, duplicate field, unknown field, over-long value and stderr sentinel never appear; a line over 120 characters, output over 8192 characters and over 40 lines are cut and the run still reports `rc`; each field missing fails and names it; each required field `unavailable` fails; `containers` and `tailscale` `unavailable` pass.
+Cases: success, with stdin equal to `health.sh`, and `OPI_SSH_PASSWORD` unset in the call; `health.sh` output under the step 2 stubs passes unchanged; `TAILSCALE_OAUTH_CLIENT_SECRET` set gives the "did not join" line and no call; `ALL_PROXY` and `all_proxy` set fail with no call; exit 200, 201, 202, 203, 205 and 124 with all six lines still fail, one call each, no password or user in output; address edges `100.63.255.255` fail, `100.64.0.0` pass, `100.127.255.255` pass, `100.128.0.0` fail, leading zero, 256, a name, empty, trailing newline; users with uppercase, space, leading `-`, 33 characters; ports 0, 1, 65535, 65536, `022`, text; port absent and empty give `--port 22`; no or empty host key passes with a Tailscale address and fails with no call for another one, including `100.100.100.100`; a banner, host name, address, email, duplicate field, unknown field, over-long value and stderr sentinel never appear; a line over 120 characters, output over 8192 characters and over 40 lines are cut and the run still reports `rc`; each field missing fails and names it; each required field `unavailable` fails; `containers` and `tailscale` `unavailable` pass.
 
 Probe and error cases: `OPI_PROBE=true` sends `--command true`, prints only the probe line (and any tool error line) and exits with the status; `false` and unset run the script; a `dilu-ssh: error[tunnel]:` line with exit 203 is printed; the same line with exit 1 is not; a detail holding a dot or a quote is not.
 
@@ -346,7 +354,7 @@ README: an `opi-health` section with what it reports (and that `unavailable` mea
 | Image | Old image, no join | first line of the block; `[old-image]` | red, nothing sent | job case, fixture |
 | Join | Bad secret, tag or scope | `dilu-env` | exit 69, script not run | dilu |
 | Join | Proxy mode instead of TUN | `ALL_PROXY` set | red before login | job case |
-| Validate | Bad address, user, port, empty pin | job block | red, key named | job cases |
+| Validate | Bad address (stricter without a pin), user, port | job block | red, key named | job cases |
 | Login | Pi off, ACL, wrong port | 203 | red, one attempt | job case; live |
 | Login | Wrong password or pin | 201, 202 | red, one attempt | job case; live |
 | Script | A command hangs | `timeout 10`, then 60 s | `unavailable`, or 124 | script and job cases |
@@ -361,7 +369,7 @@ README: an `opi-health` section with what it reports (and that `unavailable` mea
 |---|---|
 | No ACL grant for `tag:ci` to the Pi's SSH port, or `tag:ci` missing from the OAuth client | Owner setup before PR C merges |
 | Narrowing the ACL cuts `infrastructure-tools` off the Pi | Save the policy first, grant its runners explicitly, add policy tests |
-| Pin stored wrong, or the Pi's host key changes: 200 or 202 | README shows the one command; the code names the class |
+| A stored pin is wrong, or the Pi's host key changes: 200 or 202 | README shows the one command; the code names the class |
 | The new image breaks `vm-setup` or `gcp-vm-run` | PR B is the digest alone; watch its `main` run; revert it |
 | A real kernel release or command output does not match, so a field reads `unavailable` | Test cases use real release formats; live run; patterns in one table |
 
@@ -383,7 +391,7 @@ README: an `opi-health` section with what it reports (and that `unavailable` mea
 | State | Applies: a rerun is safe; nothing is written on the device or runner. A dropped stream cannot run a partial script (`main`). No migration |
 | Time and concurrency | Applies: join 60 s, connect 30 s in total, handshake 15 s, command 10 s, script 60 s, job 5 min (budget under Technical Context); one concurrency group. Clocks: N/A |
 | Resources | Applies: a full disk is reported; the job keeps at most 8192 characters of device output |
-| Permissions and trust | Applies: repository secret, `main` only, golden guard, pinned host key, device output untrusted |
+| Permissions and trust | Applies: repository secret, `main` only, golden guard, host key pin or tailnet peer identity, device output untrusted |
 | UI | The run form has one checkbox with a description; no other UI |
 
 ## Rollout and rollback

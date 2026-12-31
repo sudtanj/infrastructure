@@ -104,7 +104,7 @@ jobs:
   deploy:
     runs-on: ubuntu-24.04
     container:
-      image: docker.io/sudtanj/dilu-runner@sha256:48ac2881068f61a300dcf4821692d9cf7fb5b9b391f40a72dd544e46dde6fde2
+      image: docker.io/sudtanj/dilu-runner@sha256:71ed007517a83b4c5e8ec4ac3a8c6038b0c5f299c3438ba99a6d3f3502c5e65c
     steps:
       - run: scripts/deploy/run.sh
         shell: dilu-env bash --noprofile --norc -euo pipefail {0}
@@ -223,7 +223,7 @@ The owner sets these in the repository settings; the tests cannot read them:
 ### Orange Pi health check (feature `021-opi-tailnet-test`)
 
 The `opi-health` workflow joins your tailnet from `dilu-runner`, logs in to an Orange Pi with `dilu-ssh`
-(password, pinned host key) and runs `scripts/opi/health.sh` there. The script reads only. The job prints
+(password; the host key pin is optional) and runs `scripts/opi/health.sh` there. The script reads only. The job prints
 these lines and drops everything else the device sends:
 
 | Field | Content |
@@ -247,7 +247,7 @@ To run it:
 A failed check, a missing field or a `dilu-ssh` failure ends the step with 1 and prints
 `opi-health: dilu-ssh exited N` when the login or script failed. A `probe` run exits with the `dilu-ssh`
 status itself. `N` is 124 (the script passed 60 s), 137 (`timeout` killed it), 127 (no `timeout` on the Pi), 128+N (a signal) or `dilu-ssh`'s 200 to 207: 200 usage, 201 password
-refused, 202 host key differs from the pin, 203 could not connect, 204 SSH handshake or exec, 205 no
+refused, 202 host key differs from the pin (only when one is set), 203 could not connect or the connection did not go through `tailscale0`, 204 SSH handshake or exec, 205 no
 status, 206 connection lost, 207 bug. Exits 64 to 70 come from `dilu-env` (69: the tailnet join or the Loki push failed).
 
 **Owner setup**, before the first run, together with the owner setup in the
@@ -261,12 +261,14 @@ status, 206 connection lost, 207 bug. Exits 64 to 70 come from `dilu-env` (69: t
 2. Pi: use a dedicated non-root account with a distinctive name (`dilu-env` masks values of 4 characters or
    more) and a long password used nowhere else. Set `PasswordAuthentication yes` in `sshd`. Turn Tailscale
    SSH off, or run `sshd` on another port and grant that port. Give the account no Docker access, which
-   equals root; `containers` then reads `unavailable`. Run `cat /etc/ssh/ssh_host_ed25519_key.pub` on the
-   Pi and store that one line as `OPI_SSH_HOST_KEY`. Check `uname -r` against the `kernel` pattern in the
+   equals root; `containers` then reads `unavailable`. To pin the host key (optional), run
+   `cat /etc/ssh/ssh_host_ed25519_key.pub` on the Pi and store that one line as `OPI_SSH_HOST_KEY`. Without it,
+   the job relies on the tailnet's WireGuard peer identity to authenticate the Pi, and accepts only a Tailscale
+   address outside `100.100.100.0/24` (owner decision 2026-12-31). Check `uname -r` against the `kernel` pattern in the
    script. If you turn off node key expiry for the Pi, delete it under Machines when it is lost, sold or
    reinstalled.
 3. Bitwarden: the account behind `BWS_ACCESS_TOKEN` reads `OPI_TAILSCALE_IP`, `OPI_SSH_USER`,
-   `OPI_SSH_PASSWORD`, `OPI_SSH_HOST_KEY`, optionally `OPI_SSH_PORT` (default 22),
+   `OPI_SSH_PASSWORD`, optionally `OPI_SSH_HOST_KEY` and `OPI_SSH_PORT` (default 22),
    `TAILSCALE_OAUTH_CLIENT_SECRET` and the three `DILU_LOKI_` keys.
 4. GitHub: store that account's token as the repository secret `BWS_ACCESS_TOKEN`. The job runs from `main`
    only and needs no approval. Any workflow that can read

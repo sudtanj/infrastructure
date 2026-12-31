@@ -674,14 +674,62 @@ for v in 1 65535 ""; do
 	called $'arg --port\narg '"${v:-22}"
 done
 
-t "job: empty host key"
-jreset
+ula=fd7a:115c:a1e0
+nokey() {
+	jreset
+	unset 'E[OPI_SSH_HOST_KEY]'
+	E[OPI_TAILSCALE_IP]=$1
+}
+for v in "$ip" "$net.64.0.0" "$net.127.255.255" "$net.100.99.255" "$net.100.101.0" "$ula::1" "$ula:ab12:4843:cd96:6265:6667"; do
+	t "job: no host key, address $v accepted"
+	nokey "$v"
+	jrun
+	expect 0 "$good"
+	called "arg $v"
+	called "key "
+done
+t "job: empty host key is no host key"
+nokey "$ip"
 E[OPI_SSH_HOST_KEY]=
-refused "OPI_SSH_HOST_KEY is empty"
-t "job: no host key"
+jrun
+expect 0 "$good"
+called "key "
+for v in "$net.63.255.255" "$net.128.0.0" "$net.100.100.0" "$net.100.100.100" "$net.100.100.255" "$lan" \
+	"fd7a:115c:a1e1::1" "fe80::1" "$ula::1"$'\n' "$ula::g" opi-host ""; do
+	t "job: no host key, address '$v' refused"
+	nokey "$v"
+	refused "OPI_SSH_HOST_KEY is unset and OPI_TAILSCALE_IP is not a Tailscale address"
+done
+t "job: with a host key an IPv6 address is refused"
 jreset
-unset 'E[OPI_SSH_HOST_KEY]'
-refused "OPI_SSH_HOST_KEY is empty"
+E[OPI_TAILSCALE_IP]=$ula::1
+refused "OPI_TAILSCALE_IP is not a tailnet IPv4 address"
+
+# the edges of fd7a:115c:a1e0::/48, and spellings dilu-ssh or the shell could read as something else
+for v in "fd7a:115c:a1df:ffff::1" "fd7a:115c:a1e00::1" "$ula" "$ula:" "FD7A:115C:A1E0::1" "$ula::1%tailscale0" \
+	"$ula::1/128" "[$ula::1]" " $ula::1" "$ula::1 " "::ffff:$ip" "101.64.0.1" "$net.064.0.1" "$net.64.0.256" "$ip"$'\n'; do
+	t "job: no host key, address '$v' refused"
+	nokey "$v"
+	refused "OPI_SSH_HOST_KEY is unset and OPI_TAILSCALE_IP is not a Tailscale address"
+done
+t "job: with a host key the service range is still accepted"
+jreset
+E[OPI_TAILSCALE_IP]=$net.100.100.100
+jrun
+expect 0 "$good"
+called "key $key"
+t "job: no host key, a proxy is still refused"
+nokey "$ip"
+E[ALL_PROXY]=socks5://proxy-marker:1055
+refused "ALL_PROXY is set; the join is not in TUN mode"
+t "job: no host key, the user is still checked"
+nokey "$ip"
+E[OPI_SSH_USER]=-pi
+refused "OPI_SSH_USER is not a plain user name"
+t "job: no host key, the port is still checked"
+nokey "$ip"
+E[OPI_SSH_PORT]=65536
+refused "OPI_SSH_PORT is not a port number"
 
 t "job: device text is dropped"
 jreset
@@ -825,13 +873,25 @@ for v in '201 auth password authentication refused' '202 hostkey the server host
 	called CALL
 done
 
+# the two messages dilu-ssh added for a missing pin pass the filter too
+for v in '200 usage DILU_SSH_HOST_KEY is not set and --host is not a Tailscale address via tailscale0' \
+	'203 tunnel the connection to the host did not go through tailscale0'; do
+	read -r rc class msg <<<"$v"
+	t "job: no host key, exit $rc, $class"
+	nokey "$ip"
+	S_ssh= S_err="dilu-ssh: error[$class]: $msg" RC_ssh=$rc
+	jrun
+	expect 1 "dilu-ssh: error[$class]: $msg"$'\n'"$missing"$'\n'"opi-health: dilu-ssh exited $rc"
+	called CALL
+done
+
 t "golden: the lines that guard the joined job"
 for l in "    if: github.ref == 'refs/heads/main' && contains(fromJSON('[\"push\",\"schedule\",\"workflow_dispatch\"]'), github.event_name)" \
 	'    timeout-minutes: 5' '      group: opi-health' '      cancel-in-progress: false' \
 	'          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}' '          DILU_TAILNET: "1"' \
 	'          OPI_PROBE: ${{ inputs.probe }}' \
 	'        shell: dilu-env bash --noprofile --norc -euo pipefail {0}' \
-	'          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT?"'; do
+	'          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TAILSCALE_IP OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"'; do
 	found=0
 	for g in "${G[@]}"; do [[ $g != "$l" ]] || found=1; done
 	((found)) || bad "golden file lacks the line: $l"
@@ -852,6 +912,25 @@ if ((n)); then read -r -t 15 <> <(:) || true; fi
 CLEANUP
 run_block 2
 [[ $REPLY == "$cleanup" ]] || bad "cleanup text differs: $REPLY"
+
+t "one dilu-runner digest at every pin"
+# the golden copy counts only while its workflow exists, so a rollback can re-pin and stay green
+pins=(.github/workflows/*.yml README.md)
+[[ ! -f .github/workflows/opi-health.yml ]] || pins+=("$golden")
+re_pin='dilu-runner@sha256:([0-9a-f]*)'
+first=
+n=0
+for f in "${pins[@]}"; do
+	while IFS= read -r l || [[ -n $l ]]; do
+		[[ $l =~ $re_pin ]] || continue
+		d=${BASH_REMATCH[1]}
+		((n++))
+		((${#d} == 64)) || bad "$f: digest of ${#d} characters"
+		first=${first:-$d}
+		[[ $d == "$first" ]] || bad "$f pins $d, ${pins[0]} pins $first"
+	done <"$f"
+done
+((n > 1)) || bad "found $n dilu-runner pins"
 
 ((fail)) || echo "ok opi-health: field lines, patterns and read-only calls of $script, job block of $golden"
 exit "$fail"
