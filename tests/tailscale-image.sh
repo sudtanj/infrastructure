@@ -172,6 +172,7 @@ check_smoke() {
 		"--statedir|--statedir"
 		"--socket|--socket"
 		"non-root set refused|(--user|-u )"
+		"refused by the daemon, not by docker|access denied"
 		"version|${ts}version"
 		"ip -4|${ts}ip -4"
 		"status|${ts}status"
@@ -197,7 +198,7 @@ check_smoke() {
 		"tmpfs|--tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m"
 		"drop all capabilities|--cap-drop ALL"
 		"NET_ADMIN|--cap-add NET_ADMIN"
-		"with and without NET_RAW|NET_RAW"
+		"NET_RAW, as on the Pi|--cap-add NET_RAW"
 		"no-new-privileges|--security-opt no-new-privileges"
 		"TUN device|--device /dev/net/tun"
 		"memory limit|--memory 128m --memory-swap 128m"
@@ -265,10 +266,10 @@ fi
 read_file "$dir/entrypoint/main.go" || true
 read_file "$dir/README.md" || true
 
-omit='ace acme androidbin androiddns appconnectors aws bird cachenetmap capture clientupdate colorable completion
-completion_scripts conn25 dbus debug debugeventbus debugportmapper desktop_sessions dnsresolvecache drive
-flashappliance gro identityfederation iptables kube logtail netlog netstack networkmanager outboundproxy portlist
-posture qrcodes relayserver resolved serve ssh synology syspolicy systray taildrop tap tpm wakeonlan webbrowser
+omit='ace acme androidbin androiddns appconnectors aws bird cachenetmap capture cliconndiag clientupdate colorable completion
+completion_scripts conn25 dbus debug debugeventbus debugportmapper desktop_sessions dnsresolvecache doctor drive
+favorites flashappliance gro identityfederation iptables kube logtail netlog netstack networkmanager outboundproxy portlist
+posture qrcodes relayserver remoteconfig resolved serve serviceclientprefs ssh synology syslog syspolicy systray taildrop tap tpm wakeonlan webbrowser
 webclient'
 # parity table: features the Pi depends on
 keep='cli advertiseroutes advertiseexitnode dns peerapiserver unixsocketidentity health ipnbus tailnetlock
@@ -338,6 +339,7 @@ read_file "$dir/Dockerfile" && dockerfile=$REPLY
 at_limit "$dir/smoke.sh" unpacked 22000000 "$smoke"
 at_limit "$dir/smoke.sh" packed 9000000 "$smoke"
 at_limit "$dir/smoke.sh" rss 30720 "$smoke"
+[[ $smoke == *'[[ -n $rss ]] && ((rss <= 30720)) || fail'* ]] || add "$dir/smoke.sh" limit "an empty rss must fail"
 re='test "\$size" (-[a-z]+) ([0-9]+);'
 if [[ $dockerfile =~ $re ]]; then
 	op=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}

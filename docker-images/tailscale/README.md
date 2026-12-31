@@ -15,7 +15,7 @@ itself; other nodes are not affected.
 ```bash
 docker run -d --name tailscale --network host \
   --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
-  --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
+  --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --security-opt no-new-privileges \
   --device /dev/net/tun --memory 128m --memory-swap 128m -e GOMEMLIMIT=96MiB --pids-limit 64 \
   -v tailscale-state:/var/lib/tailscale -v /run/tailscale:/var/run/tailscale \
   -v "$PWD/tailscaled.json:/etc/tailscale/tailscaled.json:ro" \
@@ -27,13 +27,10 @@ writes nftables rules only; a host that filters with legacy iptables needs its o
 
 ## Change the version
 
-Set `TAILSCALE_VERSION` in `versions.env` and the same line in `tags`, then update `go.mod` and `go.sum` to
-match. `GO_VERSION`, `GOLANG_SHA256` and `DISTROLESS_SHA256` pin the builder and the base.
+Set `TAILSCALE_VERSION` in `versions.env` and the same line in `tags`, then update `go.mod` and `go.sum` with
+`go get tailscale.com/cmd/tailscaled@v<version> tailscale.com/cmd/featuretags@v<version>`, not `go mod tidy`. `GO_VERSION`, `GOLANG_SHA256` and `DISTROLESS_SHA256` pin the builder and the base.
 
 `smoke.sh` runs in CI against a throwaway headscale with a second node. The build fails over 17,000,000 bytes
 for the binary, 22,000,000 for the unpacked image and 9,000,000 compressed; the logged-out daemon may use
 30 MiB.
 The amd64 binary is compiled without inlining to meet the first limit.
-
-`NET_RAW` is not needed: `smoke.sh` passes without it. Without it `tailscaled` does not open its raw disco
-socket and receives disco messages on the UDP socket only.

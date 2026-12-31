@@ -191,12 +191,16 @@ jobs:
               ((REPLY == 1)) || return 1
             done
           }
+          declare -A arm_ids
+          while IFS== read -r name id; do
+            if [[ -n $name ]]; then arm_ids[$name]=$id; fi
+          done <"$RUNNER_TEMP/images/arm64.txt"
           while IFS== read -r name id; do
             ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
             if [[ -s docker-images/$name/platforms ]]; then
               push_image "$id" "$ref-amd64" || { failed=1; continue; }
               amd=$REPLY
-              push_image "$name:smoke-arm64" "$ref-arm64" || { failed=1; continue; }
+              push_image "${arm_ids[$name]}" "$ref-arm64" || { failed=1; continue; }
               arm=$REPLY
               docker buildx imagetools create -t "$ref" "docker.io/sudtanj/$name@$amd" "docker.io/sudtanj/$name@$arm" || { echo "::error::the manifest of $name was not created"; failed=1; continue; }
               two_platforms "$ref" "$amd" "$arm" || { echo "::error::the manifest of $name is not linux/amd64 plus linux/arm64"; failed=1; continue; }

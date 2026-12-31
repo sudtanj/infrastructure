@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Minimal Tailscale (specs/022-opi-tailscale): tailscaled and the CLI as one static binary built from source,
 # on distroless static. versions.env holds every version and digest. The builder runs on the build platform
 # and cross-compiles, and the last stage only copies, so arm64 needs no QEMU.

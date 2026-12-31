@@ -420,6 +420,7 @@ else
 	want_count 2 '^docker push ' "pushes"
 	want_count 1 "^docker push .*$repo:sha-$short-amd64\$" "the amd64 push"
 	want_count 1 "^docker push .*$repo:sha-$short-arm64\$" "the arm64 push"
+	want_count 1 "^docker tag $id_arm $repo:sha-$short-arm64\$" "the arm64 image is pushed by the verified ID"
 	want_count 1 "imagetools create .*-t $repo:sha-$short " "the sha manifest"
 	l=${CALLS[0]-}
 	[[ $l == *"$repo@$d_amd"* && $l == *"$repo@$d_arm"* ]] || bad "the manifest must be joined from both digests: $l"

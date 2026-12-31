@@ -54,10 +54,10 @@ The build keeps upstream's defaults and removes an explicit list:
 
 ```text
 featuretags --add=cli --remove=ace,acme,androidbin,androiddns,appconnectors,aws,bird,cachenetmap,capture,
-clientupdate,colorable,completion,completion_scripts,conn25,dbus,debug,debugeventbus,debugportmapper,
-desktop_sessions,dnsresolvecache,drive,flashappliance,gro,identityfederation,iptables,kube,logtail,netlog,
-netstack,networkmanager,outboundproxy,portlist,posture,qrcodes,relayserver,resolved,serve,ssh,synology,
-syspolicy,systray,taildrop,tap,tpm,wakeonlan,webbrowser,webclient
+cliconndiag,clientupdate,colorable,completion,completion_scripts,conn25,dbus,debug,debugeventbus,debugportmapper,
+desktop_sessions,dnsresolvecache,doctor,drive,favorites,flashappliance,gro,identityfederation,iptables,kube,logtail,netlog,
+netstack,networkmanager,outboundproxy,portlist,posture,qrcodes,relayserver,remoteconfig,resolved,serve,serviceclientprefs,
+ssh,synology,syslog,syspolicy,systray,taildrop,tap,tpm,wakeonlan,webbrowser,webclient
 ```
 
 (one argument, no line breaks). The list is closed under upstream's dependencies, so `featuretags` accepts it.
@@ -147,6 +147,8 @@ S1 and S2 run in parallel. S3 needs S2 merged, one publish and the first three o
 - Fail when `go version -m` shows the wrong `GOARCH`, tags, `CGO_ENABLED`, `-trimpath` or version, or when the binary exceeds 17,000,000 bytes. This runs for both platforms.
 - Final `ENV TS_NO_LOGS_NO_SUPPORT=true TS_DEBUG_FIREWALL_MODE=nftables HOME=/tmp XDG_CACHE_HOME=/tmp/.cache`.
 
+**amd64 size decision (S2)**: with inlining the amd64 binary is 17,858,720 bytes with every feature above removed, over the 17,000,000 cap. Fitting it meant also removing features such as the TLS fallback roots and system proxy support, so amd64 alone is compiled with `-gcflags=all=-l`: 16,826,528 bytes before the six later removals (`cliconndiag`, `doctor`, `favorites`, `remoteconfig`, `serviceclientprefs`, `syslog`), a margin of at least 173,472 bytes. arm64, which the Pi runs, keeps inlining.
+
 **Image workflow**:
 
 - `platforms` grammar: LF lines, each `linux/arm64`; anything else fails that image. `image-inputs.sh` validates it (`check_platforms_text`) and prints `platform linux/arm64`.
@@ -155,7 +157,7 @@ S1 and S2 run in parallel. S3 needs S2 merged, one publish and the first three o
 - `publish`, for a multi-platform image: push `sha-X-amd64` and `sha-X-arm64`; run `imagetools create -t name:sha-X name@sha256:A name@sha256:B`; require `imagetools inspect --raw` to list exactly two children, `linux/amd64` and `linux/arm64`. Extra tags are created from `name@sha256:<manifest>`, never pushed single-platform, under the existing head-of-`main` rule.
 - Record: after the checks pass, write `<version> sha256:<manifest> <GITHUB_SHA>` to an artifact `tailscale-digest` (30 days) and to the step summary.
 
-**Smoke** (`smoke.sh`, amd64): run the image with the Pi's flags: `--read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --security-opt no-new-privileges --device /dev/net/tun --memory 128m --memory-swap 128m -e GOMEMLIMIT=96MiB --pids-limit 64 --log-opt max-size=1m --log-opt max-file=1`. Control server: `headscale` pinned by digest with its embedded relay and an empty DERP URL list, so no public relay takes part. Second node: a stock `tailscale` image pinned by digest, on a private Docker network. Perform every row of the parity table, including the exact `--version` line. Check unpacked size at most 22,000,000 and `docker save | gzip` at most 9,000,000 (AC-001), resident memory at most 30 MiB after 60 s logged out, and a `docker export` listing with no shell, package manager or setuid file. Try the run without `NET_RAW`; drop it from FR-006 and S5 only when every check passes without it, and say which in the pull request.
+**Smoke** (`smoke.sh`, amd64): run the image with the Pi's flags: `--read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --security-opt no-new-privileges --device /dev/net/tun --memory 128m --memory-swap 128m -e GOMEMLIMIT=96MiB --pids-limit 64 --log-opt max-size=1m --log-opt max-file=1`. Control server: `headscale` pinned by digest with its embedded relay and an empty DERP URL list, so no public relay takes part. Second node: a stock `tailscale` image pinned by digest, on a private Docker network. Perform every row of the parity table, including the exact `--version` line. Check unpacked size at most 22,000,000 and `docker save | gzip` at most 9,000,000 (AC-001), resident memory at most 30 MiB after 60 s logged out, and a `docker export` listing with no shell, package manager or setuid file. S2 found that the checks also pass without `NET_RAW`; the owner keeps it (the Pi is behind CGNAT).
 
 **Tests**:
 
@@ -208,7 +210,7 @@ The job never merges, never calls a merge API and never edits `features.txt` or 
 
 **Goal**: an idempotent, self-reverting deploy script, proven with systemd and Docker.
 
-**Start from** `infrastructure-tools` `opi-init-tailscale-docker.sh`. Keep: host takeover, identity recovery, IP forwarding and `rp_filter`, the legacy iptables forward rules and unit, route approval, tags, IP pin, leftover removal, container flags (without `NET_RAW`, which S2 showed is not needed), log caps on SD, `OPI_TS_EXIT_NODE`, `OPI_TS_PORT`, and the `/usr/local/bin/tailscale` wrapper. Drop: `OPI_TS_ATTACH`, `OPI_TS_MIGRATE=0`, image and memory overrides, every message that prints node data.
+**Start from** `infrastructure-tools` `opi-init-tailscale-docker.sh`. Keep: host takeover, identity recovery, IP forwarding and `rp_filter`, the legacy iptables forward rules and unit, route approval, tags, IP pin, leftover removal, container flags, log caps on SD, `OPI_TS_EXIT_NODE`, `OPI_TS_PORT`, and the `/usr/local/bin/tailscale` wrapper. Drop: `OPI_TS_ATTACH`, `OPI_TS_MIGRATE=0`, image and memory overrides, every message that prints node data.
 
 **Modes**: `bash -s -- MODE [CHANGE_ID] CLIENT_ADDR`, `MODE` one of `check`, `apply`, `status`, `confirm`, `settings`, `ip`. Units run `run.sh change` and `run.sh rollback`.
 
@@ -401,7 +403,7 @@ Findings from the security review, applied above.
 - The OAuth secret reaches the Pi only for changing phases, and is deleted in every terminal state.
 - Bot pull requests cannot edit a Dockerfile or workflow (`scope`), once `scope` is a required check (owner action).
 - The pin comes from a publish run on `main`, checked against the registry.
-- The image runs as root with `NET_ADMIN` on the host network, by design. S2 dropped `NET_RAW`.
+- The image runs as root with `NET_ADMIN` and `NET_RAW` on the host network, by design.
 
 ## Rollback
 

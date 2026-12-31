@@ -3,10 +3,9 @@
 #   smoke.sh <image>
 # <image>-arm64 must be on the daemon too; it is only measured. The containers join a throwaway headscale with
 # its own relay on private Docker networks, so no real tailnet, public relay or credential takes part.
-# Needs jq, openssl and passwordless sudo for nsenter. The second argument is used by the script itself.
+# Needs jq, openssl and passwordless sudo for nsenter.
 set -euo pipefail
 img=${1:?usage: smoke.sh <image>}
-mode=${2:-full}
 dir=${BASH_SOURCE[0]%/*}
 hs_image=docker.io/headscale/headscale:0.29.9@sha256:283bc78297214ae91da36c90ac0ee71c81a98afc2d47e0f4bd1eecde049ae1c8
 peer_image=docker.io/tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
@@ -49,38 +48,35 @@ headscale() { timeout 30 docker exec "$hs" headscale "$@" </dev/null; }
 in_netns() { sudo nsenter -t "$(docker inspect -f '{{.State.Pid}}' "$1")" -n "${@:2}"; }
 listens_on() { [[ $(in_netns "$1" ss -Huln) == *":$2 "* ]]; }
 
-caps=(--cap-drop ALL --cap-add NET_ADMIN)
-[[ $mode == without-net-raw ]] || caps+=(--cap-add NET_RAW)
+caps=(--cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW)
 # the flags the Pi runs the container with; /var/lib/tailscale is its state volume
 run_flags=(--read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m --tmpfs /var/run:rw,noexec,nosuid,nodev,size=1m
 	-v /var/lib/tailscale "${caps[@]}" --security-opt no-new-privileges --device /dev/net/tun
 	--memory 128m --memory-swap 128m -e GOMEMLIMIT=96MiB --pids-limit 64 --log-opt max-size=1m --log-opt max-file=1)
 
-if [[ $mode == full ]]; then
-	out=$(docker run --rm --network none --cap-drop ALL --read-only "$img" --version </dev/null) || fail "--version failed"
-	[[ ${out%%$'\n'*} == "$ver" ]] || fail "--version reports ${out%%$'\n'*}, want $ver"
-	for name in tailscale tailscaled; do
-		out=$(docker run --rm --network none --cap-drop ALL --read-only --entrypoint "$name" "$img" --version </dev/null) ||
-			fail "$name --version failed"
-		[[ ${out%%$'\n'*} == "$ver" ]] || fail "$name reports ${out%%$'\n'*}, want $ver"
-	done
+out=$(docker run --rm --network none --cap-drop ALL --read-only "$img" --version </dev/null) || fail "--version failed"
+[[ ${out%%$'\n'*} == "$ver" ]] || fail "--version reports ${out%%$'\n'*}, want $ver"
+for name in tailscale tailscaled; do
+	out=$(docker run --rm --network none --cap-drop ALL --read-only --entrypoint "$name" "$img" --version </dev/null) ||
+		fail "$name --version failed"
+	[[ ${out%%$'\n'*} == "$ver" ]] || fail "$name reports ${out%%$'\n'*}, want $ver"
+done
 
-	for ref in "$img-arm64" "$img"; do
-		cid=$(docker create "$ref") || fail "docker create $ref failed"
-		docker export "$cid" >"$tmp/image.tar" || fail "docker export $ref failed"
-		docker rm "$cid" >/dev/null
-		unpacked=$(wc -c <"$tmp/image.tar")
-		packed=$(docker save "$ref" | gzip | wc -c)
-		tar -tvf "$tmp/image.tar" >"$tmp/list"
-		echo "size: $ref unpacked $unpacked bytes, compressed $packed bytes"
-		grep 'usr/local/bin/' "$tmp/list"
-		((unpacked <= 22000000)) || fail "$ref is over 22000000 bytes unpacked"
-		((packed <= 9000000)) || fail "$ref is over 9000000 bytes compressed"
-		! grep -E '[ /](sh|bash|dash|ash|zsh|busybox|apt|apt-get|apk|dpkg|rpm|yum|dnf)( -> .*)?$|\.so(\.[0-9]+)*( -> .*)?$' "$tmp/list" ||
-			fail "$ref holds a shell, a package manager or a shared library"
-		! grep -E '^-(..[sS]|.....[sS])' "$tmp/list" || fail "$ref holds a setuid or setgid file"
-	done
-fi
+for ref in "$img-arm64" "$img"; do
+	cid=$(docker create "$ref") || fail "docker create $ref failed"
+	docker export "$cid" >"$tmp/image.tar" || fail "docker export $ref failed"
+	docker rm "$cid" >/dev/null
+	unpacked=$(wc -c <"$tmp/image.tar")
+	packed=$(docker save "$ref" | gzip | wc -c)
+	tar -tvf "$tmp/image.tar" >"$tmp/list"
+	echo "size: $ref unpacked $unpacked bytes, compressed $packed bytes"
+	grep 'usr/local/bin/' "$tmp/list"
+	((unpacked <= 22000000)) || fail "$ref is over 22000000 bytes unpacked"
+	((packed <= 9000000)) || fail "$ref is over 9000000 bytes compressed"
+	! grep -E '[ /](sh|bash|dash|ash|zsh|busybox|apt|apt-get|apk|dpkg|rpm|yum|dnf)( -> .*)?$|\.so(\.[0-9]+)*( -> .*)?$' "$tmp/list" ||
+		fail "$ref holds a shell, a package manager or a shared library"
+	! grep -E '^-(..[sS]|.....[sS])' "$tmp/list" || fail "$ref holds a setuid or setgid file"
+done
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=headscale \
 	-addext subjectAltName=DNS:headscale -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null || fail "openssl failed"
@@ -142,14 +138,12 @@ join=(--network "$id" --add-host "headscale:$hs_ip" "${ca[@]}")
 
 # logged out: idle memory, then the login hint
 docker run -d --name "$idle" "${join[@]}" "${run_flags[@]}" "$img" --port=41600 >/dev/null || fail "the image did not start"
-if [[ $mode == full ]]; then
-	sleep 60
-	rss=""
-	while read -r key_name value _; do [[ $key_name != VmRSS: ]] || rss=$value; done \
-		<"/proc/$(docker inspect -f '{{.State.Pid}}' "$idle")/status"
-	echo "memory: logged out after 60 s: VmRSS $rss KiB, cgroup $(docker stats --no-stream --format '{{.MemUsage}}' "$idle")"
-	((rss <= 30720)) || fail "resident memory is over 30 MiB"
-fi
+sleep 60
+rss=""
+while read -r key_name value _; do [[ $key_name != VmRSS: ]] || rss=$value; done \
+	<"/proc/$(docker inspect -f '{{.State.Pid}}' "$idle")/status"
+echo "memory: logged out after 60 s: VmRSS $rss KiB, cgroup $(docker stats --no-stream --format '{{.MemUsage}}' "$idle")"
+[[ -n $rss ]] && ((rss <= 30720)) || fail "resident memory is over 30 MiB or could not be read"
 retry 30 listens_on "$idle" 41600 || fail "tailscaled does not listen on --port"
 timeout 20 docker exec "$idle" tailscale up --login-server="$login" </dev/null >"$tmp/up.log" 2>&1 || true
 grep -q "$login/" "$tmp/up.log" || fail "tailscale up printed no login URL within 20 s: $(<"$tmp/up.log")"
@@ -219,7 +213,8 @@ out=$(ts lock status) || fail "tailscale lock status failed"
 [[ $out == *"NOT enabled"* ]] || fail "lock status says: $out"
 ts netcheck --help >/dev/null 2>&1 || fail "netcheck --help failed"
 ts set --accept-routes=false || fail "set --accept-routes=false failed"
-! docker exec --user 65534 "$node" tailscale set --hostname=other </dev/null >/dev/null 2>&1 || fail "a non-root set was accepted"
+out=$(docker exec --user 65534 "$node" tailscale set --hostname=other </dev/null 2>&1) && fail "a non-root set was accepted"
+[[ ${out,,} == *"access denied"* ]] || fail "a non-root set failed for another reason: $out"
 [[ $(ts get hostname) == smoke-node ]] || fail "a non-root set changed the hostname"
 in_netns "$node" ip link show tailscale0 >/dev/null || fail "no tailscale0"
 rules=$(in_netns "$node" nft list ruleset) || fail "nft failed"
@@ -243,10 +238,4 @@ retry 30 resolves target.smoke "$target_ip" || fail "the exit node does not serv
 docker cp "$node:/etc/resolv.conf" "$tmp/resolv.after" || fail "cannot read /etc/resolv.conf"
 cmp -s "$tmp/resolv.before" "$tmp/resolv.after" || fail "/etc/resolv.conf changed"
 ! grep -q 100.100.100.100 "$tmp/resolv.after" || fail "/etc/resolv.conf points at MagicDNS"
-
-if [[ $mode == full ]]; then
-	# the Pi runs without NET_RAW (FR-006), so the checks must pass both ways
-	"$BASH" "${BASH_SOURCE[0]}" "$img" without-net-raw || fail "the checks fail without NET_RAW"
-	echo "NET_RAW: every check passed without it"
-fi
 echo "smoke: ok"
