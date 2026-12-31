@@ -4,9 +4,9 @@
 
 **Created**: 2026-12-31
 
-**Status**: Draft. Two owner questions block the workflow (see Open questions).
+**Status**: Draft. The owner answered both blocking questions on 2026-12-31. One choice stays open (see Owner decisions).
 
-**Input**: Owner decisions: build a minimal, hardened Tailscale image here; publish it as `docker.io/sudtanj/tailscale` for `linux/arm64` and `linux/amd64`; bring the idempotent Orange Pi init script into this repository; run it from a manual workflow over the tailnet; run nothing on the Pi until the owner says so.
+**Input**: Owner decisions: build a minimal, hardened Tailscale image here; publish it as `docker.io/sudtanj/tailscale` for `linux/arm64` and `linux/amd64`; bring the idempotent Orange Pi init script into this repository; run it from a manual workflow over the tailnet; run nothing on the Pi until the owner says so; keep every feature the source script relies on; stay on the latest upstream Tailscale release.
 
 ## Who and why
 
@@ -19,7 +19,7 @@ Evidence:
 - The script counts a takeover as done when the local daemon reports `Running`. That does not show that anyone can still reach the Pi over the tailnet.
 - This repository can read the Pi's health (spec 021) and has no way to deploy to it.
 
-**Announcement.** `sudtanj/tailscale` is now built here from Tailscale source with the unused features compiled out: one static binary, no shell, a read-only root filesystem and two capabilities. Start `opi-tailscale` from the Actions tab to check the Orange Pi, and choose `apply` to move it to the pinned image. If the Pi cannot be reached over the tailnet after the change, it puts the old setup back by itself.
+**Announcement.** `sudtanj/tailscale` is now built here from Tailscale source with the unused features compiled out: one static binary, no shell, a read-only root filesystem and two capabilities. A daily job proposes each new Tailscale release as a pull request. Start `opi-tailscale` from the Actions tab to check the Orange Pi, and choose `apply` to move it to the pinned image. If the Pi cannot be reached over the tailnet after the change, it puts the old setup back by itself.
 
 This is a hypothesis: a smaller image and a reviewed, self-reverting deploy are worth owning a source build. Success Criteria say how to measure it.
 
@@ -74,22 +74,22 @@ The owner dispatches `opi-tailscale` from `main`. No other event starts it.
 
 - **FR-001**: The build MUST compile Tailscale from a pinned release, with the module version and its checksums committed. Builder and any base image MUST be pinned by digest.
 - **FR-002**: The image MUST hold one static, stripped binary that answers as `tailscaled` and `tailscale`, the CA certificates, and at most one small static entrypoint. It MUST have no shell, libc, package manager or setuid file. It MUST NOT be packed with UPX, which trades memory for disk and needs writable executable pages.
-- **FR-003**: The build MUST start from upstream's minimal feature set and add back only what these need: tailnet connectivity including NAT traversal and relay, DNS, advertising an exit node, advertising subnet routes, OS routing with nftables, and the config file. The plan MUST list each added tag with its reason. The build MUST print the resulting feature list, and a test MUST compare it with a committed list, so that an upstream release that adds a feature fails CI.
+- **FR-003**: The build MUST start from upstream's minimal feature set and add back only what these need: tailnet connectivity including NAT traversal and relay, DNS, advertising an exit node, advertising subnet routes, OS routing with nftables, the config file, and every feature the source script, its compose file and entrypoint use (the parity table in plan.md). The plan MUST list each added tag with its reason. The build MUST print the resulting feature list, and a test MUST compare it with a committed list, so that an upstream release that adds a feature fails CI.
 - **FR-004**: Tailscale SSH, Taildrop, Taildrive, Serve, Funnel, web client, log upload, auto-update, on-disk netmap and DNS caches, port advertising, debug and capture, and userspace networking MUST be absent.
 - **FR-005**: The image MUST keep the current run contract: `--config=<file>`, `--port=<n>`, `TS_TAILSCALED_EXTRA_ARGS`, state in `/var/lib/tailscale`, socket in `/var/run/tailscale`.
 - **FR-006**: It MUST run with a read-only root filesystem, a small `/tmp` tmpfs, all capabilities dropped except `NET_ADMIN` and `NET_RAW`, `no-new-privileges` and the TUN device. It runs as root, which those capabilities need under Docker.
 
 **Publishing and updates**
 
-- **FR-007**: The shared image workflow MUST build and publish `linux/arm64` and `linux/amd64` under one manifest for this image. Other images MUST keep their current platforms and behaviour. The rules of spec 006 on secrets and on which job runs repository code stay. Spec 006 put multi-arch out of scope; this feature changes that for this image.
-- **FR-008**: Published tags MUST be `sha-<12>` and the Tailscale version. This repository MUST NOT push `latest`, so a host that pulls the old `latest` does not receive the new image.
-- **FR-009**: A weekly dependency pull request MUST propose new Tailscale releases and builder digests. No update reaches the Pi without a merged pull request and an owner-started run.
+- **FR-007**: The shared image workflow MUST build and publish `linux/arm64` and `linux/amd64` under one manifest for this image. Other images MUST keep their current platforms and behaviour. The rules of spec 006 on secrets and on which job runs repository code stay. arm64 MUST be cross-compiled on the existing runner without QEMU. Spec 006 put multi-arch out of scope; this feature changes that for this image.
+- **FR-008**: Published tags MUST be `sha-<12>` and the Tailscale version, each a two-platform manifest, plus the per-platform `sha-<12>-amd64` and `sha-<12>-arm64` it is joined from. This repository MUST NOT push `latest`, so a host that pulls the old `latest` does not receive the new image.
+- **FR-009**: A daily workflow MUST read the latest stable Tailscale release, verify the module against the Go checksum database, and open a pull request that moves the version, the Go toolchain image and the distroless digest. It MUST NOT merge it, run upstream code, or hold a secret. Once the image is published, it MUST open a second pull request that moves the Pi's image pin. No update reaches the Pi without a merged pull request and an owner-started run.
 
 **Init script** (`scripts/opi/`)
 
-- **FR-010**: The script MUST be adapted from `opi-init-tailscale-docker.sh`, keep its idempotence, host takeover, identity recovery, IP forwarding, firewall rules, route approval, tags and IP pin, and drop behaviour that only an interactive run needs. It MUST deploy the image by digest, committed in this repository. It MUST hold no address, name or other real identifier, examples included.
+- **FR-010**: The script MUST be adapted from `opi-init-tailscale-docker.sh`, keep its idempotence, host takeover, identity recovery, IP forwarding, firewall rules, route approval, tags and IP pin, and drop behaviour that only an interactive run needs. It MUST deploy the image by digest, committed in `scripts/opi/tailscale.image`. It MUST hold no address, name or other real identifier, examples included.
 - **FR-011**: It MUST have a `check` mode that writes nothing and an `apply` mode. `check` reports: preflight pass or fail, which change `apply` would make (none, take over host, replace container, change IP), and the deployed and target versions.
-- **FR-012**: `apply` MUST refuse before any change when: systemd or the TUN device is missing; Docker is unavailable; free disk is under 200 MB; the image cannot be pulled and is not on the Pi; the target version is older than the running one; a required value is malformed; or the Pi has no `sshd` that accepts password login, since the new image has no Tailscale SSH.
+- **FR-012**: `apply` MUST refuse before any change when: systemd or the TUN device is missing; Docker is unavailable; free disk is under 200 MB; the image cannot be pulled and is not on the Pi; the target version is older than the running one; a required value is malformed; the Pi has no `sshd` that accepts password login, since the new image has no Tailscale SSH; Tailnet Lock is on; or the extra arguments hold anything but `--port` and `--verbose`.
 - **FR-013**: Every printed line MUST come from a fixed set of messages with values that match fixed patterns. It MUST NOT print hostnames, tailnet names, addresses, routes, tags, user names, keys, API response bodies or container logs.
 
 **Keeping the way in**
@@ -103,11 +103,12 @@ The owner dispatches `opi-tailscale` from `main`. No other event starts it.
 
 **Workflow** (`.github/workflows/opi-tailscale.yml`)
 
-- **FR-020**: It MUST trigger on `workflow_dispatch` only, run from `main` only, and offer one input `mode` with `check` (default) and `apply`.
+- **FR-020**: It MUST trigger on `workflow_dispatch` only and offer one input `mode` with `check` (default) and `apply`. The job MUST carry `if: github.ref == 'refs/heads/main'`, and its first step MUST fail on any other ref or event. `tests/repo.sh` MUST assert both.
 - **FR-021**: It MUST follow `opi-health.yml`: digest-pinned `dilu-runner`, `DILU_TAILNET=1`, login through `dilu-ssh`, the same input validation, golden copies of workflow and script, and the cleanup step. It MUST share the `opi-health` concurrency group so a health check cannot run in parallel.
-- **FR-022**: Values MUST come from Bitwarden through `BWS_ACCESS_TOKEN` under these keys: `TAILSCALE_OAUTH_CLIENT_SECRET`, `OPI_TS_TAGS`, `OPI_TS_IP`, `OPI_TS_ROUTES`, `OPI_TS_HOSTNAME`, `OPI_TS_TAILSCALED_EXTRA_ARGS`, `OPI_SSH_USER`, `OPI_SSH_PASSWORD`, `OPI_TAILSCALE_IP`, plus the optional `OPI_SSH_PORT` and `OPI_SSH_HOST_KEY` of spec 021. Secrets MUST travel to the Pi on stdin, never as arguments, and any file holding one MUST be mode 600 and deleted when the change ends.
+- **FR-022**: Values MUST come from Bitwarden through `BWS_ACCESS_TOKEN` under these keys: `TAILSCALE_OAUTH_CLIENT_SECRET`, `OPI_TS_TAGS`, `OPI_TS_IP`, `OPI_TS_ROUTES`, `OPI_TS_HOSTNAME`, `OPI_TS_TAILSCALED_EXTRA_ARGS`, `OPI_SSH_USER`, `OPI_SSH_PASSWORD`, `OPI_TAILSCALE_IP`, plus the optional `OPI_SSH_PORT` and `OPI_SSH_HOST_KEY` of spec 021. The step sets `DILU_TAILNET_PASS_KEY=1`, a new opt-in in `dilu-env`, so the script receives the OAuth client secret the step joins with; this needs a new `dilu-runner` digest. Secrets MUST travel to the Pi on stdin, never as arguments, and any file holding one MUST be mode 600 and deleted when the change ends.
 - **FR-023**: The constitution and `tests/repo.sh` MUST be amended (2.2.0) to allow this second joined workflow and no other. README and CLAUDE.md change in the same pull request.
-- **FR-024**: No pull request, push, schedule, test or agent may run anything on the Pi. Only the owner dispatches, and only after they say the Pi may be touched.
+- **FR-024**: Pull request and push CI MUST only check: lint, unit tests, image build and smoke test, and stubbed script runs. It MUST NOT contact the Pi, and no schedule, test or agent may. Only a run the owner starts by hand on `main` may, and that run may use `sudo` through `apply`. Nobody dispatches the Pi workflow until the owner says so.
+- **FR-025**: The image MUST keep every subcommand, flag, variable, path and runtime behaviour the source script relies on. The smoke test MUST exercise each against the built binary.
 
 ### Key Entities
 
@@ -123,8 +124,8 @@ The owner dispatches `opi-tailscale` from `main`. No other event starts it.
 | AC-001 | WHEN either platform is built, THE SYSTEM SHALL produce a binary of at most 20 MB and an image of at most 22 MB unpacked and 9 MB compressed, and SHALL fail the build one byte over | CI |
 | AC-002 | WHEN the image runs logged out for 60 s on amd64, THE SYSTEM SHALL use at most 30 MiB resident memory | CI |
 | AC-003 | WHEN the Pi has been connected and idle for 10 minutes, THE SYSTEM SHALL use at most 40 MiB, and less than the image it replaced | Live |
-| AC-004 | WHEN the image is tested under QEMU for arm64, THE SYSTEM SHALL run both command names, report the pinned version and list exactly the committed features. WHEN any of these fails, THE SYSTEM SHALL publish nothing for this image | CI |
-| AC-005 | WHEN the amd64 image runs with the FR-006 restrictions against the test control server, THE SYSTEM SHALL pass the connectivity, DNS, subnet route and exit node checks of US1 | CI |
+| AC-004 | WHEN either platform is built, THE SYSTEM SHALL check the binary's architecture, version, static linking and exact feature tags; on amd64 it SHALL also run both command names. arm64 is not executed in CI; the Pi runs the image's `version` before any change. WHEN a check fails, THE SYSTEM SHALL publish nothing for this image | CI |
+| AC-005 | WHEN the amd64 image runs with the FR-006 restrictions against the test control server, THE SYSTEM SHALL pass the connectivity, subnet route and exit node checks of US1, and the second node SHALL resolve the image node's name and a test name through the exit node | CI |
 | AC-006 | WHEN the image is inspected, THE SYSTEM SHALL contain no shell, package manager, setuid file or FR-004 feature | CI |
 | AC-007 | WHEN a change to this folder merges, THE SYSTEM SHALL publish both platforms under the FR-008 tags, readable without login. WHEN one platform fails, THE SYSTEM SHALL publish no manifest | CI |
 | AC-008 | WHEN `check` runs, THE SYSTEM SHALL write no file, restart no service or container and call no API that changes the tailnet | Stub |
@@ -139,6 +140,10 @@ The owner dispatches `opi-tailscale` from `main`. No other event starts it.
 | AC-017 | WHEN the workflow differs from its golden copy, names another trigger or is joined by a third workflow, THE SYSTEM SHALL fail `tests/repo.sh` | CI fixtures |
 | AC-018 | WHEN a required Bitwarden key is missing or malformed, THE SYSTEM SHALL end red before connecting and name the key; WHEN an optional one is empty, THE SYSTEM SHALL use its default | Stub |
 | AC-019 | WHEN the owner first runs `apply`, THE SYSTEM SHALL keep the same node identity and address (unless `OPI_TS_IP` asks for another), with exit node and routes approved | Live |
+| AC-020 | WHEN the image is built, THE SYSTEM SHALL run each subcommand, flag and daemon mode of the parity table against it, and SHALL publish nothing when one fails | CI |
+| AC-021 | WHEN a newer stable release, Go patch or base digest exists, THE SYSTEM SHALL open or update one pull request; WHEN the published image differs from the Pi's pin, another. WHEN verification fails, THE SYSTEM SHALL push nothing and end red | Stub |
+| AC-022 | WHEN a joined step sets `DILU_TAILNET_PASS_KEY=1`, `dilu-env` SHALL pass the OAuth secret to the command, masked; without the flag it SHALL withhold it | dilu CI |
+| AC-023 | WHEN any event other than a dispatch on `main` occurs, THE SYSTEM SHALL start no step that contacts the Pi | CI fixtures |
 
 ## Edge Cases
 
@@ -149,6 +154,7 @@ The owner dispatches `opi-tailscale` from `main`. No other event starts it.
 | Power loss mid-change | On boot the unconfirmed change rolls back (FR-014). |
 | Tailscale API down or scope missing | A new login fails before the takeover. Tag, route and IP failures warn, and the confirmed container stays. |
 | Tags or policy change cuts CI off | No confirmation arrives, so the script restores what it changed, tags included. |
+| Tailnet Lock is on | `check` fails and `apply` changes nothing. |
 | Node removed from the admin console | The script recovers the saved identity, else logs in as a new node with a one-off key, as today. |
 | `infrastructure-tools` deploys at the same time | The two can undo each other. Owner action 2 removes it. |
 | Host has Serve or Tailscale SSH settings in its state | `check` reports that they will stop working. |
@@ -160,26 +166,27 @@ The owner dispatches `opi-tailscale` from `main`. No other event starts it.
 - **SC-001**: Image at or under the AC-001 limits, and smaller than the image it replaces.
 - **SC-002**: Idle memory on the Pi at least 20% below the current image, both measured the same way before and after the first `apply`. If it is not, the owner reconsiders building from source.
 - **SC-003**: In the 90 days after the first `apply`, zero cases where the owner needs console or LAN access to get the Pi back.
-- **SC-004**: Each Tailscale security release reaches a published image within 7 days.
+- **SC-004**: Each Tailscale security release reaches a published image within 7 days. Automated delay is at most about 49 hours; the rest is the owner's two merges. It reaches the Pi at the owner's next `apply`.
 - **SC-005**: A read of the logs of the first 5 runs finds no address, name, account or key.
 
 ## Non-goals
 
-- Dropping or adding Tailscale features beyond FR-003 and FR-004.
+- Tailscale features beyond FR-003, FR-004 and FR-025.
 - Accepting routes or tailnet DNS on the Pi. Both stay off, as today.
 - Other devices, other architectures, a `latest` tag, image signing.
-- Scheduled or automatic deploys, Compose files, a `tailscale` shell inside the image.
+- Scheduled or automatic deploys to the Pi, Compose files, a shell inside the image.
 - Changes to `infrastructure-tools` or to the GCP VM's Tailscale.
 
 ## Risks
 
-- **Root on the Pi from any pull request.** Spec 021 records that any pull request from this repository can read `BWS_ACCESS_TOKEN`. `apply` needs `sudo`, so that reader gains root on a home device and holds an OAuth client that can edit devices and routes. The owner accepted a smaller version of this risk for an unprivileged account. They have not accepted this one.
+- **Root on the Pi.** Spec 021 records that a branch in this repository can read `BWS_ACCESS_TOKEN`. The `main` guard stops mistakes, not a person who can push a branch: they gain `sudo` on a home device and an OAuth client that can edit devices and routes. The owner accepted `apply` through CI on 2026-12-31.
 - **Minimal builds break in quiet ways.** Upstream's minimal preset drops DNS, routes and exit nodes, and one reported bug leaves `tailscale up` doing nothing when the notification bus is omitted (tailscale issue 20709). AC-005 guards this; upstream tests these combinations less than its default build.
 - **The test control server is not Tailscale's.** AC-005 can pass while the real control plane behaves differently. AC-019 is the check.
-- **QEMU cannot prove arm64 networking.** QEMU user mode supports TUN and netlink in part, so arm64 networking is first proven on the Pi. A native arm64 runner would close this gap.
-- **Testing the script.** `dilu-runner` has no coreutils and the source script uses many. The plan must choose between bash builtins, stubs for each tool, and a constitution exception.
+- **CI does not execute arm64.** It is cross-compiled and inspected; it first runs on the Pi, before any change.
+- **Testing the script.** `dilu-runner` has no coreutils. The script routes every device command through `io_*` functions that tests replace.
 - **Legacy iptables.** The image writes nftables rules only. The script's host rules remain necessary for exit node traffic.
-- **Upstream rebuild cost.** Two source builds add CI time; Constitution VII asks for a build cache, which the image jobs forbid today.
+- **Upstream rebuild cost.** Two uncached source builds add CI time to changes in this image folder.
+- **MagicDNS on the Pi.** Without netstack, `100.100.100.100` does not answer on the Pi itself. The Pi never points there (`acceptDNS` is off).
 
 ## Assumptions
 
@@ -190,14 +197,22 @@ The owner dispatches `opi-tailscale` from `main`. No other event starts it.
 - Feature number 022 is free on `origin/main`. Check before committing.
 - The size and memory limits are targets drawn from third-party figures: a stock 1.104 daemon near 28 MB and a router-capable combined build near 16 MB on arm64 (v1.106.3). The plan measures first and may tighten them. Loosening one needs the owner.
 
-## Open questions for the owner
+## Owner decisions (2026-12-31)
 
-1. **The script cannot get the OAuth secret under today's rules.** In a joined step `dilu-env` uses `TAILSCALE_OAUTH_CLIENT_SECRET` to join and hides it from the command. Options: (a) a second OAuth client for the Pi under a new key, `OPI_TS_OAUTH_CLIENT_SECRET`, with `auth_keys`, `devices:core` and `devices:routes`, owning only the Pi's tags (recommended: CI's client needs less, and each can be revoked alone); (b) the same secret stored a second time under that key; (c) a change in dilu that passes it through.
-2. **`apply` needs root.** Spec 021 told you to keep the SSH account unprivileged. Options: (a) give `OPI_SSH_USER` `sudo` and accept that a pull request from this repository can reach root on the Pi; (b) keep it unprivileged and run `apply` by hand on the Pi, with CI running `check` only (recommended until the token is out of pull requests' reach); (c) put the admin login behind a token only `main` can read, which replaces your single shared token decision.
+1. **OAuth secret**: change dilu so `dilu-env` passes it to the command, opt-in. No second Bitwarden key.
+2. **Pi access**: pull request and push CI only check. Only a run the owner starts on `main` may touch the Pi, and it may use `sudo`.
+3. **No dispatch** of the Pi workflow until the owner says so.
+4. **Parity**: the image supports everything the source script relies on.
+5. **Updates**: the image follows the latest upstream release automatically, by pull request.
+
+### Still open
+
+How the Pi takes a new image: by the manual workflow (recommended, and what the plan builds), or by a timer on the Pi. A timer has no outside confirmation, so its rollback cannot tell that the Pi became unreachable. See plan.md.
 
 ## Owner actions
 
-1. Answer the two questions.
+1. Choose how the Pi takes new images, or accept the recommendation.
 2. Stop `infrastructure-tools` publishing `sudtanj/tailscale` and deploying it to the Pi.
 3. Check that the Tailscale policy lets `tag:ci` reach SSH on both the current and the requested address.
-4. Have console or LAN access ready for the first `apply`, then say when the Pi may be touched.
+4. Give the CI OAuth client `auth_keys`, `devices:core` and `devices:routes`, owning `tag:ci` and the Pi's tags.
+5. Have console or LAN access ready for the first `apply`, then say when the Pi may be touched.
