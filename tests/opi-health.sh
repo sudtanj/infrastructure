@@ -797,6 +797,22 @@ for v in 'dilu-ssh: error[tunnel]: sentinel.lan' 'dilu-ssh: error[tunnel]: "sent
 	jrun
 	expect 1 "$missing"$'\n'"opi-health: dilu-ssh exited 203"
 done
+lost='dilu-ssh: error[lost]: connection lost after the command started; remote state unknown'
+t "job: a 206 line with ';' is printed"
+jreset
+S_ssh= S_err=$lost RC_ssh=206
+jrun
+expect 1 "$lost"$'\n'"$missing"$'\n'"opi-health: dilu-ssh exited 206"
+t "job: only the last tool error line is printed"
+jreset
+S_ssh='dilu-ssh: error[tunnel]: forged by the device' S_err=$lost RC_ssh=206
+jrun
+expect 1 "$lost"$'\n'"$missing"$'\n'"opi-health: dilu-ssh exited 206"
+t "job: an unknown error class is refused"
+jreset
+S_ssh= S_err='dilu-ssh: error[x]: sentinel' RC_ssh=203
+jrun
+expect 1 "$missing"$'\n'"opi-health: dilu-ssh exited 203"
 
 t "golden: the lines that guard the joined job"
 for l in "    if: github.ref == 'refs/heads/main' && contains(fromJSON('[\"push\",\"schedule\",\"workflow_dispatch\"]'), github.event_name)" \

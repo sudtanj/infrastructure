@@ -251,9 +251,9 @@ To run it:
 
 A failed check, a missing field or a `dilu-ssh` failure ends the step with 1 and prints
 `opi-health: dilu-ssh exited N` when the login or script failed. A `probe` run exits with the `dilu-ssh`
-status itself. `N` is 124 (the script passed 60 s) or `dilu-ssh`'s 200 to 207: 200 usage, 201 password
+status itself. `N` is 124 (the script passed 60 s), 137 (`timeout` killed it), 127 (no `timeout` on the Pi), 128+N (a signal) or `dilu-ssh`'s 200 to 207: 200 usage, 201 password
 refused, 202 host key differs from the pin, 203 could not connect, 204 SSH handshake or exec, 205 no
-status, 206 connection lost, 207 bug. Exits 64 to 70 come from `dilu-env` (69: the tailnet join failed).
+status, 206 connection lost, 207 bug. Exits 64 to 70 come from `dilu-env` (69: the tailnet join or the Loki push failed).
 
 **Owner setup**, before the first run, together with the owner setup in the
 [dilu README](https://github.com/sudtanj/dilu#owner-setup):

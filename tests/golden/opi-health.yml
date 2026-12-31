@@ -61,10 +61,12 @@ jobs:
           rc=0
           wait "$pid" || rc=$?
           if ((rc >= 200 && rc <= 207)); then
-            re='^dilu-ssh: error\[[a-z]+\]: [A-Za-z0-9_ -]{1,100}$'
+            re='^dilu-ssh: error\[(usage|auth|hostkey|tunnel|ssh|status|lost|internal)\]: [A-Za-z0-9_ ,;-]{1,100}$'
+            err=
             while IFS= read -r line; do
-              if [[ $line =~ $re ]]; then echo "$line"; fi
+              if [[ $line =~ $re ]]; then err=$line; fi
             done <<<"$out"
+            [[ -z $err ]] || echo "$err"
           fi
           if [[ $cmd == true ]]; then
             echo "opi-health: probe, dilu-ssh exit $rc"
