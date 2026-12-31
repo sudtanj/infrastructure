@@ -94,7 +94,7 @@ branchf=$fx/branch
 commitf=$fx/committed
 mergef=$fx/merged
 rawf=$fx/raw
-trap 'command -v rm >/dev/null && rm -f "$fx"/* "$tree"/* "$scratch"/*' EXIT
+trap 'command -v rm >/dev/null && rm -f "$fx"/* "$tree"/* "$scratch"/* "$fx"/../repo/docker-images/tailscale/* "$fx"/../repo/scripts/opi/*' EXIT
 : >"$mergef"
 : >"$rawf"
 
@@ -157,6 +157,8 @@ slurp "$calls" got
 reg_real latest >/dev/null || bad "failed without a repository"
 slurp "$calls" got
 [[ $got == *"/v2/sudtanj/feiyi/manifests/latest"* ]] || bad "the default repository must stay sudtanj/feiyi: $got"
+
+real_record=$(declare -f io_image_record)
 
 # --- never merges: text of the script and the workflow --------------------------------------------------------
 t "plan S3 no merge in the script or the workflow"
@@ -244,12 +246,17 @@ io_go_get() {
 		echo 'verifying module: checksum mismatch' >&2
 		return "$GG_RC"
 	}
-	local v=${3#v}
+	local v=${3#v} start=""
+	slurp "$4/go.mod" start
+	printf '%s' "$start" >"$fx/start-mod"
+	slurp "$4/go.sum" start
+	printf '%s' "$start" >"$fx/start-sum"
 	if [[ -n $GG_MOD ]]; then printf '%s\n' "$GG_MOD" >"$4/go.mod"; else mk_mod "$v" >"$4/go.mod"; fi
-	mk_sum "$v" >"$4/go.sum"
+	if ((GG_NOSUM)); then : >"$4/go.sum"; else mk_sum "$v" >"$4/go.sum"; fi
 }
 io_branch_sha() {
 	log "io_branch_sha $1"
+	((BSHA_RC)) && return "$BSHA_RC"
 	[[ -z ${BSHA[$1]:-} ]] || printf '%s\n' "${BSHA[$1]}"
 }
 io_branch_switch() {
@@ -257,9 +264,11 @@ io_branch_switch() {
 	restore_main
 	printf '%s' "$1" >"$branchf"
 	: >"$commitf"
+	return "$SWITCH_RC"
 }
 io_branch_paths() {
 	log "io_branch_paths"
+	((PATHS_NONE)) && return 0
 	local f now
 	for f in versions.env go.mod go.sum tags features.txt Dockerfile; do
 		slurp "$tree/$f" now
@@ -288,6 +297,7 @@ io_branch_commit() {
 	slurp "$pinf" v
 	printf '%s' "$v" >"$fx/c-$b-pin"
 	printf '1' >"$commitf"
+	return "$COMMIT_RC"
 }
 io_git_head_sha() {
 	log "io_git_head_sha"
@@ -331,6 +341,7 @@ io_registry_digest() {
 }
 io_gh_dispatch() {
 	log "io_gh_dispatch $*"
+	[[ -z $DISPATCH_FAIL || "$1 $2" != "$DISPATCH_FAIL" ]]
 }
 
 declare -A BSHA=() PRS=() REC=()
@@ -345,7 +356,9 @@ world() {
 	UPMOD=$'module tailscale.com\n\ngo 1.27.4'
 	GOVERS=$'1.27.5\n1.27.4\n1.26.9'
 	GOD=sha256:$GOH GOD_RC=0 DLD=sha256:$DLH DLD_RC=0
-	GG_RC=0 GG_MOD="" PATHS_EXTRA="" PUSH_RC=0 LIST_RC=0 CREATE_RC=0
+	GG_RC=0 GG_MOD="" GG_NOSUM=0 PATHS_EXTRA="" PATHS_NONE=0 PUSH_RC=0 LIST_RC=0 CREATE_RC=0
+	SWITCH_RC=0 BSHA_RC=0 COMMIT_RC=0 DISPATCH_FAIL="" BREAK=""
+	M_MOD=$(mk_mod 1.106.7)$'\n' M_SUM=$(mk_sum 1.106.7)$'\n' M_TAGS=$'1.106.7\n'
 	RUNS="100 push completed success $RUNSHA" RUNS_RC=0 RECORD_RC=0 SHA_RC=0 VTAG_RC=0 SHA_DIG=$DIG
 	BSHA=() PRS=()
 	REC=([100]="$(rec 1.106.7 "$DIG" "$RUNSHA")")
@@ -364,6 +377,10 @@ run() {
 	local f
 	for f in "$fx"/c-* "$scratch"/go.mod "$scratch"/go.sum; do [[ -f $f ]] && : >"$f"; done
 	restore_main
+	[[ -z $BREAK ]] || eval "$BREAK"
+	# a leftover in the scratch folder must not reach go get
+	printf 'require stale v1.0.0\n' >"$scratch/go.mod"
+	printf 'stale h1:x=\n' >"$scratch/go.sum"
 	(
 		export REPO=$REPO_NAME GITHUB_SHA=$MAIN GITHUB_STEP_SUMMARY=$summary WORK=$scratch LC_ALL=C
 		export TAILSCALE_DIR=$tree PIN_FILE=$PINFILE
@@ -940,6 +957,362 @@ green
 count io_pr_create 1
 no "io_branch_push $IB"
 [[ ! -e $fx/no-such-pin ]] || bad "the job must not create the pin file"
+
+# =============================================================================================================
+# failure branches
+# =============================================================================================================
+t "plan S3 step 3: go get starts from the module line and upstream's go line only, with an empty go.sum"
+world
+newrel
+UPMOD=$'module tailscale.com\n\ngo 1.27.3\n\nrequire x.example/y v1.0.0'
+run
+green
+slurp "$fx/start-mod" got
+[[ $got == $'module github.com/sudtanj/infrastructure/docker-images/tailscale\n\ngo 1.27.3\n' ]] || bad "starting go.mod is $(printf '%q' "$got")"
+slurp "$fx/start-sum" got
+[[ -z $got ]] || bad "starting go.sum is $(printf '%q' "$got")"
+
+t "AC-021 a two-part go line means patch 0, and the starting go.mod keeps upstream's spelling"
+world
+UPMOD=$'module tailscale.com\n\ngo 1.28'
+GOVERS=$'1.27.9\n1.28.0'
+run
+green
+has "io_golang_digest 1.28.0"
+slurp "$fx/start-mod" got
+[[ $got == *$'\ngo 1.28\n' ]] || bad "starting go.mod is $(printf '%q' "$got")"
+
+for f in M_TAGS M_MOD M_SUM; do
+	t "AC-021 only $f differs from what the pinned version yields: a pull request"
+	world
+	if [[ $f == M_MOD ]]; then M_MOD=$(mk_mod 1.1.1)$'\n'; else printf -v "$f" '%s' $'1.1.1\n'; fi
+	run
+	green
+	count "io_branch_push $VB" 1
+done
+
+t "AC-021 a failed version step leaves the pin step alone"
+world
+stalepin
+REL_RC=1
+run
+red
+no io_image_runs
+no io_registry_digest
+
+for how in 'printf "GO_VERSION=1\n" >"$tree/versions.env"' 'printf "TAILSCALE_VERSION=1.106.7;x\n" >"$tree/versions.env"' \
+	'printf "go 1.27.4\n" >"$tree/go.mod"'; do
+	t "AC-021 broken file on main ($how) is red and runs no go get"
+	world
+	newrel
+	BREAK=$how
+	run
+	red
+	no io_go_get
+	nothing_pushed
+done
+
+t "AC-021 go get leaving an empty go.sum is red"
+world
+newrel
+GG_NOSUM=1
+run
+red
+nothing_pushed
+
+t "AC-021 no changed path after writing the files is red"
+world
+newrel
+PATHS_NONE=1
+run
+red
+no io_branch_commit
+nothing_pushed
+
+# the last is owned by the version branch, not by the pin branch
+for p in docker-images/tailscale/go tailscale/tags docker-images/tailscale/versions.env; do
+	t "invariant 11 the pin branch refuses the extra path $p"
+	world
+	stalepin
+	PATHS_EXTRA=$p
+	run
+	red
+	no io_branch_commit
+	nothing_pushed
+done
+t "invariant 11 a substring of an owned path is not an owned path"
+world
+newrel
+PATHS_EXTRA=docker-images/tailscale/go
+run
+red
+nothing_pushed
+
+for v in SWITCH_RC COMMIT_RC BSHA_RC; do
+	for step in newrel stalepin; do
+		t "AC-021 $v fails ($step): red, nothing pushed"
+		world
+		$step
+		printf -v "$v" 1
+		run
+		red
+		nothing_pushed
+	done
+done
+
+for d in "ci.yml $VB" "docker-images.yml $VB"; do
+	t "AC-021 a failed dispatch ($d) is red"
+	world
+	newrel
+	DISPATCH_FAIL=$d
+	run
+	red
+done
+t "AC-021 a failed dispatch of the pin checks is red"
+world
+stalepin
+DISPATCH_FAIL="ci.yml $IB"
+run
+red
+t "AC-021 a failed publish dispatch on main is red"
+world
+stalepin
+VTAG_RC=4
+DISPATCH_FAIL="docker-images.yml main"
+run
+red
+
+t "AC-021 an author that only starts like the bot is not our pull request"
+world
+newrel
+PRS[$VB]="5 0 ${BOT}-x $NEW"
+run
+green
+count io_pr_create 1
+
+for r in "100 push completed failure $RUNSHA" "100 schedule completed success $RUNSHA" "100 push completed cancelled $RUNSHA"; do
+	t "AC-032 the run '${r% *}' is never a source of the pin"
+	world
+	stalepin
+	RUNS=$r
+	run
+	green
+	no io_image_record
+	nothing_pushed
+done
+
+# --- the real io_image_record, gh replaced -------------------------------------------------------------------
+rec_real() ( # COUNT_OUTPUT|fail [download rc]
+	count_out=$1 dl=${2:-0}
+	io_gh() {
+		printf 'gh %s\n' "$*" >>"$calls"
+		if [[ $1 == api ]]; then
+			[[ $count_out != fail ]] && printf '%s\n' "$count_out"
+		else
+			((dl == 0)) && printf 'the record\n' >"${!#}/tailscale-digest"
+		fi
+	}
+	mktemp() { printf '%s\n' "$scratch"; }
+	rm() { :; }
+	REPO=$REPO_NAME
+	eval "$real_record"
+	io_image_record 42
+)
+t "AC-032 io_image_record: no live artifact is exit 4, without a download"
+: >"$calls"
+rec_real 0 >/dev/null 2>&1
+rc=$?
+slurp "$calls" got
+((rc == 4)) || bad "exit $rc, want 4"
+[[ $got == *"actions/runs/42/artifacts"* && $got == *tailscale-digest* && $got == *".expired | not"* && $got != *"run download"* ]] || bad "calls: $got"
+t "AC-032 io_image_record: prints the record of the named artifact of that run"
+: >"$calls"
+out=$(rec_real 1)
+rc=$?
+slurp "$calls" got
+[[ $rc == 0 && $out == 'the record' ]] || bad "exit $rc, printed $(printf '%q' "$out")"
+[[ $got == *"gh run download 42 --repo $REPO_NAME --name tailscale-digest --dir $scratch"* ]] || bad "calls: $got"
+t "AC-032 io_image_record: an API or download failure is exit 1, not 4"
+rec_real fail >/dev/null 2>&1
+rc=$?
+((rc == 1)) || bad "API failure: exit $rc"
+: >"$scratch/tailscale-digest"
+rec_real 1 1 >/dev/null 2>&1
+rc=$?
+((rc == 1)) || bad "download failure: exit $rc"
+
+# =============================================================================================================
+# simulation: the workflow's run block starts the real script as a process with the job's environment (no
+# TAILSCALE_DIR or PIN_FILE). git, gh, docker, curl and jq are exported functions that record their arguments, so
+# every real io_* wrapper runs.
+# =============================================================================================================
+root=$PWD
+repo=$root/tests/fixtures/tailscale-bump/repo
+e2e_log=$fx/e2e.log
+block="" found=0 in_run=0
+while IFS= read -r line; do
+	if ((in_run)); then
+		[[ $line == '          '* ]] || break
+		block+="${line:10}"$'\n'
+	elif [[ $line == '      - name: Propose the bumps' ]]; then
+		found=1
+	elif ((found)) && [[ $line == '        run: |' ]]; then
+		in_run=1
+	fi
+done <"$workflow"
+t "sim: the run block of the workflow"
+[[ $block == $'mkdir -p "$WORK"\nscripts/ci/tailscale-bump.sh\n' ]] || bad "unexpected run block: $(printf '%q' "$block")"
+
+e2e_main() {
+	printf '%s' "$M_ENV" >"$repo/docker-images/tailscale/versions.env"
+	printf '%s' "$M_MOD" >"$repo/docker-images/tailscale/go.mod"
+	printf '%s' "$M_SUM" >"$repo/docker-images/tailscale/go.sum"
+	printf '%s' "$M_TAGS" >"$repo/docker-images/tailscale/tags"
+	printf '%s' "$M_PIN" >"$repo/scripts/opi/tailscale.image"
+}
+e2e() ( # CURL_FAIL names a URL part whose fetch fails
+	say() { printf '%s\n' "$*" >>"$e2e_log"; }
+	mkdir() { say "mkdir $*"; }
+	timeout() {
+		say "timeout $1 $2"
+		shift
+		"$@"
+	}
+	mktemp() { printf '%s\n' "$scratch"; }
+	rm() { :; }
+	jq() {
+		local x
+		while IFS= read -r x; do :; done
+		case $2 in
+		'.token // empty') echo tok ;;
+		'.[] | select(.stable) | .version | ltrimstr("go")') printf '1.27.4\n1.27.6\n' ;;
+		*) say "jq unexpected $*" ;;
+		esac
+	}
+	curl() {
+		local url=${!#}
+		say "curl $url"
+		[[ -z $CURL_FAIL || $url != *"$CURL_FAIL"* ]] || return 22
+		case $url in
+		https://proxy.golang.org/tailscale.com/@v/v1.108.0.mod) printf 'module tailscale.com\n\ngo 1.27.4\n' ;;
+		https://registry-1.docker.io/v2/sudtanj/tailscale/manifests/*) printf '200 %s' "$DIG" ;;
+		*) echo '{}' ;;
+		esac
+	}
+	docker() {
+		say "docker $*"
+		if [[ $1 == buildx ]]; then
+			if [[ $4 == golang:* ]]; then echo "sha256:$GOH"; else echo "sha256:$DLH"; fi
+			return
+		fi
+		local a src="" m=""
+		for a; do [[ $a == *:/src ]] && src=${a%:/src}; done
+		IFS= read -r -d '' m <"$src/go.mod"
+		printf '%srequire tailscale.com v1.108.0 // indirect\n' "$m" >"$src/go.mod"
+		mk_sum 1.108.0 >"$src/go.sum"
+	}
+	gh() {
+		say "gh[${GH_TOKEN-unset}] $*"
+		case "$1 $2" in
+		"api repos/tailscale/tailscale/releases/latest") echo '0 0 v1.108.0' ;;
+		"api repos/$REPO/actions/workflows/docker-images.yml/runs"*) echo "100 push completed success $RUNSHA" ;;
+		"api repos/$REPO/actions/runs/100/artifacts"*) echo 1 ;;
+		"run download") rec 1.106.7 "$DIG" "$RUNSHA" >"${!#}/tailscale-digest" ;;
+		esac
+	}
+	git() {
+		if [[ $1 == diff ]]; then
+			[[ $* == 'diff --name-only main' ]] || return 2
+			local f branch=""
+			IFS= read -r -d '' branch <"$fx/branch"
+			if [[ $branch == "$IB" ]]; then
+				echo scripts/opi/tailscale.image
+			else
+				for f in versions.env go.mod go.sum tags; do echo "docker-images/tailscale/$f"; done
+			fi
+			return 0
+		fi
+		say "git $*"
+		[[ $1 != "$GIT_FAIL" ]] || return 128
+		if [[ $1 == switch ]]; then
+			e2e_main
+			printf '%s' "$4" >"$fx/branch"
+		fi
+	}
+	export -f say mkdir timeout mktemp rm jq curl docker gh git e2e_main mk_sum rec
+	export e2e_log fx repo scratch CURL_FAIL GIT_FAIL DIG GOH DLH RUNSHA IB M_ENV M_MOD M_SUM M_TAGS M_PIN
+	unset TAILSCALE_DIR PIN_FILE
+	export GH_TOKEN=job-token REPO=$REPO_NAME WORK=$scratch GITHUB_SHA=$MAIN GITHUB_STEP_SUMMARY=$summary
+	cd "$repo" || exit 9
+	PATH=
+	"$BASH" -e -c "${block/scripts\/ci\/tailscale-bump.sh/\"\$BASH\" \'$root/$script\'}"
+)
+e2e_run() {
+	: >"$e2e_log"
+	: >"$fx/branch"
+	: >"$summary"
+	: >"$scratch/go.mod"
+	: >"$scratch/go.sum"
+	: >"$scratch/tailscale-digest"
+	e2e_main
+	e2e >"$outf" 2>"$errf"
+	rc=$?
+	slurp "$outf" sout
+	slurp "$errf" serr
+	slurp "$e2e_log" cl
+}
+
+t "sim: a new release and a stale pin, both proposed through the real wrappers"
+world
+stalepin
+CURL_FAIL="" GIT_FAIL=""
+e2e_run
+green
+# gh runs these --jq programs itself, so the fake cannot evaluate them: pin their text
+q='\(if .isDraft then 1 else 0 end)'
+q=${q/isDraft/draft}
+has "gh[job-token] api repos/tailscale/tailscale/releases/latest --jq \"$q \\(if .prerelease then 1 else 0 end) \\(.tag_name)\""
+has "gh[job-token] pr list --repo $REPO_NAME --head $VB --state open --json number,isCrossRepository,author,headRefOid --jq .[] | \"\\(.number) \\(if .isCrossRepository then 1 else 0 end) \\(.author.login) \\(.headRefOid)\""
+has "gh[job-token] api repos/$REPO_NAME/actions/workflows/docker-images.yml/runs?branch=main&per_page=100 --jq .workflow_runs[] | \"\\(.id) \\(.event) \\(.status) \\(.conclusion // \"-\") \\(.head_sha)\""
+[[ -z $serr ]] || bad "stderr: $serr"
+has "mkdir -p $scratch"
+has "timeout 600 docker"
+has "docker run --rm --cap-drop ALL --security-opt no-new-privileges --user $UID:${GROUPS[0]} -v $scratch:/src -w /src -e HOME=/tmp -e CGO_ENABLED=0 -e GOTOOLCHAIN=local -e GOPROXY=https://proxy.golang.org -e GOSUMDB=sum.golang.org golang:1.27.6-alpine@sha256:$GOH go get -tool tailscale.com/cmd/tailscaled@v1.108.0 tailscale.com/cmd/featuretags@v1.108.0"
+has "docker buildx imagetools inspect golang:1.27.6-alpine --format {{.Manifest.Digest}}"
+has "docker buildx imagetools inspect gcr.io/distroless/static-debian13 --format {{.Manifest.Digest}}"
+has "curl https://go.dev/dl/?mode=json"
+for b in "$VB" "$IB"; do
+	has "git switch --quiet -C $b main"
+	has "git ls-remote origin refs/heads/$b"
+	has "git push --quiet --force-with-lease=$b: origin HEAD:refs/heads/$b"
+	[[ $cl == *"gh[job-token] pr list --repo $REPO_NAME --head $b --state open --json number,isCrossRepository,author,headRefOid"* ]] || bad "no pr list of $b"
+	[[ $cl == *"gh[job-token] pr create --repo $REPO_NAME --base main --head $b --title tailscale: "* ]] || bad "no pr create of $b"
+	has "gh[job-token] workflow run ci.yml --repo $REPO_NAME --ref $b"
+done
+has "gh[job-token] workflow run docker-images.yml --repo $REPO_NAME --ref $VB -f image=tailscale"
+has "git -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit --quiet --all --message tailscale: bump pins for 1.108.0"
+[[ $cl == *"runs?branch=main&per_page=100"* ]] || bad "the run list is not limited to main"
+has "curl https://registry-1.docker.io/v2/sudtanj/tailscale/manifests/sha-${RUNSHA:0:12}"
+slurp "$repo/scripts/opi/tailscale.image" got
+[[ $got == "docker.io/sudtanj/tailscale:1.106.7@$DIG"$'\n' ]] || bad "pin file: $(printf '%q' "$got")"
+[[ $cl != *"jq unexpected"* && $cl != *" merge"* ]] || bad "unexpected call: $cl"
+
+for u in go.dev proxy.golang.org; do
+	t "sim: a failed fetch from $u is red and pushes nothing"
+	world
+	stalepin
+	CURL_FAIL=$u
+	e2e_run
+	red
+	[[ $cl != *"git push"* && $cl != *" pr create"* ]] || bad "pushed after a failed fetch"
+done
+
+t "sim: a failed git ls-remote is red, not read as a missing branch"
+world
+CURL_FAIL="" GIT_FAIL=ls-remote
+e2e_run
+red
+[[ $cl == *"git ls-remote"* && $cl != *"git push"* ]] || bad "pushed without a lease value: $cl"
 
 ((fail)) && exit 1
 echo "ok tailscale-bump"
