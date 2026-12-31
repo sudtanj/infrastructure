@@ -147,7 +147,7 @@ S1 and S2 run in parallel. S3 needs S2 merged, one publish and the first three o
 - Fail when `go version -m` shows the wrong `GOARCH`, tags, `CGO_ENABLED`, `-trimpath` or version, or when the binary exceeds 17,000,000 bytes. This runs for both platforms.
 - Final `ENV TS_NO_LOGS_NO_SUPPORT=true TS_DEBUG_FIREWALL_MODE=nftables HOME=/tmp XDG_CACHE_HOME=/tmp/.cache`.
 
-**amd64 size decision (S2)**: with inlining the amd64 binary is 17,858,720 bytes with every feature above removed, over the 17,000,000 cap. Fitting it meant also removing features such as the TLS fallback roots and system proxy support, so amd64 alone is compiled with `-gcflags=all=-l`: 16,826,528 bytes before the six later removals (`cliconndiag`, `doctor`, `favorites`, `remoteconfig`, `serviceclientprefs`, `syslog`), a margin of at least 173,472 bytes. arm64, which the Pi runs, keeps inlining.
+**amd64 size decision (S2)**: with inlining the amd64 binary is 17,858,720 bytes with every feature above removed, over the 17,000,000 cap. Fitting it meant also removing features such as the TLS fallback roots and system proxy support, so amd64 alone is compiled with `-gcflags=all=-l`: 16,720,032 bytes, a margin of 279,968. arm64, which the Pi runs, keeps inlining (16,449,696 bytes).
 
 **Image workflow**:
 
