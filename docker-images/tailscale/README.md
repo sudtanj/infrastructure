@@ -27,6 +27,10 @@ writes nftables rules only; a host that filters with legacy iptables needs its o
 
 ## Change the version
 
+The daily `tailscale-versions` workflow proposes these changes in a pull request. It never edits `features.txt`:
+when a release adds or renames a feature, that pull request is red, so open one from another branch with the bump
+and the new line.
+
 Set `TAILSCALE_VERSION` in `versions.env` and the same line in `tags`, then update `go.mod` and `go.sum` with
 `go get tailscale.com/cmd/tailscaled@v<version> tailscale.com/cmd/featuretags@v<version>`, not `go mod tidy`. `GO_VERSION`, `GOLANG_SHA256` and `DISTROLESS_SHA256` pin the builder and the base.
 

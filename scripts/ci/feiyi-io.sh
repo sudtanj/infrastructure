@@ -1,8 +1,9 @@
 #!/usr/bin/bash
-# Sourced. Every external tool of the feiyi checker (curl, gh, git, gpg, jq, sha256sum) lives in one small
-# function here; the scripts call only these, and the tests replace them with stubs. These wrappers run only on
-# the hosted runner and are proven by the first live run. Each prints the normalised lines the callers parse
-# and exits non-zero on failure. $REPO is the repository (owner/name) and must be set for the io_gh_* calls.
+# Sourced, also by tailscale-bump.sh. Every external tool of the feiyi checker (curl, gh, git, gpg, jq, sha256sum)
+# lives in one small function here; the scripts call only these, and the tests replace them with stubs. These
+# wrappers run only on the hosted runner and are proven by the first live run. Each prints the normalised lines
+# the callers parse and exits non-zero on failure. $REPO is the repository (owner/name) and must be set for the
+# io_gh_* calls.
 # io_claude_manifest also needs sig_status_ok from feiyi-pins.sh.
 
 io_now() { printf '%(%s)T\n' -1; }
@@ -90,10 +91,10 @@ io_registry_status() {
 	printf '%s\n' "$code"
 }
 
-# The manifest digest (sha256:...) of sudtanj/feiyi:TAG, from the Docker-Content-Digest header of the same
-# anonymous HEAD. Exit 4 when the tag is not there (404), 1 on any other failure.
+# The manifest digest (sha256:...) of REPO:TAG (REPO defaults to sudtanj/feiyi), from the Docker-Content-Digest
+# header of the same anonymous HEAD. Exit 4 when the tag is not there (404), 1 on any other failure.
 io_registry_digest() {
-	local repo=sudtanj/feiyi token out code digest
+	local repo=${2:-sudtanj/feiyi} token out code digest
 	token=$(io_fetch 30 1048576 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull" | jq -r '.token // empty') || return 1
 	[[ -n $token ]] || return 1
 	out=$(curl --silent --proto '=https' --proto-redir '=https' --max-redirs 5 --fail --max-time 30 --max-filesize 1048576 --head -o /dev/null -w '%{http_code} %header{docker-content-digest}' -H "Authorization: Bearer $token" -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json' -- "https://registry-1.docker.io/v2/$repo/manifests/$1")

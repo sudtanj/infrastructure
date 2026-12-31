@@ -9,7 +9,9 @@ defaults, names and limits chosen for one owner, and no promise of support or st
 
 Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.com/r/sudtanj/dilu-runner)
 ([source](https://github.com/sudtanj/dilu)), pinned by digest. The two jobs in
-`docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of `feiyi-versions.yml` and job `scope` of `ci.yml` are the others (they need `git` and `gh`). The image has static bash 5.3,
+`docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of
+`feiyi-versions.yml` and of `tailscale-versions.yml`, and job `scope` of `ci.yml`, are the others (they need
+`git` and `gh`). The image has static bash 5.3,
 the Bitwarden Secrets Manager CLI `bws`, `dilu-env`, `dilu-gcp-ssh`, `dilu-ssh` and the Tailscale binary
 that `dilu-env` runs to join a tailnet, and nothing else: no
 coreutils, no package manager, no `curl` or `git`. Scripts here use bash builtins. The `vm-setup`
@@ -125,6 +127,12 @@ and a run in progress on `main` is never cancelled.
 amd64 runner, pushes `sha-<commit>-amd64` and `sha-<commit>-arm64`, and joins the two by digest into
 `sha-<commit>` and the version tag. A version tag never points at one platform. Each publish writes the
 manifest digest to the run artifact `tailscale-digest`. Details in `docker-images/tailscale/README.md`.
+
+`tailscale-versions.yml` runs once a day and by hand, from `main`, with `GITHUB_TOKEN` only
+(`scripts/ci/tailscale-bump.sh`). A newer stable release (even minor), Go patch or base digest goes to one pull
+request from `bot/tailscale-version`. Once `scripts/opi/tailscale.image` exists, a published image that differs
+from that pin goes to another from `bot/tailscale-image`. It never merges. It needs the repository setting that
+lets Actions create pull requests; without it the run ends red with a compare URL in its summary.
 
 ### Run VM scripts by hand (features `008-vm-run` and `009-gcp-vm-init`)
 

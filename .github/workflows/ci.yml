@@ -50,8 +50,8 @@ jobs:
           dilu-ssh >/dev/null 2>&1 || rc=$?
           [[ $rc == 200 ]] || { echo "dilu-ssh exited $rc, expected 200 (usage error); is the image digest right?"; exit 1; }
 
-  # The bump branch of the feiyi checker may change only its two pin files. This is a required check, so an
-  # auto-merged bump cannot carry anything else. It runs on a bare hosted runner because dilu-runner has no git.
+  # A bump branch of a daily checker may change only its own files. This is a required check, so a bump pull
+  # request cannot carry anything else. It runs on a bare hosted runner because dilu-runner has no git.
   scope:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -63,18 +63,37 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Bump branch changes only the two pin files
+      - name: A bump branch changes only its own files
         env:
           HEAD_REF: ${{ github.head_ref || github.ref_name }}
         run: |
-          [[ $HEAD_REF == bot/feiyi-versions ]] || exit 0
-          changed=$(git diff --name-only origin/main...HEAD)
-          want=$'docker-images/feiyi/tags\ndocker-images/feiyi/versions.env'
-          if [[ $changed != "$want" ]]; then
-            echo "::error::the bump branch must change exactly docker-images/feiyi/tags and docker-images/feiyi/versions.env"
-            printf 'changed: %q\n' "$changed"
-            exit 1
-          fi
+          case $HEAD_REF in
+          bot/feiyi-versions | bot/tailscale-version | bot/tailscale-image) ;;
+          *) exit 0 ;;
+          esac
+          changed=$(git diff --name-only origin/main...HEAD) || exit 1
+          case $HEAD_REF in
+          bot/feiyi-versions)
+            [[ $changed == $'docker-images/feiyi/tags\ndocker-images/feiyi/versions.env' ]] && exit 0
+            want='exactly docker-images/feiyi/tags and docker-images/feiyi/versions.env' ;;
+          bot/tailscale-image)
+            [[ $changed == scripts/opi/tailscale.image ]] && exit 0
+            want='exactly scripts/opi/tailscale.image' ;;
+          bot/tailscale-version)
+            ok=${changed:+1}
+            while IFS= read -r f; do
+              case $f in
+              docker-images/tailscale/versions.env | docker-images/tailscale/go.mod) ;;
+              docker-images/tailscale/go.sum | docker-images/tailscale/tags) ;;
+              *) ok= ;;
+              esac
+            done <<<"$changed"
+            [[ -n $ok ]] && exit 0
+            want='only versions.env, go.mod, go.sum and tags of docker-images/tailscale' ;;
+          esac
+          echo "::error::the branch $HEAD_REF must change $want"
+          printf 'changed: %q\n' "$changed"
+          exit 1
 
   vm-setup:
     needs: test
