@@ -118,6 +118,14 @@ is public, so keep real project IDs, VM names, account emails and private IPs ou
 placeholders. A new push to a pull request cancels its stale run. Every commit on `main` gets its own run,
 and a run in progress on `main` is never cancelled.
 
+### The Tailscale image (feature `022-opi-tailscale`)
+
+`docker-images/tailscale/` builds `sudtanj/tailscale` from Tailscale source for `linux/amd64` and
+`linux/arm64`. A `platforms` file in an image folder adds arm64: `docker-images.yml` cross-compiles it on the
+amd64 runner, pushes `sha-<commit>-amd64` and `sha-<commit>-arm64`, and joins the two by digest into
+`sha-<commit>` and the version tag. A version tag never points at one platform. Each publish writes the
+manifest digest to the run artifact `tailscale-digest`. Details in `docker-images/tailscale/README.md`.
+
 ### Run VM scripts by hand (features `008-vm-run` and `009-gcp-vm-init`)
 
 The `gcp-vm-run` workflow runs chosen scripts from `scripts/gcp-vm/` without a push. It does not run `setup.sh`.
@@ -340,7 +348,7 @@ reads it only on its next fresh login.
   runner container, each step checking state first. `scripts/gcp-vm/boot.sh`: the owner pastes it into the
   VM's `startup-script` metadata; it restores firewall rules and swap at boot, then starts the container.
 - `scripts/ci/gh-runner-api.sh`: the CI helper (`token` and `online` modes, the version check).
-- `docker-images/<name>/`: one folder per image. `gh-runner/` is the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`). `feiyi/` is the feiyi image.
+- `docker-images/<name>/`: one folder per image. `gh-runner/` is the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`). `feiyi/` is the feiyi image, `tailscale/` the Tailscale image.
 - `.github/workflows/runner-image.yml`: builds and smoke-tests the image on pull requests, publishes
   from `main`. `.github/dependabot.yml` bumps the action SHA pins.
 - `tests/vm-runner.sh`, `tests/runner-api.sh`, `tests/image.sh`: check the scripts above against stubs.

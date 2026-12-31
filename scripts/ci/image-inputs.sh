@@ -1,9 +1,10 @@
 #!/usr/bin/bash
-# Prints the validated build arguments and extra tags of one image folder, for the image workflow:
+# Prints the validated build arguments, extra tags and extra platforms of one image folder, for the image workflow:
 #   image-inputs.sh NAME
-# Reads $IMAGES_DIR/NAME/versions.env (default IMAGES_DIR=docker-images) and NAME/tags. Prints one "arg KEY=VALUE"
-# line per versions.env line, then one "tag VALUE" line per tags line; a missing file prints nothing. Exit 1 with
-# "image-inputs: ..." on stderr and nothing on stdout when either file breaks its grammar. Bash builtins only.
+# Reads $IMAGES_DIR/NAME/versions.env (default IMAGES_DIR=docker-images), NAME/tags and NAME/platforms. Prints one
+# "arg KEY=VALUE" line per versions.env line, then "tag VALUE" per tags line, then "platform VALUE" per platforms line;
+# a missing file prints nothing. Exit 1 with "image-inputs: ..." on stderr and nothing on stdout when a file breaks
+# its grammar. Bash builtins only.
 set -uo pipefail
 LC_ALL=C
 dir=${BASH_SOURCE[0]%/*}
@@ -35,6 +36,13 @@ fi
 if [[ -f $folder/tags ]]; then
 	if read_file "$folder/tags" text && check_tags_text image-inputs "$text"; then
 		for line in "${TAG_LINES[@]}"; do out+="tag $line"$'\n'; done
+	else
+		failed=1
+	fi
+fi
+if [[ -f $folder/platforms ]]; then
+	if read_file "$folder/platforms" text && check_platforms_text image-inputs "$text"; then
+		for line in "${PLATFORM_LINES[@]}"; do out+="platform $line"$'\n'; done
 	else
 		failed=1
 	fi
