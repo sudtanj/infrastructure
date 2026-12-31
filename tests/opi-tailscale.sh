@@ -38,6 +38,7 @@
 #               opi-tailscale: version (deployed|target) (X.Y.Z|unknown)
 #               opi-tailscale: state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)[ change <id>]
 #               opi-tailscale: warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed|settings-not-applied)
+#               opi-tailscale: node <ID>    (status only; the workflow reads it and never prints it)
 #             check prints preflight, change and both version lines. A warn about the API must reach the output
 #             of the mode or of a later status: the unit's journal is not read by the workflow.
 #
@@ -470,7 +471,7 @@ api() {
 }
 io_api_authkey() { api io_api_authkey "$@" || return 1; out "$AUTHKEY_SENTINEL"; done_step; }
 io_api_tags_set() { api io_api_tags_set "$@" || return 1; [[ -z ${W[ro:tags]-} ]] || return 22; W[tags]=$2; done_step; lie tags; }
-io_api_routes_get() { api io_api_routes_get "$@" || return 1; out "${W[approved]-}"; }
+io_api_routes_get() { api io_api_routes_get "$@" || return 1; out "${W[seenroutes]-${W[approved]-}}"; }
 io_api_routes_set() { api io_api_routes_set "$@" || return 1; [[ -z ${W[ro:routes]-} ]] || return 22; [[ -n ${W[noapprove]-} ]] || W[approved]=$2; done_step; lie routes; }
 io_api_ip_set() {
 	api io_api_ip_set "$@" || return 1
@@ -511,7 +512,7 @@ img_same=$repo:1.106.7@sha256:${hex_a//a/3}
 sd=/var/lib/tailscale-docker
 hs=/var/lib/tailscale/tailscaled.state
 timer=opi-tailscale-rollback.timer
-grammar='^opi-tailscale: (preflight pass|preflight fail (arch|tools|systemd|tun|docker|cgroup|disk|image|version|downgrade|sshd|tailnet-lock|extra-args|rollback-failed)|preflight fail input (TAILSCALE_OAUTH_CLIENT_SECRET|OPI_TS_TAGS|OPI_TS_IP|OPI_TS_ROUTES|OPI_TS_HOSTNAME|OPI_TS_TAILSCALED_EXTRA_ARGS|OPI_TS_EXIT_NODE|OPI_TS_PORT|IMAGE|VERSION|CLIENT_ADDR)|change (none|takeover|replace|settings|ip)|version (deployed|target) ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)|state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?|warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed|settings-not-applied))$'
+grammar='^opi-tailscale: (preflight pass|preflight fail (arch|tools|systemd|tun|docker|cgroup|disk|image|version|downgrade|sshd|tailnet-lock|extra-args|rollback-failed)|preflight fail input (TAILSCALE_OAUTH_CLIENT_SECRET|OPI_TS_TAGS|OPI_TS_IP|OPI_TS_ROUTES|OPI_TS_HOSTNAME|OPI_TS_TAILSCALED_EXTRA_ARGS|OPI_TS_EXIT_NODE|OPI_TS_PORT|IMAGE|VERSION|CLIENT_ADDR)|node [A-Za-z0-9]{1,32}|change (none|takeover|replace|settings|ip)|version (deployed|target) ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)|state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?|warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed|settings-not-applied))$'
 
 declare -A W=() IN=()
 rc=0 out="" calls="" all=""
@@ -565,6 +566,7 @@ run() {
 	local l
 	while IFS= read -r l; do
 		[[ -z $l || $l =~ $grammar ]] || bad "[$mode] line outside the output grammar: ${l:0:200}"
+		[[ $mode == status || $l != 'opi-tailscale: node '* ]] || bad "[$mode] only status names the node"
 	done <<<"$out"
 	[[ $calls != *NOTFOUND* ]] || bad "[$mode] a command outside io_*: $(grep_calls NOTFOUND)"
 	[[ $calls != *"$secret"* ]] || bad "[$mode] the OAuth secret is an argument of an io_* call"
@@ -637,10 +639,10 @@ silent_on() { [[ $out != *"$1"* ]] || bad "output must not say '$1': ${out//$'\n
 exits() { [[ $rc == "$1" ]] || bad "exit $rc, expected $1; output: ${out//$'\n'/ | }"; }
 is_state() { [[ $(state) == "$1" ]] || bad "change/state should be '$1', is '$(state)'"; }
 no_leak() {
-	local v
+	local v rest=${all//"opi-tailscale: node $node"$'\n'/}
 	for v in "$secret" "$authkey" "$host" "$user" sentineltag "${lan%/*}" "$ip" "$ip2" "$client" "$node" \
 		host-node-key ctr-node-key stderr-sentinel response-body-sentinel sentinel-hostile; do
-		[[ $all != *"$v"* ]] || bad "the output holds a sentinel: $v"
+		[[ $rest != *"$v"* ]] || bad "the output holds a sentinel: $v"
 	done
 }
 env_gone() { load; [[ ! -v W[f:$sd/change/env] ]] || bad "change/env still exists in state $(state)"; }
@@ -1482,7 +1484,7 @@ for phase in changing awaiting-confirm; do
 		says "state $phase change $first"
 		[[ $(cid) == "$first" && $(state) == "$phase" ]] || bad "the second run changed the record"
 		untouched
-		[[ $calls != *"io_write|$sd/change/"* && $calls != *"io_systemctl|start|"* ]] || bad "the second run started something"
+		[[ $calls != *"io_write|$sd/change/"* && $calls != *"io_systemctl|"@(start|restart)"|"* ]] || bad "the second run started something"
 	done
 done
 t "apply while another holds the lock"
@@ -1875,7 +1877,7 @@ for kind in tags routes; do
 	change
 	exits 11
 	is_state rolled-back
-	[[ $calls != *"io_api_${kind}_set"*"io_api_${kind}_set"* ]] || bad "wrote again although nothing changed"
+	[[ $calls == *"io_api_${kind}_set"*"io_api_${kind}_set"* ]] || bad "the old value must be written before it is compared"
 	env_gone
 	no_leak
 done
@@ -1929,7 +1931,7 @@ put lock_busy 1
 rollback
 exits 13
 [[ $calls != *io_systemctl* ]] || bad "disarmed without the lock: $(grep_calls io_systemctl)"
-t "a change recorded while rollback waits for the lock is rolled back, not disarmed"
+t "a change recorded while rollback waits for the lock is left alone"
 ctr_pi
 apply
 put "f:$sd/change/state" confirmed
@@ -1937,9 +1939,11 @@ put "f:$sd/change/state" confirmed
 drop "f:$sd/change/env"
 put onlock changing
 rollback
-exits 11
-is_state rolled-back
-old_ctr
+[[ $rc == 0 || $rc == 13 ]] || bad "exit $rc"
+is_state changing
+untouched
+[[ $calls != *io_systemctl* ]] || bad "touched the units of the new change: $(grep_calls io_systemctl)"
+[[ -n $(get deadline) && -n $(get enabled:opi-tailscale-boot) ]] || bad "the new change lost its timer or boot unit"
 
 # --- never two daemons ---------------------------------------------------------------------------------
 t "the previous container is not started while the new one still runs"
@@ -1981,6 +1985,37 @@ put seenip "$ip"
 tick 301
 is_state rolled-back
 [[ $(get ip) == "$ip" ]] || bad "address is $(get ip)"
+t "tags whose answer was lost are written back although the daemon still reports the old ones"
+tagged_world
+put lie:tags 1
+put seentags "$tag"
+settings
+change
+exits 11
+is_state rolled-back
+[[ $(get tags) == "$tag" ]] || bad "tags $(get tags)"
+t "routes whose answer was lost are written back although the control server still reports the old ones"
+tagged_world
+IN[OPI_TS_TAGS]=$tag
+put lie:routes 1
+put seenroutes "$lan"
+settings
+change
+exits 11
+is_state rolled-back
+[[ $(get approved) == "$lan" ]] || bad "routes $(get approved)"
+
+# --- status names this node, so the job can check a changed identity (S6) ------------------------------
+t "status reports this node's ID"
+ctr_pi
+status
+says "node $node"
+t "status reports no node ID that does not match the pattern"
+ctr_pi
+put node 'n sentinel;x'
+status
+[[ $out != *'opi-tailscale: node'* ]] || bad "printed: $out"
+says 'state idle'
 
 # --- the window between arming and writing the secret -------------------------------------------------
 for phase in image settings; do
@@ -2156,6 +2191,1047 @@ while IFS= read -r l; do
 done <<<"$src"
 [[ $last == 'fi' && $src == *'main "$@" </dev/null'* ]] || bad 'the file must end with the guarded main "$@" </dev/null'
 [[ $src != *'BASH_XTRACEFD'* ]] || bad "no tracing"
+
+# --- the job blocks of .github/workflows/opi-tailscale.yml (022 S6) ----------------------------------------------
+# The golden copy's run: blocks run as the job runs them: an empty PATH, only the keys DILU_KEYS lists (the OAuth
+# secret only with DILU_TAILNET_PASS_KEY=1), dilu-ssh and dilu's private curl as functions, and a fake clock.
+#
+# INTERFACE the workflow must provide
+#   steps     1 the guard (run:, its env: holds the github.* values), checkout, the step that calls dilu-ssh, cleanup
+#   http      only /usr/local/libexec/dilu/curl, called directly, with --max-time; no credential in its argv
+#   ssh       the first connection is --command "sudo -k -S -p '' true" with only the password on stdin
+#   waits     sleep N or read -t N, 10 s between status connections
+#   node ID   scripts/opi/tailscale.sh status prints "opi-tailscale: node <ID>"; the job never prints it
+#   output    script grammar lines, known dilu-ssh error lines, and its own "opi-tailscale: ..." lines
+#   pin       read from scripts/opi/tailscale.image (rewritten here to a scratch file)
+golden=$root/tests/golden/opi-tailscale.yml
+jobf=$dir/$id.job
+guardf=$dir/$id.guard
+jstubs=$dir/$id.jstubs
+jlogf=$dir/$id.jlog
+jio=$dir/$id.io
+pinf=$dir/$id.image
+
+IFS= read -r -d '' jbody <<'EOF'
+jl() { printf '%s\n' "$*" >>"$JLOG"; }
+command_not_found_handle() { jl "NOTFOUND $*"; return 127; }
+# the clock: a wait costs no real time, moves SECONDS and is bounded so that an endless poll ends
+jwait() {
+	local n=${1%%.*} l w=0
+	jl "WAIT $n"
+	SECONDS=$((SECONDS + n))
+	while IFS= builtin read -r l; do [[ $l != WAIT* ]] || ((++w)); done <"$JLOG"
+	((w < 150)) || { jl RUNAWAY; exit 99; }
+}
+sleep() { jwait "$1"; }
+read() {
+	local a t= u= prev=
+	for a; do
+		[[ $prev != t ]] || t=$a
+		prev=
+		case $a in
+		-*u*) u=1 ;;
+		-*t) prev=t ;;
+		-*t[0-9]*) t=${a##*t} ;;
+		esac
+	done
+	if [[ -n $t && -z $u ]]; then
+		jwait "$t"
+		return 142
+	fi
+	builtin read "$@"
+}
+# exported: does any exported variable hold TEXT
+exported() {
+	local v
+	for v in $(compgen -e); do [[ ${!v-} != *"$1"* ]] || return 0; done
+	return 1
+}
+/usr/local/libexec/dilu/curl() {
+	local args=("$@") i a url= outfile= bounded= l text
+	local secret=$J_S1$J_S2
+	! exported "$secret" || jl SECRETENV-curl
+	[[ "$*" != *"$secret"* && "$*" != *tok-sentinel* && "$*" != *"$J_S2"* ]] || jl SECRETARGV
+	for ((i = 0; i < ${#args[@]}; i++)); do
+		a=${args[i]}
+		case $a in
+		https://* | http://*) url=$a ;;
+		--max-time* | -m | -m[0-9]*) bounded=1 ;;
+		-o | --output) outfile=${args[i + 1]} ;;
+		-K | --config)
+			a=${args[i + 1]}
+			[[ $a != - ]] || a=/dev/stdin
+			text=$(<"$a")
+			[[ ! $text =~ url[[:space:]]*=[[:space:]]*\"?([^\"$'\n']+) ]] || url=${BASH_REMATCH[1]}
+			[[ ! $text =~ (^|$'\n')(-m|max-time) ]] || bounded=1
+			;;
+		esac
+	done
+	[[ -n $bounded ]] || jl NOMAXTIME
+	[[ -z ${F_curlrc-} ]] || { echo "curl: (22) stderr-sentinel" >&2; jl "CURL fail"; return "$F_curlrc"; }
+	case ${url%%\?*} in
+	https://api.tailscale.com/api/v2/oauth/token)
+		jl "CURL token"
+		text=${F_token-'{"access_token": "tok-sentinel-1", "token_type": "Bearer", "expires_in": 3600}'}
+		;;
+	https://api.tailscale.com/api/v2/tailnet/-/devices)
+		jl "CURL devices"
+		text=${F_DEV-}
+		while IFS= builtin read -r l; do
+			[[ $l == 'SSH '* ]] || continue
+			l=${l#SSH }
+			a=F_DEV_after_${l%% *}
+			[[ ! -v $a ]] || text=${!a}
+		done <"$JLOG"
+		;;
+	*) jl CURLBAD; return 22 ;;
+	esac
+	if [[ -n $outfile ]]; then printf '%s\n' "$text" >"$outfile"; else printf '%s\n' "$text"; fi
+}
+dilu-ssh() {
+	local host= port= user= cmd= mode=unknown cid= n=1 seq=1 l in= v last= lastid= secret=$J_S1$J_S2
+	while (($#)); do
+		case $1 in
+		--host) host=$2; shift ;;
+		--port) port=$2; shift ;;
+		--user) user=$2; shift ;;
+		--command) cmd=$2; shift ;;
+		*) jl "BADARG" ;;
+		esac
+		shift
+	done
+	IFS= builtin read -r -d '' in || true
+	if [[ $cmd == "sudo -k -S -p '' true" ]]; then
+		mode=probe
+	elif [[ $cmd =~ bash\ -s\ --\ ([a-z]+)(\ ([0-9a-f]{16}))?\ \"\$c\" ]]; then
+		mode=${BASH_REMATCH[1]} cid=${BASH_REMATCH[3]}
+	fi
+	while IFS= builtin read -r l; do
+		[[ $l != 'SSH '* ]] || ((++seq))
+		[[ $l != "SSH $mode "* ]] || ((++n))
+		[[ $l =~ ^SSH\ (apply|settings|ip)\  ]] && last=${BASH_REMATCH[1]}
+	done <"$JLOG"
+	jl "SSH $mode host=$host port=$port user=$user id=$cid key=${DILU_SSH_HOST_KEY-}"
+	printf '%s' "$in" >"$JIO.stdin.$seq"
+	printf '%s' "$cmd" >"$JIO.cmd.$seq"
+	! exported "$secret" || jl SECRETENV
+	[[ "$host $port $user $cmd" != *"$secret"* ]] || jl SECRETARGV
+	[[ ! -v OPI_SSH_PASSWORD ]] || jl PASSWORDLEFT
+	[[ ${DILU_SSH_PASSWORD-} == "${J_PW-}" && ${DILU_SSH_PASSWORD@a} == *x* ]] || jl BADPW
+	case $last in apply) lastid=$J_IDA ;; settings) lastid=$J_IDS ;; ip) lastid=$J_IDI ;; esac
+	v=F_out_${mode}_$n
+	[[ -v $v ]] || v=F_out_$mode
+	if [[ -v $v ]]; then
+		printf '%s\n' "${!v}"
+	else
+		case $mode in
+		check) printf 'opi-tailscale: %s\n' 'preflight pass' 'change replace' 'version deployed 1.106.1' 'version target 1.106.7' ;;
+		apply) printf 'opi-tailscale: %s\n' 'preflight pass' 'change replace' "state changing change $J_IDA" ;;
+		settings | ip) printf 'opi-tailscale: %s\n' 'preflight pass' 'change none' ;;
+		status) printf 'opi-tailscale: %s\n' "node $F_pinode" "state awaiting-confirm change $lastid" ;;
+		confirm) printf 'opi-tailscale: state confirmed change %s\n' "$cid" ;;
+		esac
+	fi
+	v=F_err_${mode}_$n
+	[[ -v $v ]] || v=F_err_${mode}
+	[[ ! -v $v ]] || printf '%s\n' "${!v}" >&2
+	v=F_rc_${mode}_$n
+	[[ -v $v ]] || v=F_rc_$mode
+	return "${!v-0}"
+}
+EOF
+printf '%s\n' "$jbody" >"$jstubs"
+
+# steps of the golden file: SENV[n] holds "NAME: value" lines, SRUN[n] the dedented run: block
+declare -a G=() SENV=() SRUN=()
+if [[ -f $golden ]]; then
+	mapfile -t G <"$golden"
+	ns=0 part=
+	for l in "${G[@]}"; do
+		if [[ $l == '      - '* ]]; then
+			((++ns))
+			part=
+		elif [[ $l == '        env:' ]]; then
+			part=env
+		elif [[ $l == '        run: |' ]]; then
+			part=run
+		elif [[ $part == env && $l =~ ^\ {10}([A-Za-z_][A-Za-z0-9_]*):\ +(.*)$ ]]; then
+			SENV[ns]+="${BASH_REMATCH[1]}: ${BASH_REMATCH[2]}"$'\n'
+		elif [[ $part == run && (-z $l || $l == '          '*) ]]; then
+			SRUN[ns]+=${l:10}$'\n'
+		else
+			part=
+		fi
+	done
+fi
+mstep=0
+for i in "${!SRUN[@]}"; do [[ ${SRUN[i]} != *dilu-ssh* ]] || mstep=$i; done
+
+# GH: what GitHub puts into ${{ }}
+declare -A GH=() ME=() E=()
+greset() {
+	GH=([github.ref]=refs/heads/main [github.event_name]=workflow_dispatch [github.actor]=sentinelowner
+		[github.triggering_actor]=sentinelowner [github.repository_owner]=sentinelowner [inputs.mode]=check
+		[secrets.BWS_ACCESS_TOKEN]=bws-sentinel)
+}
+# step_env N: ME gets the env: of step N with every ${{ }} replaced
+step_env() {
+	local line k v
+	ME=()
+	while IFS= read -r line; do
+		[[ -n $line ]] || continue
+		k=${line%%:*} v=${line#*: }
+		if [[ $v =~ ^\$\{\{\ *([a-zA-Z0-9_.]+)\ *\}\}$ ]]; then
+			[[ -v GH[${BASH_REMATCH[1]}] ]] || bad "env $k uses an unexpected expression: $v"
+			v=${GH[${BASH_REMATCH[1]}]-}
+		else
+			v=${v#[\"\']} v=${v%[\"\']}
+		fi
+		ME[$k]=$v
+	done <<<"${SENV[$1]-}"
+}
+
+jsecret=tskey-client-kSENTINELCLIENT-sentinelsecretvalue
+jpw=password-sentinel
+jkey='ssh-ed25519 AAAAsentinelkey'
+jnode=nSENTINELNODE1
+jnode2=nSENTINELNODE2
+jip=$net.101.102.103
+jip2=$net.99.98.97
+jip3=$net.88.87.86
+jida=aaaaaaaaaaaaaaaa
+jids=bbbbbbbbbbbbbbbb
+jidi=cccccccccccccccc
+pin_line=docker.io/sudtanj/tailscale:1.106.7@sha256:$hex_a
+jgrammar=${grammar/'|node [A-Za-z0-9]{1,32}'/}
+errline='^dilu-ssh: error\[(usage|auth|hostkey|tunnel|ssh|status|lost|internal)\]: [A-Za-z0-9_ ,;-]{1,100}$'
+own='^opi-tailscale: [A-Za-z0-9_ ,;:()?.=-]{1,120}$'
+
+# dev ID HOSTNAME TAGS IPV4 [AUTHORIZED] [EXPIRES] [KEY_EXPIRY_DISABLED] [CONNECTED]: one device of the API
+dev() {
+	local t= a=
+	[[ -z $3 ]] || t=$',\n      "tags": ["'"${3//,/\",\"}"'"]'
+	[[ ${5-true} == - ]] || a=$'\n      "authorized": '"${5-true},"
+	printf '    {\n      "addresses": ["fd7a:115c:a1e0::1","%s"],%s\n      "connectedToControl": %s,\n      "expires": "%s",\n      "hostname": "%s",\n      "keyExpiryDisabled": %s,\n      "name": "%s.sentinel-net.example.test",\n      "id": "100%s",\n      "nodeId": "%s"%s\n    }' \
+		"$4" "$a" "${8-true}" "${6-2099-01-01T00:00:00Z}" "$2" "${7-false}" "$2" "${#1}" "$1" "$t"
+}
+devs() {
+	local IFS=,
+	printf '{\n  "devices": [\n%s\n  ]\n}' "$*"
+}
+pi_dev() { dev "${1-$jnode}" "$host" "$tag" "${2-$jip}" "${@:3}"; }
+other_dev() { dev nSENTINELOTHER sentinelother tag:sentinelother "$net.111.112.113"; }
+
+jreset() {
+	greset
+	E=([TAILSCALE_OAUTH_CLIENT_SECRET]=$jsecret [OPI_TS_TAGS]=$tag [OPI_TS_HOSTNAME]=$host
+		[OPI_SSH_USER]=$user [OPI_SSH_PASSWORD]=$jpw)
+	unset "${!F_@}"
+	F_DEV=$(devs "$(other_dev)" "$(pi_dev)")
+	F_pinode=$jnode
+	printf '%s\n' "$pin_line" >"$pinf"
+}
+
+# jrun [MODE]: the dilu-ssh step. Sets jrc, jout, jlog, seq (SSH modes without the password probes).
+jrun() {
+	local k v l
+	GH[inputs.mode]=${1-check}
+	step_env "$mstep"
+	: >"$jlogf"
+	(
+		unset ALL_PROXY all_proxy TZ "${!OPI_@}" TAILSCALE_OAUTH_CLIENT_SECRET DILU_SSH_PASSWORD DILU_SSH_HOST_KEY
+		for k in "${!ME[@]}"; do export "$k=${ME[$k]}"; done
+		for k in ${ME[DILU_KEYS]-}; do
+			k=${k%\?}
+			[[ -v E[$k] ]] || continue
+			[[ $k != TAILSCALE_OAUTH_CLIENT_SECRET || ${ME[DILU_TAILNET_PASS_KEY]-} == 1 ]] || continue
+			export "$k=${E[$k]}"
+		done
+		[[ -z ${E[TZ]-} ]] || export TZ="${E[TZ]}"
+		for v in "${!F_@}"; do export "$v"; done
+		# the secret reaches the stubs in two halves, so that their own variables never look like a leak
+		export JLOG=$jlogf JIO=$jio BASH_ENV=$jstubs J_S1=tskey-client- J_S2=${jsecret#tskey-client-} \
+			J_PW=${E[OPI_SSH_PASSWORD]-} J_IDA=$jida J_IDS=$jids J_IDI=$jidi
+		PATH='' "$BASH" --noprofile --norc -euo pipefail "$jobf"
+	) >"$outf" 2>&1
+	jrc=$?
+	jout=$(<"$outf")
+	jlog=$(<"$jlogf")
+	seq=
+	local nssh=0 fresh=0
+	while IFS= read -r l; do
+		case $l in
+		'CURL devices') fresh=1 ;;
+		'SSH '*)
+			((fresh)) || bad "a connection without a device lookup since the last one: ${l%% host=*}"
+			fresh=0
+			((++nssh != 1)) || [[ $l == 'SSH probe '* ]] || bad "the first connection must be the sudo probe: ${l%% host=*}"
+			[[ $l == 'SSH probe '* ]] || { l=${l#SSH }; seq+=${seq:+ }${l%% *}; }
+			;;
+		NOTFOUND* | SECRET* | NOMAXTIME | BADPW | PASSWORDLEFT | CURLBAD | BADARG | RUNAWAY) bad "$l" ;;
+		esac
+	done <<<"$jlog"
+	while IFS= read -r l; do
+		[[ -z $l ]] && continue
+		[[ $l != 'opi-tailscale: node '* && ($l =~ $jgrammar || $l =~ $errline || $l =~ $own) ]] ||
+			bad "output line outside the allowed forms: ${l:0:160}"
+	done <<<"$jout"
+	v=${jout,,}
+	[[ $v != *sentinel* && $jout != *"$net."* && $jout != *fd7a:* ]] || bad "a value reached the public log: ${jout//$'\n'/ | }"
+}
+green() { [[ $jrc == 0 ]] || bad "exit $jrc, expected 0; calls: $seq; output: ${jout//$'\n'/ | }"; }
+red() { [[ $jrc != 0 && $jrc != 99 && $jrc != 127 ]] || bad "exit $jrc, expected a failure; calls: $seq; output: ${jout//$'\n'/ | }"; }
+modes() { [[ $seq == "$*" ]] || bad "connections should be '$*', were '$seq'; output: ${jout//$'\n'/ | }"; }
+nossh() { [[ $jlog != *'SSH '* ]] || bad "connected although it must not: $seq"; }
+nconn() {
+	local l n=0
+	while IFS= read -r l; do [[ $l != 'SSH '* ]] || ((++n)); done <<<"$jlog"
+	REPLY=$n
+}
+jsays() { [[ $'\n'$jout$'\n' == *$'\n'"opi-tailscale: $1"$'\n'* ]] || bad "no line '$1': ${jout//$'\n'/ | }"; }
+# hosts_of MODE: the --host of every connection of that mode
+hosts_of() {
+	local l out=
+	while IFS= read -r l; do
+		[[ $l != "SSH $1 "* ]] || { l=${l#*host=}; out+=${out:+ }${l%% *}; }
+	done <<<"$jlog"
+	REPLY=$out
+}
+never_host() { [[ $jlog != *"host=$1 "* ]] || bad "contacted $1"; }
+# stdin_of N: the Nth connection's stdin (1 is the first)
+stdin_of() {
+	REPLY=
+	IFS= read -r -d '' REPLY <"$jio.stdin.$1" || true
+}
+# conn MODE: the number of the first connection of that mode, 0 when none
+conn() {
+	local l n=0
+	while IFS= read -r l; do
+		[[ $l == 'SSH '* ]] || continue
+		((++n))
+		[[ $l != "SSH $1 "* ]] || { REPLY=$n; return; }
+	done <<<"$jlog"
+	REPLY=0
+}
+
+if [[ ! -f $golden ]]; then
+	t "job"
+	bad "tests/golden/opi-tailscale.yml does not exist yet (022 S6): no job case ran"
+else
+	printf '%s' "${SRUN[1]-}" >"$guardf"
+	jobsrc=${SRUN[mstep]-}
+	printf '%s' "${jobsrc//scripts\/opi\/tailscale.image/$pinf}" >"$jobf"
+
+	t "job: the golden file has a guard step and one dilu-ssh step"
+	((mstep > 1)) || bad "no run: block after the first step calls dilu-ssh"
+	[[ $jobsrc == *scripts/opi/tailscale.image* && $jobsrc == *scripts/opi/tailscale.sh* ]] ||
+		bad "the step must read scripts/opi/tailscale.image and send scripts/opi/tailscale.sh"
+
+	# --- the guard step (AC-023, AC-030, invariant 10) ---------------------------------------------------
+	guard() {
+		local k
+		step_env 1
+		: >"$jlogf"
+		(
+			unset "${!GITHUB_@}" "${!OPI_@}"
+			for k in "${!ME[@]}"; do export "$k=${ME[$k]}"; done
+			export JLOG=$jlogf BASH_ENV=$jstubs
+			PATH='' "$BASH" --noprofile --norc -euo pipefail "$guardf"
+		) >"$outf" 2>&1
+		jrc=$?
+		jout=$(<"$outf")
+		jlog=$(<"$jlogf")
+		seq=
+		[[ -z $jlog ]] || bad "the guard step ran something: $jlog"
+		[[ $jout != *sentinel* ]] || bad "the guard printed a value: $jout"
+	}
+	t "job guard: an owner dispatch on main passes"
+	greset
+	guard
+	green
+	while IFS='|' read -r what key value; do
+		t "job guard: $what fails"
+		greset
+		GH[$key]=$value
+		guard
+		red
+	done <<'EOF'
+another branch|github.ref|refs/heads/sentinel
+a tag named main|github.ref|refs/tags/main
+a push|github.event_name|push
+a schedule|github.event_name|schedule
+a bot actor|github.actor|github-actions[bot]
+another triggering actor|github.triggering_actor|sentinelintruder
+an empty actor|github.actor|
+EOF
+	t "job guard: every value empty fails"
+	greset
+	for k in github.ref github.event_name github.actor github.triggering_actor github.repository_owner; do GH[$k]=; done
+	guard
+	red
+
+	# --- values from Bitwarden (AC-018) ------------------------------------------------------------------
+	# refused_key KEY: red before any connection, naming the key
+	refused_key() {
+		jrun apply
+		red
+		nossh
+		[[ $jout == *"$1"* ]] || bad "the message must name $1: ${jout//$'\n'/ | }"
+	}
+	for k in TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_SSH_USER OPI_SSH_PASSWORD; do
+		t "job: $k missing"
+		jreset
+		unset 'E[$k]'
+		refused_key "$k"
+		t "job: $k empty"
+		jreset
+		E[$k]=
+		refused_key "$k"
+	done
+	while IFS='|' read -r k v; do
+		t "job: malformed $k '$v'"
+		jreset
+		E[$k]=$v
+		refused_key "$k"
+	done <<'EOF'
+TAILSCALE_OAUTH_CLIENT_SECRET|tskey-auth-sentinel
+OPI_TS_TAGS|sentineltag
+OPI_TS_TAGS|tag:sentineltag,
+OPI_SSH_USER|-sentinel
+OPI_SSH_USER|sentinel user
+OPI_SSH_PORT|0
+OPI_SSH_PORT|65536
+OPI_SSH_PORT|22 sentinel
+EOF
+	for k in TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP OPI_TS_ROUTES OPI_TS_HOSTNAME OPI_TS_TAILSCALED_EXTRA_ARGS \
+		OPI_TS_EXIT_NODE OPI_TS_PORT OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT; do
+		t "job: newline in $k"
+		jreset
+		E[$k]=${E[$k]-x}$'\nOPI_BEGIN'
+		refused_key "$k"
+	done
+
+	# --- the pin ------------------------------------------------------------------------------------------
+	for v in "" "${pin_line%@*}" "${pin_line/sudtanj/sentinelevil}" "${pin_line/:1./:2.}" "${pin_line%a}" "$pin_line " \
+		" $pin_line" "$pin_line"$'\n'"$pin_line" "$pin_line"$'\r' "${pin_line/1.106.7/latest}"; do
+		t "job: malformed pin '$v'"
+		jreset
+		printf '%s\n' "$v" >"$pinf"
+		jrun apply
+		red
+		nossh
+	done
+
+	# --- the mode -----------------------------------------------------------------------------------------
+	for v in "" settings ip confirm status APPLY ' check' 'check apply' 'apply; true' '$(true)' $'check\napply'; do
+		t "job: mode '$v' is refused"
+		jreset
+		jrun "$v"
+		red
+		nossh
+	done
+
+	# --- find the Pi before any SSH (AC-034, invariant 9) -------------------------------------------------
+	# no_device DEVICES: red, the API was asked, nothing was contacted
+	no_device() {
+		F_DEV=$1
+		jrun apply
+		red
+		nossh
+		[[ $jlog == *'CURL devices'* ]] || bad "the device list was not asked for"
+	}
+	past=2001-01-01T00:00:00Z
+	t "job: zero devices"
+	jreset
+	no_device '{"devices": []}'
+	t "job: no device matches"
+	jreset
+	no_device "$(devs "$(other_dev)")"
+	t "job: two devices match"
+	jreset
+	no_device "$(devs "$(pi_dev)" "$(pi_dev "$jnode2" "$jip2")")"
+	t "job: two devices match, one of them offline"
+	jreset
+	no_device "$(devs "$(pi_dev)" "$(pi_dev "$jnode2" "$jip2" true 2099-01-01T00:00:00Z false false)")"
+	for v in false -; do
+		t "job: authorized is '$v'"
+		jreset
+		no_device "$(devs "$(pi_dev "$jnode" "$jip" "$v")")"
+	done
+	t "job: an expired device"
+	jreset
+	no_device "$(devs "$(pi_dev "$jnode" "$jip" true "$past")")"
+	t "job: a longer hostname does not match"
+	jreset
+	no_device "$(devs "$(dev "$jnode" "${host}2" "$tag" "$jip")")"
+	t "job: without a hostname every tag is needed"
+	jreset
+	unset 'E[OPI_TS_HOSTNAME]'
+	E[OPI_TS_TAGS]=$tag,tag:sentinelsecond
+	no_device "$(devs "$(pi_dev)")"
+	t "job: without a hostname a longer tag does not match"
+	jreset
+	unset 'E[OPI_TS_HOSTNAME]'
+	no_device "$(devs "$(dev "$jnode" "$host" "${tag}2" "$jip")")"
+	t "job: a device without a tailnet IPv4 address"
+	jreset
+	no_device "$(devs "$(pi_dev "$jnode" 192.0.2.7)")"
+	t "job: a node ID outside the pattern"
+	jreset
+	no_device "$(devs "$(pi_dev 'n sentinel;x')")"
+	t "job: the API call fails"
+	jreset
+	F_curlrc=22
+	jrun apply
+	red
+	nossh
+	t "job: the token is refused"
+	jreset
+	F_token='{"message": "sentinel denied"}'
+	jrun apply
+	red
+	nossh
+	for v in '' sentinel '{"message": "sentinel"}' '{"devices": [{"nodeId": "'; do
+		t "job: device list body '$v'"
+		jreset
+		F_DEV=$v
+		jrun apply
+		red
+		nossh
+	done
+
+	# found: check reaches the device at HOST
+	found() {
+		jrun check
+		green
+		modes check
+		hosts_of check
+		[[ $REPLY == "${1-$jip}" ]] || bad "--host was '$REPLY'"
+	}
+	t "job: the address comes from the API"
+	jreset
+	found
+	[[ $jlog == *" port=22 user=$user id= key="$'\n'* ]] || bad "defaults: port 22, no host key: $jlog"
+	t "job: a compact device list"
+	jreset
+	v=${F_DEV//$'\n'/}
+	v=${v// }
+	F_DEV=$v
+	found
+	t "job: tags select the device when no hostname is set"
+	jreset
+	unset 'E[OPI_TS_HOSTNAME]'
+	E[OPI_TS_TAGS]=$tag,tag:sentinelsecond
+	F_DEV=$(devs "$(other_dev)" "$(dev "$jnode" sentinelany "tag:sentinelsecond,tag:sentinelmore,$tag" "$jip")" "$(pi_dev "$jnode2" "$jip2")")
+	found
+	t "job: the hostname wins over the tags"
+	jreset
+	F_DEV=$(devs "$(dev nSENTINELX sentinelx "$tag" "$jip2")" "$(dev "$jnode" "$host" "" "$jip")")
+	found
+	t "job: disabled key expiry ignores the date"
+	jreset
+	F_DEV=$(devs "$(pi_dev "$jnode" "$jip" true 0001-01-01T00:00:00Z true)")
+	found
+	# expiry is UTC, whatever the runner's zone
+	printf -v now '%(%s)T' -1
+	for z in UTC0 XXX-14 XXX12; do
+		for d in 3600 -3600; do
+			TZ=UTC0 printf -v when '%(%Y-%m-%dT%H:%M:%SZ)T' $((now + d))
+			t "job: key expiry ${d}s from now, TZ=$z"
+			jreset
+			E[TZ]=$z
+			F_DEV=$(devs "$(pi_dev "$jnode" "$jip" true "$when")")
+			if ((d > 0)); then
+				found
+			else
+				jrun check
+				red
+				nossh
+			fi
+		done
+	done
+
+	# --- transport and check (FR-022) ---------------------------------------------------------------------
+	t "job: check sends no secret anywhere"
+	jreset
+	E[OPI_SSH_PORT]=2222 E[OPI_SSH_HOST_KEY]=$jkey
+	jrun check
+	green
+	modes check
+	for v in 'preflight pass' 'change replace' 'version deployed 1.106.1' 'version target 1.106.7'; do jsays "$v"; done
+	[[ $jlog == *" port=2222 user=$user id= key=$jkey"* ]] || bad "port and host key: $jlog"
+	nconn
+	((REPLY == 2)) || bad "check makes two connections, made $REPLY"
+	stdin_of 1
+	[[ $REPLY == "$jpw"$'\n' || $REPLY == "$jpw" ]] || bad "the probe's stdin must be the password alone"
+	stdin_of 2
+	[[ $REPLY != *"$jsecret"* && $REPLY != *OPI_IN_TAILSCALE_OAUTH_CLIENT_SECRET=t* ]] || bad "check got the OAuth secret"
+
+	t "job: the stdin of a changing call"
+	jreset
+	E[OPI_TS_IP]=$jip2 E[OPI_TS_ROUTES]=2001:db8::/64 E[OPI_TS_TAILSCALED_EXTRA_ARGS]='--verbose=1 --port 1'
+	E[OPI_TS_EXIT_NODE]=0 E[OPI_TS_PORT]=41000 E[OPI_SSH_PASSWORD]='password-sentinel $x "y" \z *'
+	jrun apply
+	conn apply
+	stdin_of "$REPLY"
+	sent=$REPLY
+	IFS= read -r -d '' want <"$script"
+	[[ $sent == "${E[OPI_SSH_PASSWORD]}"$'\n'*$'\nOPI_BEGIN\n'* ]] || bad "stdin must be: password, inputs, OPI_BEGIN, script"
+	[[ ${sent#*$'\nOPI_BEGIN\n'} == "$want" ]] || bad "after OPI_BEGIN comes scripts/opi/tailscale.sh unchanged"
+	head=${sent%%$'\nOPI_BEGIN\n'*}
+	head=${head#*$'\n'}
+	declare -A got=()
+	while IFS= read -r l; do
+		[[ $l =~ ^OPI_IN_([A-Z_]+)=(.*)$ ]] || { bad "a line that is no input: ${l%%=*}"; continue; }
+		[[ ! -v got[${BASH_REMATCH[1]}] ]] || bad "input ${BASH_REMATCH[1]} twice"
+		got[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+	done <<<"$head"
+	for k in TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP OPI_TS_ROUTES OPI_TS_HOSTNAME OPI_TS_TAILSCALED_EXTRA_ARGS \
+		OPI_TS_EXIT_NODE OPI_TS_PORT; do
+		[[ ${got[$k]-} == "${E[$k]}" ]] || bad "OPI_IN_$k is not the Bitwarden value"
+		unset 'got[$k]'
+	done
+	[[ ${got[IMAGE]-} == "$pin_line" && ${got[VERSION]-} == 1.106.7 ]] || bad "IMAGE and VERSION come from the pin"
+	unset 'got[IMAGE]' 'got[VERSION]'
+	((${#got[@]} == 0)) || bad "unexpected inputs: ${!got[*]}"
+
+	t "job: a wrong sudo password stops after one connection"
+	jreset
+	F_rc_probe=1 F_err_probe=$'Sorry, try again.\nsudo: stderr-sentinel no password was provided'
+	jrun apply
+	red
+	nconn
+	((REPLY == 1)) || bad "$REPLY connections"
+	stdin_of 1
+	[[ $REPLY != *OPI_* ]] || bad "values were sent with a password sudo had not accepted"
+	t "job: a wrong SSH password stops after one connection"
+	jreset
+	F_rc_probe=201 F_err_probe='dilu-ssh: error[auth]: password rejected'
+	jrun apply
+	red
+	nconn
+	((REPLY == 1)) || bad "$REPLY connections"
+	[[ $jout == *'dilu-ssh: error[auth]: password rejected'* ]] || bad "the known error line is passed through"
+	for rc in 10 203; do
+		t "job: check ending $rc is red"
+		jreset
+		F_rc_check=$rc F_out_check='opi-tailscale: preflight fail disk'
+		jrun check
+		red
+		modes check
+		jsays 'preflight fail disk'
+	done
+
+	# --- hostile remote output and stderr (AC-016 as the job sees it) -------------------------------------
+	junk=$'::add-mask::sentinel-hostile\n##[error]sentinel-hostile\n\033[2Jsentinel-hostile\nWelcome to sentinelhost\n'
+	junk+="$net.101.102.103"$'\nopi-tailscale: sentinel-hostile\nopi-tailscale: preflight pass sentinel-hostile\n'
+	junk+="opi-tailscale: node $jnode"$'\n x opi-tailscale: state confirmed change '"$jida"
+	printf -v big 'x%.0s' {1..100000}
+	t "job: hostile output of check"
+	jreset
+	F_out_check=$junk$'\n'$big$'\nopi-tailscale: preflight pass'
+	F_err_check=$'stderr-sentinel\n::add-mask::sentinel\ndilu-ssh: error[tunnel]: sentinel.lan\ndilu-ssh: error[tunnel]: '"$jip"
+	jrun check
+	green
+	jsays 'preflight pass'
+	[[ $jout != *'error[tunnel]'* ]] || bad "an error line outside the pattern got through"
+	t "job: hostile output of every changing mode"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	for m in apply settings ip; do
+		printf -v "F_err_$m" 'stderr-sentinel %s' "$m"
+	done
+	F_out_apply=$junk$'\nopi-tailscale: preflight pass\nopi-tailscale: change none'
+	F_out_settings=$F_out_apply F_out_ip=$F_out_apply
+	jrun apply
+	green
+	modes apply settings ip
+
+	# --- the reader on the Pi --------------------------------------------------------------------------
+	IFS= read -r -d '' jsudo <<'EOF'
+sudo() {
+	while [[ $1 == -* ]]; do
+		[[ $1 != -p ]] || shift
+		shift
+	done
+	# sudo -S takes the password line, unless its timestamp or NOPASSWD makes it read nothing
+	[[ -z ${SUDO_EATS-} ]] || IFS= builtin read -r _
+	command "$@"
+}
+EOF
+	IFS= read -r -d '' jprobe <<'EOF'
+printf 'ARGS %s\n' "$*"
+for v in $(compgen -e); do
+	case $v in OPI_* | LD_*) printf 'IN %s=%s\n' "$v" "${!v}" ;; esac
+	[[ ${!v} != *password-''sentinel* ]] || echo "LEAK $v"
+done
+printf 'PATHIS %s\n' "$PATH"
+exit 7
+EOF
+	printf '%s' "$jsudo" >"$dir/$id.jsudo"
+	# reader N EATS STDIN: runs the remote command of connection N the way the Pi's login shell would
+	reader() {
+		local cmd=
+		IFS= read -r -d '' cmd <"$jio.cmd.$1" || true
+		rout=$(printf '%s' "$3" | SUDO_EATS=$2 SSH_CONNECTION="$net.90.80.70 1234 $jip 22" BASH_ENV=$dir/$id.jsudo \
+			PATH=${BASH%/*} "$BASH" -c "$cmd" 2>&1)
+		rrc=$?
+	}
+	jreset
+	jrun apply
+	for m in apply confirm; do
+		conn "$m"
+		n=$REPLY
+		rest=
+		if ((n > 0)); then
+			stdin_of "$n"
+			rest=${REPLY%%$'\nOPI_BEGIN\n'*}
+			rest=${rest#*$'\n'}
+		fi
+		args="$m $net.90.80.70"
+		[[ $m != confirm ]] || args="confirm $jida $net.90.80.70"
+		for eats in 1 ""; do
+			t "job: the reader for $m, password line ${eats:+read}${eats:-left unread} by sudo"
+			((n > 0)) || { bad "no $m connection"; continue; }
+			reader "$n" "$eats" "$jpw"$'\n'"$rest"$'\nOPI_IN_EVIL=1\nLD_PRELOAD=\nPATH=/sentinel\nOPI_BEGIN\n'"$jprobe"
+			[[ $rrc == 7 ]] || bad "exit $rrc, the script's status is lost: ${rout//$'\n'/ | }"
+			[[ $rout == *"ARGS $args"$'\n'* ]] || bad "args: ${rout%%$'\n'*}"
+			[[ $rout == *"IN OPI_IN_OPI_TS_TAGS=$tag"* && $rout == *"IN OPI_IN_IMAGE=$pin_line"* ]] || bad "inputs not exported: $rout"
+			[[ $rout != *LEAK* && $rout != *OPI_IN_EVIL* && $rout != *LD_PRELOAD* && $rout != *'PATHIS /sentinel'* ]] ||
+				bad "a line that is no input was exported: $rout"
+		done
+	done
+	t "job: a stream cut before OPI_BEGIN runs nothing"
+	conn apply
+	if ((REPLY > 0)); then
+		reader "$REPLY" 1 "$jpw"$'\nOPI_IN_OPI_TS_TAGS='"$tag"$'\nprintf ran\n'
+		[[ $rrc == 90 && $rout != *ran* ]] || bad "exit $rrc: $rout"
+	else
+		bad "no apply connection"
+	fi
+
+	# --- apply, settings, ip (plan S6 flow) ---------------------------------------------------------------
+	changed() { # settings|ip ID: that mode's output when it starts a change
+		printf 'opi-tailscale: %s\n' 'preflight pass' "change $1" "state changing change $2"
+	}
+	# confirmed_ids: the change IDs confirm was called with, in order
+	confirmed_ids() {
+		local l out=
+		while IFS= read -r l; do
+			[[ $l != 'SSH confirm '* ]] || { l=${l#*id=}; out+=${out:+ }${l%% *}; }
+		done <<<"$jlog"
+		REPLY=$out
+	}
+	st() { printf 'opi-tailscale: node %s\nopi-tailscale: state %s change %s' "$jnode" "$1" "${2-$jida}"; }
+
+	t "job: apply is followed by settings, and ip is left out without OPI_TS_IP"
+	jreset
+	jrun apply
+	green
+	modes apply status confirm settings
+	confirmed_ids
+	[[ $REPLY == "$jida" ]] || bad "confirmed '$REPLY'"
+	jsays "state confirmed change $jida"
+	t "job: a converged Pi still gets settings"
+	jreset
+	F_out_apply=$'opi-tailscale: preflight pass\nopi-tailscale: change none'
+	jrun apply
+	green
+	modes apply settings
+	t "job: apply, settings and ip each confirm their own change, and only they get the secret"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	F_out_settings=$(changed settings "$jids") F_out_ip=$(changed ip "$jidi")
+	F_DEV_after_ip=$(devs "$(pi_dev "$jnode" "$jip2")")
+	jrun apply
+	green
+	modes apply status confirm settings status confirm ip status confirm
+	confirmed_ids
+	[[ $REPLY == "$jida $jids $jidi" ]] || bad "confirmed '$REPLY'"
+	n=0
+	while IFS= read -r l; do
+		[[ $l == 'SSH '* ]] || continue
+		l=${l#SSH }
+		stdin_of $((++n))
+		case ${l%% *} in
+		apply | settings | ip) [[ $REPLY == *OPI_IN_TAILSCALE_OAUTH_CLIENT_SECRET="$jsecret"$'\n'* ]] || bad "${l%% *} needs the secret" ;;
+		*) [[ $REPLY != *"$jsecret"* ]] || bad "${l%% *} got the secret" ;;
+		esac
+	done <<<"$jlog"
+
+	t "job: status is polled every 10 s until awaiting-confirm"
+	jreset
+	F_out_status_1=$(st changing) F_out_status_2=$(st changing)
+	jrun apply
+	green
+	modes apply status status status confirm settings
+	n=0
+	while IFS= read -r l; do [[ $l != 'WAIT 10' ]] || ((++n)); done <<<"$jlog"
+	((n >= 2)) || bad "$n waits of 10 s"
+	t "job: a status connection that fails is tried again"
+	jreset
+	F_rc_status_1=203 F_out_status_1= F_rc_status_2=206 F_out_status_2=
+	jrun apply
+	green
+	modes apply status status status confirm settings
+	t "job: a change that never settles ends red within 8 minutes"
+	jreset
+	F_out_status=$(st changing)
+	jrun apply
+	red
+	n=0 w=0
+	for v in $seq; do [[ $v != status ]] || ((++n)); done
+	while IFS= read -r l; do [[ $l != WAIT* ]] || ((w += ${l#WAIT })); done <<<"$jlog"
+	((n >= 31 && n <= 49)) || bad "$n status connections (the Pi's timer is 300 s, the limit 8 minutes)"
+	((w <= 490)) || bad "waited $w s"
+	[[ $seq != *confirm* && $seq != *settings* ]] || bad "went on: $seq"
+
+	for v in '11 rolled-back' '12 rollback-failed'; do
+		t "job: status reports ${v#* }"
+		jreset
+		F_rc_status=${v%% *} F_out_status=$(st "${v#* }")
+		jrun apply
+		red
+		modes apply status
+		jsays "state ${v#* } change $jida"
+	done
+	t "job: another run's change awaits confirmation: not confirmed"
+	jreset
+	F_out_status=$(st awaiting-confirm "$jids")
+	jrun apply
+	red
+	[[ $seq != *confirm* && $seq != *settings* ]] || bad "went on: $seq"
+	for v in 'awaiting-confirm change $(true)' 'awaiting-confirm change aaaa' 'awaiting-confirm'; do
+		t "job: status '$v' is not confirmed"
+		jreset
+		F_out_status="opi-tailscale: node $jnode"$'\n'"opi-tailscale: state $v"
+		jrun apply
+		red
+		[[ $seq != *confirm* ]] || bad "confirmed: $seq"
+	done
+
+	for rc in 13 11; do
+		t "job: confirm ending $rc is red"
+		jreset
+		F_rc_confirm=$rc F_out_confirm=$(st rolled-back)
+		jrun apply
+		red
+		modes apply status confirm
+	done
+	t "job: confirm that does not read confirmed is red"
+	jreset
+	F_out_confirm=$(st awaiting-confirm)
+	jrun apply
+	red
+	[[ $seq != *settings* ]] || bad "went on: $seq"
+
+	# any non-zero apply ends red, with nothing after it
+	for rc in 1 10 11 12 203 206; do
+		t "job: apply ending $rc is red"
+		jreset
+		E[OPI_TS_IP]=$jip2
+		F_rc_apply=$rc
+		((rc != 1)) || F_out_apply=$'opi-tailscale: preflight pass\nopi-tailscale: change none\nopi-tailscale: warn settings-not-applied'
+		jrun apply
+		red
+		modes apply
+		((rc != 1)) || jsays 'warn settings-not-applied'
+	done
+	for v in awaiting-confirm changing; do
+		t "job: apply ending 13 while a change is $v confirms nothing"
+		jreset
+		F_rc_apply=13 F_out_apply="opi-tailscale: state $v change $jids" F_out_status=$(st awaiting-confirm "$jids")
+		jrun apply
+		red
+		modes apply
+		jsays "state $v change $jids"
+	done
+	for m in settings ip; do
+		for rc in 10 13; do
+			t "job: $m ending $rc is red"
+			jreset
+			E[OPI_TS_IP]=$jip2
+			printf -v "F_rc_$m" %s "$rc"
+			printf -v "F_out_$m" %s "opi-tailscale: state awaiting-confirm change $jids"
+			jrun apply
+			red
+			if [[ $m == settings ]]; then modes apply status confirm settings; else modes apply status confirm settings ip; fi
+		done
+	done
+	t "job: a settings change that is rolled back is red, and ip does not start"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	F_out_settings=$(changed settings "$jids") F_out_status_2=$(st rolled-back "$jids") F_rc_status_2=11
+	jrun apply
+	red
+	modes apply status confirm settings status
+	t "job: an ip change that is rolled back is red"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	F_out_ip=$(changed ip "$jidi") F_out_status_2=$(st rolled-back "$jidi") F_rc_status_2=11
+	jrun apply
+	red
+	modes apply status confirm settings ip status
+	t "job: settings finds the image not converged"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	F_out_settings=$'opi-tailscale: preflight pass\nopi-tailscale: change replace'
+	jrun apply
+	red
+	modes apply status confirm settings
+	for m in settings ip; do
+		t "job: $m could not ask the control server"
+		jreset
+		E[OPI_TS_IP]=$jip2
+		printf -v "F_out_$m" %s $'opi-tailscale: preflight pass\nopi-tailscale: warn api-failed\nopi-tailscale: change none'
+		jrun apply
+		red
+		jsays 'warn api-failed'
+	done
+
+	# --- the node ID (plan S6, identity recovery) ---------------------------------------------------------
+	# stopped: after the apply call, at most the one status connection that verifies a new node
+	stopped() {
+		red
+		[[ $seq == apply || $seq == 'apply status' ]] || bad "connections went on: $seq"
+	}
+	# recovered NODE IP [OTHER...]: after apply the API shows the Pi as NODE at IP, which the Pi reports too
+	recovered() {
+		F_DEV_after_apply=$(devs "$(other_dev)" "$(pi_dev "$1" "$2")" "${@:3}")
+		F_pinode=$1
+	}
+	t "job: a node replaced between the probe and apply stops the job"
+	jreset
+	F_DEV_after_probe=$(devs "$(pi_dev "$jnode2" "$jip2")")
+	jrun apply
+	red
+	modes
+	t "job: a recovered identity is followed once the Pi confirms its ID"
+	jreset
+	recovered "$jnode2" "$jip3"
+	jrun apply
+	green
+	modes apply status confirm settings
+	for m in status confirm settings; do
+		hosts_of "$m"
+		[[ $REPLY == "$jip3" ]] || bad "$m went to '$REPLY'"
+	done
+	t "job: the replaced machine is still listed, offline"
+	jreset
+	recovered "$jnode2" "$jip3" "$(pi_dev "$jnode" "$jip" true 2099-01-01T00:00:00Z false false)"
+	jrun apply
+	green
+	modes apply status confirm settings
+	hosts_of confirm
+	[[ $REPLY == "$jip3" ]] || bad "confirm went to '$REPLY'"
+	t "job: recovery of the identity that holds OPI_TS_IP"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	recovered "$jnode2" "$jip2"
+	jrun apply
+	green
+	modes apply status confirm settings ip
+	t "job: the Pi reports another ID than the new device's"
+	jreset
+	recovered "$jnode2" "$jip3"
+	F_pinode=nSENTINELNODE3
+	jrun apply
+	stopped
+	t "job: the Pi reports the old ID while the API shows a new device"
+	jreset
+	recovered "$jnode2" "$jip3"
+	F_pinode=$jnode
+	jrun apply
+	stopped
+	t "job: a new node ID that status does not report"
+	jreset
+	recovered "$jnode2" "$jip3"
+	F_out_status="opi-tailscale: state awaiting-confirm change $jida"
+	jrun apply
+	stopped
+	for v in "unauthorized|$host|$tag|false|2099-01-01T00:00:00Z" "expired|$host|$tag|true|2001-01-01T00:00:00Z" \
+		"under another name|sentinelelse|tag:sentinelelse|true|2099-01-01T00:00:00Z"; do
+		IFS='|' read -r what name tags auth exp <<<"$v"
+		t "job: a new node that is $what is never contacted"
+		jreset
+		F_DEV_after_apply=$(devs "$(dev "$jnode2" "$name" "$tags" "$jip3" "$auth" "$exp")")
+		F_pinode=$jnode2
+		jrun apply
+		red
+		modes apply
+		never_host "$jip3"
+	done
+	t "job: the node loses its authorization after apply"
+	jreset
+	F_DEV_after_apply=$(devs "$(pi_dev "$jnode" "$jip" false)")
+	jrun apply
+	red
+	modes apply
+	t "job: the same node with a new address is followed"
+	jreset
+	F_DEV_after_apply=$(devs "$(pi_dev "$jnode" "$jip3")")
+	jrun apply
+	green
+	hosts_of confirm
+	[[ $REPLY == "$jip3" ]] || bad "confirm went to '$REPLY'"
+	t "job: a node ID change during settings is not accepted"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	F_out_settings=$(changed settings "$jids")
+	F_DEV_after_settings=$(devs "$(pi_dev "$jnode2" "$jip3")")
+	F_pinode=$jnode
+	jrun apply
+	red
+	modes apply status confirm settings
+	never_host "$jip3"
+
+	# --- OPI_TS_IP (FR-017) ---------------------------------------------------------------------------
+	for m in check apply; do
+		t "job: $m connects to the API's address, not to OPI_TS_IP"
+		jreset
+		E[OPI_TS_IP]=$jip2
+		jrun "$m"
+		green
+		never_host "$jip2"
+	done
+	modes apply status confirm settings ip
+	t "job: the new address is used once ip changed it and the API shows this node holding it"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	F_out_ip=$(changed ip "$jidi")
+	F_DEV_after_ip=$(devs "$(pi_dev "$jnode" "$jip2")")
+	jrun apply
+	green
+	hosts_of status
+	[[ $REPLY == "$jip $jip2" ]] || bad "status went to '$REPLY'"
+	hosts_of confirm
+	[[ $REPLY == "$jip $jip2" ]] || bad "confirm went to '$REPLY'"
+	hosts_of ip
+	[[ $REPLY == "$jip" ]] || bad "the ip call itself went to '$REPLY'"
+	t "job: the API does not show the change yet: OPI_TS_IP is not contacted"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	F_out_ip=$(changed ip "$jidi")
+	jrun apply
+	never_host "$jip2"
+	t "job: another node holds OPI_TS_IP"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	F_DEV=$(devs "$(pi_dev)" "$(dev nSENTINELOTHER sentinelother tag:sentinelother "$jip2")")
+	F_out_ip=$'opi-tailscale: preflight pass\nopi-tailscale: warn ip-taken\nopi-tailscale: change none'
+	jrun apply
+	red
+	modes apply status confirm settings ip
+	never_host "$jip2"
+	jsays 'warn ip-taken'
+	t "job: ip claims a change while the API shows another node holding OPI_TS_IP"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	F_DEV=$(devs "$(pi_dev)" "$(dev nSENTINELOTHER sentinelother tag:sentinelother "$jip2")")
+	F_out_ip=$(changed ip "$jidi")
+	jrun apply
+	never_host "$jip2"
+fi
 
 ((fail)) || echo "ok opi-tailscale: fake Pi scenarios passed"
 exit "$fail"
