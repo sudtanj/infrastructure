@@ -7,7 +7,8 @@
 #                          to docker-images. (decided here: the override lets the test use committed fixture
 #                          folders, because dilu-runner has no mkdir.)
 #   stdout   on success, one "arg KEY=VALUE" line per versions.env line, in file order, then one "tag VALUE"
-#            line per tags line, in file order. Nothing else.
+#            line per tags line, in file order, then one "platform VALUE" line per platforms line (022 S2).
+#            Nothing else.
 #   no versions.env and no tags: no output, exit 0. Only one of the two present: only its lines.
 #   stderr   on exit 1 one or more lines starting "image-inputs: "; the offending text goes through printf %q.
 #   exit     0 or 1. On exit 1 stdout is empty (nothing is printed before every line passed).
@@ -15,6 +16,8 @@
 #            final newline, no CR, no empty line, no NUL.
 #   tags (FR-004): at most 5 lines, each ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$, no duplicate, not starting with
 #            sha- in any case, not "smoke", final newline, no empty line, no CR, no templating.
+#   platforms (022 S2, check_platforms_text in feiyi-pins.sh): NAME/platforms holds LF lines, each exactly
+#            linux/arm64, once, with a final newline and no NUL. No file or an empty file prints nothing.
 #   The feiyi-specific rules (five keys in order, readable tag agrees with the pins) live in feiyi-pins.sh and
 #   are tested in tests/feiyi-resolve.sh, not here.
 set -uo pipefail
@@ -40,7 +43,7 @@ fi
 
 fx=$PWD/tests/fixtures/image-inputs
 work=$fx/work
-trap 'command -v rm >/dev/null && rm -f "$work/versions.env" "$work/tags" "$work/.err"' EXIT
+trap 'command -v rm >/dev/null && rm -f "$work/versions.env" "$work/tags" "$work/platforms" "$work/.err"' EXIT
 hex=$(printf 'a%.0s' {1..64})
 good_env=$'CLAUDE_CODE_VERSION=2.1.358\nCLAUDE_CODE_SHA256='$hex$'\nCODEX_VERSION=0.180.0\nCODEX_SHA256='$hex$'\nFEIYI_SHA256='$hex$'\n'
 good_tags=$'latest\nclaude-2.1.358-codex-0.180.0\nfeiyi-aaaaaaaaaaaa\n'
@@ -59,6 +62,7 @@ run() { # name: runs the script with an empty PATH against the fixture folder
 put() {
 	: >"$work/versions.env"
 	: >"$work/tags"
+	: >"$work/platforms"
 	[[ $1 == - ]] || printf '%s' "$1" >"$work/versions.env"
 	[[ $2 == - ]] || printf '%s' "$2" >"$work/tags"
 }
@@ -248,6 +252,62 @@ t AC-005 "a bad versions.env fails the image even when tags are good"
 put $'FOO=a b\n' "$good_tags"
 run work
 reject
+
+# --- platforms (022 S2) ---------------------------------------------------------------------------------------
+t 022-AC-007 "platforms: linux/arm64 prints one platform line after args and tags"
+put "$good_env" "$good_tags"
+printf 'linux/arm64\n' >"$work/platforms"
+run work
+accept "$valid_out"$'\n'"$tag_out"$'\n'"platform linux/arm64"
+t 022-AC-007 "platforms: alone"
+put "" ""
+printf 'linux/arm64\n' >"$work/platforms"
+run work
+accept "platform linux/arm64"
+t 022-AC-007 "platforms: absent file prints no platform line"
+run notags
+accept "$valid_out"
+t 022-AC-007 "platforms: empty file prints no platform line"
+put "" ""
+run work
+accept ""
+
+platform_bad() { # name text
+	t 022-AC-007 "platforms: $1"
+	put "$good_env" "$good_tags"
+	printf '%s' "$2" >"$work/platforms"
+	run work
+	reject platforms
+}
+platform_bad "amd64 is built anyway and may not be listed" $'linux/amd64\n'
+platform_bad "a wrong value" $'linux/arm/v7\n'
+platform_bad "a good line then a bad one" $'linux/arm64\nwindows/arm64\n'
+platform_bad "two values on one line" $'linux/arm64,linux/amd64\n'
+platform_bad "the same line twice" $'linux/arm64\nlinux/arm64\n'
+platform_bad "a longer value" $'linux/arm64/v8\n'
+platform_bad "upper case" $'Linux/ARM64\n'
+platform_bad "CRLF" $'linux/arm64\r\n'
+platform_bad "no final newline" 'linux/arm64'
+platform_bad "an empty line" $'linux/arm64\n\n'
+platform_bad "leading space" $' linux/arm64\n'
+platform_bad "trailing space" $'linux/arm64 \n'
+platform_bad "shell text" $'linux/arm64;id\n'
+platform_bad "a workflow command" $'::error::x\n'
+t 022-AC-007 "platforms: a NUL byte"
+put "" ""
+printf 'linux/arm64\0\n' >"$work/platforms"
+run work
+reject ""
+put "" ""
+
+# --- the other images keep their inputs (022 S2: gh-runner and feiyi build as before) --------------------------
+for img in feiyi gh-runner; do
+	t 022-AC-007 "$img prints no platform line"
+	out=$(PATH= "$BASH" "$script" "$img" 2>"$errf")
+	rc=$?
+	((rc == 0)) || bad "exit $rc"
+	[[ $'\n'$out != *$'\nplatform '* ]] || bad "$img must stay single platform"
+done
 
 # --- the script uses bash builtins only ---------------------------------------------------------------------
 t AC-001 "runs with PATH empty (builtins only)"

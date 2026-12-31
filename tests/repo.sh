@@ -180,6 +180,98 @@ image_build_rules() {
 	any_line '(^|[^A-Za-z0-9_])break([^A-Za-z0-9_]|$)' "$LOOP" && add "$name" image-loop "the build loop must not break"
 }
 
+
+# --- 022 S2: a two-platform image in the image workflow ----------------------------------------------------------
+# build tags the platforms apart and pushes nothing; publish joins two pushed digests and no tag ever names one
+# platform. tests/image-workflow.sh runs the same steps; these rows keep the shape.
+# ma_code TEXT: REPLY is TEXT with comment lines dropped and continuation lines joined.
+ma_code() {
+	local l cur=""
+	REPLY=""
+	while IFS= read -r l; do
+		l=${l%$'\r'}
+		[[ $l =~ ^[[:space:]]*# ]] && continue
+		if [[ $l == *'\' ]]; then
+			cur+="${l%\\} "
+			continue
+		fi
+		REPLY+=$cur$l$'\n'
+		cur=""
+	done <<<"$1"
+}
+image_multiarch_rules() {
+	local name=$1 code b p l w s a_amd=0 a_arm=0 creates=0 version_create=0 ids_reads=0 record=0
+	ma_code "$2"
+	code=$REPLY
+	b=${code%%$'\n'"  publish:"*}
+	p=${code#*$'\n'"  publish:"}
+
+	while IFS= read -r l; do
+		[[ $l == *'buildx build'* ]] || continue
+		for w in '--load' '--provenance=false' '</dev/null' '${args[@]}' 'GIT_REVISION=$GITHUB_SHA'; do
+			[[ $l == *"$w"* ]] || add "$name" ma-build "every buildx build needs $w"
+		done
+		if [[ $l == *'"$name:smoke-arm64"'* && $l == *--platform* ]]; then
+			((a_arm++))
+		elif [[ $l == *'"$name:smoke"'* && $l != *arm64* ]]; then
+			((a_amd++))
+		else
+			add "$name" ma-tags 'a build is tagged "$name:smoke" (amd64) or "$name:smoke-arm64" with --platform'
+		fi
+	done <<<"$b"
+	((a_amd == 1 && a_arm == 1)) || add "$name" ma-tags "build needs one amd64 and one arm64 buildx build"
+	[[ $b == *'--push'* || $b == *'type=registry'* ]] && add "$name" ma-push-build "build must not push"
+	[[ $b == *'"platform "'* ]] || add "$name" ma-platform "build must read the platform lines of image-inputs.sh"
+	build_loop "$b"
+	for w in 'docker create' 'docker export' 'wc -c' '22000000'; do
+		[[ $LOOP == *"$w"* ]] || add "$name" ma-size "the build loop must check the arm64 size: $w"
+	done
+	while IFS= read -r l; do
+		[[ $l =~ docker\ (create|export|rm)\  && $l != *'</dev/null'* ]] &&
+			add "$name" image-loop "docker create, export and rm in the build loop read </dev/null"
+	done <<<"$LOOP"
+	[[ $b == *'.arm64.tar'* && $b == *'arm64.txt'* ]] || add "$name" ma-artifact "the artifact needs <name>.arm64.tar and arm64.txt"
+
+	for w in '.arm64.tar' 'arm64.txt' 'rejected.txt'; do
+		[[ $p == *"$w"* ]] || add "$name" ma-id "publish must load and check the arm64 image: $w"
+	done
+	s=0
+	while IFS= read -r l; do
+		[[ $l == *'image inspect'* && $l == *'{{.Id}}'* && $l == *'smoke-arm64'* ]] && s=1
+		[[ $l =~ done[[:space:]]*\<.*[/\"]ids\.txt ]] && ((ids_reads++))
+		[[ $l == *'imagetools create'* ]] || continue
+		((creates++))
+		[[ $l == *'$tag'* ]] && version_create=1
+		local skip=0 srcs=0
+		local -a words
+		read -r -a words <<<"${l#*imagetools create}"
+		for w in "${words[@]}"; do
+			((skip)) && { skip=0; continue; }
+			case $w in
+			-t | --tag) skip=1 ;;
+			-*) ;;
+			'||' | '&&' | '|' | '>'* | '2>'* | \;*) break ;;
+			*)
+				((srcs++))
+				[[ $w == *@* ]] || add "$name" ma-manifest "imagetools create takes digests (name@sha256:...), found $w"
+				;;
+			esac
+		done
+		((srcs)) || add "$name" ma-manifest "imagetools create needs a source"
+	done <<<"$p"
+	((s)) || add "$name" ma-id 'publish must compare the {{.Id}} of "$name:smoke-arm64"'
+	((ids_reads <= 1)) || add "$name" ma-rejected "only the load step reads ids.txt: a rejected image must not be pushed"
+	[[ $p == *'-amd64'* && $p == *'-arm64'* ]] || add "$name" ma-push-platform "publish pushes sha-<12>-amd64 and sha-<12>-arm64"
+	((creates)) || add "$name" ma-manifest "publish must join the digests with imagetools create"
+	[[ $p == *'imagetools inspect --raw'* ]] || add "$name" ma-raw "publish must read the manifest children with imagetools inspect --raw"
+	((version_create)) || add "$name" ma-version-tag "the extra tags of a two-platform image come from imagetools create, never a push"
+	step_blocks "$p"
+	for s in "${STEPS[@]}"; do
+		[[ $s == *'upload-artifact@'* && $s == *'name: tailscale-digest'* && $s == *'retention-days: 30'* ]] && record=1
+	done
+	((record)) || add "$name" ma-record "publish uploads the artifact tailscale-digest, kept 30 days"
+}
+
 # image_publish_rules NAME ENVIRONMENT NEEDS IF DILU_RUNNER_COUNT TOKEN_COUNT; the steps are in PUB_STEPS.
 # Publish runs from main only, holds the token in one step, and runs no repository code but the login script
 # (AC-003, 006, 007, 009, 011, 027, 028; FR-009 to FR-012).
@@ -1160,6 +1252,7 @@ done
 shopt -u dotglob
 cross_check
 [[ -f $image_workflow ]] || msgs+=("FAIL $image_workflow: [image-workflow] the image workflow does not exist yet (spec 006 T008)")
+[[ ! -f $image_workflow ]] || image_multiarch_rules "$image_workflow" "$(<"$image_workflow")"
 if [[ -f $login_script ]]; then
 	check_login_script "$login_script" "$(<"$login_script")"
 else
@@ -2102,6 +2195,114 @@ img_fail "anonymous inspect before logout" image-order "$tmp_t"
 imutate "digest check before the push" image-order '            docker push "$ref"
             docker buildx imagetools inspect "$ref" --format '"'{{.Manifest.Digest}}'" '            docker buildx imagetools inspect "$ref" --format '"'{{.Manifest.Digest}}'"'
             docker push "$ref"'
+
+# 022 S2: img_base with a second platform, the plan's shape in miniature
+ma_base=$img_base
+ma_add() { # old new
+	local t=${ma_base/"$1"/"$2"}
+	if [[ $t == "$ma_base" ]]; then
+		echo "FAIL self-test: the multi-arch fixture lost the line: $1"
+		st_fail=1
+	fi
+	ma_base=$t
+}
+ma_add '              [[ $l == "arg "* ]] && args+=(--build-arg "${l#arg }")
+' '              [[ $l == "arg "* ]] && args+=(--build-arg "${l#arg }")
+              [[ $l == "platform "* ]] && platform=${l#platform }
+'
+ma_add '            passed+=("$name")
+' '            if [[ -n $platform ]]; then
+              docker buildx build --load --provenance=false --platform "$platform" --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t "$name:smoke-arm64" "docker-images/$name" </dev/null || { failed+=("$name"); continue; }
+              cid=$(docker create "$name:smoke-arm64" </dev/null) || { failed+=("$name"); continue; }
+              size=$(docker export "$cid" </dev/null | wc -c)
+              docker rm "$cid" </dev/null >/dev/null
+              ((size <= 22000000)) || { failed+=("$name"); continue; }
+            fi
+            passed+=("$name")
+'
+ma_add '            docker save -o "$dir/$name.tar" "$name:smoke"
+' '            docker save -o "$dir/$name.tar" "$name:smoke"
+            docker save -o "$dir/$name.arm64.tar" "$name:smoke-arm64"
+            echo "$name=$(docker image inspect --format '"'{{.Id}}'"' "$name:smoke-arm64")" >>"$dir/arm64.txt"
+'
+ma_add '            docker load -i "$RUNNER_TEMP/images/$name.tar"
+' '            docker load -i "$RUNNER_TEMP/images/$name.tar"
+            docker load -i "$RUNNER_TEMP/images/$name.arm64.tar"
+            got=$(docker image inspect --format '"'{{.Id}}'"' "$name:smoke-arm64")
+            grep_ids "$RUNNER_TEMP/images/arm64.txt" "$name=$got" || echo "$name" >>"$RUNNER_TEMP/rejected.txt"
+'
+ma_add '            docker push "$ref"
+            docker buildx imagetools inspect "$ref" --format' '            docker push "$ref"
+            docker push "$ref-amd64"
+            docker push "$ref-arm64"
+            docker buildx imagetools create -t "$ref" "docker.io/sudtanj/$name@$amd" \
+              "docker.io/sudtanj/$name@$arm"
+            docker buildx imagetools inspect --raw "$ref"
+            docker buildx imagetools inspect "$ref" --format'
+ma_add '{{.Manifest.Digest}}'"'"'
+          done <"$RUNNER_TEMP/images/ids.txt"' '{{.Manifest.Digest}}'"'"'
+          done <"$RUNNER_TEMP/ok.txt"'
+ma_add '            docker tag "$name:smoke" "docker.io/sudtanj/$name:$tag"
+' '            docker buildx imagetools create -t "docker.io/sudtanj/$name:$tag" "docker.io/sudtanj/$name@$manifest"
+            docker tag "$name:smoke" "docker.io/sudtanj/$name:$tag"
+'
+ma_add '      - name: Log out and inspect anonymously' '      - uses: actions/upload-artifact@'"$sha"' # v7
+        with:
+          name: tailscale-digest
+          path: ${{ runner.temp }}/tailscale-digest
+          retention-days: 30
+      - name: Log out and inspect anonymously'
+
+ma_run() { # text
+	img_run "$1"
+	image_multiarch_rules "$image_workflow" "$1"
+}
+ma_run "$ma_base"
+if ((${#msgs[@]})); then
+	echo "FAIL self-test: the two-platform workflow should pass but got:"
+	joined
+	st_fail=1
+fi
+mm() { # name tag old new [all]
+	local t
+	if [[ ${5-} == all ]]; then t=${ma_base//"$3"/"$4"}; else t=${ma_base/"$3"/"$4"}; fi
+	if [[ $t == "$ma_base" ]]; then
+		echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"
+		st_fail=1
+		return
+	fi
+	ma_run "$t"
+	if [[ "$(joined)" != *"[$2]"* ]]; then
+		echo "FAIL self-test: $1 should fail with [$2], got: ${msgs[*]:-nothing}"
+		st_fail=1
+	fi
+}
+mm "arm64 build line dropped" ma-tags 'docker buildx build --load --provenance=false --platform' 'true'
+mm "both builds tagged :smoke" ma-tags '-t "$name:smoke-arm64"' '-t "$name:smoke"'
+mm "arm64 build without --platform" ma-tags '--platform "$platform" ' ''
+mm "arm64 build without the build args" ma-build '"${args[@]}" -t "$name:smoke-arm64"' '-t "$name:smoke-arm64"'
+mm "arm64 build reads the name list" ma-build '"docker-images/$name" </dev/null || {' '"docker-images/$name" || {'
+mm "platform lines ignored" ma-platform '"platform "' '"arch "'
+mm "arm64 size unchecked" ma-size '22000000' '99000000'
+mm "docker export reads the name list" image-loop 'docker export "$cid" </dev/null' 'docker export "$cid"'
+mm "docker create reads the name list" image-loop '"$name:smoke-arm64" </dev/null) ||' '"$name:smoke-arm64") ||'
+mm "arm64 failure breaks the loop" image-loop '((size <= 22000000)) || { failed+=("$name"); continue; }' '((size <= 22000000)) || break'
+mm "arm64 failure returns" image-loop '((size <= 22000000)) || { failed+=("$name"); continue; }' '((size <= 22000000)) || return 1'
+mm "arm64 failure exits" image-loop '((size <= 22000000)) || { failed+=("$name"); continue; }' '((size <= 22000000)) || exit 1'
+mm "--push in build" ma-push-build '--load --provenance=false --platform' '--load --push --provenance=false --platform'
+mm "registry output in build" ma-push-build '--load --provenance=false --platform' '--output type=registry --load --provenance=false --platform'
+mm "arm64 ID unchecked" ma-id '--format '"'{{.Id}}'"' "$name:smoke-arm64")
+            grep_ids' '--format '"'{{.Size}}'"' "$name:smoke-arm64")
+            grep_ids'
+mm "rejected entry still pushed" ma-rejected 'done <"$RUNNER_TEMP/ok.txt"' 'done <"$RUNNER_TEMP/images/ids.txt"'
+mm "single-platform push of the version tag" ma-version-tag '            docker buildx imagetools create -t "docker.io/sudtanj/$name:$tag" "docker.io/sudtanj/$name@$manifest"
+' ''
+mm "manifest created from tags" ma-manifest '"docker.io/sudtanj/$name@$amd"' '"$ref-amd64"'
+mm "version tag created from a tag" ma-manifest '"docker.io/sudtanj/$name@$manifest"' '"$ref"'
+mm "--raw check dropped" ma-raw 'imagetools inspect --raw' 'imagetools inspect'
+mm "no per-platform push" ma-push-platform '-amd64"' '-x86"'
+mm "digest record missing" ma-record 'name: tailscale-digest' 'name: other'
+mm "digest record kept one day" ma-record 'retention-days: 30' 'retention-days: 1'
 
 # the login script's text (AC-003, 006, 007, 027, 028)
 read -r -d '' login_base <<'EOF'
