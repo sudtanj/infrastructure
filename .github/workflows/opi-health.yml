@@ -23,7 +23,7 @@ jobs:
       group: opi-health
       cancel-in-progress: false
     container:
-      image: docker.io/sudtanj/dilu-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      image: docker.io/sudtanj/dilu-runner@sha256:48ac2881068f61a300dcf4821692d9cf7fb5b9b391f40a72dd544e46dde6fde2
       options: --user 0 --cap-add=NET_ADMIN --device=/dev/net/tun
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
