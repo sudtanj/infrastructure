@@ -50,6 +50,10 @@ jobs:
           dilu-ssh >/dev/null 2>&1 || rc=$?
           [[ $rc == 200 ]] || { echo "dilu-ssh exited $rc, expected 200 (usage error); is the image digest right?"; exit 1; }
 
+      # opi-tailscale.yml calls this private path for the device API; a dilu change could move it
+      - name: Check dilu's curl is in the image
+        run: /usr/local/libexec/dilu/curl -V >/dev/null
+
   # A bump branch of a daily checker may change only its own files. This is a required check, so a bump pull
   # request cannot carry anything else. It runs on a bare hosted runner because dilu-runner has no git.
   scope:

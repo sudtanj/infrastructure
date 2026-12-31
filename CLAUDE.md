@@ -4,6 +4,7 @@ Read `.specify/memory/constitution.md` first. Every CI job and script targets th
 `docker.io/sudtanj/dilu-runner` image: bash 5.3 builtins, `bws`, `dilu-env` and `dilu-gcp-ssh` only (plus `dilu-ssh` once the pinned image has it), no coreutils.
 The two image jobs in `docker-images.yml`, job `check` of `feiyi-versions.yml` (container-less, needs `gh`, `git`, `gpg`), job `check` of `tailscale-versions.yml` and jobs `scope` and `opi-apply` of `ci.yml` are the exceptions, and the scripts in `scripts/gcp-vm/` and `scripts/opi/` run on the target's own tools.
 Secrets come from Bitwarden through `dilu-env` and `DILU_KEYS`; CI holds only `BWS_ACCESS_TOKEN`.
+Two workflows join the tailnet, `opi-health.yml` and `opi-tailscale.yml`, each with golden copies in `tests/golden/`. Never dispatch `opi-tailscale.yml` until the owner says so.
 This repository is public: no secret, key, private IP, personal email or real identifier in any
 tracked file, commit message or PR text (`tests/public.sh` checks files).
 Do new work through Spec Kit (`/speckit-specify` and onward).

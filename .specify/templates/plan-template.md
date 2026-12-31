@@ -18,6 +18,7 @@
 
 **Execution Environment**: `docker.io/sudtanj/dilu-runner` pinned by digest (default). Static
 bash 5.3, `bws`, `dilu-env`; no coreutils, no package manager, no network tools, uid 65532.
+Only `opi-health.yml` and `opi-tailscale.yml` may join the tailnet (Principle I).
 
 **Language/Version**: [default: bash 5.3 builtins only; otherwise justify, e.g. a Go static binary]
 

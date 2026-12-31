@@ -18,14 +18,17 @@ promise of support or stable interfaces.
 - A step that needs secrets MUST load them through `dilu-env`, list the keys it needs in
   `DILU_KEYS`, and set `BWS_ACCESS_TOKEN` on that step only, never on the job.
 - Moving to a new dilu-runner digest is one change that updates every pin together.
-- The only CI job container that may join the tailnet is the one in `.github/workflows/opi-health.yml`,
-  which MUST equal `tests/golden/opi-health.yml`. The script it sends to the device, `scripts/opi/health.sh`,
-  MUST equal `tests/golden/health.sh`. Changing either means changing it and its golden copy in one reviewed
-  pull request. `tests/repo.sh` checks that each pair matches and that no file under `.github`, `scripts` or
-  `actions` literally names the tailnet switch, except `opi-health.yml`; review judges the
-  content of the golden files. A text check cannot stop names built at runtime, so review is the real control.
-  A joined step keeps Loki shipping on, workflow text holds no tailnet name
-  or address, and a self-hosted runner's repository never gets the token.
+- Only two CI job containers may join the tailnet: the one in `.github/workflows/opi-health.yml`, which reads
+  the Orange Pi's health, and the one in `.github/workflows/opi-tailscale.yml`, which the owner starts by hand
+  to deploy Tailscale there. They MUST equal `tests/golden/opi-health.yml` and `tests/golden/opi-tailscale.yml`.
+  The scripts they send to the device, `scripts/opi/health.sh` and `scripts/opi/tailscale.sh`, MUST equal
+  `tests/golden/health.sh` and `tests/golden/tailscale.sh`. Changing a file means changing it and its golden
+  copy in one reviewed pull request. `tests/repo.sh` checks that each pair matches and that no file under
+  `.github`, `scripts` or `actions` literally names the tailnet switch, except those two workflows; review
+  judges the content of the golden files. A text check cannot stop names built at runtime, so review is the
+  real control. `opi-tailscale.yml` starts only on a dispatch from `main` by the repository owner, and calls
+  dilu's private `curl` for the device API. A joined step keeps Loki shipping on, workflow text holds no
+  tailnet name or address, and a self-hosted runner's repository never gets the token.
 - A workflow declares an environment only as `environment: vm` or `environment: docker-hub`, and the only
   job-level `uses:` allowed is
   `./.github/workflows/gcp-vm-run.yml`.
@@ -60,8 +63,9 @@ audited place, whichever CI vendor runs it.
 
 - The CI vendor holds exactly one secret: `BWS_ACCESS_TOKEN`, the access token of a Bitwarden Secrets
   Manager machine account. Every other secret and setting comes from Bitwarden at run time, by key.
-- The joined job (Principle I) reads that secret, runs only from `main` and needs no approval. Any workflow
-  that can read `BWS_ACCESS_TOKEN` can read the Pi credentials; the owner accepted this on 2026-12-31.
+- The joined jobs (Principle I) read that secret, run only from `main` and need no approval. Any workflow
+  that can read `BWS_ACCESS_TOKEN` can read the Pi credentials, which include `sudo` on the device and an
+  OAuth client that can edit devices and routes; the owner accepted this on 2026-12-31.
 - A machine account MUST be read-only and scoped to the secrets its jobs need.
 - A secret MUST NOT be committed in any file, including examples, fixtures and specs. Docs name
   a secret by its Bitwarden key, never by value.
@@ -155,4 +159,4 @@ every push.
   Complexity Tracking entry blocks merge.
 - Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 2.3.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-31
+**Version**: 2.4.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-31
