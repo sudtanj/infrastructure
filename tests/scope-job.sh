@@ -41,7 +41,7 @@ fi
 # git runs inside $( ), so a record kept in a variable would be lost: a wrong command line prints a marker instead
 GIT_OUT="" GIT_RC=0
 git() {
-	if [[ $* != 'diff --name-only origin/main...HEAD' ]]; then
+	if [[ $* != 'diff --name-only --no-renames origin/main...HEAD' ]]; then
 		printf 'git called with the wrong arguments\n'
 		return 2
 	fi
@@ -106,6 +106,58 @@ t "AC-020 branch names that only resemble the bump branch pass"
 for ref in bot/feiyi-versions2 xbot/feiyi-versions bot/feiyi-version BOT/feiyi-versions main ""; do
 	run_scope "$ref" "unrelated" 128
 	((RC == 0)) || bad "ref $(printf '%q' "$ref"): rc $RC"
+done
+
+# 022 S3 (plan "ci.yml scope job"): the version branch may change only a non-empty set of the four bump files, the
+# pin branch exactly the pin file.
+TD=docker-images/tailscale P=scripts/opi/tailscale.image
+VB=bot/tailscale-version IB=bot/tailscale-image
+four="$TD/go.mod"$'\n'"$TD/go.sum"$'\n'"$TD/tags"$'\n'"$TD/versions.env"
+
+for paths in "$TD/versions.env" "$TD/go.mod" "$TD/go.sum" "$TD/tags" "$TD/go.mod"$'\n'"$TD/go.sum" "$four"; do
+	t "022 the version branch with $(printf '%q' "$paths") passes"
+	run_scope "$VB" "$paths"
+	((RC == 0)) || bad "rc $RC"
+done
+
+for extra in "$TD/features.txt" "$TD/Dockerfile" "$TD/smoke.sh" "$TD/platforms" "$TD/go.mod.bak" "$TD/tags2" \
+	"x/$TD/tags" "docker-images/feiyi/tags" "$P" .github/workflows/ci.yml .github/workflows/tailscale-versions.yml \
+	scripts/ci/tailscale-bump.sh; do
+	t "022 the version branch with $extra among the four fails"
+	run_scope "$VB" "$four"$'\n'"$extra"
+	((RC == 1)) || bad "rc $RC"
+	t "022 the version branch with only $extra fails"
+	run_scope "$VB" "$extra"
+	((RC == 1)) || bad "rc $RC"
+done
+t "022 an extra path that sorts first fails"
+run_scope "$VB" ".github/workflows/ci.yml"$'\n'"$TD/tags"
+((RC == 1)) || bad "rc $RC"
+
+t "022 the pin branch with exactly the pin file passes"
+run_scope "$IB" "$P"
+((RC == 0)) || bad "rc $RC"
+
+for paths in "$P"$'\n'"$TD/versions.env" ".github/workflows/ci.yml"$'\n'"$P" "$P"$'\n'"scripts/opi/tailscale.sh" \
+	"scripts/opi/tailscale.sh" "$P.bak" "x/$P" "$TD/versions.env"; do
+	t "022 the pin branch with $(printf '%q' "$paths") fails"
+	run_scope "$IB" "$paths"
+	((RC == 1)) || bad "rc $RC"
+done
+
+for ref in "$VB" "$IB"; do
+	t "022 $ref with an empty diff fails"
+	run_scope "$ref" ""
+	((RC == 1)) || bad "rc $RC"
+	t "022 $ref fails closed when git fails"
+	if [[ $ref == "$VB" ]]; then run_scope "$ref" "$TD/tags" 128; else run_scope "$ref" "$P" 128; fi
+	((RC == 1)) || bad "rc $RC"
+done
+
+t "022 branch names that only resemble the tailscale bot branches pass"
+for ref in bot/tailscale-version2 xbot/tailscale-image bot/tailscale-imag bot/tailscale BOT/tailscale-image; do
+	run_scope "$ref" "unrelated" 128
+	((RC == 0)) || bad "ref $ref: rc $RC"
 done
 
 ((fail)) && exit 1

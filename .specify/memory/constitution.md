@@ -44,6 +44,10 @@ promise of support or stable interfaces.
   runner with `permissions: contents: read` and no secret, because it needs `git` and a full history that
   dilu-runner lacks. The 002 FR-021 rule is amended with them: `workflow_dispatch` is allowed in a workflow
   that holds `vm-setup` only when the `vm-setup` job's `if:` excludes dispatch events.
+- Exception: job `check` of `.github/workflows/tailscale-versions.yml` runs without a job container, because
+  it needs `docker`, `gh`, `git` and `jq`. It holds no secret but `github.token` with `contents`,
+  `pull-requests` and `actions` write, runs only from `main` on a schedule or a manual start, and has no
+  pull request trigger. It never merges: its pull requests wait for a person.
 
 Rationale: one small, known image makes every job reproducible and keeps secret handling in one
 audited place, whichever CI vendor runs it.
@@ -147,4 +151,4 @@ every push.
   Complexity Tracking entry blocks merge.
 - Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 2.1.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-31
+**Version**: 2.2.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-31
