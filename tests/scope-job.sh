@@ -41,7 +41,7 @@ fi
 # git runs inside $( ), so a record kept in a variable would be lost: a wrong command line prints a marker instead
 GIT_OUT="" GIT_RC=0
 git() {
-	if [[ $* != 'diff --name-only origin/main...HEAD' ]]; then
+	if [[ $* != 'diff --name-only --no-renames origin/main...HEAD' ]]; then
 		printf 'git called with the wrong arguments\n'
 		return 2
 	fi

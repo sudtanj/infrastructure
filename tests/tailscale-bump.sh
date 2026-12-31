@@ -25,15 +25,15 @@
 #                                    tailscaled and featuretags at vX.Y.Z; leaves DIR/go.mod and DIR/go.sum.
 #                                    The script passes DIR="$WORK".
 #   io_branch_sha BRANCH             SHA of the remote branch, or nothing
-#   io_branch_switch BRANCH          git switch -C BRANCH main
-#   io_branch_paths                  git diff --name-only main, repository paths
+#   io_branch_switch BRANCH          git switch --discard-changes -C BRANCH main
+#   io_branch_paths                  git diff --name-only --no-renames main, repository paths
 #   io_branch_commit MESSAGE         commits as github-actions[bot]
-#   io_git_head_sha                  (feiyi-io.sh)
+#   io_git_head_sha, io_git_tree_of REV   (feiyi-io.sh)
 #   io_branch_push BRANCH LEASE      push HEAD to refs/heads/BRANCH with --force-with-lease=BRANCH:LEASE
 #   io_pr_list BRANCH                open pull requests: "<number> <cross 0/1> <author login> <head SHA>"
 #   io_pr_create BRANCH TITLE BODY
 #   io_image_runs                    docker-images.yml runs with branch=main, newest first:
-#                                    "<run id> <event> <status> <conclusion or -> <head SHA>"
+#                                    "<run id> <event> <status> <conclusion or -> <head SHA> <run title>"
 #   io_image_record RUN_ID           the file of that run's tailscale-digest artifact:
 #                                    "<version> sha256:<manifest> <GITHUB_SHA>"; exit 4 when the run has none
 #   io_registry_digest TAG REPO      (feiyi-io.sh; REPO is new and defaults to sudtanj/feiyi) "sha256:..."; exit 4 on 404
@@ -49,7 +49,9 @@
 #   docker-images/tailscale/ paths, else red before the commit), commit, push with the lease of io_branch_sha, and
 #   when io_pr_list has no line with cross 0 and author app/github-actions, io_pr_create (two or more such lines:
 #   red). Then io_gh_dispatch ci.yml bot/tailscale-version and docker-images.yml bot/tailscale-version image=tailscale.
-#   Any verification failure (release read, Go, digest, go get, replace/exclude, paths) pushes nothing at all.
+#   Any verification failure (release read, Go, digest, go get, replace/exclude, paths) pushes nothing on the
+#   version branch; the pin step still runs and the run ends red. A remote branch that already holds the same
+#   tree is neither pushed nor dispatched again. A refused pull request is fine when a same-repository one is open.
 #   Pin step, only when PIN_FILE exists, always with the version that is on main. io_registry_digest VERSION
 #   sudtanj/tailscale says only whether the tag is published (its output is never used). The record is the first one
 #   for that version among the runs with event push or workflow_dispatch and conclusion success. The registry digest
@@ -58,7 +60,9 @@
 #   bot/tailscale-image (only scripts/opi/tailscale.image; the body holds
 #   https://github.com/$REPO/actions/runs/<id>), then io_gh_dispatch ci.yml bot/tailscale-image.
 #   Version tag 404, no usable record, or the sha- tag 404: no pin; io_gh_dispatch docker-images.yml main
-#   image=tailscale. When a completed workflow_dispatch run with head SHA GITHUB_SHA is already listed: red.
+#   image=tailscale. When a completed workflow_dispatch run with head SHA GITHUB_SHA and title "docker
+#   images tailscale" is already listed: red. A record must name its own run's head SHA. A published version the
+#   pin already names needs no dispatch when no record is left.
 #   io_pr_create failing: keep the pushed branch, dispatch its checks, write
 #   https://github.com/$REPO/compare/main...<branch> to GITHUB_STEP_SUMMARY, exit 1.
 #   Never a merge: no io_gh_pr_merge_auto, pr merge, --auto or merge endpoint in the script or the workflow.
@@ -105,7 +109,7 @@ source "$script"
 set +e
 set -u
 
-wrappers="io_ts_release io_ts_gomod io_go_versions io_golang_digest io_distroless_digest io_go_get io_branch_sha io_branch_switch io_branch_paths io_branch_commit io_git_head_sha io_branch_push io_pr_list io_pr_create io_image_runs io_image_record io_registry_digest io_gh_dispatch"
+wrappers="io_ts_release io_ts_gomod io_go_versions io_golang_digest io_distroless_digest io_go_get io_branch_sha io_branch_switch io_branch_paths io_branch_commit io_git_head_sha io_git_tree_of io_branch_push io_pr_list io_pr_create io_image_runs io_image_record io_registry_digest io_gh_dispatch"
 missing=0
 for fn in bump_main ver_cmp $wrappers; do
 	declare -F "$fn" >/dev/null || { bad "the function $fn must exist after sourcing $script"; missing=1; }
@@ -305,6 +309,10 @@ io_git_head_sha() {
 	slurp "$commitf" c
 	if [[ -n $c ]]; then printf '%s\n' "$NEW"; else printf '%s\n' "$MAIN"; fi
 }
+io_git_tree_of() {
+	log "io_git_tree_of $1"
+	if [[ $1 == "$NEW" ]]; then printf 'new-tree\n'; else printf '%s\n' "$RTREE"; fi
+}
 io_branch_push() {
 	log "io_branch_push $1 ${2-}"
 	return "$PUSH_RC"
@@ -357,7 +365,7 @@ world() {
 	GOVERS=$'1.27.5\n1.27.4\n1.26.9'
 	GOD=sha256:$GOH GOD_RC=0 DLD=sha256:$DLH DLD_RC=0
 	GG_RC=0 GG_MOD="" GG_NOSUM=0 PATHS_EXTRA="" PATHS_NONE=0 PUSH_RC=0 LIST_RC=0 CREATE_RC=0
-	SWITCH_RC=0 BSHA_RC=0 COMMIT_RC=0 DISPATCH_FAIL="" BREAK=""
+	RTREE=old-tree SWITCH_RC=0 BSHA_RC=0 COMMIT_RC=0 DISPATCH_FAIL="" BREAK=""
 	M_MOD=$(mk_mod 1.106.7)$'\n' M_SUM=$(mk_sum 1.106.7)$'\n' M_TAGS=$'1.106.7\n'
 	RUNS="100 push completed success $RUNSHA" RUNS_RC=0 RECORD_RC=0 SHA_RC=0 VTAG_RC=0 SHA_DIG=$DIG
 	BSHA=() PRS=()
@@ -547,7 +555,8 @@ REL_RC=1
 stalepin
 run
 red
-nothing_pushed
+no "io_branch_push $VB"
+count "io_branch_push $IB" 1
 t "AC-021 an empty release answer is red"
 world
 RELEASE=""
@@ -635,16 +644,17 @@ for v in GOD_RC DLD_RC; do
 	nothing_pushed
 done
 
-t "AC-021 go get checksum failure pushes nothing, the pin included"
+t "AC-021 go get checksum failure pushes no version branch; the pin is still proposed and the run is red"
 world
 newrel
 stalepin
 GG_RC=1
 run
 red
-no io_branch_commit
-nothing_pushed
-no io_gh_dispatch
+count io_branch_commit 1
+no "io_branch_push $VB"
+count "io_branch_push $IB" 1
+count io_gh_dispatch 1
 
 for d in $'replace a.example/x => b.example/x v1.0.0' $'replace (\n\ta.example/x => ./x\n)' $'replace(\n\ta.example/x => ./x\n)' \
 	$'\treplace a.example/x => ./x' $'exclude a.example/x v1.0.0' $'exclude (\n\ta.example/x v1.0.0\n)' $'exclude\ta.example/x v1.0.0'; do
@@ -865,6 +875,67 @@ run
 red
 nothing_pushed
 
+t "AC-032 a record that names another commit than its run is not used"
+world
+stalepin
+REC[100]="$(rec 1.106.7 "$DIG" "$OTHER")"
+run
+green
+nothing_pushed
+no "io_registry_digest sha-"
+
+t "AC-021 an expired record of a published, pinned version dispatches nothing"
+world
+REC=()
+run
+green
+quiet
+t "AC-021 a pin of this version but no published tag still dispatches the publish"
+world
+REC=()
+VTAG_RC=4
+run
+green
+dispatched_publish
+
+t "AC-021 a branch that already holds this tree is not pushed or dispatched again"
+for step in newrel stalepin; do
+	world
+	$step
+	b=$VB
+	[[ $step == stalepin ]] && b=$IB
+	BSHA[$b]=$REMOTE_SHA RTREE=new-tree PRS[$b]="5 0 $BOT $REMOTE_SHA"
+	run
+	green
+	no io_branch_push
+	no io_pr_create
+	no io_gh_dispatch
+done
+t "AC-021 the same tree without a pull request still opens one"
+world
+newrel
+BSHA[$VB]=$REMOTE_SHA RTREE=new-tree
+run
+green
+no io_branch_push
+count io_pr_create 1
+
+t "AC-021 a refused create keeps the open same-repository pull request and stays green"
+world
+newrel
+CREATE_RC=1
+PRS[$VB]="6 0 someone $NEW"
+run
+green
+dispatched_version
+t "AC-021 a refused create with only a fork pull request is red"
+world
+newrel
+CREATE_RC=1
+PRS[$VB]="6 1 someone $NEW"
+run
+red
+
 # step 7: version tag 404, artifact missing, sha- tag 404
 missing_case() { # name, the variables are already set by the caller
 	t "AC-021 $1: no pin, the publish is dispatched on main"
@@ -916,14 +987,22 @@ for how in "VTAG_RC=4" "record"; do
 	t "AC-021 still missing ($how) after a finished dispatch on this head: second run is red"
 	for concl in success failure; do
 		setup
-		RUNS="201 workflow_dispatch completed $concl $MAIN"$'\n'"100 push completed success $RUNSHA"
+		RUNS="201 workflow_dispatch completed $concl $MAIN docker images tailscale"$'\n'"100 push completed success $RUNSHA"
 		run
 		red
 		nothing_pushed
 	done
+	for title in "docker images feiyi" "docker images all" "docker images tailscale-x"; do
+		t "AC-021 a finished dispatch titled $title is not ours ($how)"
+		setup
+		RUNS="201 workflow_dispatch completed success $MAIN $title"
+		run
+		green
+		dispatched_publish
+	done
 	t "AC-021 a finished dispatch on another head does not turn the run red ($how)"
 	setup
-	RUNS="201 workflow_dispatch completed success $OTHER"
+	RUNS="201 workflow_dispatch completed success $OTHER docker images tailscale"
 	run
 	green
 	dispatched_publish
@@ -939,6 +1018,10 @@ for how in "VTAG_RC=4" "record"; do
 	run
 	green
 done
+
+t "AC-021 the image workflow titles a dispatch with the image it asked for"
+slurp .github/workflows/docker-images.yml got
+[[ $got == *"format('docker images {0}', inputs.image || 'all')"* ]] || bad "docker-images.yml needs that run-name"
 
 t "plan S3 without the pin file the pin step does nothing"
 world
@@ -991,14 +1074,18 @@ for f in M_TAGS M_MOD M_SUM; do
 	count "io_branch_push $VB" 1
 done
 
-t "AC-021 a failed version step leaves the pin step alone"
+t "AC-021 a failed version step still runs the pin step, and a failed pin step alone is red"
 world
 stalepin
-REL_RC=1
+CREATE_RC=0 GG_RC=1
 run
 red
-no io_image_runs
-no io_registry_digest
+has "io_gh_dispatch ci.yml $IB"
+world
+stalepin
+RUNS_RC=1
+run
+red
 
 for how in 'printf "GO_VERSION=1\n" >"$tree/versions.env"' 'printf "TAILSCALE_VERSION=1.106.7;x\n" >"$tree/versions.env"' \
 	'printf "go 1.27.4\n" >"$tree/go.mod"'; do
@@ -1222,7 +1309,7 @@ e2e() ( # CURL_FAIL names a URL part whose fetch fails
 	}
 	git() {
 		if [[ $1 == diff ]]; then
-			[[ $* == 'diff --name-only main' ]] || return 2
+			[[ $* == 'diff --name-only --no-renames main' ]] || return 2
 			local f branch=""
 			IFS= read -r -d '' branch <"$fx/branch"
 			if [[ $branch == "$IB" ]]; then
@@ -1234,13 +1321,15 @@ e2e() ( # CURL_FAIL names a URL part whose fetch fails
 		fi
 		say "git $*"
 		[[ $1 != "$GIT_FAIL" ]] || return 128
+		[[ $1 != ls-remote || -z $REMOTE ]] || printf '%s\trefs/heads/x\n' "$REMOTE"
+		[[ $1 != rev-parse ]] || echo same-tree
 		if [[ $1 == switch ]]; then
 			e2e_main
-			printf '%s' "$4" >"$fx/branch"
+			printf '%s' "$5" >"$fx/branch"
 		fi
 	}
 	export -f say mkdir timeout mktemp rm jq curl docker gh git e2e_main mk_sum rec
-	export e2e_log fx repo scratch CURL_FAIL GIT_FAIL DIG GOH DLH RUNSHA IB M_ENV M_MOD M_SUM M_TAGS M_PIN
+	export e2e_log fx repo scratch CURL_FAIL GIT_FAIL REMOTE DIG GOH DLH RUNSHA IB M_ENV M_MOD M_SUM M_TAGS M_PIN
 	unset TAILSCALE_DIR PIN_FILE
 	export GH_TOKEN=job-token REPO=$REPO_NAME WORK=$scratch GITHUB_SHA=$MAIN GITHUB_STEP_SUMMARY=$summary
 	cd "$repo" || exit 9
@@ -1265,7 +1354,7 @@ e2e_run() {
 t "sim: a new release and a stale pin, both proposed through the real wrappers"
 world
 stalepin
-CURL_FAIL="" GIT_FAIL=""
+CURL_FAIL="" GIT_FAIL="" REMOTE=""
 e2e_run
 green
 # gh runs these --jq programs itself, so the fake cannot evaluate them: pin their text
@@ -1273,7 +1362,7 @@ q='\(if .isDraft then 1 else 0 end)'
 q=${q/isDraft/draft}
 has "gh[job-token] api repos/tailscale/tailscale/releases/latest --jq \"$q \\(if .prerelease then 1 else 0 end) \\(.tag_name)\""
 has "gh[job-token] pr list --repo $REPO_NAME --head $VB --state open --json number,isCrossRepository,author,headRefOid --jq .[] | \"\\(.number) \\(if .isCrossRepository then 1 else 0 end) \\(.author.login) \\(.headRefOid)\""
-has "gh[job-token] api repos/$REPO_NAME/actions/workflows/docker-images.yml/runs?branch=main&per_page=100 --jq .workflow_runs[] | \"\\(.id) \\(.event) \\(.status) \\(.conclusion // \"-\") \\(.head_sha)\""
+has "gh[job-token] api repos/$REPO_NAME/actions/workflows/docker-images.yml/runs?branch=main&per_page=100 --jq .workflow_runs[] | \"\\(.id) \\(.event) \\(.status) \\(.conclusion // \"-\") \\(.head_sha) \\(.display_title)\""
 [[ -z $serr ]] || bad "stderr: $serr"
 has "mkdir -p $scratch"
 has "timeout 600 docker"
@@ -1282,7 +1371,7 @@ has "docker buildx imagetools inspect golang:1.27.6-alpine --format {{.Manifest.
 has "docker buildx imagetools inspect gcr.io/distroless/static-debian13 --format {{.Manifest.Digest}}"
 has "curl https://go.dev/dl/?mode=json"
 for b in "$VB" "$IB"; do
-	has "git switch --quiet -C $b main"
+	has "git switch --quiet --discard-changes -C $b main"
 	has "git ls-remote origin refs/heads/$b"
 	has "git push --quiet --force-with-lease=$b: origin HEAD:refs/heads/$b"
 	[[ $cl == *"gh[job-token] pr list --repo $REPO_NAME --head $b --state open --json number,isCrossRepository,author,headRefOid"* ]] || bad "no pr list of $b"
@@ -1298,14 +1387,23 @@ slurp "$repo/scripts/opi/tailscale.image" got
 [[ $cl != *"jq unexpected"* && $cl != *" merge"* ]] || bad "unexpected call: $cl"
 
 for u in go.dev proxy.golang.org; do
-	t "sim: a failed fetch from $u is red and pushes nothing"
+	t "sim: a failed fetch from $u is red and pushes only the pin"
 	world
 	stalepin
 	CURL_FAIL=$u
 	e2e_run
 	red
-	[[ $cl != *"git push"* && $cl != *" pr create"* ]] || bad "pushed after a failed fetch"
+	[[ $cl != *"refs/heads/$VB"* && $cl == *"git push"*"refs/heads/$IB"* ]] || bad "want the pin pushed and no version branch: $cl"
 done
+
+t "sim: branches that already hold the tree are left alone"
+world
+stalepin
+CURL_FAIL="" GIT_FAIL="" REMOTE=$REMOTE_SHA
+e2e_run
+green
+[[ $cl == *"git rev-parse --verify --quiet $REMOTE_SHA^{tree}"* && $cl != *"git push"* && $cl != *"workflow run"* ]] || bad "pushed or dispatched an unchanged tree: $cl"
+REMOTE=""
 
 t "sim: a failed git ls-remote is red, not read as a missing branch"
 world

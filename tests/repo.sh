@@ -423,7 +423,7 @@ scope_rules() {
 	# the pin file is a path in the inline list, not a script the job runs
 	[[ ${text//scripts\/opi\/tailscale.image/} == *scripts/* ]] && add "$name" scope-script "the scope job runs no repository script: the diff command and the allowed files stay inline"
 	for needle in 'fetch-depth: 0' 'persist-credentials: false' 'HEAD_REF: ${{ github.head_ref || github.ref_name }}' 'bot/feiyi-versions' \
-		'git diff --name-only origin/main...HEAD' 'docker-images/feiyi/tags' 'docker-images/feiyi/versions.env' \
+		'git diff --name-only --no-renames origin/main...HEAD' 'docker-images/feiyi/tags' 'docker-images/feiyi/versions.env' \
 		'bot/tailscale-version' 'docker-images/tailscale/versions.env' 'docker-images/tailscale/go.mod' 'docker-images/tailscale/go.sum' \
 		'docker-images/tailscale/tags' 'bot/tailscale-image' 'scripts/opi/tailscale.image'; do
 		[[ $text == *"$needle"* ]] || add "$name" scope-text "the scope job is missing: $needle"
@@ -2467,7 +2467,7 @@ IFS= read -r -d '' scope_job <<EOF
           HEAD_REF: \${{ github.head_ref || github.ref_name }}
         run: |
           [[ \$HEAD_REF == bot/feiyi-versions ]] || exit 0
-          changed=\$(git diff --name-only origin/main...HEAD)
+          changed=\$(git diff --name-only --no-renames origin/main...HEAD)
           [[ \$changed == \$'docker-images/feiyi/tags\ndocker-images/feiyi/versions.env' ]]
           bump='docker-images/tailscale/versions.env docker-images/tailscale/go.mod docker-images/tailscale/go.sum docker-images/tailscale/tags'
           [[ \$HEAD_REF != bot/tailscale-version ]] || for f in \$changed; do [[ \$bump == *\$f* ]]; done
@@ -2593,15 +2593,15 @@ cmut "scope with a job-level if" scope-if "    runs-on: ubuntu-24.04
     runs-on: ubuntu-24.04
     timeout-minutes: 5"
 cmut "scope with an expression in the run block" scope-run-expr "[[ \$HEAD_REF == bot/feiyi-versions ]] || exit 0" "[[ \${{ github.head_ref }} == bot/feiyi-versions ]] || exit 0"
-cmut "scope runs a repository script" scope-script "          changed=\$(git diff --name-only origin/main...HEAD)" "          bash scripts/ci/scope.sh
-          changed=\$(git diff --name-only origin/main...HEAD)"
+cmut "scope runs a repository script" scope-script "          changed=\$(git diff --name-only --no-renames origin/main...HEAD)" "          bash scripts/ci/scope.sh
+          changed=\$(git diff --name-only --no-renames origin/main...HEAD)"
 cmut "scope without a full history" scope-text "          fetch-depth: 0
 " ""
 cmut "scope checkout without persist-credentials false" persist-credentials "          fetch-depth: 0
           persist-credentials: false" "          fetch-depth: 0"
 cmut "scope that does not read HEAD_REF the safe way" scope-text "          HEAD_REF: \${{ github.head_ref || github.ref_name }}" "          X: 1"
 cmut "scope without the bot branch name" scope-text "bot/feiyi-versions" "bot/other"
-cmut "scope without the diff command" scope-text "git diff --name-only origin/main...HEAD" "git diff --name-only HEAD"
+cmut "scope without the diff command" scope-text "git diff --name-only --no-renames origin/main...HEAD" "git diff --name-only --no-renames HEAD"
 cmut "scope without the tags path" scope-text "docker-images/feiyi/tags" "docker-images/feiyi/tagz"
 cmut "scope without the versions.env path" scope-text "docker-images/feiyi/versions.env" "docker-images/feiyi/versions.txt"
 cmut "scope with id-token" id-token "    permissions:

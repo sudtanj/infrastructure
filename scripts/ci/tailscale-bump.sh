@@ -40,8 +40,9 @@ io_branch_sha() {
 	out=$(io_git ls-remote origin "refs/heads/$1") || return 1
 	[[ -z $out ]] || printf '%s\n' "${out%%[[:space:]]*}"
 }
-io_branch_switch() { io_git switch --quiet -C "$1" main; }
-io_branch_paths() { io_git diff --name-only main; }
+# drops whatever a failed step left uncommitted in the tree
+io_branch_switch() { io_git switch --quiet --discard-changes -C "$1" main; }
+io_branch_paths() { io_git diff --name-only --no-renames main; }
 io_branch_commit() {
 	local email
 	printf -v email '%s@%s' '41898282+github-actions[bot]' users.noreply.github.com
@@ -54,10 +55,10 @@ io_pr_list() {
 		--jq '.[] | "\(.number) \(if .isCrossRepository then 1 else 0 end) \(.author.login) \(.headRefOid)"'
 }
 io_pr_create() { io_gh pr create --repo "$REPO" --base main --head "$1" --title "$2" --body "$3"; }
-# lines "<run id> <event> <status> <conclusion or -> <head SHA>" of docker-images.yml on main, newest first
+# lines "<run id> <event> <status> <conclusion or -> <head SHA> <run title>" of docker-images.yml on main, newest first
 io_image_runs() {
 	io_gh api "repos/$REPO/actions/workflows/docker-images.yml/runs?branch=main&per_page=100" \
-		--jq '.workflow_runs[] | "\(.id) \(.event) \(.status) \(.conclusion // "-") \(.head_sha)"'
+		--jq '.workflow_runs[] | "\(.id) \(.event) \(.status) \(.conclusion // "-") \(.head_sha) \(.display_title)"'
 }
 # the file of the tailscale-digest artifact of run ID. Exit 4 when the run has none, or it expired.
 io_image_record() (
@@ -91,9 +92,11 @@ bump_read() {
 }
 
 # bump_propose BRANCH ALLOWED TITLE BODY: commits the files written on BRANCH if every changed path is in ALLOWED,
-# pushes under a lease, keeps or opens the one pull request and dispatches its checks.
+# pushes under a lease, keeps or opens the one pull request and dispatches its checks. A branch that already holds
+# the same tree is neither pushed nor dispatched again.
 bump_propose() {
-	local branch=$1 allowed=" $2 " title=$3 body=$4 paths path lease list line ours=0 rc=0
+	local branch=$1 allowed=" $2 " title=$3 body=$4 paths path lease list line
+	local head new_tree remote_tree pushed=1 ours=0 others=0 rc=0
 	paths=$(io_branch_paths) || { bump_err "could not list the changed paths of $branch"; return 1; }
 	[[ -n $paths ]] || { bump_err "nothing changed on $branch"; return 1; }
 	while IFS= read -r path; do
@@ -101,18 +104,29 @@ bump_propose() {
 	done <<<"$paths"
 	io_branch_commit "$title" || { bump_err "could not commit on $branch"; return 1; }
 	lease=$(io_branch_sha "$branch") || { bump_err "could not read the remote $branch"; return 1; }
-	io_branch_push "$branch" "$lease" || { bump_err "could not push $branch (the lease may have been lost)"; return 1; }
+	if [[ -n $lease ]] && head=$(io_git_head_sha) && new_tree=$(io_git_tree_of "$head") &&
+		remote_tree=$(io_git_tree_of "$lease") && [[ -n $new_tree && $new_tree == "$remote_tree" ]]; then
+		pushed=0
+	else
+		io_branch_push "$branch" "$lease" || { bump_err "could not push $branch (the lease may have been lost)"; return 1; }
+	fi
 
 	list=$(io_pr_list "$branch") || { bump_err "could not list the pull requests of $branch"; return 1; }
 	while IFS= read -r line; do
 		[[ $line =~ ^[0-9]+\ 0\ app/github-actions\  ]] && ((ours++))
+		[[ $line =~ ^[0-9]+\ 0\  ]] && ((others++))
 	done <<<"$list"
 	((ours <= 1)) || { bump_err "found $ours open pull requests of ours for $branch"; return 1; }
 	if ((ours == 0)) && ! io_pr_create "$branch" "$title" "$body"; then
-		printf 'Open the pull request by hand: https://github.com/%s/compare/main...%s\n' "$REPO" "$branch" >>"$GITHUB_STEP_SUMMARY"
-		bump_err "could not create the pull request of $branch (is Actions allowed to create pull requests?)"
-		rc=1
+		if ((others)); then
+			bump_note "kept the pull request already open for $branch"
+		else
+			printf 'Open the pull request by hand: https://github.com/%s/compare/main...%s\n' "$REPO" "$branch" >>"$GITHUB_STEP_SUMMARY"
+			bump_err "could not create the pull request of $branch (is Actions allowed to create pull requests?)"
+			rc=1
+		fi
 	fi
+	((pushed)) || return "$rc"
 
 	io_gh_dispatch ci.yml "$branch" || { bump_err "could not dispatch ci.yml on $branch"; rc=1; }
 	if [[ $branch == "$version_branch" ]]; then
@@ -202,24 +216,27 @@ bump_version() {
 # repository, checked against the registry's sha- tag, never from the :VERSION tag.
 bump_pin() {
 	local ver=$1 pin=${PIN_FILE:-scripts/opi/tailscale.image}
-	local runs line id record rc run_id="" digest="" sha="" got want old
+	local runs line id head record rc published run_id="" digest="" sha="" got want old
 
 	[[ -f $pin ]] || return 0
 	# only asks whether the version is published; 4 is "no"
 	io_registry_digest "$ver" sudtanj/tailscale >/dev/null
 	rc=$?
 	((rc == 0 || rc == 4)) || { bump_err "could not ask the registry for sudtanj/tailscale:$ver"; return 1; }
+	published=$((rc == 0))
 	runs=$(io_image_runs) || { bump_err "could not list the image runs"; return 1; }
-	if ((rc == 0)); then
+	if ((published)); then
 		while IFS= read -r line; do
-			[[ $line =~ ^([0-9]+)\ (push|workflow_dispatch)\ completed\ success\  ]] || continue
-			id=${BASH_REMATCH[1]}
+			[[ $line =~ ^([0-9]+)\ (push|workflow_dispatch)\ completed\ success\ ([0-9a-f]{40})(\ |$) ]] || continue
+			id=${BASH_REMATCH[1]} head=${BASH_REMATCH[3]}
 			record=$(io_image_record "$id")
 			rc=$?
 			((rc != 4)) || continue
 			((rc == 0)) || { bump_err "could not read the record of run $id"; return 1; }
 			if [[ ! $record =~ ^([0-9]+\.[0-9]+\.[0-9]+)\ (sha256:[0-9a-f]{64})\ ([0-9a-f]{40})$ ]]; then
 				bump_note "ignored a malformed record of run $id:" "$record"
+			elif [[ ${BASH_REMATCH[3]} != "$head" ]]; then
+				bump_note "ignored a record of run $id that names another commit:" "$record"
 			elif [[ ${BASH_REMATCH[1]} == "$ver" ]]; then
 				run_id=$id digest=${BASH_REMATCH[2]} sha=${BASH_REMATCH[3]}
 				break
@@ -234,8 +251,11 @@ bump_pin() {
 	fi
 
 	if [[ -z $run_id ]]; then
+		# artifacts expire: a published version that the pin already names needs no rebuild
+		bump_read old "$pin" || return 1
+		((!published)) || [[ $old != "docker.io/sudtanj/tailscale:$ver@"* ]] || return 0
 		while IFS= read -r line; do
-			[[ ! $line =~ ^[0-9]+\ workflow_dispatch\ completed\ [^\ ]+\ (.*)$ || ${BASH_REMATCH[1]} != "$GITHUB_SHA" ]] ||
+			[[ ! $line =~ ^[0-9]+\ workflow_dispatch\ completed\ [^\ ]+\ ([0-9a-f]{40})\ docker\ images\ tailscale$ || ${BASH_REMATCH[1]} != "$GITHUB_SHA" ]] ||
 				{ bump_err "$ver is still not published after a dispatch on this commit"; return 1; }
 		done <<<"$runs"
 		bump_note "$ver has no usable published image, dispatching the publish on main"
@@ -254,13 +274,16 @@ bump_pin() {
 }
 
 bump_main() {
-	local env
+	local env rc=0
 	: "${REPO:?REPO is not set}" "${GITHUB_SHA:?}" "${GITHUB_STEP_SUMMARY:?}" "${WORK:?WORK is not set}"
 	bump_read env "${TAILSCALE_DIR:-docker-images/tailscale}/versions.env" || return 1
 	[[ $env =~ (^|$'\n')TAILSCALE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)($'\n'|$) ]] ||
 		{ bump_err "versions.env has no TAILSCALE_VERSION=x.y.z"; return 1; }
 	env=${BASH_REMATCH[2]}
-	bump_version "$env" && bump_pin "$env"
+	# a failed version step does not hold back the pin of what is already on main
+	bump_version "$env" || rc=1
+	bump_pin "$env" || rc=1
+	return "$rc"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

@@ -71,7 +71,7 @@ jobs:
           bot/feiyi-versions | bot/tailscale-version | bot/tailscale-image) ;;
           *) exit 0 ;;
           esac
-          changed=$(git diff --name-only origin/main...HEAD) || exit 1
+          changed=$(git diff --name-only --no-renames origin/main...HEAD) || exit 1
           case $HEAD_REF in
           bot/feiyi-versions)
             [[ $changed == $'docker-images/feiyi/tags\ndocker-images/feiyi/versions.env' ]] && exit 0
