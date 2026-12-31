@@ -318,6 +318,66 @@ if ((${#msgs[@]})); then
 	fail=1
 fi
 
+# --- the limits, run: each comparison and file pattern is taken from the source and evaluated at its boundary ----
+# The rows above only find the numbers as substrings: "-lt", or a limit with one more digit, would satisfy them.
+# at_limit FILE VAR LIMIT TEXT: TEXT holds "((VAR <= LIMIT)) || fail", which passes at LIMIT and fails one over.
+at_limit() {
+	local file=$1 var=$2 limit=$3 re="\\(\\(($2 <= [0-9]+)\\)\\) \\|\\| fail "
+	[[ $4 =~ $re ]] || { add "$file" limit "no ((${var} <= N)) || fail line"; return; }
+	local expr=${BASH_REMATCH[1]}
+	local "$var"
+	printf -v "$var" %s "$limit"
+	((expr)) || add "$file" limit "$var of exactly $limit must pass, the test is ($expr)"
+	printf -v "$var" %s "$((limit + 1))"
+	((expr)) && add "$file" limit "$var of $((limit + 1)) must fail, the test is ($expr)"
+}
+msgs=()
+smoke="" dockerfile=""
+read_file "$dir/smoke.sh" && smoke=$REPLY
+read_file "$dir/Dockerfile" && dockerfile=$REPLY
+at_limit "$dir/smoke.sh" unpacked 22000000 "$smoke"
+at_limit "$dir/smoke.sh" packed 9000000 "$smoke"
+at_limit "$dir/smoke.sh" rss 30720 "$smoke"
+re='test "\$size" (-[a-z]+) ([0-9]+);'
+if [[ $dockerfile =~ $re ]]; then
+	op=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}
+	test 17000000 "$op" "$n" || add "$dir/Dockerfile" limit "a binary of exactly 17000000 bytes must pass ($op $n)"
+	test 17000001 "$op" "$n" && add "$dir/Dockerfile" limit "a binary of 17000001 bytes must fail ($op $n)"
+else
+	add "$dir/Dockerfile" limit 'no test "$size" <op> N line'
+fi
+
+# AC-006: smoke.sh's two patterns over the "docker export | tar -tv" listing
+re="! grep -E '([^']*(busybox)[^']*)' \"\\\$tmp/list\""
+shells="" suid=""
+[[ $smoke =~ $re ]] && shells=${BASH_REMATCH[1]}
+re="! grep -E '(\\^-[^']*)' \"\\\$tmp/list\""
+[[ $smoke =~ $re ]] && suid=${BASH_REMATCH[1]}
+if [[ -z $shells || -z $suid ]]; then
+	add "$dir/smoke.sh" listing "the shell or setuid pattern was not found"
+else
+	row='0/0 100 2026-12-31 14:11'
+	for f in bin/sh usr/bin/bash usr/bin/dash bin/ash usr/bin/zsh bin/busybox usr/bin/apt usr/bin/apt-get sbin/apk \
+		usr/bin/dpkg usr/bin/rpm usr/bin/yum usr/bin/dnf 'bin/sh -> busybox' lib/libc.so usr/lib/libc.so.6 \
+		lib/ld-musl-x86_64.so.1; do
+		[[ "-rwxr-xr-x $row $f" =~ $shells ]] || add "$dir/smoke.sh" listing "not rejected: $f"
+	done
+	for f in usr/local/bin/tailscaled 'usr/local/bin/tailscale -> tailscaled' usr/local/bin/entrypoint etc/passwd \
+		etc/ssl/certs/ca-certificates.crt usr/share/licenses/tailscale/LICENSE usr/share/zoneinfo/Asia/Jakarta; do
+		[[ "-rwxr-xr-x $row $f" =~ $shells ]] && add "$dir/smoke.sh" listing "wrongly rejected: $f"
+	done
+	for f in -rwsr-xr-x -rwxr-sr-x -rwSr--r-- -rw-r-Sr--; do
+		[[ "$f $row usr/bin/x" =~ $suid ]] || add "$dir/smoke.sh" listing "setuid or setgid not rejected: $f"
+	done
+	for f in -rwxr-xr-x drwxrwsr-x -rwxr-xr-t lrwxrwxrwx; do
+		[[ "$f $row usr/bin/x" =~ $suid ]] && add "$dir/smoke.sh" listing "wrongly rejected as setuid: $f"
+	done
+fi
+if ((${#msgs[@]})); then
+	printf '%s\n' "${msgs[@]}"
+	fail=1
+fi
+
 # --- fixtures: the Dockerfile rules pass a good file and name each violation --------------------------------
 IFS= read -r -d '' good <<'DOCKER'
 ARG TAILSCALE_VERSION

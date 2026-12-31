@@ -54,6 +54,10 @@ digest_of() { # ref: REPLY is the digest the fake registry holds, or fails
 	[[ -n $REPLY ]]
 }
 raw_manifest() {
+	if [[ $SIM_RAW == variant ]]; then
+		printf '{"manifests":[{"digest":"%s","platform":{"architecture":"amd64","os":"linux"}},{"digest":"%s","platform":{"architecture":"arm64","os":"linux","variant":"v8"}}]}\n' "$d_amd" "$d_arm"
+		return
+	fi
 	local -a archs=(amd64 arm64)
 	local a d sep=""
 	case $SIM_RAW in
@@ -104,10 +108,14 @@ docker() {
 			# one source that is already a manifest is a retag, and keeps its digest
 			((${#srcs[@]} == 1)) && { digest_of "${srcs[0]}" || return 1; d=$REPLY; }
 			for a in "${srcs[@]}"; do digest_of "$a" || return 1; done
+			for a in "${tags[@]}"; do [[ $a != "$SIM_CREATE_FAIL" ]] || return 1; done
 			for a in "${tags[@]}"; do printf '%s %s\n' "$a" "$d" >>"$W/registry"; done
 			return 0
 		fi
 		ref=${srcs[0]-}
+		# a private repository: nothing can be read once logged out
+		calls '^docker logout '  # not count: the workflow has its own function of that name
+		((SIM_PRIVATE && ${#CALLS[@]})) && { echo "ERROR: $ref: unauthorized" >&2; return 1; }
 		digest_of "$ref" || { echo "ERROR: $ref: not found" >&2; return 1; }
 		if ((raw)); then raw_manifest; elif [[ -n $format ]]; then printf '%s\n' "$REPLY"; else echo "Name: $ref"; fi
 		;;
@@ -287,7 +295,7 @@ reset() {
 	: >"$W/registry"
 	: >"$W/docker-env"
 	SIM_IMAGES=tailscale SIM_ARM_BYTES=20000000 SIM_BUILD_FAIL="" SIM_SMOKE_FAIL="" SIM_WRONG_ID="" SIM_PUSH_FAIL=""
-	SIM_RAW=two SIM_HEAD="" SIM_PHASE=build
+	SIM_RAW=two SIM_HEAD="" SIM_PHASE=build SIM_CREATE_FAIL="" SIM_PRIVATE=0
 }
 export RUNNER_TEMP=$W GITHUB_SHA=$sha GITHUB_REPOSITORY=sudtanj/infrastructure GITHUB_OUTPUT=$W/output \
 	GITHUB_STEP_SUMMARY=$W/summary GITHUB_ENV=$W/docker-env DOCKER_CONFIG=$W/docker-cfg EVENT=push BASE="" INPUT_IMAGE=""
@@ -451,6 +459,40 @@ else
 		publish
 		nothing_published "$row"
 	done
+
+	# the registry itself fails: publish ends red and nothing claims more than was pushed
+	reset
+	case_name="022-AC-007 the sha manifest cannot be created: no version tag"
+	build
+	SIM_CREATE_FAIL="$repo:sha-$short"
+	publish
+	nothing_published "create failed"
+
+	reset
+	case_name="022-AC-007 the version tag cannot be created: publish ends red"
+	build
+	SIM_CREATE_FAIL="$repo:$ver"
+	publish
+	((pub_rc != 0)) || bad "publish must end red"
+	[[ $(<"$W/summary") != *"$repo:$ver@"* ]] || bad "the summary lists a version tag that was not created"
+
+	reset
+	case_name="022-AC-007 not readable without login: red, no digest record"
+	build
+	SIM_PRIVATE=1
+	publish
+	((pub_rc != 0)) || bad "publish must end red"
+	record
+	[[ -z $REPLY ]] || bad "a digest record was written for an unreadable image: $REPLY"
+	want_count 1 '^docker logout ' "logout before the anonymous read"
+
+	reset
+	case_name="022-AC-007 buildx JSON on one line with an arm64 variant is accepted"
+	build
+	SIM_RAW=variant
+	publish
+	((pub_rc == 0)) || bad "publish failed: $(<"$W/log")"
+	want_count 1 "imagetools create .*-t $repo:$ver " "the version tag"
 
 	reset
 	case_name="022-AC-007 not the head of main: no version tag"
