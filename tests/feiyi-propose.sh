@@ -131,6 +131,7 @@ txt_reg=$(declare -f io_registry_status)
 txt_dispatch=$(declare -f io_gh_dispatch)
 txt_sleep=$(declare -f io_sleep)
 txt_digest=$(declare -f io_registry_digest)
+real_remote_sha=$(declare -f io_git_remote_sha)
 
 H=3600
 hx() {
@@ -152,6 +153,13 @@ BRANCH=bot/feiyi-versions
 P_ENV=docker-images/feiyi/versions.env
 P_TAGS=docker-images/feiyi/tags
 BOT=app/github-actions
+
+# the real wrapper, with io_git stubbed: no bot branch yet is an empty success, a failed ls-remote is not
+t AC-009 "io_git_remote_sha: missing branch, existing branch, failed ls-remote"
+out=$(io_git() { :; } && io_git_remote_sha) && [[ -z $out ]] || bad "a missing branch must print nothing and succeed"
+out=$(io_git() { printf '%s\trefs/heads/bot/feiyi-versions\n' "$R"; } && io_git_remote_sha) && [[ $out == "$R" ]] ||
+	bad "an existing branch must print its SHA, got $(printf '%q' "$out")"
+(io_git() { return 128; } && io_git_remote_sha) && bad "a failed ls-remote must fail"
 
 slurp() {
 	local v=""
@@ -1210,6 +1218,33 @@ for a in 0 1 2; do for b in 0 1 2; do for r in 0 1 2 3 4; do for dfail in 0 1; d
 		break 4
 	fi
 done; done; done; done
+
+# propose_main with the real io_git_remote_sha over a stubbed io_git: absent branch, existing branch, failed ls-remote
+remote_world() { # io_git body
+	pworld
+	eval "$real_remote_sha"
+	eval "io_git() { $1; }"
+	pgo
+}
+(
+	fail=0
+	t AC-009 "no bot branch yet: proposes, pushing with an empty lease"
+	remote_world ':'
+	((rc == 0)) || bad "exit $rc, want 0; stdout: $sout"
+	has_call "io_git_push " || bad "want a push with an empty lease; calls: $(printf '%q' "$cl")"
+	t AC-009 "existing bot branch: its SHA is the lease"
+	remote_world "printf '%s\trefs/heads/bot/feiyi-versions\n' $R"
+	((rc == 0)) || bad "exit $rc, want 0; stdout: $sout"
+	has_call "io_git_push $R" || bad "want a push with lease $R; calls: $(printf '%q' "$cl")"
+	t AC-009 "failed ls-remote: red before anything is touched"
+	remote_world 'return 128'
+	((rc == 1)) || bad "exit $rc, want 1"
+	[[ $sout == *"::error::feiyi-propose: could not read the remote"* ]] || bad "got $(printf '%q' "$sout")"
+	no_call io_git_switch_branch
+	no_call io_git_push
+	no_call io_gh_
+	exit "$fail"
+) || fail=1
 
 ((fail)) || echo "ok feiyi-propose"
 exit "$fail"
