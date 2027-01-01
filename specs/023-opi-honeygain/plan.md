@@ -16,7 +16,7 @@ Status: revised after the security, devops and critic reviews (see Infrastructur
 | # | Change | Where | Why |
 |---|---|---|---|
 | D1 | `94.140.14.15` and `94.140.15.16` | FR-012, AC-022 | The [AdGuard public DNS page](https://adguard-dns.io/en/public-dns.html) names this pair for Family Protection. |
-| D3 | Allow-list entry for the script and its golden copy; test files build private addresses from fragments | FR-020 | The golden copy holds the same bytes. |
+| D3 | Allow-list entry for the two scripts and their golden copies; test files build private addresses from fragments | FR-020 | The golden copy holds the same bytes. |
 | D4 | The version is the image label `org.opencontainers.image.version` | AC-009 | Nobody has found a version flag in the client. |
 | D5 | A restored deployment runs under the new lock and the supervisor | AC-019 | Its old lock lets it reach the Pi, the home network, the tailnet and DoH. |
 | D6 | Drop all traffic to listed DoH resolvers | AC-023, FR-013 | Covers DoQ and alternate ports. |
@@ -24,12 +24,13 @@ Status: revised after the security, devops and critic reviews (see Infrastructur
 | D8 | All IPv6 and TCP 25 dropped, also after address rewrites | AC-024, FR-014 | Neither is needed; SMTP invites abuse of the home address. |
 | D9 | The state volume stays in place, never copied or restored | FR-003, FR-007, AC-019 | Root copying a tree the container controls costs more than it protects. |
 | D10 | No update pull requests and no pin files: publish moves `current`, the Pi workflows deploy it by digest (owner decision) | AC-005, AC-009, AC-033 to AC-035, FR-001, FR-019 | Actions may not create pull requests. |
+| D11 | One shared network `earn-net` for all bandwidth-sharing apps; lock and checks in `earn-net.sh`; Honeygain moves off its own network (owner decision) | AC-019, AC-039 to AC-042, FR-003, FR-015, FR-020 to FR-023 | Later apps join without a second lock. |
 
 One difference needs no spec edit: FR-020 asks for one change set, and the plan makes one constitution amendment (2.5.0) in S1, with each later step adding its own `tests/repo.sh` rules.
 
 ## Summary
 
-Build `sudtanj/honeygain` here from the official client's three files on `distroless/static`, publish it for arm64 and amd64, and let a daily job rebuild it when upstream or a base changes. The Pi workflows deploy the newest published digest. Deploy it with `scripts/opi/honeygain.sh`, an idempotent, self-reverting script modelled on `scripts/opi/tailscale.sh`, from a dispatch-only workflow. The network lock is an nftables table of its own, and a systemd supervisor starts the container and watches it.
+Build `sudtanj/honeygain` here from the official client's three files on `distroless/static`, publish it for arm64 and amd64, and let a daily job rebuild it when upstream or a base changes. The Pi workflows deploy the newest published digest. Deploy it with `scripts/opi/honeygain.sh`, an idempotent, self-reverting script modelled on `scripts/opi/tailscale.sh`, from a dispatch-only workflow. All bandwidth-sharing apps will share one network, `earn-net`, and its nftables lock; Honeygain is the first. A systemd supervisor starts the container and watches it.
 
 ## Technical Context
 
@@ -84,12 +85,13 @@ Estimate for the new image: 9 to 10 MB compressed and 23 to 26 MB unpacked. That
 | arm64 execution (AC-003) | QEMU, `RUN --network=none` in the Dockerfile | an arm64 runner (restructures publishing); a static `NEEDED` check (does not prove the client starts) |
 | Where the closed binary runs in CI | its own job `build-honeygain` with its own artifact; QEMU only there | the shared `build` job, whose artifact `publish` pushes with the Docker Hub token |
 | Per-image size cap | `docker-images/<name>/max-unpacked`, printed by `image-inputs.sh`, default 22,000,000 | raising the shared cap (weakens Tailscale) |
-| Network lock | own table `inet opi_honeygain`: prerouting, input and forward chains, loaded with one `nft -f` | `DOCKER-USER` iptables rules (forwarded traffic only, lost on flush, partial application possible); an `--internal` network with a proxy (a new component) |
+| Network lock | own table `inet opi_earn`: prerouting, input and forward chains, loaded with one `nft -f` | `DOCKER-USER` iptables rules (forwarded traffic only, lost on flush, partial application possible); an `--internal` network with a proxy (a new component) |
 | Start order | container `--restart no`; `opi-honeygain.service` loads the lock, verifies, starts and watches; a oneshot also loads the lock before Docker | Docker restart policy plus a unit `After=docker` (the old race); a lock unit with `RequiredBy=docker` (a lock error would stop Docker, and Tailscale with it) |
 | Change machinery | copy the patterns of `tailscale.sh` into `honeygain.sh` | a shared sourced library (the script travels on stdin; a library changes the Tailscale golden file and workflow) |
 | Password on disk | the SSH session creates the new container, stopped, after the timer is armed; no env file | an `env` file as in 022 (a copy to delete on every path) |
 | Updates | the daily job compares the upstream inputs with a label on `current` and dispatches the build; each image resolves its own inputs in `upstream.sh` | bump pull requests (Actions may not create them); a state file in git (needs the same pull request); the digest record (expires) |
 | Newest published | moving tag `current`, pushed by `publish` only after both platforms verify | the Docker Hub tag list filtered by version: JSON parsing in builtins, old hand-pushed tags and a growing list of `sha-` tags, and the highest number wins forever, so a bad release cannot be withdrawn |
+| Shared network | `earn-net` with its lock in `earn-net.sh`, sent ahead of each app's script | a network and lock per app (ten copies of one ruleset); a section of `honeygain.sh` (moved again by the next app) |
 
 ## Architecture
 
@@ -97,7 +99,7 @@ Estimate for the new image: 9 to 10 MB compressed and 23 to 26 MB unpacked. That
 image:   upstream + cc (libs) + static -> job build-honeygain -> publish -> sudtanj/honeygain@manifest -> honeygain-digest record
 updates: honeygain-versions.yml -> upstream.sh vs label of :current -> dispatch docker-images.yml
 deploy:  opi-honeygain.yml -> registry (:current -> version, digest) -> device API -> dilu-ssh -> bash -s honeygain.sh
-Pi:      lock unit (before Docker); change unit -> supervisor -> nft table -> container on honeygain-net
+Pi:      lock unit (before Docker); change unit -> supervisor -> nft table -> container on earn-net
          rollback timer (300 s) and boot unit revert anything unconfirmed
 ```
 
@@ -108,7 +110,7 @@ Pi:      lock unit (before Docker); change unit -> supervisor -> nft table -> co
 | S1 image and governance | new `docker-images/honeygain/{Dockerfile,versions.env,tags,platforms,max-unpacked,smoke.sh,README.md}`, `tests/honeygain-image.sh`; change `.github/workflows/docker-images.yml`, `scripts/ci/{image-inputs,feiyi-pins,detect-images}.sh`, `tests/{image-inputs,image-workflow,detect-images,repo}.sh`, fixtures, constitution, `CLAUDE.md`, `README.md` |
 | S2a Tailscale update model | new `scripts/ci/{image-update,upstream-lib}.sh`, `docker-images/tailscale/upstream.sh`, `tests/image-update.sh`; delete `scripts/ci/tailscale-bump.sh`, `tests/tailscale-bump.sh`, `scripts/opi/tailscale.image`, `docker-images/tailscale/{versions.env,tags,go.mod,go.sum}`; change `.github/workflows/{docker-images,tailscale-versions,opi-tailscale,ci}.yml`, golden copy, `docker-images/tailscale/{smoke.sh,README.md}`, `tests/{repo,image-workflow,tailscale-image,opi-tailscale,scope-job,detect-images}.sh`, `tests/integration/opi-apply.sh`, `scripts/ci/detect-images.sh`, `.gitignore`, constitution, `README.md`, `specs/022-opi-tailscale/spec.md` |
 | S2b Honeygain updates | new `docker-images/honeygain/upstream.sh`, `.github/workflows/honeygain-versions.yml`; delete `docker-images/honeygain/{versions.env,tags}`; change `.github/workflows/docker-images.yml`, `tests/{image-update,honeygain-image,image-workflow,repo}.sh`, `.gitignore`, `README.md` |
-| S3 script | new `scripts/opi/honeygain.sh`, `tests/golden/honeygain.sh`, `tests/opi-honeygain.sh`, `tests/integration/honeygain-apply.sh`; change `scripts/opi/tailscale.sh`, `tests/golden/tailscale.sh`, `tests/{opi-tailscale,public,repo}.sh`, `.github/workflows/ci.yml` (`honeygain-apply`), `README.md` |
+| S3 script | new `scripts/opi/{earn-net,honeygain}.sh`, `tests/golden/{earn-net,honeygain}.sh`, `tests/opi-honeygain.sh`, `tests/integration/honeygain-apply.sh`; change `scripts/opi/tailscale.sh`, `tests/golden/tailscale.sh`, `tests/{opi-tailscale,public,repo}.sh`, `.github/workflows/ci.yml` (`honeygain-apply`), `README.md`, constitution |
 | S4 workflow | new `.github/workflows/opi-honeygain.yml`, `tests/golden/opi-honeygain.yml`; change `tests/{repo,opi-honeygain}.sh`, `.specify/templates/plan-template.md`, `CLAUDE.md`, `README.md` |
 **Structure decision**: the existing layout. No new top-level folder.
 
@@ -169,7 +171,7 @@ Every printed line matches one of these:
 
 ```text
 ^opi-honeygain: preflight pass$
-^opi-honeygain: preflight fail (arch|tools|systemd|docker|cgroup|firewall-(base|fib|sets|ipopt)|disk|image|version|network|rollback-failed)$
+^opi-honeygain: preflight fail (arch|tools|systemd|docker|cgroup|firewall-(base|fib|sets|ipopt|bridge)|disk|image|version|network|rollback-failed)$
 ^opi-honeygain: preflight fail input (HONEYGAIN_EMAIL|HONEYGAIN_PASSWORD|HONEYGAIN_DEVICE|IMAGE)$
 ^opi-honeygain: change (none|install|takeover|replace|repair)$
 ^opi-honeygain: note credentials-not-compared$
@@ -190,9 +192,9 @@ Exit codes follow spec 022: 0 success, 10 preflight refusal, 11 rolled back, 12 
 
 | Path | Content |
 |---|---|
-| `run.sh`, `lock.nft`, `container.id`, `mode`, `health` | what the units run, load and verify. Each is written by rename, never in place |
+| `run.sh`, `container.id`, `mode`, `health` | what the units run and verify. Each is written by rename, never in place |
 | `change/{id,state,kind,run.sh,prev,warn}` | the change record; its own `run.sh`, so a rollback never runs new supervisor code |
-| `change/{run.sh.prev,lock.nft.prev,mode.prev,unit.prev}` | what ran before |
+| `change/{run.sh.prev,lock.sh.prev,lock.nft.prev,mode.prev,unit.prev}` | what ran before |
 | `confirmed` | image references of the last confirmed change and the one before |
 
 `mode` says which deployment the supervisor guards: `own`, or `restored` with the DNS pair recorded from the old container. `prev` records the old container, its restart policy and DNS pair, the network, the lock kind and whether the supervisor unit was enabled. States: `changing -> awaiting-confirm -> confirmed`, or `-> rolled-back | rollback-failed`. A retried rollback may move `rollback-failed` to `rolled-back`. Writes are tmp, `sync`, rename, `sync`.
@@ -203,9 +205,25 @@ Containers: `honeygain`, `honeygain-next` (created, not yet in place), `honeygai
 
 `honeygain-data` stays where it is. No step copies, restores or deletes it, and a rollback starts the old container on the same volume. Consequences, both accepted: the volume has no size limit (R11), and a bad release can leave state there that the old release reads. A size-limited tmpfs is the upgrade path once we know what the client writes there.
 
+### Shared network `earn-net` (AC-039 to AC-042, FR-021 to FR-023)
+
+**Split.** `scripts/opi/earn-net.sh` (golden `tests/golden/earn-net.sh`) holds everything that belongs to the network: its constants, the ruleset, the lock unit, network create, check and remove, the member check and the `io_*` wrappers those use. It defines functions only. The workflow and the CI test send it on stdin ahead of `honeygain.sh`; a later app sends the same file ahead of its own script. This is the smallest split that reuses the lock without a copy: a section inside `honeygain.sh` would have to be moved out, golden copy and workflow included, by the next spec.
+
+**On the Pi.** `/var/lib/opi-earn/` (700) holds `lock.nft` and `lock.sh`, a script generated from `earn-net.sh` with two modes, `load` and `members`. The lock unit, every supervisor's `ExecStartPre` and `ExecReload`, and the supervisor loop call the installed `lock.sh` (through `io_earn_lock`), so all apps run one version of the rules and one list of known apps. It is written by rename at each change, from the `earn-net.sh` that change carries. The loader saves the table listing to `/run/opi-earn.list`, and supervisors compare against that file, so one reloading for a new uplink does not trip another.
+
+**Network.** `docker network create --driver bridge --subnet <a /27, third octet one above the old /29's> -o com.docker.network.bridge.name=br-earn -o com.docker.network.bridge.enable_icc=false earn-net`, IPv6 off. A /27 has room for 29 containers; a /28 (13) leaves no slack. It does not overlap the old network, so both exist during a takeover. Only the literal in `earn-net.sh` defines it.
+
+**Members.** `lock.sh members` lists every container attached to `earn-net`, stopped ones included (`docker ps -a --filter network=earn-net`). Each must be named `<app>`, `<app>-next` or `<app>-previous` for a known app (today: `honeygain`), have `earn-net` as its only network, the two resolver addresses, no published port, no added capability and no privilege. On the old `honeygain-net` only `honeygain` is allowed. A failure stops the caller's own container with `config-mismatch`; other containers are left alone.
+
+**Between containers.** Three layers: `enable_icc=false`; the lock's `forward` rules `iifname "br-earn" oifname "br-earn" drop` (and the same for `br-honeygain`); and the private-range drop in `destinations`. The lock's rules see bridged frames only with `br_netfilter`, so `load` runs `modprobe br_netfilter` if needed, sets `net.bridge.bridge-nf-call-iptables` and `-ip6tables` to 1, reads them back and fails otherwise. Docker sets the same values, so other traffic is unchanged. Preflight reports `firewall-bridge` when neither the value is 1 nor `modprobe -n` finds the module. ARP between members is not filtered; no member has `NET_RAW`.
+
+**Removal.** `earn-net` is removed only when no container is attached to it. The table, `opi-earn-lock.service` and `/var/lib/opi-earn` are removed only when `earn-net` has no container and no container with a known app name exists anywhere.
+
+**A later app** adds its name to the known list, sends `earn-net.sh` ahead of its script, takes `/run/opi-tailscale.lock`, treats any app's pending change as busy, and meets FR-023. Nothing else of the network changes. This feature plans none of them.
+
 ### Network lock (AC-022 to AC-027)
 
-The three base chains return at once unless `iifname` is `br-honeygain`.
+Table `inet opi_earn`. Its named set `bridges` holds `br-earn` and `br-honeygain` (the old network, which a takeover rollback returns to; a name match is harmless when the interface is absent). The three base chains return at once unless `iifname` is in the set.
 
 The regular chain `destinations` holds the destination rules. A match on step 4 returns to the caller; it never accepts, so the caller's later rules still run.
 
@@ -220,10 +238,10 @@ The regular chain `destinations` holds the destination rules. A match on step 4 
 Base chains, all with policy accept:
 
 - `prerouting`, priority `raw`: drop IPv4 options `lsrr` and `ssrr`, then jump `destinations`.
-- `input`, priority `filter`: `iifname "br-honeygain" drop`. The container needs nothing from the Pi itself (its resolver is inside its own namespace), so a DNAT that turns a public address into a local one ends here.
-- `forward`, priority `filter`: drop `oifname "tailscale0"`; drop `oifname != @uplinks`, the interfaces that hold a default route in the main table (with none, drop all); then jump `destinations` again, which sees the address after any DNAT.
+- `input`, priority `filter`: `iifname @bridges drop`. The container needs nothing from the Pi itself (its resolver is inside its own namespace), so a DNAT that turns a public address into a local one ends here.
+- `forward`, priority `filter`: first the two same-bridge drops above; then drop `oifname "tailscale0"`; drop `oifname != @uplinks`, the interfaces that hold a default route in the main table (with none, drop all); then jump `destinations` again, which sees the address after any DNAT.
 
-A drop in any nftables base chain is final and an accept is not, so the table can only tighten what Docker and Tailscale allow. The file declares the table, deletes it and defines it again, so `nft -f` replaces it in one transaction. The supervisor reloads it when the uplink set changes. Only a first-install rollback, after it has removed every Honeygain container, deletes the table.
+A drop in any nftables base chain is final and an accept is not, so the table can only tighten what Docker and Tailscale allow. The file declares the table, deletes it and defines it again, so `nft -f` replaces it in one transaction. The supervisor reloads it when the uplink set changes. Only "Removal" above deletes the table.
 
 `doh4` (committed in the script): `1.1.1.1 1.0.0.1 1.1.1.2 1.0.0.2 1.1.1.3 1.0.0.3 8.8.8.8 8.8.4.4 9.9.9.9 149.112.112.112 9.9.9.10 149.112.112.10 9.9.9.11 149.112.112.11 208.67.222.222 208.67.220.220 208.67.222.123 208.67.220.123 94.140.14.14 94.140.15.15 94.140.14.140 94.140.14.141 185.228.168.9 185.228.169.9 185.228.168.168 185.228.169.168 45.90.28.0/24 45.90.30.0/24 194.242.2.0/24 76.76.2.0/24 76.76.10.0/24 185.222.222.222 45.11.45.11 223.5.5.5 223.6.6.6 1.12.12.12 120.53.53.53 77.88.8.8 77.88.8.1`.
 
@@ -231,8 +249,8 @@ A drop in any nftables base chain is final and an accept is not, so the table ca
 
 | Unit | Role |
 |---|---|
-| `opi-honeygain-lock.service` | oneshot, `RemainAfterExit`, `Wants` and `After=network-online.target`, `Before=docker.service`, `WantedBy=multi-user.target`, `PartOf` and `ReloadPropagatedFrom=nftables.service`, `ExecStart=run.sh lock`. No `Requires` or `RequiredBy`, so a load error never stops Docker. Enabled when a change is armed; stays after a takeover rollback |
-| `opi-honeygain.service` | supervisor. `After=docker.service opi-honeygain-lock.service opi-honeygain-boot.service`, `Requires=docker.service`, `PartOf=docker.service nftables.service`, `ReloadPropagatedFrom=nftables.service`, `WantedBy=multi-user.target docker.service`, enabled with `systemctl enable`. `ExecStartPre=run.sh lock`, `ExecStart=run.sh supervise`, `ExecReload=run.sh lock`, `ExecStopPost=` `docker stop honeygain`, `Restart=always`, `RestartSec=60`, `StartLimitIntervalSec=0` |
+| `opi-earn-lock.service` | the network's, not Honeygain's: oneshot, `RemainAfterExit`, `Wants` and `After=network-online.target`, `Before=docker.service`, `WantedBy=multi-user.target`, `PartOf` and `ReloadPropagatedFrom=nftables.service`, `ExecStart=/bin/bash /var/lib/opi-earn/lock.sh load`. No `Requires` or `RequiredBy`, so a load error never stops Docker. Enabled when a change is armed; stays after a takeover rollback |
+| `opi-honeygain.service` | supervisor. `After=docker.service opi-earn-lock.service opi-honeygain-boot.service`, `Requires=docker.service`, `PartOf=docker.service nftables.service`, `ReloadPropagatedFrom=nftables.service`, `WantedBy=multi-user.target docker.service`, enabled with `systemctl enable`. `ExecStartPre=/bin/bash /var/lib/opi-earn/lock.sh load`, `ExecStart=run.sh supervise`, `ExecReload=/bin/bash /var/lib/opi-earn/lock.sh load`, `ExecStopPost=` `docker stop honeygain`, `Restart=always`, `RestartSec=60`, `StartLimitIntervalSec=0` |
 | `opi-honeygain-change.service` | the change, `RuntimeMaxSec=200` |
 | `opi-honeygain-rollback.{timer,service}` | `OnActiveSec=300`, monotonic |
 | `opi-honeygain-boot.service` | enabled while a change is pending; rolls back at boot |
@@ -241,29 +259,29 @@ The boot unit is ordered before the supervisor, so a rollback run by the boot un
 
 `supervise` refuses to start a container on `rollback-failed`, and on `changing` unless the change unit started it (a marker in `/run` holding the change ID). `lock` never refuses: loading the table only tightens.
 
-Before each start, and every 60 s after, it verifies: the container ID equals `container.id`; `NetworkMode` is `honeygain-net` and that is its only network; `HostConfig.Dns` equals the pair `mode` names (the two addresses for `own`, the recorded pair for `restored`); the bridge is `br-honeygain`; IPv6 is off; the network has no other member. Any mismatch stops the container (`config-mismatch`). It blocks on `docker wait` for exit, and every 5 s polls only `nft list table` against the listing taken at load. A missing or changed table stops the container and exits non-zero. A manual `nft flush ruleset` leaves up to 5 s without the lock (R6).
+Before each start, and every 60 s after, it verifies its own container: the ID equals `container.id`; `NetworkMode` is the network `mode` names (`earn-net` for `own`, `honeygain-net` for `restored`) and that is its only network; `HostConfig.Dns` equals that mode's pair; the bridge, IPv6 and (for `earn-net`) the inter-container setting are as created. It then runs `lock.sh members`: every member of the network is a known app container. Any mismatch stops the container (`config-mismatch`). It blocks on `docker wait` for exit, and every 5 s polls only `nft list table inet opi_earn` against `/run/opi-earn.list`. A missing or changed table stops the container and exits non-zero. A manual `nft flush ruleset` leaves up to 5 s without the lock (R6).
 
 ### Change flow
 
 `apply`, in the SSH session: read inputs, take `/run/opi-tailscale.lock` (shared with 022), refuse when either script has a pending change, preflight, classify. For `none`, stop. Otherwise pull by digest and check the label, then:
 
-1. record `prev` and save `run.sh.prev`, `lock.nft.prev`, `mode.prev` and `unit.prev`;
-2. install `run.sh`, `lock.nft` and `change/run.sh`, each by rename, then write the units;
+1. record `prev` and save `run.sh.prev`, `lock.sh.prev`, `lock.nft.prev`, `mode.prev` and `unit.prev`;
+2. install `run.sh`, `change/run.sh` and the network's `lock.sh` and `lock.nft`, each by rename, then write the units;
 3. enable the lock and boot units, start the rollback timer, write `changing`. A failure in steps 2 or 3 puts the saved copies back;
-4. load the lock, create the network if missing, and for `install`, `takeover`, `replace`: `docker create` as `honeygain-next` with `--restart no` and the device name `<base>-<6 hex>`;
+4. load the lock, create `earn-net` if missing, and for `install`, `takeover`, `replace`: `docker create` as `honeygain-next` with `--restart no` and the device name `<base>-<6 hex>`;
 5. start the change unit and print `state changing change <id>`.
 
 Change unit: stop the supervisor and the old container, set the old one's restart policy to `no`, rename it to `honeygain-previous`, rename `next` to `honeygain`, write `container.id` and `mode` `own`, `enable` the supervisor, start it. Settle 20 s: running, same `StartedAt`, not `OOMKilled`, no restart recorded, supervisor `NRestarts` 0. Then `awaiting-confirm`; else restore now.
 
 `repair` (same container settings, lock or unit missing or different) takes the same path without `next` and keeps the container and device name.
 
-Confirm: lock, match the ID and `awaiting-confirm`, write `confirmed`, disarm, then remove `honeygain-previous`, images other than the last two confirmed, and after a takeover the old `honeygain-dns-lock` unit, script and `HONEYGAIN-DNS` chain. After this there is no automatic way back to the `infrastructure-tools` deployment.
+Confirm: lock, match the ID and `awaiting-confirm`, write `confirmed`, disarm, then remove `honeygain-previous`, images other than the last two confirmed, and after a takeover the `honeygain-net` network, then the old `honeygain-dns-lock` unit, script and `HONEYGAIN-DNS` chain. After this there is no automatic way back to the `infrastructure-tools` deployment.
 
 Rollback: stop the change unit, take the lock, re-read the state, stop the supervisor, remove `honeygain-next`, restore the old container's name. Then:
 
-- previous was this script's (`own` or `restored`): restore `run.sh.prev`, `lock.nft.prev`, `mode.prev` and the unit, restore its restart policy `no` and the unit's enabled state;
-- previous was `infrastructure-tools`': the old container keeps restart `no`, so only the supervisor can start it. Keep the new `run.sh`, `lock.nft`, lock unit and supervisor (enabled); write `container.id` with the old ID and `mode` `restored 94.140.14.15 94.140.14.16` (the pair recorded from the container); run the old lock script too. Our table drops DNS to `.14.16`, so the restored client resolves through `.14.15` alone;
-- there was none: `disable --now` and delete the supervisor, remove the containers, then the lock unit, table and the network this change created.
+- previous was this script's (`own` or `restored`): restore `run.sh.prev`, `lock.sh.prev`, `lock.nft.prev`, `mode.prev` and the unit, restore its restart policy `no` and the unit's enabled state;
+- previous was `infrastructure-tools`': the old container keeps restart `no`, so only the supervisor can start it. The old container is still on `honeygain-net`, which the shared lock covers. Keep the new `run.sh`, `lock.sh`, `lock.nft`, lock unit and supervisor (enabled); remove `earn-net` if nothing is attached to it; write `container.id` with the old ID and `mode` `restored 94.140.14.15 94.140.14.16` (the pair recorded from the container); run the old lock script too. Our table drops DNS to `.14.16`, so the restored client resolves through `.14.15` alone;
+- there was none: `disable --now` and delete the supervisor, remove the containers, then apply "Removal" to `earn-net` and the lock.
 
 For the first two, in this order: load the lock inline, write the terminal state, start the supervisor, check `is-active` (not from the boot unit). A load or start failure writes `rollback-failed`. A later `apply` from `restored` is a takeover again, and its rollback returns to `restored`.
 
@@ -271,17 +289,17 @@ On `rollback-failed`, every Honeygain container is stopped with restart `no`. Ev
 
 ### Preflight (AC-009, AC-010)
 
-`aarch64`; `docker`, `nft`, `ip`, `systemctl`, `flock`, `od`, `cp` present; systemd runs; Docker answers and reports a memory limit; `nft -c -f -` accepts four probes in turn, and the first refusal names the missing feature (`firewall-base` for tables and chains, `firewall-fib`, `firewall-sets` for interval sets, `firewall-ipopt`); `ip route get 94.140.14.15`, which follows the policy rules and so Tailscale's table 52, does not leave through `tailscale0` (`network`: the Pi uses an exit node, and the lock would leave the client with no way out); 200 MB free on Docker's data root and `/var/lib`; an existing `honeygain-net` has the old script's /29 subnet, bridge `br-honeygain`, no IPv6 and no foreign container; no `rollback-failed`; image: `check` uses `docker manifest inspect`, `apply` pulls and reads the label.
+`aarch64`; `docker`, `nft`, `ip`, `systemctl`, `flock`, `od`, `cp` present (`modprobe` too when `br_netfilter` is not loaded); systemd runs; Docker answers and reports a memory limit; `nft -c -f -` accepts four probes in turn, and the first refusal names the missing feature (`firewall-base` for tables and chains, `firewall-fib`, `firewall-sets` for interval sets, `firewall-ipopt`; `firewall-bridge` from the `br_netfilter` check); `ip route get 94.140.14.15`, which follows the policy rules and so Tailscale's table 52, does not leave through `tailscale0` (`network`: the Pi uses an exit node, and the lock would leave the client with no way out); 200 MB free on Docker's data root and `/var/lib`; an existing `honeygain-net` has the old script's /29 subnet, bridge `br-honeygain`, no IPv6 and no container but `honeygain`; an existing `earn-net` has the /27, bridge `br-earn`, no IPv6, inter-container communication off and only known members; no `rollback-failed`; image: `check` uses `docker manifest inspect`, `apply` pulls and reads the label.
 
 **Assumption**: nobody has checked that the Orange Pi's kernel has these features, and no agent may contact it. Failing closed is the fallback: a missing feature stops `apply` before any change, `check` names it, and a table that will not load leaves the container stopped. There is no connection cap (`ct count` would need another module).
 
 ### Container flags
 
-`--restart no --hostname <dev> --network honeygain-net --dns 94.140.14.15 --dns 94.140.15.16 --sysctl net.ipv6.conf.all.disable_ipv6=1 -v honeygain-data:/home/nonroot --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=8m --cpus 0.25 --cpu-shares 256 --memory 64m --memory-swap 64m --oom-score-adj 500 --pids-limit 64 --cap-drop ALL --security-opt no-new-privileges --log-driver json-file --log-opt max-size=1m --log-opt max-file=1`, then `-tou-accept -email E -pass P -device <dev>`. No published port. None of it is configurable.
+`--restart no --hostname <dev> --network earn-net --dns 94.140.14.15 --dns 94.140.15.16 --sysctl net.ipv6.conf.all.disable_ipv6=1 -v honeygain-data:/home/nonroot --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=8m --cpus 0.25 --cpu-shares 256 --memory 64m --memory-swap 64m --oom-score-adj 500 --pids-limit 64 --cap-drop ALL --security-opt no-new-privileges --log-driver json-file --log-opt max-size=1m --log-opt max-file=1`, then `-tou-accept -email E -pass P -device <dev>`. No published port. None of it is configurable.
 
 ### Workflow `opi-honeygain.yml`
 
-A copy of `opi-tailscale.yml` with: one phase, no `settings` or `ip`; a connect command that does not append the client address (the script takes no client argument); script `scripts/opi/honeygain.sh`; no pin file, the resolve step of "Updates and the newest image"; `DILU_KEYS` as listed under Secrets; concurrency group `opi-health`; `timeout-minutes: 20`. It keeps the four-condition job `if:`, the first guard step, the checkout pin, `find_pi`, the output grammar filter, the masked change ID, the follow loop (status, then confirm over a new connection) and the cancelled-join cleanup.
+A copy of `opi-tailscale.yml` with: one phase, no `settings` or `ip`; a connect command that does not append the client address (the script takes no client argument); script `scripts/opi/earn-net.sh` followed by `scripts/opi/honeygain.sh` on stdin; no pin file, the resolve step of "Updates and the newest image"; `DILU_KEYS` as listed under Secrets; concurrency group `opi-health`; `timeout-minutes: 20`. It keeps the four-condition job `if:`, the first guard step, the checkout pin, `find_pi`, the output grammar filter, the masked change ID, the follow loop (status, then confirm over a new connection) and the cancelled-join cleanup.
 
 The step moves `HONEYGAIN_*` into unexported variables and unsets the originals before it starts any program. It validates email and password (non-empty, no newline) and the device name before any connection, and sends Honeygain values only for `apply`. The OAuth secret stays on the runner.
 
@@ -334,17 +352,17 @@ Merge order: S1, S2a, S2b, S3, S4. S3 may be developed beside S1 to S2b and merg
 
 ### S3. Pi script and real lock test (US2, US3)
 
-**Goal**: `scripts/opi/honeygain.sh`, proven with stubs and with real Docker, systemd and nftables.
+**Goal**: `scripts/opi/honeygain.sh` on the shared network of `scripts/opi/earn-net.sh`, proven with stubs and with real Docker, systemd and nftables.
 
 **Files**: row S3. Start from `infrastructure-tools` `bash-scripts/init-honeygain.sh` for flags and takeover, and from `scripts/opi/tailscale.sh` for structure.
 
-**Work**: the Contracts above. Add the honeygain pending check to `tailscale.sh` `apply` and `api_phase` (busy exit 13) with its golden copy. `tests/public.sh`: a second allow-list for the two files in D3 holding the three RFC 1918 blocks and the old /29, with self-test rows that a host address still fails there and the literals fail elsewhere. `ci.yml` job `honeygain-apply` (`ubuntu-24.04`, `contents: read`, no secret, `timeout-minutes: 20`), its `tests/repo.sh` rules, and a rule that only the opi workflow and this job name the script.
+**Work**: the Contracts above, "Shared network" included: write `earn-net.sh` first. Both scripts have golden copies; `honeygain.sh` does not source `earn-net.sh` (they arrive concatenated). Amend the constitution (2.7.0, after S2a's 2.6.0) to name `earn-net.sh` and its golden copy as sent to the device with the Honeygain script; `tests/repo.sh` checks the pair, the version and that only the Honeygain workflow and job name either script. Add the honeygain pending check to `tailscale.sh` `apply` and `api_phase` (busy exit 13) with its golden copy. `tests/public.sh`: a second allow-list for the four files in D3 holding the three RFC 1918 blocks, the old /29 and the new /27, with self-test rows that a host address still fails there and the literals fail elsewhere. `ci.yml` job `honeygain-apply` (`ubuntu-24.04`, `contents: read`, no secret, `timeout-minutes: 20`), its `tests/repo.sh` rules, and a rule that only the opi workflow and this job name the script.
 
-**Accept**: AC-007 to AC-027, AC-031, AC-032, AC-036.
+**Accept**: AC-007 to AC-027, AC-031, AC-032, AC-036, AC-039 to AC-042, FR-021 to FR-023.
 
-**Constraints**: no container log, host name, address or API body is printed; no password in a file or label; nothing removes the table while a Honeygain container exists; the script must not contain text that `tests/tailscale-image.sh` reads as a Tailscale CLI call.
+**Constraints**: no container log, host name, address or API body is printed; no password in a file or label; nothing removes the table while an app container exists; no other app is named or handled; the script must not contain text that `tests/tailscale-image.sh` reads as a Tailscale CLI call.
 
-**Tests**: `tests/opi-honeygain.sh` with every `io_*` stubbed and `tests/integration/honeygain-apply.sh`, covering the test plan rows for the ACs above (including `Before=docker.service`, `WantedBy`, `enable`, `systemd-analyze verify`, the planted DNAT rule, forwarding through another interface and a veth named `tailscale0`, and the CPU arithmetic); write the tests first.
+**Tests**: `tests/opi-honeygain.sh` with every `io_*` stubbed and `tests/integration/honeygain-apply.sh`, covering the test plan rows for the ACs above (including `Before=docker.service`, `WantedBy`, `enable`, `systemd-analyze verify`, the planted DNAT rule, forwarding through another interface and a veth named `tailscale0`, two containers that cannot reach each other, unknown members, takeover to `earn-net` and rollback to `honeygain-net`, and the CPU arithmetic); write the tests first.
 
 ### S4. Workflow and docs (US4)
 
@@ -373,9 +391,12 @@ Merge order: S1, S2a, S2b, S3, S4. S3 may be developed beside S1 to S2b and merg
 | 017, 018 | stub with fake clock, CI | 299 s confirm keeps, 301 s rolls back; kill after every step, including between installing `run.sh` and writing `changing`; boot rollback; supervisor refuses on `changing` after boot and on `rollback-failed` |
 | 019, 020 | stub, CI | each previous kind restored; state written after the lock load and before the supervisor start; a supervisor that does not stay active gives `rollback-failed`; after a takeover rollback the old container has restart `no`, runs under the enabled supervisor with `mode` `restored`, and a second network stops it; no step touches the volume; units carry `Before=docker.service` and `WantedBy`, and `systemctl enable` is called; `systemd-analyze verify` passes on the generated units |
 | 021 | stub | second run busy; Tailscale pending blocks honeygain and the reverse |
-| 022, 023, 027 | `honeygain-apply.sh` | the probe uses the script's own network and lock functions, resolves through `127.0.0.11`, and a counter on `br-honeygain` shows the query crossed it; AdGuard passes, others and the host's own resolver fail; `doh4` address blocked on 443 and on another port; with AdGuard's listener down, lookup fails |
+| 022, 023, 027 | `honeygain-apply.sh` | the probe uses the script's own network and lock functions, resolves through `127.0.0.11`, and a counter on `br-earn` shows the query crossed it; AdGuard passes, others and the host's own resolver fail; `doh4` address blocked on 443 and on another port; with AdGuard's listener down, lookup fails |
 | 024 | `honeygain-apply.sh` | private, shared-range, link-local, multicast, broadcast, Pi-own and IPv6 targets fail; a public address routed through a second interface or through a veth named `tailscale0` fails; TCP 25 fails; with a planted DNAT rule that rewrites a public test address to a private target, and another to the host itself, both fail from Honeygain and succeed from a second container |
 | 025 | `honeygain-apply.sh` | the runner and a second container reach every target, and a namespace on another interface forwards to them, including out through the veth named `tailscale0` |
+| 039 | `honeygain-apply.sh` | two containers on `earn-net` cannot connect by TCP, UDP or ping, checked with the lock alone (a scratch network of that name with inter-container communication on) and with Docker alone (table deleted); the same pair on a control network can |
+| 040, 041 | stub | each member fault (unknown name, DNS, second network, port, capability, privileged) stops Honeygain; network and lock stay while any app or attached container remains and go when none does |
+| 042 | stub, CI | takeover confirmed leaves `earn-net` only and no `honeygain-net`; unconfirmed returns the old container to `honeygain-net`, locked, and removes an empty `earn-net` |
 | 026 | `honeygain-apply.sh` | `systemctl restart docker`: table present before `StartedAt`; with a broken `lock.nft` a stopped container stays stopped, a running one stops, Docker stays up; `nft flush ruleset` stops the container within 10 s; `config-mismatch` on a second network |
 | 028, 029 | `tests/repo.sh` | mutated workflow, script, extra joined file, non-owner, non-main all fail |
 | 030, 031 | stub | four bad lookups end before SSH; sentinel email, password, device, suffix, address and log text never appear in output or CI argv; `::add-mask::` and `::error` lines from a device command are dropped |
@@ -395,8 +416,8 @@ Harness rules: the network namespace targets must not use cloud metadata or wire
 4. No output, label, state file, unit file or CI argv contains the password or the device suffix. Docker's own record of a container is the exception.
 5. `rollback` run any number of times ends in the same state as once.
 6. `apply` twice with the same inputs: the second reports `change none` and calls no writing command.
-7. Traffic from `br-honeygain` reaches nothing on the Pi, and leaves it only if the destination (before and after any DNAT) is public, not in `doh4`, not DNS outside the two AdGuard addresses, not TCP 25, and the egress is an uplink other than `tailscale0`.
-8. Traffic on any other incoming interface gets no drop from this table.
+7. Traffic from `br-earn` or `br-honeygain` reaches nothing on the Pi or on the same bridge, and leaves it only if the destination (before and after any DNAT) is public, not in `doh4`, not DNS outside the two AdGuard addresses, not TCP 25, and the egress is an uplink other than `tailscale0`.
+8. Traffic on any incoming interface but those two gets no drop from this table.
 9. `check` performs no write for any device state.
 10. The image reference a workflow passes to a Pi script is `docker.io/sudtanj/<name>:<x.y.z>@sha256:<64 hex>` or nothing is passed.
 
@@ -421,6 +442,9 @@ Harness rules: the network namespace targets must not use cloud metadata or wire
 | Start | client exits | settle | restore | 016 |
 | Running | client exits or is OOM-killed later | `docker wait` | restart after 60 s, counted in `health` | 008 |
 | Running | second network, changed DNS | 60 s check | stopped, `config-mismatch` | 026 |
+| Running | unknown container on `earn-net` | 60 s member check | Honeygain stopped, `config-mismatch`; the other container untouched | 040 |
+| Lock load | `br_netfilter` cannot load | sysctl read back | load fails, nothing starts | 039 |
+| Confirm | `honeygain-net` still has a member | `network rm` exit code | `warn cleanup-incomplete`, stays locked | 042 |
 | Running | ruleset flushed or nftables stopped | `PartOf`, 5 s poll | stop, reload, restart | 026 |
 | Running | uplink changes | poll | reload lock | 024 |
 | Running | Docker restarts | `PartOf` | supervisor restarts after Docker | 026 |
@@ -448,6 +472,7 @@ It shipped and broke. The likeliest causes:
 | Updates | no `current` yet: daily check dispatches, Pi run ends red. Two publishes racing: head-of-`main` gate; a stale winner is rebuilt next day. `current` moving between `check` and `apply`: both runs print their digest. Docker Hub or upstream slow: 30 s timeouts, red. Handled (005, 033 to 035). |
 | State | first install, takeover of older data, crash mid-change, partial failure, retry: handled (014 to 020, invariants 1, 5, 6). |
 | Time and concurrency | double run, cross-script lock, monotonic timer, confirm against timer (both take the flock), timeouts on every `docker`, `nft`, `systemctl` and API call: handled (017, 021). Wall clock only for the device key expiry on the runner, as in 022. |
+| Shared network | unknown member, second app absent, both networks present, old network left behind: handled (039 to 042). A /27 outlasts the planned eleven apps. |
 | Resources | disk 199/200 MB, one 1 MB log, one previous container, two images, 64 MiB: handled (010, 038). Volume growth and connection count are not capped (R11, R12). |
 | Permissions | owner-only dispatch, root script behind a golden copy, values re-validated on the Pi: handled (028, 029, 031). The script never reads or writes inside the volume. `ps` shows the password: accepted by the spec. |
 | UI | the run form's one choice input applies. Empty, loading and offline states: N/A, no UI; an offline Pi ends red (030). |
@@ -483,7 +508,7 @@ It shipped and broke. The likeliest causes:
 - A bad S1, S2a or S2b: revert. Published tags stay.
 - After confirm there is no automatic way back to the `infrastructure-tools` deployment.
 
-Removal on the Pi, by hand: `systemctl disable --now` for `opi-honeygain`, `opi-honeygain-lock`, `opi-honeygain-rollback.timer` and `opi-honeygain-boot`, and `systemctl stop` for the change and rollback services; `docker rm -f honeygain honeygain-previous honeygain-next`; `nft delete table inet opi_honeygain`; `docker network rm honeygain-net`; delete the unit files and `/var/lib/honeygain-deploy`; `systemctl daemon-reload`. In the repository, revert in reverse order.
+Removal on the Pi, by hand: `systemctl disable --now` for `opi-honeygain`, `opi-honeygain-rollback.timer` and `opi-honeygain-boot`, and `systemctl stop` for the change and rollback services; `docker rm -f honeygain honeygain-previous honeygain-next`; then, only if no other app uses the network, `opi-earn-lock`, `nft delete table inet opi_earn`, `docker network rm earn-net honeygain-net` and `/var/lib/opi-earn`; delete the unit files and `/var/lib/honeygain-deploy`; `systemctl daemon-reload`. In the repository, revert in reverse order.
 
 ## Complexity Tracking
 
@@ -496,6 +521,7 @@ Removal on the Pi, by hand: `systemctl disable --now` for `opi-honeygain`, `opi-
 | QEMU action | proves the arm64 client starts | static checks do not |
 | Moving tag `current` and a resolve step | the Pi needs the newest digest without a commit | a pin needs a pull request Actions may not create |
 | Supervisor and lock units | lock before first packet, fail closed, stay locked and watched after a restore | Docker restart policy races the lock |
+| A second script, `earn-net.sh` | the owner's apps share one lock | copying the lock into each app script |
 
 ## Infrastructure assessment
 
@@ -579,6 +605,7 @@ R2 (the AdGuard secondary address) is closed by D1.
 - **R14** Kernel support on the Pi is unverified; see the assumption under Preflight.
 - **R15** Accepted by the owner: no review between upstream and the Pi. Whoever can push to the Docker Hub repository, or a bad upstream release, controls what the next `apply` runs; the reviewed digest pin that limited this is gone. Mitigations: owner-only dispatch, the digest in the log, the container limits and the network lock.
 - **R16** Rolling back after confirm takes a hand retag; there is no workflow input for an older digest.
+- **R17** Apps that join later share one lock: a bug in `earn-net.sh` reaches all of them, and ARP between members is open.
 
 ## Critic review
 

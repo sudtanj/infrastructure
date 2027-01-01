@@ -18,7 +18,12 @@ The author settled these against the owner's decisions without asking the owner.
 - Q: How far does the DoH block go? → A: HTTPS over TCP and UDP to a committed list of known public DoH resolvers, AdGuard Family excepted. A resolver outside the list is a residual risk.
 - Q: May the Honeygain container reach the Pi, the home network or the tailnet? → A: No. It relays strangers' traffic, so it gets the public internet only.
 - Owner decision (supersedes the update pull requests of the first draft): there are no bump pull requests for Honeygain or Tailscale. Actions may not create pull requests and `main` takes changes only through one. A daily job builds and publishes a new image when upstream has a newer version, re-pushes a version or changes a base image digest; the Pi workflows deploy the newest published image by digest and print its version and digest.
-- Q: What happens to the container that `infrastructure-tools` already deployed? → A: The first `apply` takes it over and restores it, with its network lock, if the change is not confirmed.
+- Q: What happens to the container that `infrastructure-tools` already deployed? → A: The first `apply` moves it to the shared network. If the change is not confirmed, it goes back to its old network, under the shared lock and the supervisor.
+- Owner decision: every bandwidth-sharing app (bitping, earnapp, earnfm, packetstream, pawns, repocket, traffmonetizer, wipter, proxyrack, grass and Honeygain) runs on one shared, isolated Docker network, and apps on it do not reach each other. This feature ships Honeygain only; each other app joins through its own follow-up spec.
+- Q: What are the network and its bridge called? → A: `earn-net` and `br-earn`, named for the group, with room for at least 12 containers.
+- Q: Who owns the lock? → A: The network. It is installed with the first app and removed only when no app container remains.
+- Q: What happens when something unexpected joins the network? → A: Honeygain stops and reports it. The script does not touch a container it did not create.
+- Q: How are apps kept from each other? → A: Docker inter-container communication is off, and the lock drops the same traffic on its own, so either one failing leaves the other.
 
 ## Who and why
 
@@ -35,6 +40,8 @@ Evidence, from `infrastructure-tools` (`builder-tools/honeygain/`, `bash-scripts
 - The published image is about 18.4 MB compressed on amd64 and 18.2 MB on arm64. The official image is about 38.7 MB and 38.5 MB.
 
 **Announcement.** `sudtanj/honeygain` is now built here: the official client on a distroless base, pinned by digest, for arm64 and amd64. Start `opi-honeygain` from the Actions tab to check the Orange Pi, and choose `apply` to deploy. The container resolves names through AdGuard Family Protection and reaches nothing at home. If the Pi does not answer over the tailnet after a change, it puts the old container back on its own. A daily job publishes each new Honeygain release; the Pi gets it at your next `apply`, with no review in between.
+
+**Owner note.** Honeygain is the first app on `earn-net`, a network meant for all of your bandwidth-sharing apps. Each later app must join that network and get nothing more: no second network, no published port, no added capability, no other resolver. An app that cannot run that way needs a spec that changes the lock, so read its requirements before you ask for it.
 
 This is a hypothesis: a reviewed, self-reverting deploy and a tighter container are worth owning a second image. Success Criteria say how to measure it.
 
@@ -132,7 +139,7 @@ A new Honeygain release is built and published the same day. The owner's next `a
 | AC-016 | WHEN the new container exits, restarts or is killed for memory within the settle window of at least 20 s, THE SYSTEM SHALL restore the previous setup and end red | Stub: install, takeover, replace |
 | AC-017 | WHEN no confirmation arrives within 5 minutes of the change, THE SYSTEM SHALL roll back; WHEN one arrives over a new tailnet connection before the deadline, keep the change | Stub with a fake clock at both sides |
 | AC-018 | WHEN the SSH session drops, the run is cancelled or the Pi reboots during a change, THE SYSTEM SHALL end in `confirmed` or `rolled-back` with at most one Honeygain container running | Stub |
-| AC-019 | WHEN a rollback restores a previous deployment, THE SYSTEM SHALL bring back that container and its network under the new lock and the supervisor, with the state volume left as it is; WHEN that deployment came from `infrastructure-tools`, its own lock rules stay too and only its recorded DNS pair is accepted; WHEN there was none, leave no Honeygain container | Stub |
+| AC-019 | WHEN a rollback restores a previous deployment, THE SYSTEM SHALL bring back that container on the network it ran on, under the shared lock and the supervisor, with the state volume left as it is; WHEN that deployment came from `infrastructure-tools`, that is its old network, its own lock rules stay too and only its recorded DNS pair is accepted; WHEN there was none, leave no Honeygain container | Stub |
 | AC-020 | WHEN a rollback fails, THE SYSTEM SHALL keep the saved data, leave no Honeygain container running without a lock, and report `rollback-failed` | Stub |
 | AC-021 | WHEN a second run starts during a change, or a Tailscale change from spec 022 is unconfirmed, THE SYSTEM SHALL change nothing and exit busy | Stub |
 
@@ -146,6 +153,10 @@ A new Honeygain release is built and published the same day. The owner's next `a
 | AC-025 | WHEN the lock is applied, THE SYSTEM SHALL leave the traffic of the host, other containers, tailnet clients and the exit node as before | CI, as AC-022 |
 | AC-026 | WHEN the Pi boots or Docker restarts, THE SYSTEM SHALL have the lock in place before the Honeygain container can send a packet; WHEN the lock cannot be applied, the container SHALL not run | CI: restart Docker, then fail the lock |
 | AC-027 | WHEN AdGuard does not answer, THE SYSTEM SHALL give the container no other resolver | CI, as AC-022 |
+| AC-039 | WHEN two containers are on the shared network, THE SYSTEM SHALL let neither reach the other, with Docker's setting alone and with the lock rule alone | CI with two containers |
+| AC-040 | WHEN a container on the shared network is not a known app container, or has another resolver pair, a second network, a published port, an added capability or privileges, THE SYSTEM SHALL stop Honeygain, start it no more while that holds, and report it | Stub |
+| AC-041 | WHEN a rollback leaves an app container, THE SYSTEM SHALL keep the lock; it SHALL remove the shared network and the lock only when no app container remains | Stub |
+| AC-042 | WHEN `apply` takes over the old deployment and is confirmed, THE SYSTEM SHALL leave Honeygain on the shared network only and remove the old network and its old lock | Stub; CI |
 
 ### Workflow, privacy and updates
 
@@ -179,7 +190,7 @@ A new Honeygain release is built and published the same day. The owner's next `a
 
 **Deploy script** (`scripts/opi/`)
 
-- **FR-003**: The script MUST be adapted from `init-honeygain.sh`, keep its idempotence, own network, settle check, random device suffix, state volume (kept in place, never copied or restored) and small rotated logs, and drop what only an interactive run needs. It MUST deploy one committed line `docker.io/sudtanj/honeygain:<version>@sha256:<digest>`.
+- **FR-003**: The script MUST be adapted from `init-honeygain.sh`, keep its idempotence, settle check, random device suffix, state volume (kept in place, never copied or restored) and small rotated logs, move from its own network to the shared one, and drop what only an interactive run needs. It MUST deploy one committed line `docker.io/sudtanj/honeygain:<version>@sha256:<digest>`.
 - **FR-004**: Runtime limits MUST be at least as tight as today: 0.25 CPU, 64 MiB without swap, 64 processes, first to be killed under memory pressure, read-only root, a small non-executable `/tmp`, all capabilities dropped, no new privileges, no published port, capped logs. The plan MAY tighten them after measuring. Nothing overrides the image, DNS or limits at run time.
 - **FR-005**: It MUST have a `check` mode that writes nothing and an `apply` mode.
 - **FR-006**: Every printed line MUST come from a fixed set of messages whose values match fixed patterns. No container log, host name, address or API body is printed.
@@ -194,7 +205,10 @@ A new Honeygain release is built and published the same day. The owner's next `a
 - **FR-012**: The container MUST resolve only through AdGuard Family Protection (94.140.14.15, 94.140.15.16), with every other resolver blocked on 53 and 853.
 - **FR-013**: All traffic to known public DoH resolvers MUST be blocked, on every protocol and port. The list is committed and includes the unfiltered resolvers of AdGuard itself.
 - **FR-014**: The container MUST NOT reach the Pi, the home network, the tailnet or other containers. It MUST send no IPv6 and no TCP 25.
-- **FR-015**: The lock MUST fail closed across boot, Docker restart and partial application, and MUST affect no other traffic. The mechanism is the plan's choice.
+- **FR-015**: The lock MUST fail closed across boot, Docker restart and partial application, and MUST affect no traffic outside the shared network and the old Honeygain network. The mechanism is the plan's choice.
+- **FR-021**: All bandwidth-sharing apps MUST run on one shared network, `earn-net` on bridge `br-earn`, sized for at least 12 containers. Containers on it MUST NOT reach each other (AC-039).
+- **FR-022**: The lock, its boot-time loading before Docker and its checks MUST belong to the network, written once so that a later app reuses them without copying. They are removed only when no app container remains (AC-040, AC-041).
+- **FR-023**: Every app that joins later MUST join `earn-net` and no other network, publish no port, add no capability and no privilege, use the same resolver pair, share the one change lock on the device and be added to the known apps in a reviewed change. It MUST NOT loosen the lock without a spec that says so.
 
 **Workflow** (`.github/workflows/opi-honeygain.yml`)
 
@@ -208,11 +222,12 @@ A new Honeygain release is built and published the same day. The owner's next `a
 
 **Governance**
 
-- **FR-020**: One change set MUST amend the constitution (minor version) and `tests/repo.sh` to allow a third tailnet-joined workflow, the daily checker job and the CI lock test, and nothing else. If the script needs address ranges that `tests/public.sh` rejects, the allow-list grows by those literals in the script and its golden copy only, justified in the plan. README and CLAUDE.md change with them.
+- **FR-020**: The constitution (minor version) and `tests/repo.sh` MUST be amended to allow a third tailnet-joined workflow, the daily checker job and the CI lock test, and nothing else; the amendment that names the shared network script ships with that script. If the scripts need address ranges that `tests/public.sh` rejects, the allow-list grows by those literals in the scripts and their golden copies only, justified in the plan. README and CLAUDE.md change with them.
 
 ### Key Entities
 
 - **Current tag**: the tag only a publish run moves; it names the version and manifest digest the Pi deploys next.
+- **Shared network**: `earn-net` and its lock, used by every bandwidth-sharing app; Honeygain is the only member in this feature.
 - **Change record**: what ran before, what replaces it, saved data, deadline and result (`confirmed`, `rolled-back`, `rollback-failed`).
 - **Device name**: base name plus a random suffix, one per container, never printed.
 
@@ -230,9 +245,11 @@ A new Honeygain release is built and published the same day. The owner's next `a
 | `infrastructure-tools` deploys afterwards | It replaces the container and rewrites the weaker rules. Owner action 2 prevents it. |
 | Pi routes its own traffic through a cloud exit node | Refuse with `network`: the route to a public address leaves through the tailnet interface. If the exit node is turned on later, the container gets no network and the next `check` reports `network`. |
 | Many redeploys | The dashboard collects stale devices. Accepted: the owner asked for a fresh name each time. |
+| An unknown container is attached to `earn-net` | Honeygain stops and `check` reports `network` until it is gone (AC-040). |
+| The old network cannot be removed at confirm | Report `cleanup-incomplete`; the lock still covers it. |
 | New upstream version needs a library the image lacks | The build fails, `current` stays on the last good image and the daily job tries again (AC-003). |
 
-`feiyi-edge-cases`: **Inputs** apply (AC-011, AC-012, AC-035). **State** applies (AC-014 to AC-020). **Time and concurrency** apply (AC-017, AC-021; the deadline uses monotonic time, since the Pi may lack a battery clock). **Resources** apply (AC-001, AC-010, AC-038; logs capped, one previous container kept). **Permissions** apply (AC-028, AC-031, Risks). **UI** is the run form's one input.
+`feiyi-edge-cases`: **Inputs** apply (AC-011, AC-012, AC-035). **State** applies (AC-014 to AC-020). **Time and concurrency** apply (AC-017, AC-021; the deadline uses monotonic time, since the Pi may lack a battery clock). **Resources** apply (AC-001, AC-010, AC-038; logs capped, one previous container kept). **Permissions** apply (AC-028, AC-031, Risks). **UI** is the run form's one input. The shared network applies (AC-039 to AC-042).
 
 ## Success Criteria *(mandatory)*
 
@@ -249,7 +266,8 @@ The size, memory and CPU figures are targets. Nobody has measured the client's u
 ## Non-goals
 
 - Deploying anywhere but the Orange Pi, including the GCP VM.
-- Other bandwidth-sharing apps, earnings reports, reward claiming.
+- Any app but Honeygain. The others only share its network later, each through its own spec.
+- Earnings reports, reward claiming.
 - The Compose files and `.env` example. They are a second way to deploy without the firewall lock.
 - Automatic or scheduled deploys, automatic merges, a `latest` tag, image signing.
 - Settings for DNS, image or limits.
@@ -285,6 +303,7 @@ The size, memory and CPU figures are targets. Nobody has measured the client's u
 5. Build arm64 and amd64.
 6. Keep the AdGuard Family DNS lock mandatory, and cover DoH where feasible.
 7. The Pi is the only target.
+8. Every bandwidth-sharing app runs on one shared, isolated network where apps cannot reach each other. Honeygain ships first; the others follow one spec each.
 
 ## Owner actions
 
