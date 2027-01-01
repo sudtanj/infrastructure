@@ -2265,6 +2265,8 @@ exported() { [[ $(export -p) == *"$1"* ]]; }
 		esac
 	done
 	[[ -n $bounded ]] || jl NOMAXTIME
+	[[ $1 == -q && " $* " == *" --noproxy * "* && " $* " == *" --proto =https "* && " $* " == *" --tlsv1.2 "* &&
+		" $* " == *" --max-redirs 0 "* ]] || jl BADCURL
 	[[ -z ${F_curlrc-} ]] || { echo "curl: (22) stderr-sentinel" >&2; jl "CURL fail"; return "$F_curlrc"; }
 	case ${url%%\?*} in
 	https://api.tailscale.com/api/v2/oauth/token)
@@ -2455,6 +2457,7 @@ jrun() {
 			export "$k=${E[$k]}"
 		done
 		[[ -z ${E[TZ]-} ]] || export TZ="${E[TZ]}"
+		for k in ALL_PROXY all_proxy; do [[ -z ${E[$k]-} ]] || export "$k=${E[$k]}"; done
 		for v in "${!F_@}"; do export "$v"; done
 		# the secret reaches the stubs in two halves, so that their own variables never look like a leak
 		export JLOG=$jlogf JIO=$jio BASH_ENV=$jstubs J_S1=tskey-client- J_S2=${jsecret#tskey-client-} \
@@ -2475,7 +2478,7 @@ jrun() {
 			((++nssh != 1)) || [[ $l == 'SSH probe '* ]] || bad "the first connection must be the sudo probe: ${l%% host=*}"
 			[[ $l == 'SSH probe '* ]] || { l=${l#SSH }; seq+=${seq:+ }${l%% *}; }
 			;;
-		NOTFOUND* | SECRET* | NOMAXTIME | BADPW | PASSWORDLEFT | CURLBAD | BADARG | RUNAWAY) bad "$l" ;;
+		NOTFOUND* | SECRET* | NOMAXTIME | BADPW | PASSWORDLEFT | CURLBAD | BADCURL | BADARG | RUNAWAY) bad "$l" ;;
 		esac
 	done <<<"$jlog"
 	while IFS= read -r l; do
@@ -2576,6 +2579,11 @@ EOF
 	for k in github.ref github.event_name github.actor github.triggering_actor github.repository_owner; do GH[$k]=; done
 	guard
 	red
+	t "job guard: an empty owner with empty actors fails"
+	greset
+	for k in github.actor github.triggering_actor github.repository_owner; do GH[$k]=; done
+	guard
+	red
 
 	# --- values from Bitwarden (AC-018) ------------------------------------------------------------------
 	# refused_key KEY: red before any connection, naming the key
@@ -2609,7 +2617,20 @@ OPI_SSH_USER|sentinel user
 OPI_SSH_PORT|0
 OPI_SSH_PORT|65536
 OPI_SSH_PORT|22 sentinel
+OPI_TS_IP|sentinel
+OPI_TS_IP|192.168.1.1
+OPI_TS_IP|100.63.0.1
+OPI_TS_IP|100.128.0.1
+OPI_TS_HOSTNAME|-sentinel
+OPI_TS_HOSTNAME|sentinel.host
 EOF
+	for k in ALL_PROXY all_proxy; do
+		t "job: $k set is refused before any request"
+		jreset
+		E[$k]=socks5://sentinel:1055
+		refused_key ALL_PROXY
+		[[ $jlog != *CURL* ]] || bad "a request went out with a proxy set"
+	done
 	for k in TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP OPI_TS_ROUTES OPI_TS_HOSTNAME OPI_TS_TAILSCALED_EXTRA_ARGS \
 		OPI_TS_EXIT_NODE OPI_TS_PORT OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT; do
 		t "job: newline in $k"
@@ -2861,6 +2882,16 @@ EOF
 	green
 	modes apply settings ip
 
+	t "job: a flood of grammar lines is capped in the log"
+	jreset
+	printf -v flood 'opi-tailscale: preflight pass\n%.0s' {1..200}
+	F_out_check=${flood%$'\n'}
+	jrun check
+	green
+	n=0
+	while IFS= read -r l; do ((++n)); done <<<"$jout"
+	((n == 40)) || bad "$n lines printed"
+
 	# --- the reader on the Pi --------------------------------------------------------------------------
 	IFS= read -r -d '' jsudo <<'EOF'
 sudo() {
@@ -3000,6 +3031,14 @@ EOF
 	((w <= 490)) || bad "waited $w s"
 	[[ $seq != *confirm* && $seq != *settings* ]] || bad "went on: $seq"
 
+	for rc in 13 10 1; do
+		t "job: status ending $rc is red at once"
+		jreset
+		F_rc_status=$rc F_out_status=$(st awaiting-confirm)
+		jrun apply
+		red
+		modes apply status
+	done
 	for v in '11 rolled-back' '12 rollback-failed'; do
 		t "job: status reports ${v#* }"
 		jreset
@@ -3188,6 +3227,20 @@ EOF
 	green
 	hosts_of confirm
 	[[ $REPLY == "$jip3" ]] || bad "confirm went to '$REPLY'"
+	t "job: a new node that cannot be reached yet is tried again"
+	jreset
+	recovered "$jnode2" "$jip3"
+	F_rc_status_1=203 F_out_status_1=
+	jrun apply
+	green
+	modes apply status status confirm settings
+	t "job: the node changes between status and confirm"
+	jreset
+	F_DEV_after_status=$(devs "$(pi_dev "$jnode2" "$jip3")")
+	jrun apply
+	red
+	modes apply status
+	never_host "$jip3"
 	t "job: a node ID change during settings is not accepted"
 	jreset
 	E[OPI_TS_IP]=$jip2
@@ -3216,6 +3269,13 @@ EOF
 	jrun apply
 	green
 	modes apply status confirm settings
+	t "job: the device lookups between phases are 5 s apart"
+	jreset
+	F_flaky=2 F_flaky_after=confirm
+	jrun apply
+	n=0
+	while IFS= read -r l; do [[ $l != "WAIT 5" ]] || ((++n)); done <<<"$jlog"
+	((n == 2)) || bad "$n waits of 5 s"
 	t "job: a device list that stays down between phases ends red"
 	jreset
 	F_flaky=3 F_flaky_after=confirm
@@ -3278,6 +3338,33 @@ EOF
 	F_out_ip=$(changed ip "$jidi")
 	jrun apply
 	never_host "$jip2"
+
+	# --- the cleanup step ---------------------------------------------------------------------------------
+	# a fake /proc; kill is a function that only records
+	proc=$dir/$id.proc.
+	cleanf=$dir/$id.clean
+	src=${SRUN[mstep + 1]-}
+	src=${src//'/proc/[0-9]*/cmdline'/"$proc[0-9]*"}
+	printf '%s' "${src//\/proc\//$proc}" >"$cleanf"
+	printf '%s\n' "$jbody" 'kill() { jl "KILL $*"; }' >"$dir/$id.cstubs"
+	# cleanup CMDLINE_OF_101: runs the step with that process and an unrelated one
+	cleanup() {
+		printf '%s\0' $1 >"${proc}101"
+		printf '%s\0' bash sentinel >"${proc}102"
+		: >"$jlogf"
+		(
+			export JLOG=$jlogf BASH_ENV=$dir/$id.cstubs
+			PATH='' "$BASH" --noprofile --norc "$cleanf"
+		) >"$outf" 2>&1
+		jrc=$?
+		jlog=$(<"$jlogf")
+	}
+	t "job: the cleanup ends a join that is left over, and nothing else"
+	cleanup 'bash /usr/local/bin/dilu-env --dilu-run bash'
+	[[ $jrc == 0 && $jlog == $'KILL -TERM 101\nWAIT 15' ]] || bad "exit $jrc: ${jlog//$'\n'/ | }"
+	t "job: the cleanup does nothing without a join"
+	cleanup 'bash /usr/local/bin/dilu-env bash'
+	[[ $jrc == 0 && -z $jlog ]] || bad "exit $jrc: ${jlog//$'\n'/ | }"
 fi
 
 ((fail)) || echo "ok opi-tailscale: fake Pi scenarios passed"
