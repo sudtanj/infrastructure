@@ -329,8 +329,17 @@ PATHS=(docker-images/b/x scripts/ci/image-inputs.sh)
 run pull_request "" ""
 ok "a b c"
 t AC-001 "007: PR, look-alike image-inputs paths select nothing"
-PATHS=(scripts/ci/image-inputs.sh2 x/scripts/ci/image-inputs.sh scripts/ci/feiyi-pins.sh)
+PATHS=(scripts/ci/image-inputs.sh2 x/scripts/ci/image-inputs.sh x/scripts/ci/feiyi-pins.sh)
 run pull_request "" ""
+ok ""
+
+# 023 S1: image-inputs.sh sources feiyi-pins.sh, which holds the grammar of max-unpacked
+t 023-AC-005 "PR, feiyi-pins.sh edited: all images"
+PATHS=(scripts/ci/feiyi-pins.sh)
+run pull_request "" ""
+ok "a b c"
+t 023-AC-005 "push, feiyi-pins.sh edited: nothing, exit 0"
+run push "$sha" ""
 ok ""
 
 # AC-012, AC-013, AC-014: dispatch

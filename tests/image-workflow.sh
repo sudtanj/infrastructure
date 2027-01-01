@@ -11,6 +11,13 @@
 #   - build: tags <name>:smoke and <name>:smoke-arm64; the arm64 size is "docker create", then
 #     "docker export <id> | wc -c"; the artifact holds <name>.tar, <name>.arm64.tar, ids.txt and arm64.txt.
 #   - publish: the digest record is a file named in "path:" of the upload step whose artifact is tailscale-digest.
+#   023 S1 (ACs 005, 006)
+#   - jobs build and build-honeygain run on separate runners. build-honeygain writes under
+#     $RUNNER_TEMP/images-honeygain (or images) and uploads it as images-honeygain, with the same file names as build.
+#   - publish writes merged lists into $RUNNER_TEMP itself, not into a download folder: with one job skipped its
+#     folder does not exist. A step env: may read needs.<job>.outputs.passed; if: may read that, steps.<id>.outputs,
+#     github.ref, !cancelled() and always().
+#   - publish: the Honeygain record is $RUNNER_TEMP/honeygain-digest, "<version> sha256:<manifest> <commit sha>".
 # Run: bash tests/image-workflow.sh
 set -uo pipefail
 shopt -s nullglob
@@ -35,6 +42,10 @@ hex 1; d_amd=$REPLY
 hex 2; d_arm=$REPLY
 hex 3; d_one=$REPLY
 hex 4; d_list=$REPLY
+hex d; id_hg_amd=$REPLY
+hex e; id_hg_arm=$REPLY
+hex 5; d_hg=$REPLY
+hg=docker.io/sudtanj/honeygain
 repo=docker.io/sudtanj/tailscale
 ver=""
 if [[ -f docker-images/tailscale/versions.env ]]; then
@@ -105,6 +116,7 @@ docker() {
 		done
 		if [[ $verb == create ]]; then
 			d=$d_list
+			[[ ${tags[0]-} != "$hg":* ]] || d=$d_hg
 			# one source that is already a manifest is a retag, and keeps its digest
 			((${#srcs[@]} == 1)) && { digest_of "${srcs[0]}" || return 1; d=$REPLY; }
 			for a in "${srcs[@]}"; do digest_of "$a" || return 1; done
@@ -130,9 +142,16 @@ docker() {
 		done
 		local id=$id_other arch=amd64
 		case $ref in
+		honeygain:smoke-arm64 | "$id_hg_arm") id=$id_hg_arm arch=arm64 ;;
+		honeygain:smoke | "$id_hg_amd") id=$id_hg_amd ;;
 		tailscale:smoke-arm64 | "$id_arm") id=$id_arm arch=arm64 ;;
 		tailscale:smoke | "$id_amd") id=$id_amd ;;
 		esac
+		# a loaded tar decides what its tag points at, as docker load does
+		if [[ $SIM_PHASE == publish ]]; then
+			local lref lid
+			while read -r lref lid; do [[ $lref != "$ref" || $lid == - ]] || id=$lid; done <"$W/loaded"
+		fi
 		[[ $SIM_PHASE == publish && $ref == "$SIM_WRONG_ID" ]] && id=$id_other
 		out=${format:-ok}
 		out=${out//'{{.Id}}'/$id}
@@ -152,14 +171,23 @@ docker() {
 		done
 		printf '%s\n' "$ref" >"$file"
 		;;
-	load\ *) [[ $2 == -i && -s ${3-} ]] ;;
+	load\ *)
+		[[ $2 == -i && -s ${3-} ]] || return 1
+		local lref="" lid=""
+		read -r lref lid <"$3"
+		echo "$lref ${lid:--}" >>"$W/loaded"
+		;;
 	create\ *)
 		for a in "$@"; do [[ $a == *:smoke* ]] && ref=$a; done
 		[[ -n $ref ]] || return 1
 		echo "cid-$ref"
 		;;
 	export\ *)
-		if [[ ${!#} == *-arm64 ]]; then echo "$SIM_ARM_BYTES"; else echo 1000; fi
+		case ${!#} in
+		*honeygain*-arm64) echo "$SIM_HG_BYTES" ;;
+		*-arm64) echo "$SIM_ARM_BYTES" ;;
+		*) echo 1000 ;;
+		esac
 		;;
 	tag\ * | rm\ * | logout\ * | login\ *) ;;
 	push\ *)
@@ -187,7 +215,10 @@ git() {
 }
 bash() {
 	case $1 in
-	scripts/ci/detect-images.sh) printf '%s\n' $SIM_IMAGES ;;
+	scripts/ci/detect-images.sh)
+		((!SIM_DETECT_FAIL)) || return 1
+		for a in $SIM_IMAGES; do echo "$a"; done
+		;;
 	docker-images/*/smoke.sh)
 		log "smoke $*"
 		[[ $2 != "$SIM_SMOKE_FAIL" ]]
@@ -247,6 +278,8 @@ steps_of() {
 		if ((env_ind)); then
 			if ((ind > env_ind)) && [[ $t =~ ^([A-Z_][A-Z0-9_]*):[[:space:]]+(.*)$ ]]; then
 				local k=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+				v=${v//'${{ needs.build.outputs.passed }}'/$NP_BUILD}
+				v=${v//'${{ needs.build-honeygain.outputs.passed }}'/$NP_HG}
 				v=${v#\"}
 				v=${v%\"}
 				if [[ $v != *'${{'* ]]; then
@@ -294,9 +327,13 @@ reset() {
 	: >"$W/summary"
 	: >"$W/registry"
 	: >"$W/docker-env"
+	for f in "$W"/*/* "$W"/*/*/*; do [[ ! -f $f ]] || : >"$f"; done
+	: >"$W/loaded"
+	SIM_HG_BYTES=1000000 SIM_DETECT_FAIL=0 NP_BUILD="" NP_HG="" UPLOADED=" " RUNNER_TEMP=$W
 	SIM_IMAGES=tailscale SIM_ARM_BYTES=20000000 SIM_BUILD_FAIL="" SIM_SMOKE_FAIL="" SIM_WRONG_ID="" SIM_PUSH_FAIL=""
 	SIM_RAW=two SIM_HEAD="" SIM_PHASE=build SIM_CREATE_FAIL="" SIM_PRIVATE=0
 }
+NP_BUILD="" NP_HG=""
 export RUNNER_TEMP=$W GITHUB_SHA=$sha GITHUB_REPOSITORY=sudtanj/infrastructure GITHUB_OUTPUT=$W/output \
 	GITHUB_STEP_SUMMARY=$W/summary GITHUB_ENV=$W/docker-env DOCKER_CONFIG=$W/docker-cfg EVENT=push BASE="" INPUT_IMAGE=""
 
@@ -317,6 +354,8 @@ publish() {
 	local i
 	SIM_PHASE=publish
 	pub_rc=0
+	out_value passed
+	NP_BUILD=$REPLY NP_HG=""
 	steps_of publish
 	for i in "${!S_RUN[@]}"; do
 		[[ ${S_RUN[i]} != *dockerhub-login.sh* ]] || continue
@@ -529,6 +568,375 @@ else
 	want_count 1 "^docker push .*docker.io/sudtanj/feiyi:sha-$short\$" "feiyi push"
 	nothing_published "rejected tailscale"
 fi
+
+# --- 023 S1: build, build-honeygain and publish as three runners ---------------------------------------------
+hgver="" cap=0
+if [[ -f docker-images/honeygain/versions.env && -f docker-images/honeygain/max-unpacked ]]; then
+	while IFS== read -r k v; do [[ $k != HONEYGAIN_VERSION ]] || hgver=$v; done <docker-images/honeygain/versions.env
+	cap=$(<docker-images/honeygain/max-unpacked)
+else
+	case_name="023-AC-005"
+	bad "docker-images/honeygain does not exist yet"
+	hgver=0.0.0 cap=28000000
+fi
+
+# workflow_meta: the artifact steps (A_*), each job's passed output mapping, publish's job-level if:
+declare -a A_JOB=() A_KIND=() A_NAME=() A_PATH=() A_IF=()
+declare -A OUT_MAP=()
+PUB_IF=""
+workflow_meta() {
+	local line t ind job="" in_out=0 kind="" name="" path="" cond=""
+	flush_art() {
+		[[ -z $kind ]] || { A_JOB+=("$job") A_KIND+=("$kind") A_NAME+=("$name") A_PATH+=("$path") A_IF+=("$cond"); }
+		kind="" name="" path="" cond=""
+	}
+	while IFS= read -r line || [[ -n $line ]]; do
+		line=${line%$'\r'}
+		t=${line#"${line%%[! ]*}"}
+		ind=$((${#line} - ${#t}))
+		[[ -n $t ]] || continue
+		if ((ind == 2)) && [[ $t =~ ^([A-Za-z0-9_-]+):$ ]]; then
+			flush_art
+			job=${BASH_REMATCH[1]} in_out=0
+			continue
+		fi
+		((ind != 4)) || { flush_art; in_out=0; [[ $t != outputs: ]] || in_out=1; }
+		((ind == 4)) && [[ $job == publish && $t == 'if: '* ]] && PUB_IF=${t#if: }
+		((in_out && ind == 6)) && [[ $t =~ ^passed:[[:space:]]+\$\{\{\ steps\.[A-Za-z0-9_-]+\.outputs\.passed\ \}\}$ ]] && OUT_MAP[$job]=1
+		if ((ind == 6)) && [[ $t == '- '* ]]; then
+			flush_art
+			t=${t#- }
+		fi
+		case $t in
+		'uses: actions/upload-artifact@'*) kind=up ;;
+		'uses: actions/download-artifact@'*) kind=down ;;
+		'if: '*) ((ind == 4)) || cond=${t#if: } ;;
+		'name: '*) ((ind != 10)) || name=${t#name: } ;;
+		'path: '*) ((ind != 10)) || path=${t#path: } ;;
+		esac
+	done <"$wf"
+	flush_art
+}
+workflow_meta
+
+# expr_true EXPR: evaluates an if: as GitHub would on main, with the needs and step outputs of this case.
+expr_true() {
+	local e=$1 v
+	[[ -n $e ]] || return 0
+	e=${e#'${{ '}
+	e=${e%' }}'}
+	e=${e//'!cancelled()'/a == a}
+	e=${e//'always()'/a == a}
+	v="'refs/heads/main'"
+	e=${e//github.ref/$v}
+	v="'$NP_HG'"
+	e=${e//needs.build-honeygain.outputs.passed/$v}
+	v="'$NP_BUILD'"
+	e=${e//needs.build.outputs.passed/$v}
+	while [[ $e =~ steps\.[A-Za-z0-9_-]+\.outputs\.(passed|failed) ]]; do
+		out_value "${BASH_REMATCH[1]}"
+		v="'$REPLY'"
+		e=${e//"${BASH_REMATCH[0]}"/$v}
+	done
+	[[ ! $e =~ (needs|steps|github)\. ]] || { bad "cannot evaluate if: $1"; return 1; }
+	eval "[[ $e ]]"
+}
+
+copy_dir() { # from to
+	local f l
+	for f in "$1"/*; do
+		while IFS= read -r l || [[ -n $l ]]; do printf '%s\n' "$l"; done <"$f" >"$2/${f##*/}"
+	done
+}
+
+# run_job JOB DIR: one build job on its own runner. JOB_RC is 1 when a step failed; uploads what its if: allows.
+run_job() {
+	local job=$1 i dir f some crashed=0
+	RUNNER_TEMP=$W/$2
+	: >"$W/output"
+	SIM_PHASE=build
+	JOB_RC=0
+	steps_of "$job"
+	((${#S_RUN[@]})) || bad "job $job has no run: step"
+	for i in "${!S_RUN[@]}"; do
+		expr_true "${S_IF[i]}" || continue
+		run_block "${S_RUN[i]}" "${S_ENV[i]}" || {
+			JOB_RC=1
+			[[ ${S_IF[i]} == *outputs.failed* ]] || crashed=1
+			break
+		}
+	done
+	REPLY=""
+	[[ -z ${OUT_MAP[$job]-} ]] || out_value passed
+	if [[ $job == build ]]; then NP_BUILD=$REPLY; else NP_HG=$REPLY; fi
+	((!crashed)) || return 0
+	for i in "${!A_JOB[@]}"; do
+		[[ ${A_JOB[i]} == "$job" && ${A_KIND[i]} == up ]] || continue
+		expr_true "${A_IF[i]}" || continue
+		case ${A_NAME[i]} in
+		images | images-honeygain) ;;
+		*) bad "job $job uploads an unexpected artifact: ${A_NAME[i]}"; continue ;;
+		esac
+		dir=${A_PATH[i]/'${{ runner.temp }}'/$RUNNER_TEMP}
+		some=0
+		for f in "$dir"/*; do [[ ! -s $f ]] || some=1; done
+		((some)) || bad "job $job uploads ${A_NAME[i]} from $dir, which holds nothing (if-no-files-found: error)"
+		copy_dir "$dir" "$W/art/${A_NAME[i]}"
+		UPLOADED+="${A_NAME[i]} "
+	done
+}
+
+# build_jobs: both build jobs for SIM_IMAGES. BUILD_RC and HG_RC say whether each job turned red.
+build_jobs() {
+	run_job build .
+	BUILD_RC=$JOB_RC
+	run_job build-honeygain hg
+	HG_RC=$JOB_RC
+}
+
+# run_publish: a fresh runner that holds only what the download steps bring. PUB_RAN, pub_rc, REC_TS, REC_HG.
+run_publish() {
+	local i dir sub=pub
+	pub_rc=0 PUB_RAN=0 REC_TS="" REC_HG="" SIM_PHASE=publish
+	expr_true "$PUB_IF" || return 0
+	PUB_RAN=1
+	[[ $UPLOADED == *" images "* ]] || sub=pub-hg
+	[[ $UPLOADED == *" images-honeygain "* ]] || sub=pub-ts
+	RUNNER_TEMP=$W/$sub
+	for i in "${!A_JOB[@]}"; do
+		[[ ${A_JOB[i]} == publish && ${A_KIND[i]} == down ]] || continue
+		expr_true "${A_IF[i]}" || continue
+		[[ $UPLOADED == *" ${A_NAME[i]} "* ]] || { bad "publish downloads ${A_NAME[i]}, which no job uploaded: the step fails"; pub_rc=1; continue; }
+		dir=${A_PATH[i]/'${{ runner.temp }}'/$RUNNER_TEMP}
+		[[ -d $dir ]] || { bad "publish downloads ${A_NAME[i]} into $dir, which the test does not expect"; continue; }
+		copy_dir "$W/art/${A_NAME[i]}" "$dir"
+	done
+	steps_of publish
+	for i in "${!S_RUN[@]}"; do
+		[[ ${S_RUN[i]} != *dockerhub-login.sh* ]] || continue
+		((pub_rc == 0)) || [[ ${S_IF[i]} == *"always()"* ]] || continue
+		expr_true "${S_IF[i]}" || continue
+		run_block "${S_RUN[i]}" "${S_ENV[i]}" || pub_rc=1
+	done
+	[[ ! -f $RUNNER_TEMP/tailscale-digest ]] || REC_TS=$(<"$RUNNER_TEMP/tailscale-digest")
+	[[ ! -f $RUNNER_TEMP/honeygain-digest ]] || REC_HG=$(<"$RUNNER_TEMP/honeygain-digest")
+}
+
+published() { # repo version digest
+	want_count 1 "^docker push .*$1:sha-$short-amd64\$" "$1: the amd64 push"
+	want_count 1 "^docker push .*$1:sha-$short-arm64\$" "$1: the arm64 push"
+	want_count 1 "imagetools create .*-t $1:sha-$short " "$1: the sha manifest"
+	want_count 1 "imagetools create .*-t $1:$2 .*$1@$3" "$1: the version tag, from the manifest digest"
+}
+untouched() { # repo why
+	want_count 0 "^docker (push|tag) .*$1[:@]" "$2: pushes of $1"
+	want_count 0 "imagetools create .*$1[:@]" "$2: manifests of $1"
+}
+records() { # tailscale-record honeygain-record
+	[[ $REC_TS == "$1" ]] || bad "tailscale record is '$REC_TS', want '$1'"
+	[[ $REC_HG == "$2" ]] || bad "honeygain record is '$REC_HG', want '$2'"
+}
+ts_rec="$ver $d_list $sha"
+hg_rec="$hgver $d_hg $sha"
+
+reset
+case_name="023-AC-005 the closed image is built only in build-honeygain, with its pins, for both platforms"
+SIM_IMAGES="honeygain tailscale"
+run_job build .
+[[ $NP_BUILD == 1 ]] || bad "build passed=$NP_BUILD, want 1 (tailscale only)"
+want_count 0 'honeygain' "job build touches honeygain"
+: >"$W/calls"
+run_job build-honeygain hg
+((JOB_RC == 0)) || bad "build-honeygain failed: $(<"$W/log")"
+[[ $NP_HG == 1 ]] || bad "build-honeygain passed=$NP_HG, want 1"
+out_value failed
+[[ $REPLY == 0 ]] || bad "build-honeygain failed=$REPLY, want 0"
+want_count 0 'tailscale' "job build-honeygain touches another image"
+want_count 2 '^docker buildx build ' "builds"
+want_count 1 '^docker buildx build .*-t honeygain:smoke ' "the amd64 build"
+want_count 1 '^docker buildx build .*--platform[ =]linux/arm64 .*-t honeygain:smoke-arm64 ' "the arm64 build"
+for a in HONEYGAIN_VERSION= HONEYGAIN_SHA256= CC_SHA256= STATIC_SHA256= "GIT_REVISION=$sha"; do
+	want_count 2 "^docker buildx build .*--build-arg $a" "builds with $a"
+done
+want_count 1 '^smoke docker-images/honeygain/smoke.sh honeygain:smoke$' "the smoke test"
+want_count 0 '^docker (push|login)|--push' "a push from a build job"
+[[ $UPLOADED == " images images-honeygain " ]] || bad "uploaded artifacts:$UPLOADED"
+
+for imgs in tailscale ""; do
+	reset
+	case_name="023-AC-005 honeygain not selected ('$imgs'): build-honeygain does nothing and reports passed=0"
+	SIM_IMAGES=$imgs
+	run_job build-honeygain hg
+	((JOB_RC == 0)) || bad "the job failed: $(<"$W/log")"
+	[[ $NP_HG == 0 ]] || bad "passed=$NP_HG, want 0"
+	want_count 0 '^(docker|smoke) ' "work for an unselected image"
+	[[ $UPLOADED == " " ]] || bad "uploaded$UPLOADED"
+done
+
+reset
+case_name="023-AC-005 nothing selected: publish does not run"
+SIM_IMAGES=""
+build_jobs
+run_publish
+((PUB_RAN == 0)) || bad "publish ran with nothing built"
+
+reset
+case_name="023-AC-005 publish: honeygain only"
+SIM_IMAGES=honeygain
+build_jobs
+run_publish
+((PUB_RAN && pub_rc == 0)) || bad "publish did not succeed (ran=$PUB_RAN): $(<"$W/log")"
+published "$hg" "$hgver" "$d_hg"
+want_count 1 "^docker tag $id_hg_amd $hg:sha-$short-amd64\$" "amd64 pushed by the verified ID"
+want_count 1 "^docker tag $id_hg_arm $hg:sha-$short-arm64\$" "arm64 pushed by the verified ID"
+want_count 2 '^docker push ' "pushes"
+want_count 0 ':latest( |@|$)' "a latest tag"
+records "" "$hg_rec"
+[[ $(<"$W/summary") == *"$d_hg"* ]] || bad "the step summary lacks the manifest digest"
+
+reset
+case_name="023-AC-005 publish: tailscale only"
+SIM_IMAGES=tailscale
+build_jobs
+run_publish
+((PUB_RAN && pub_rc == 0)) || bad "publish did not succeed (ran=$PUB_RAN): $(<"$W/log")"
+published "$repo" "$ver" "$d_list"
+untouched "$hg" "not built"
+records "$ts_rec" ""
+
+reset
+case_name="023-AC-005 publish: both, each with its own digest record"
+SIM_IMAGES="honeygain tailscale"
+build_jobs
+run_publish
+((PUB_RAN && pub_rc == 0)) || bad "publish did not succeed (ran=$PUB_RAN): $(<"$W/log")"
+published "$hg" "$hgver" "$d_hg"
+published "$repo" "$ver" "$d_list"
+records "$ts_rec" "$hg_rec"
+
+for row in "smoke fails:SIM_SMOKE_FAIL=honeygain:smoke" "arm64 build fails:SIM_BUILD_FAIL=honeygain:smoke-arm64" \
+	"amd64 build fails:SIM_BUILD_FAIL=honeygain:smoke" "arm64 image over its cap:SIM_HG_BYTES=$((cap + 1))"; do
+	reset
+	case_name="023-AC-006 honeygain ${row%%:*}: its job is red, tailscale still publishes"
+	SIM_IMAGES="honeygain tailscale"
+	eval "${row#*:}"
+	build_jobs
+	((HG_RC == 1)) || bad "build-honeygain must turn red"
+	((BUILD_RC == 0)) || bad "build must stay green: $(<"$W/log")"
+	[[ $NP_HG == 0 ]] || bad "build-honeygain passed=$NP_HG, want 0"
+	run_publish
+	((PUB_RAN && pub_rc == 0)) || bad "publish did not succeed (ran=$PUB_RAN): $(<"$W/log")"
+	published "$repo" "$ver" "$d_list"
+	untouched "$hg" "failed"
+	records "$ts_rec" ""
+done
+
+reset
+case_name="023-AC-006 tailscale fails: honeygain still publishes"
+SIM_IMAGES="honeygain tailscale" SIM_SMOKE_FAIL=tailscale:smoke
+build_jobs
+((BUILD_RC == 1 && HG_RC == 0)) || bad "only job build must turn red (build=$BUILD_RC honeygain=$HG_RC)"
+run_publish
+((PUB_RAN && pub_rc == 0)) || bad "publish did not succeed (ran=$PUB_RAN): $(<"$W/log")"
+published "$hg" "$hgver" "$d_hg"
+untouched "$repo" "failed"
+records "" "$hg_rec"
+
+reset
+case_name="023-AC-006 build-honeygain cannot list the images: red, tailscale still publishes"
+SIM_IMAGES=tailscale
+run_job build .
+SIM_DETECT_FAIL=1
+run_job build-honeygain hg
+((JOB_RC == 1)) || bad "build-honeygain must turn red"
+run_publish
+((PUB_RAN && pub_rc == 0)) || bad "publish did not succeed (ran=$PUB_RAN): $(<"$W/log")"
+published "$repo" "$ver" "$d_list"
+untouched "$hg" "no list"
+
+reset
+case_name="023-AC-006 build-honeygain died before it wrote an output (QEMU pull): tailscale still publishes"
+SIM_IMAGES=tailscale
+run_job build .
+NP_HG=""
+run_publish
+((PUB_RAN && pub_rc == 0)) || bad "publish did not succeed (ran=$PUB_RAN): $(<"$W/log")"
+published "$repo" "$ver" "$d_list"
+records "$ts_rec" ""
+
+for row in "arm64 push fails:SIM_PUSH_FAIL=*honeygain*-arm64" "amd64 push fails:SIM_PUSH_FAIL=*honeygain*-amd64" \
+	"arm64 image ID differs:SIM_WRONG_ID=honeygain:smoke-arm64"; do
+	reset
+	case_name="023-AC-006 honeygain ${row%%:*}: no manifest, no record"
+	SIM_IMAGES="honeygain tailscale"
+	eval "${row#*:}"
+	build_jobs
+	run_publish
+	((pub_rc != 0)) || bad "publish must end red"
+	want_count 0 "imagetools create .*$hg[:@]" "honeygain manifests"
+	# a failed push skips the extra-tags step for every image, as before 023, so only the sha manifest is certain
+	want_count 1 "imagetools create .*-t $repo:sha-$short " "the tailscale sha manifest"
+	records "$ts_rec" ""
+done
+
+# a hostile build job adds the other image to its own artifact, under the name publish would trust
+poison() { # artifact name
+	local d=$W/art/$1 n=$2
+	echo "$n=$id_other" >>"$d/ids.txt"
+	echo "$n=$id_other" >>"$d/arm64.txt"
+	echo "$n=evil" >>"$d/tags.txt"
+	echo "$n:smoke $id_other" >"$d/$n.tar"
+	echo "$n:smoke-arm64 $id_other" >"$d/$n.arm64.tar"
+}
+clean_of_poison() {
+	want_count 0 "$id_other" "the planted image ID is used"
+	want_count 0 ':evil( |@|$)' "the planted tag is used"
+	want_count 0 '^docker load -i .*/images/honeygain\.' "honeygain loaded from the images artifact"
+	want_count 0 '^docker load -i .*/images-honeygain/tailscale\.' "tailscale loaded from the honeygain artifact"
+}
+
+reset
+case_name="023-AC-005 the images artifact claims honeygain, which its job did not build"
+SIM_IMAGES=tailscale
+build_jobs
+poison images honeygain
+run_publish
+((PUB_RAN)) || bad "publish did not run"
+clean_of_poison
+untouched "$hg" "planted"
+published "$repo" "$ver" "$d_list"
+records "$ts_rec" ""
+
+reset
+case_name="023-AC-005 the honeygain artifact claims tailscale, which its job did not build"
+SIM_IMAGES=honeygain
+build_jobs
+poison images-honeygain tailscale
+run_publish
+((PUB_RAN)) || bad "publish did not run"
+clean_of_poison
+untouched "$repo" "planted"
+published "$hg" "$hgver" "$d_hg"
+records "" "$hg_rec"
+
+reset
+case_name="023-AC-005 both built and each artifact claims the other image"
+SIM_IMAGES="honeygain tailscale"
+build_jobs
+poison images honeygain
+poison images-honeygain tailscale
+run_publish
+((PUB_RAN)) || bad "publish did not run"
+clean_of_poison
+published "$hg" "$hgver" "$d_hg"
+published "$repo" "$ver" "$d_list"
+records "$ts_rec" "$hg_rec"
+
+reset
+case_name="023-AC-006 honeygain arm64 image of exactly max-unpacked bytes passes"
+SIM_IMAGES=honeygain SIM_HG_BYTES=$cap
+run_job build-honeygain hg
+[[ $NP_HG == 1 ]] || bad "passed=$NP_HG, want 1: $(<"$W/log")"
 
 reset
 ((fail)) || echo "ok image-workflow"
