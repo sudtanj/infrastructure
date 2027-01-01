@@ -4,12 +4,12 @@
 # workflow; what that smoke.sh must exercise is listed here.
 #
 # INTERFACE the engineer must provide in docker-images/tailscale/
-#   versions.env   exactly TAILSCALE_VERSION, GO_VERSION (x.y.z), GOLANG_SHA256, DISTROLESS_SHA256 (64 hex)
+#   upstream.sh    writes versions.env, tags, go.mod and go.sum at build time (023 S2a; tests/image-update.sh)
 #   Dockerfile     those four as ARG without a default before the first FROM; no literal version or digest.
 #                  Every go build carries GOOS=$TARGETOS GOARCH=$TARGETARCH as a command prefix, and nothing
 #                  else (ENV, ARG, export, other commands) sets GOOS or GOARCH.
 #   features.txt   "keep <name>" or "omit <name>" lines; the omit names are the plan's remove list
-#   platforms, tags, go.mod, go.sum, entrypoint/main.go, README.md, smoke.sh
+#   platforms, entrypoint/main.go, README.md, smoke.sh
 #   smoke.sh       calls the CLI as "tailscale <args>" or through a helper named ts ("ts lock status"), names the
 #                  status fields as Self.ID, Self.Tags, Self.Online, and holds the Pi's docker flags spelled as in
 #                  the plan (one option, one space, its value)
@@ -236,32 +236,9 @@ check_script_subcommands() {
 }
 
 # --- the real folder -----------------------------------------------------------------------------------------
-declare -A pin=()
-if read_file "$dir/versions.env"; then
-	while IFS== read -r k v; do [[ -n $k ]] && pin[$k]=$v; done <<<"$REPLY"
-	((${#pin[@]} == 4)) || add "$dir/versions.env" keys "needs exactly four keys, found ${#pin[@]}"
-	for k in TAILSCALE_VERSION GO_VERSION; do
-		[[ ${pin[$k]:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || add "$dir/versions.env" keys "$k must be x.y.z"
-	done
-	for k in GOLANG_SHA256 DISTROLESS_SHA256; do
-		[[ ${pin[$k]:-} =~ ^[0-9a-f]{64}$ ]] || add "$dir/versions.env" keys "$k must be 64 hex digits without sha256:"
-	done
-fi
-ver=${pin[TAILSCALE_VERSION]:-}
-if read_file "$dir/tags"; then
-	[[ -n $ver && $REPLY == "$ver"$'\n' ]] || add "$dir/tags" version "tags must be the one line TAILSCALE_VERSION"
-fi
+read_file "$dir/upstream.sh" || true
 if read_file "$dir/platforms"; then
 	[[ $REPLY == $'linux/arm64\n' ]] || add "$dir/platforms" platforms "must be the one line linux/arm64"
-fi
-if read_file "$dir/go.mod"; then
-	gomod=$(logical_lines "$REPLY")
-	[[ $gomod =~ (^|$'\n')[[:space:]]*(replace|exclude)[[:space:]\(] ]] && add "$dir/go.mod" replace "no replace or exclude (FR-001)"
-	[[ -n $ver && $gomod =~ (^|$'\n')(require)?[[:space:]]+tailscale\.com[[:space:]]+v${ver//./\\.}([[:space:]]|$'\n'|$) ]] ||
-		add "$dir/go.mod" version "go.mod must require tailscale.com at TAILSCALE_VERSION"
-fi
-if read_file "$dir/go.sum"; then
-	[[ -n $ver && $REPLY == *"tailscale.com v$ver h1:"* ]] || add "$dir/go.sum" version "go.sum holds no checksum for tailscale.com at TAILSCALE_VERSION"
 fi
 read_file "$dir/entrypoint/main.go" || true
 read_file "$dir/README.md" || true
@@ -304,10 +281,6 @@ fi
 # what the image workflow gets for this folder: the real script on the real files
 if out=$("$BASH" scripts/ci/image-inputs.sh tailscale 2>&1); then
 	want_out=""
-	for k in TAILSCALE_VERSION GO_VERSION GOLANG_SHA256 DISTROLESS_SHA256; do
-		[[ $'\n'$out$'\n' == *$'\n'"arg $k=${pin[$k]:-unset}"$'\n'* ]] || add image-inputs.sh args "no arg line for $k"
-	done
-	[[ $'\n'$out$'\n' == *$'\n'"tag ${ver:-unset}"$'\n'* ]] || add image-inputs.sh tag "no tag line with the version"
 	[[ $'\n'$out$'\n' == *$'\n'"platform linux/arm64"$'\n'* ]] || add image-inputs.sh platform "no line: platform linux/arm64"
 else
 	add image-inputs.sh run "fails for the tailscale folder: $out"

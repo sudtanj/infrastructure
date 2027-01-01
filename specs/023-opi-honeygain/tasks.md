@@ -39,12 +39,12 @@ Rules for every task: no contact with the Orange Pi, no workflow dispatch, no `g
 **Goal**: the daily job publishes `current`; `opi-tailscale` deploys it by digest; no pin, no pull request.
 **Independent test**: `tests/image-update.sh` and the resolve cases of `tests/opi-tailscale.sh`.
 
-- [ ] T017 [US5] Write `tests/image-update.sh` and the resolve, annotation and `current` cases in `tests/opi-tailscale.sh` and `tests/image-workflow.sh` (AC-033 to AC-035)
-- [ ] T018 [US5] Create `scripts/ci/upstream-lib.sh`, `scripts/ci/image-update.sh` and `docker-images/tailscale/upstream.sh`; gitignore the generated files
-- [ ] T019 [US5] Add the resolve step, upstream label, version annotation, `current` and the `x.y.z` record to `.github/workflows/docker-images.yml`; change `tailscale-versions.yml` to call `image-update.sh` with `contents: read` and `actions: write`
-- [ ] T020 [US5] Add the resolve step to `.github/workflows/opi-tailscale.yml` and its golden copy; `tailscale.sh` stays untouched
-- [ ] T021 [US5] Delete `scripts/ci/tailscale-bump.sh`, `tests/tailscale-bump.sh`, `scripts/opi/tailscale.image`, `docker-images/tailscale/{versions.env,tags,go.mod,go.sum}` and the `bot/tailscale-*` branches of `scope`
-- [ ] T022 [US5] Update `tests/{repo,tailscale-image,scope-job,detect-images}.sh`, `tests/integration/opi-apply.sh` (annotation on a local registry), constitution 2.6.0, spec 022, `README.md` and `docker-images/tailscale/README.md`
+- [x] T017 [US5] Write `tests/image-update.sh` and the resolve, annotation and `current` cases in `tests/opi-tailscale.sh` and `tests/image-workflow.sh` (AC-033 to AC-035)
+- [x] T018 [US5] Create `scripts/ci/upstream-lib.sh`, `scripts/ci/image-update.sh` and `docker-images/tailscale/upstream.sh`; gitignore the generated files
+- [x] T019 [US5] Add the resolve step, upstream label, version annotation, `current` and the `x.y.z` record to `.github/workflows/docker-images.yml`; change `tailscale-versions.yml` to call `image-update.sh` with `contents: read` and `actions: write`
+- [x] T020 [US5] Add the resolve step to `.github/workflows/opi-tailscale.yml` and its golden copy; `tailscale.sh` stays untouched
+- [x] T021 [US5] Delete `scripts/ci/tailscale-bump.sh`, `tests/tailscale-bump.sh`, `scripts/opi/tailscale.image`, `docker-images/tailscale/{versions.env,tags,go.mod,go.sum}` and the `bot/tailscale-*` branches of `scope`
+- [x] T022 [US5] Update `tests/{repo,tailscale-image,scope-job,detect-images}.sh`, `tests/integration/opi-apply.sh` (annotation on a local registry), constitution 2.6.0, spec 022, `README.md` and `docker-images/tailscale/README.md`
 - [ ] T043 [US5] Push, read CI until green; after merge, check that the publish created `tailscale:current` with its annotation
 
 ## Phase 4b: S2b, User Story 5 - Honeygain updates (P2)

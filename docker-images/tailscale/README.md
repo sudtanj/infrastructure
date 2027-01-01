@@ -25,14 +25,16 @@ docker run -d --name tailscale --network host \
 `TS_TAILSCALED_EXTRA_ARGS` adds `tailscaled` flags, split on spaces and added last, so they win. The image
 writes nftables rules only; a host that filters with legacy iptables needs its own forward rules.
 
-## Change the version
+## Versions
 
-The daily `tailscale-versions` workflow proposes these changes in a pull request. It never edits `features.txt`:
-when a release adds or renames a feature, that pull request is red, so open one from another branch with the bump
-and the new line.
+Nothing is committed. `upstream.sh` writes `versions.env`, `tags`, `go.mod` and `go.sum` here before each build:
+the latest stable release with an even minor (never below the one of `current`), the newest Go patch and the
+digests of the builder and base images. `go.mod` and `go.sum` come from `go get -tool`, checked against the Go
+checksum database. Run `bash docker-images/tailscale/upstream.sh` to get the same files on your machine (needs
+`gh`, `docker`, `curl` and `jq`).
 
-Set `TAILSCALE_VERSION` in `versions.env` and the same line in `tags`, then update `go.mod` and `go.sum` with
-`go get tailscale.com/cmd/tailscaled@v<version> tailscale.com/cmd/featuretags@v<version>`, not `go mod tidy`. `GO_VERSION`, `GOLANG_SHA256` and `DISTROLESS_SHA256` pin the builder and the base.
+The daily `tailscale-versions` workflow starts a build when these inputs change. It never edits `features.txt`:
+when a release adds or renames a feature the build fails, so add the line in a pull request.
 
 `smoke.sh` runs in CI against a throwaway headscale with a second node. The build fails over 17,000,000 bytes
 for the binary, 22,000,000 for the unpacked image and 9,000,000 compressed; the logged-out daemon may use
