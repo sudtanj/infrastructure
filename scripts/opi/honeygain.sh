@@ -250,7 +250,10 @@ spec_of() { printf '%s|%s' "$image" "$LIMITS"; }
 args_match() {
 	local a
 	mapfile -t a <<<"$(io_ctr_args "$CTR")"
-	[[ ${#a[@]} == 7 && ${a[2]} == "$email" && ${a[4]} == "$password" && ${a[6]} =~ ^"$device"-[0-9a-f]{6}$ ]]
+	# the last seven are the ones create_container passed, after any the image entrypoint holds
+	((${#a[@]} >= 7)) || return 1
+	a=("${a[@]: -7}")
+	[[ ${a[0]} == -tou-accept && ${a[2]} == "$email" && ${a[4]} == "$password" && ${a[6]} =~ ^"$device"-[0-9a-f]{6}$ ]]
 }
 # is_old: the container of infrastructure-tools
 is_old() { [[ -n $(io_ctr_label "$CTR" honeygain.config) || $(io_ctr_netmode "$CTR") == "$OLD_NET" ]]; }
