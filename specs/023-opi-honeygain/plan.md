@@ -360,6 +360,8 @@ Merge order: S1, S2a, S2b, S3, S4. S3 may be developed beside S1 to S2b and merg
 
 **Accept**: AC-007 to AC-027, AC-031, AC-032, AC-036, AC-039 to AC-042, FR-021 to FR-023.
 
+**Network wrappers** (in `earn-net.sh`, so the tests and the next app share names): `EARN_DIR=/var/lib/opi-earn`; `io_earn_lock load|members` (runs the installed `lock.sh`); `io_net_members NAME` (every attached container, stopped ones too); `io_net_inspect NAME` also prints `icc true|false`; `io_ctr_ports NAME`, `io_ctr_caps NAME` (added capabilities), `io_ctr_privileged NAME`; `io_br_netfilter check|load`.
+
 **Constraints**: no container log, host name, address or API body is printed; no password in a file or label; nothing removes the table while an app container exists; no other app is named or handled; the script must not contain text that `tests/tailscale-image.sh` reads as a Tailscale CLI call.
 
 **Tests**: `tests/opi-honeygain.sh` with every `io_*` stubbed and `tests/integration/honeygain-apply.sh`, covering the test plan rows for the ACs above (including `Before=docker.service`, `WantedBy`, `enable`, `systemd-analyze verify`, the planted DNAT rule, forwarding through another interface and a veth named `tailscale0`, two containers that cannot reach each other, unknown members, takeover to `earn-net` and rollback to `honeygain-net`, and the CPU arithmetic); write the tests first.
