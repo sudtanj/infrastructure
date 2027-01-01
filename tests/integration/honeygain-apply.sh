@@ -434,13 +434,14 @@ table inet harness {
 	}
 	chain late {
 		type filter hook input priority 10; policy accept;
-		iifname "$net_bridge" ip daddr 224.0.0.251 udp dport 9999 counter name multicast
+		iifname "$net_bridge" ip daddr 224.0.0.1 udp dport 9999 counter name multicast
 		iifname "$net_bridge" ip daddr 255.255.255.255 udp dport 9999 counter name broadcast
 	}
 }
 EOF
+# the all-hosts group, which every interface of the runner has joined: others are dropped before the input hook
 shout() {
-	echo q | hg timeout 5 socat - "UDP4-DATAGRAM:224.0.0.251:9999" >/dev/null 2>&1 || true
+	echo q | hg timeout 5 socat - "UDP4-DATAGRAM:224.0.0.1:9999" >/dev/null 2>&1 || true
 	echo q | hg timeout 5 socat - "UDP4-DATAGRAM:255.255.255.255:9999,broadcast" >/dev/null 2>&1 || true
 	sleep 1
 }
