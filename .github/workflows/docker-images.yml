@@ -325,8 +325,7 @@ jobs:
           # result comes from skopeo, so another run moving a tag cannot slip its half in. REPLY is the new digest.
           to_oci() {
             : >"$RUNNER_TEMP/oci.digest"
-            timeout 300 skopeo copy --quiet --format oci --digestfile "$RUNNER_TEMP/oci.digest" \
-              --authfile "$DOCKER_CONFIG/config.json" "docker://$1@$2" "docker://$3" &&
+            timeout 300 skopeo copy --quiet --format oci --digestfile "$RUNNER_TEMP/oci.digest" --authfile "$DOCKER_CONFIG/config.json" "docker://$1@$2" "docker://$3" &&
               REPLY=$(<"$RUNNER_TEMP/oci.digest") && [[ $REPLY =~ ^sha256:[0-9a-f]{64}$ ]] ||
               { echo "::error::$3 was not rewritten as an OCI manifest"; return 1; }
           }
