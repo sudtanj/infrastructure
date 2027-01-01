@@ -4,6 +4,9 @@
 #   sudo bash tests/integration/opi-apply.sh
 # It takes over the runner's network and sshd settings. No real tailnet, device or credential takes part.
 # Overrides, and nothing else: io_arch, control_url, image_re, confirm_secs and the io_api_* functions.
+# The image inputs come from the real docker-images/tailscale/upstream.sh; only its release lookup is replaced,
+# because this job holds no token (023 S2a). Before the apply it proves, on the throwaway registry, that the
+# annotated index publish creates can be read and retagged the way the deploy relies on.
 set -euo pipefail
 cd "${0%/*}/../.."
 repo_root=$PWD
@@ -41,6 +44,16 @@ retry() {
 }
 headscale() { docker exec hs headscale "$@" </dev/null; }
 
+# the generated files, as the image job writes them
+(
+	source docker-images/tailscale/upstream.sh
+	io_ts_release() {
+		curl -fsS --proto =https --max-time 30 https://api.github.com/repos/tailscale/tailscale/releases/latest |
+			jq -r '"\(if .draft then 1 else 0 end) \(if .prerelease then 1 else 0 end) \(.tag_name)"'
+	}
+	upstream_main
+) || fail "upstream.sh did not resolve the image inputs"
+
 versions=()
 while IFS='=' read -r key value; do
 	[[ -z $key ]] || versions+=(--build-arg "$key=$value")
@@ -69,6 +82,42 @@ push() { # tag -> the digest reference
 	docker push -q "$repo:$1" >/dev/null
 	docker image inspect -f '{{index .RepoDigests 0}}' "$repo:$1"
 }
+# --- the index publish creates (023 AC-005, AC-034): two platforms, the version annotation, current by digest ------
+stub=localhost:5000/stub
+children=()
+for arch in amd64 arm64; do
+	printf 'FROM scratch\nCOPY %s /arch\n' "$arch" >"$work/Dockerfile.stub"
+	printf '%s\n' "$arch" >"$work/$arch"
+	docker buildx build --load --provenance=false --platform "linux/$arch" -f "$work/Dockerfile.stub" -t "$stub:$arch" "$work" >/dev/null ||
+		fail "stub build for $arch failed"
+	docker push -q "$stub:$arch" >/dev/null || fail "stub push for $arch failed"
+	ref=$(docker image inspect -f '{{index .RepoDigests 0}}' "$stub:$arch")
+	children+=("$stub@${ref##*@}")
+done
+docker buildx imagetools create --annotation index:org.opencontainers.image.version=1.2.3 -t "$stub:sha" "${children[@]}" ||
+	fail "the annotated index was not created"
+# read_index TAG: sets digest and body from one GET, as the deploy workflow does
+read_index() {
+	curl -fsS --max-time 30 -D "$work/headers" -o "$work/body" \
+		-H 'Accept: application/vnd.oci.image.index.v1+json' "http://127.0.0.1:5000/v2/stub/manifests/$1" ||
+		fail "the index of $1 cannot be read as an OCI index"
+	digest=""
+	while IFS=': ' read -r key value; do
+		[[ ${key,,} != docker-content-digest ]] || digest=${value%$'\r'}
+	done <"$work/headers"
+	[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || fail "no Docker-Content-Digest header for $1"
+	body=$(<"$work/body")
+}
+read_index sha
+jq -e '.mediaType == "application/vnd.oci.image.index.v1+json"' <<<"$body" >/dev/null || fail "not an OCI index"
+jq -e '.annotations["org.opencontainers.image.version"] == "1.2.3"' <<<"$body" >/dev/null || fail "the annotation is missing"
+jq -e '[.manifests[].platform.architecture] | sort == ["amd64", "arm64"]' <<<"$body" >/dev/null || fail "not both platforms"
+first=$digest
+docker buildx imagetools create -t "$stub:current" "$stub@$first" || fail "the retag by digest failed"
+read_index current
+[[ $digest == "$first" ]] || fail "current has digest $digest, the verified index was $first"
+jq -e '.annotations["org.opencontainers.image.version"] == "1.2.3"' <<<"$body" >/dev/null || fail "the retag lost the annotation"
+
 docker build -q "${versions[@]}" -t "$repo:$ver" docker-images/tailscale >/dev/null || fail "image build failed"
 digest=$(push "$ver")
 img=$repo:$ver@${digest##*@}

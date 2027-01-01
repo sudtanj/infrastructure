@@ -333,6 +333,11 @@ PATHS=(scripts/ci/image-inputs.sh2 x/scripts/ci/image-inputs.sh x/scripts/ci/fei
 run pull_request "" ""
 ok ""
 
+# 023 S2a: upstream.sh sources upstream-lib.sh
+t 023-AC-033 "PR, upstream-lib.sh edited: all images"
+PATHS=(scripts/ci/upstream-lib.sh)
+run pull_request "" ""
+ok "a b c"
 # 023 S1: image-inputs.sh sources feiyi-pins.sh, which holds the grammar of max-unpacked
 t 023-AC-005 "PR, feiyi-pins.sh edited: all images"
 PATHS=(scripts/ci/feiyi-pins.sh)
