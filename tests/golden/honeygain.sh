@@ -37,7 +37,8 @@ io_free_mb() {
 io_docker_ok() { timeout 30 docker info >/dev/null 2>&1; }
 io_docker_memlimit() { [[ $(timeout 30 docker info --format '{{.MemoryLimit}}' 2>/dev/null) == true ]]; }
 io_docker_root() { timeout 30 docker info --format '{{.DockerRootDir}}' 2>/dev/null; }
-# by digest alone: docker manifest looks a name with both a tag and a digest up as one string and finds nothing
+# by digest alone: a registry resolves name:tag@digest by the tag and then checks the digest, so a tag that
+# moved or does not exist would fail an image that is there
 io_manifest() {
 	local repo=${1%@*}
 	timeout 60 docker manifest inspect "${repo%:*}@${1##*@}" >/dev/null 2>&1
@@ -152,7 +153,8 @@ say() { printf 'opi-honeygain: %s\n' "$1" >&3; }
 # warn CODE: also kept with the change, because nothing reads the journal of the unit that runs it
 warn() {
 	say "warn $1"
-	[[ $mode != @(change|rollback|confirm) ]] || record_put warn "$(record warn)"$'\n'"$1"
+	[[ $mode != @(change|rollback|confirm|supervise) ]] || [[ $'\n'$(record warn)$'\n' == *$'\n'"$1"$'\n'* ]] ||
+		record_put warn "$(record warn)"$'\n'"$1"
 }
 refuse() {
 	say "preflight fail $1"
@@ -214,15 +216,17 @@ read_inputs() {
 }
 # the old network holds nothing but Honeygain; the shared one nothing but known apps
 networks_ok() {
-	local n
+	local n v
 	[[ $(io_route_dev 94.140.14.15) != tailscale0 ]] || return 1
-	if io_net_inspect "$OLD_NET" >/dev/null; then
+	v=$(io_net_list "$OLD_NET") || return 1
+	if [[ -n $v ]]; then
 		earn_net_ok "$OLD_NET" || return 1
 		for n in $(io_net_members "$OLD_NET"); do
 			[[ $n == "$CTR" ]] || return 1
 		done
 	fi
-	if io_net_inspect "$EARN_NET" >/dev/null; then
+	v=$(io_net_list "$EARN_NET") || return 1
+	if [[ -n $v ]]; then
 		earn_net_ok "$EARN_NET" && earn_members || return 1
 	fi
 }
@@ -352,14 +356,14 @@ run_script() {
 	printf '#!/bin/bash\n'
 	declare -p STATE_DIR LOCK_FILE CHANGE_MARK CTR CTR_PREV CTR_NEXT UNIT OLD_SCRIPT OLD_UNIT confirm_secs \
 		EARN_DIR EARN_LIST UNIT_DIR EARN_NET EARN_BRIDGE EARN_SUBNET OLD_NET OLD_BRIDGE OLD_SUBNET EARN_DNS EARN_APPS \
-		EARN_PRIVATE EARN_DOH
+		EARN_PRIVATE EARN_DOH saved
 	declare -f
 	printf 'main "$@" </dev/null\n'
 }
 unit_text() {
 	printf '%s\n' "[Unit]
 Description=Run and watch Honeygain
-After=docker.service opi-earn-lock.service $UNIT-boot.service
+After=docker.service opi-earn-lock.service $UNIT-boot.service nftables.service
 Requires=docker.service
 PartOf=docker.service
 PartOf=nftables.service
@@ -370,7 +374,7 @@ StartLimitIntervalSec=0
 ExecStartPre=/bin/bash $EARN_DIR/lock.sh load
 ExecStart=/bin/bash $STATE_DIR/run.sh supervise
 ExecReload=/bin/bash $EARN_DIR/lock.sh load
-ExecStopPost=-/bin/bash -c \"docker stop -t 10 $CTR\"
+ExecStopPost=-/bin/bash -c \"docker stop -t 1 $CTR\"
 Restart=always
 RestartSec=60
 TimeoutStopSec=90
@@ -451,8 +455,10 @@ restore_files() {
 }
 # prev_setup: what runs now, so that rollback can bring back exactly that
 prev_setup() {
+	local v
 	had=none old_id= old_dns= enabled=0
-	[[ -n $(io_ctr_state "$CTR") ]] || return 0
+	v=$(io_ctr_state "$CTR") || return 1
+	[[ -n $v ]] || return 0
 	case $(io_read "$STATE_DIR/mode") in
 	own) had=own ;;
 	restored\ *) had=restored ;;
@@ -464,15 +470,18 @@ prev_setup() {
 	! io_systemctl is-enabled --quiet "$UNIT.service" || enabled=1
 }
 arm() { # KIND ID
-	local n run
+	local n run v
 	io_mkdir "$STATE_DIR" 700 && io_rm "$STATE_DIR/change" && io_mkdir "$STATE_DIR/change" 700 || return 1
 	# leftovers of an earlier change must not pass for the containers of this one
 	for n in "$CTR_NEXT" "$CTR_PREV"; do
-		[[ -z $(io_ctr_state "$n") ]] || io_ctr_rm "$n" || return 1
+		v=$(io_ctr_state "$n") || return 1
+		[[ -z $v ]] || io_ctr_rm "$n" || return 1
 	done
 	record_put id "$2" && record_put kind "$1" || return 1
-	prev_setup
+	prev_setup || return 1
 	record_put prev "$(vars had old_id old_dns enabled)" && save_files || return 1
+	# from here on files are replaced, and every one that existed has its copy
+	kept=1
 	run=$(run_script)
 	put_file "$STATE_DIR/run.sh" 700 "$run" && put_file "$STATE_DIR/change/run.sh" 700 "$run" && earn_install &&
 		write_units && io_systemctl daemon-reload && io_systemctl enable opi-earn-lock.service &&
@@ -480,7 +489,7 @@ arm() { # KIND ID
 }
 # The running setup has not changed yet: put the saved files back.
 unarm() {
-	case $had in
+	((kept == 0)) || case $had in
 	own | restored)
 		restore_files
 		io_systemctl daemon-reload
@@ -503,7 +512,7 @@ start_change() { # KIND
 	local id
 	id=$(io_random_hex)
 	[[ $id =~ ^[0-9a-f]{16}$ ]] || return 11
-	had=
+	had= kept=0
 	if ! arm "$1" "$id"; then
 		unarm
 		say "state rolled-back change $id"
@@ -569,13 +578,15 @@ change() {
 # --- rollback --------------------------------------------------------------------------------------------------
 # restore_containers: the previous container back under its name, everything newer removed
 restore_containers() {
-	local rc=0
-	[[ -z $(io_ctr_state "$CTR_NEXT") ]] || io_ctr_rm "$CTR_NEXT" || rc=1
+	local rc=0 next cur prev
+	# a lookup that fails is not an absent container: give up and keep everything
+	next=$(io_ctr_state "$CTR_NEXT") && cur=$(io_ctr_state "$CTR") && prev=$(io_ctr_state "$CTR_PREV") || return 1
+	[[ -z $next ]] || io_ctr_rm "$CTR_NEXT" || rc=1
 	if [[ $had == none ]]; then
-		[[ -z $(io_ctr_state "$CTR") ]] || io_ctr_rm "$CTR" || rc=1
-	elif [[ -n $(io_ctr_state "$CTR_PREV") ]]; then
+		[[ -z $cur ]] || io_ctr_rm "$CTR" || rc=1
+	elif [[ -n $prev ]]; then
 		# without a renamed container, the one under CTR is still the previous one
-		{ [[ -z $(io_ctr_state "$CTR") ]] || io_ctr_rm "$CTR"; } && io_ctr_rename "$CTR_PREV" "$CTR" || rc=1
+		{ [[ -z $cur ]] || io_ctr_rm "$CTR"; } && io_ctr_rename "$CTR_PREV" "$CTR" || rc=1
 	fi
 	return "$rc"
 }
@@ -631,7 +642,7 @@ start_supervisor() { # [boot]
 }
 # restore [boot]: it never needs the new image, and running it twice is safe
 restore() {
-	local result=rolled-back n had= old_id= old_dns= enabled=0
+	local result=rolled-back n v had= old_id= old_dns= enabled=0
 	load_record prev
 	if io_exists "$UNIT_DIR/$UNIT.service"; then
 		io_systemctl stop "$UNIT.service" || result=rollback-failed
@@ -655,7 +666,8 @@ restore() {
 	else
 		io_systemctl stop "$UNIT.service"
 		for n in "$CTR" "$CTR_PREV" "$CTR_NEXT"; do
-			[[ -n $(io_ctr_state "$n") ]] || continue
+			# skipped only when known to be absent: an unanswered lookup still gets the stop
+			v=$(io_ctr_state "$n") && [[ -z $v ]] && continue
 			io_ctr_stop "$n"
 			io_ctr_restart_set "$n" no
 		done
@@ -686,7 +698,7 @@ rollback() { # [boot]
 # --- confirm ---------------------------------------------------------------------------------------------------
 # retire: after a confirmed change, drop what it replaced
 retire() {
-	local last=() now keep i left=0
+	local last=() now keep i v left=0
 	now=$(io_ctr_image "$CTR")
 	mapfile -t last <<<"$(io_read "$STATE_DIR/confirmed")"
 	if [[ ${last[0]-} == "$now" ]]; then
@@ -695,7 +707,7 @@ retire() {
 		keep=$now$'\n'${last[0]-}
 	fi
 	put_file "$STATE_DIR/confirmed" 600 "$keep" || left=1
-	[[ -z $(io_ctr_state "$CTR_PREV") ]] || io_ctr_rm "$CTR_PREV" || left=1
+	v=$(io_ctr_state "$CTR_PREV") && [[ -z $v ]] || io_ctr_rm "$CTR_PREV" || left=1
 	for i in $(io_images); do
 		[[ $'\n'$keep$'\n' == *"@${i##*@}"$'\n'* ]] || io_rmi "$i" || left=1
 	done

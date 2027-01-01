@@ -74,7 +74,9 @@ io_net_inspect() {
 io_net_members() { timeout 30 docker ps -a --filter "network=$1" --format '{{.Names}}' 2>/dev/null; }
 io_net_create() { timeout 60 docker network create "$@" >/dev/null 2>&1; }
 io_net_rm() { timeout 60 docker network rm "$1" >/dev/null 2>&1; }
-io_ctr_state() { timeout 30 docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null; }
+# nothing when absent, 2 when Docker does not answer: only the first may lead to removing the lock
+io_ctr_state() { timeout 30 docker ps -a --filter "name=^/$1\$" --format '{{.State}}' 2>/dev/null || return 2; }
+io_net_list() { timeout 30 docker network ls --filter "name=^$1\$" --format '{{.Name}}' 2>/dev/null || return 2; }
 io_ctr_networks() {
 	timeout 30 docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{println $n}}{{end}}' "$1" 2>/dev/null
 }
@@ -198,7 +200,7 @@ earn_unit_text() {
 	printf '%s\n' "[Unit]
 Description=Network lock of the bandwidth-sharing apps
 Wants=network-online.target
-After=network-online.target
+After=network-online.target nftables.service
 Before=docker.service
 PartOf=nftables.service
 ReloadPropagatedFrom=nftables.service
@@ -241,13 +243,16 @@ earn_net_create() {
 }
 # Removes the network when nothing is attached to it.
 earn_net_drop() {
-	io_net_inspect "$1" >/dev/null || return 0
-	[[ -z $(io_net_members "$1") ]] || return 2
+	local v
+	v=$(io_net_list "$1") || return 1
+	[[ -n $v ]] || return 0
+	v=$(io_net_members "$1") || return 1
+	[[ -z $v ]] || return 2
 	io_net_rm "$1"
 }
 # Removes the network and the lock, unless a container of any app exists or one is still attached.
 earn_remove() {
-	local app n rc=0
+	local app n v rc=0
 	earn_net_drop "$EARN_NET"
 	case $? in
 	0) ;;
@@ -256,7 +261,8 @@ earn_remove() {
 	esac
 	for app in "${EARN_APPS[@]}"; do
 		for n in "$app" "$app-next" "$app-previous"; do
-			[[ -z $(io_ctr_state "$n") ]] || return 0
+			v=$(io_ctr_state "$n") || return 1
+			[[ -z $v ]] || return 0
 		done
 	done
 	if io_exists "$UNIT_DIR/opi-earn-lock.service"; then

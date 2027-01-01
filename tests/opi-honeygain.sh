@@ -26,7 +26,8 @@
 #     io_manifest IMAGE, io_pull IMAGE, io_image_version IMAGE (label org.opencontainers.image.version)
 #     io_images (sudtanj/honeygain references, one per line), io_rmi IMAGE
 #     io_docker_create ARGS...     docker create ARGS...
-#     io_ctr_state NAME            running | exited | created; nothing when absent
+#     io_ctr_state NAME            running | exited | created; nothing when absent, 2 when Docker does not answer
+#     io_net_list NAME             NAME when the network exists, nothing when absent, 2 when Docker does not answer
 #     io_ctr_id NAME, io_ctr_image NAME, io_ctr_label NAME KEY, io_ctr_args NAME (.Args, one per line)
 #     io_ctr_dns NAME              .HostConfig.Dns, space separated
 #     io_ctr_netmode NAME, io_ctr_networks NAME (attached networks, one per line)
@@ -211,7 +212,12 @@ io_docker_create() {
 	W[c.$name.net]=$net W[c.$name.nets]=$net W[c.$name.dns]=$dns W[c.$name.spec]=$spec W[c.$name.args]=$args
 	done_step
 }
-io_ctr_state() { rec io_ctr_state "$@"; out "${W[c.$1.state]-}"; }
+io_ctr_state() { rec io_ctr_state "$@"; [[ -z ${W[psfail]-} ]] || return 2; out "${W[c.$1.state]-}"; }
+io_net_list() {
+	rec io_net_list "$@"
+	[[ -z ${W[netlsfail]-} ]] || return 2
+	[[ -z ${W[net.$1.subnet]-} ]] || out "$1"
+}
 ctr_field() { has_ctr "$1" && out "${W[c.$1.$2]-}"; }
 io_ctr_id() { rec io_ctr_id "$@"; ctr_field "$1" id; }
 io_ctr_image() { rec io_ctr_image "$@"; ctr_field "$1" image; }
@@ -574,6 +580,7 @@ io_rm() {
 }
 io_cp() {
 	step io_cp "$@" || return 1
+	[[ -z ${W[cpfail]-} ]] || return 1
 	[[ -v W[f:$1] ]] || return 1
 	W[f:$2]=${W[f:$1]}
 	W[m:$2]=${W[m:$1]-600}
@@ -1741,6 +1748,14 @@ for ev in network netmode dns ctrid bridge ipv6 icc member port cap priv; do
 	supervise
 	[[ $(count_running) == 0 ]] || bad "started"
 done
+t "a config mismatch the supervisor saw is reported by status, once"
+deployed
+put "net.$net_name.extra" sentinel-intruder
+supervise
+supervise
+status
+says 'warn config-mismatch'
+[[ $(file "$sd/change/warn") == $'\n'config-mismatch ]] || bad "recorded: $(file "$sd/change/warn")"
 # --- the other members of the network (AC-040) ---------------------------------------------------------
 # previous FIELD VALUE: a stopped honeygain-previous on the network, as during a replace
 previous() {
@@ -1896,7 +1911,8 @@ word $lu ReloadPropagatedFrom nftables.service
 has $lu "ExecStart=/bin/bash $earn_dir/lock.sh load"
 f=$(file "$ud/$lu")
 [[ $f != *Requires=* && $f != *RequiredBy=* ]] || bad "a lock error would stop Docker"
-for w in docker.service $lu opi-honeygain-boot.service; do word $su After "$w"; done
+for w in docker.service $lu opi-honeygain-boot.service nftables.service; do word $su After "$w"; done
+word $lu After nftables.service
 word $su Requires docker.service
 word $su PartOf docker.service
 word $su PartOf nftables.service
@@ -1909,7 +1925,7 @@ has $su "ExecReload=/bin/bash $earn_dir/lock.sh load"
 has $su Restart=always
 has $su RestartSec=60
 has $su StartLimitIntervalSec=0
-[[ $(file "$ud/$su") =~ ExecStopPost=[^$'\n']*docker\ stop[^$'\n']*honeygain ]] || bad "no ExecStopPost docker stop"
+has $su 'ExecStopPost=-/bin/bash -c "docker stop -t 1 honeygain"'
 has opi-honeygain-change.service RuntimeMaxSec=200
 [[ $(file "$u-change.service") == *"$sd/change/run.sh change"* || $(file "$u-change.service") == *"$sd/run.sh change"* ]] ||
 	bad "change unit runs no run.sh"
@@ -1985,6 +2001,107 @@ confirm
 status
 check
 no_leak
+
+# --- a rollback from a unit runs change/run.sh, not the script of the SSH session (AC-018, 019) ---------
+# rollback_by_runsh: the installed change/run.sh without its call of main, the fake device, then main rollback
+rollback_by_runsh() {
+	local r
+	r=$(file "$sd/change/run.sh")
+	printf '%s\n' "${r%main \"\$@\"*}" >"$dir/$id.runsh"
+	: >"$log"
+	: >"$world.units"
+	(
+		export WORLD=$world LOG=$log SCRIPT=$script STUBS=$stubs PASSWORD_SENTINEL=$password EMAIL_SENTINEL=$email
+		MODE=rollback PATH='' exec "$BASH" -c 'source "$1"; source "$2"; main rollback </dev/null' _ "$dir/$id.runsh" "$stubs"
+	) >"$outf" 2>&1
+	rc=$?
+	out=$(<"$outf")
+	calls=$(<"$log")
+	load
+	check_invariants rollback "$out"
+}
+for pi in own old_pi; do
+	t "previous=${pi/old_pi/restored}: change/run.sh restores run.sh and the unit"
+	if [[ $pi == own ]]; then
+		empty_pi
+		deploy "$img"
+	else
+		old_pi
+		apply
+		change
+		rollback
+		old_is_back
+	fi
+	put "f:$sd/run.sh" earlier-run-sh
+	put "f:$u.service" earlier-unit
+	IN[IMAGE]=$img_new
+	apply
+	exits 0
+	change
+	rollback_by_runsh
+	exits 11
+	is_state rolled-back
+	[[ $(file "$sd/run.sh") == earlier-run-sh ]] || bad "run.sh was not restored"
+	[[ $(file "$u.service") == earlier-unit ]] || bad "the unit was not restored"
+done
+
+# --- arming fails after the previous setup was seen: nothing of it may go ----------------------------
+t "a failed copy while arming leaves the deployment as it was"
+empty_pi
+deploy "$img"
+old_id=$(get c.honeygain.id)
+run_before=$(file "$sd/run.sh") unit_before=$(file "$u.service")
+put cpfail 1
+IN[IMAGE]=$img_new
+apply
+exits 11
+is_state rolled-back
+own_is_back "$old_id" "$img"
+[[ $(file "$sd/run.sh") == "$run_before" && $(file "$u.service") == "$unit_before" ]] || bad "run.sh or the unit changed"
+[[ -v W[f:$earn_dir/lock.sh] && -v W[f:$earn_dir/lock.nft] ]] || bad "the lock files are gone"
+[[ $calls != *'io_ctr_stop|honeygain'* && $calls != *'|stop|opi-honeygain.service'* ]] || bad "the deployment was stopped"
+
+# --- Docker does not answer: absent is not the same as unknown ---------------------------------------
+lock_kept() {
+	load
+	[[ -n ${W[table]-} && -v W[f:$earn_dir/lock.sh] && -n ${W[enabled:opi-earn-lock.service]-} ]] || bad "the lock is gone"
+}
+for knob in psfail netlsfail; do
+	t "first-install rollback with $knob keeps the lock"
+	empty_pi
+	apply
+	change
+	put "$knob" 1
+	rollback
+	exits 12
+	is_state rollback-failed
+	lock_kept
+	drop "$knob"
+	rollback
+	exits 11
+	nothing_left
+done
+t "apply cannot tell what runs: nothing is changed or removed"
+empty_pi
+deploy "$img"
+old_id=$(get c.honeygain.id)
+put psfail 1
+IN[IMAGE]=$img_new
+apply
+exits 11
+drop psfail
+own_is_back "$old_id" "$img"
+lock_kept
+t "the real lookups fail when docker does, and find nothing only when it answers"
+for f in io_ctr_state io_net_list; do
+	got=$(PATH='' "$BASH" -c 'source "$1"; timeout() { return 1; }; "$2" x; echo $?' _ "$script" "$f" 2>&1)
+	[[ $got == 2 ]] || bad "$f with a failing docker: $got"
+	got=$(PATH='' "$BASH" -c 'source "$1"; timeout() { :; }; "$2" x; echo $?' _ "$script" "$f" 2>&1)
+	[[ $got == 0 ]] || bad "$f with nothing to find: $got"
+done
+t "the real io_manifest asks by digest alone"
+got=$(PATH='' "$BASH" -c 'source "$1"; timeout() { shift; printf "%s " "$@" >&3; }; io_manifest "$2" 3>&1' _ "$script" "$img" 2>&1)
+[[ $got == "docker manifest inspect $repo@sha256:$hex_a " ]] || bad "got: $got"
 
 # --- the output is silent about the device (AC-031) ---------------------------------------------------
 t "nothing but say prints"
