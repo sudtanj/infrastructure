@@ -140,7 +140,7 @@ A new Honeygain release shows up as a pull request. After the merge publishes th
 
 | ID | Criterion | Test |
 |---|---|---|
-| AC-022 | WHEN the Honeygain container sends DNS over UDP or TCP 53 or 853 to any server but 94.140.14.15 and 94.140.14.16, including an address of the Pi, THE SYSTEM SHALL block it; queries to those two SHALL pass | CI with real Docker and a probe container |
+| AC-022 | WHEN the Honeygain container sends DNS over UDP or TCP 53 or 853 to any server but 94.140.14.15 and 94.140.15.16, including an address of the Pi, THE SYSTEM SHALL block it; queries to those two SHALL pass | CI with real Docker and a probe container |
 | AC-023 | WHEN the container opens TCP or UDP 443 to a resolver on the committed DoH list, THE SYSTEM SHALL block it; HTTPS to an address outside the list SHALL pass | CI, as AC-022 |
 | AC-024 | WHEN the container addresses the Pi itself, a private, shared-range (tailnet), link-local or multicast destination, over IPv4 or IPv6, THE SYSTEM SHALL block it | CI, as AC-022 |
 | AC-025 | WHEN the lock is applied, THE SYSTEM SHALL leave the traffic of the host, other containers, tailnet clients and the exit node as before | CI, as AC-022 |
@@ -191,7 +191,7 @@ A new Honeygain release shows up as a pull request. After the merge publishes th
 
 **Network safety** (never weaker than `init-honeygain.sh`, not configurable)
 
-- **FR-012**: The container MUST resolve only through AdGuard Family Protection (94.140.14.15, 94.140.14.16), with every other resolver blocked on 53 and 853.
+- **FR-012**: The container MUST resolve only through AdGuard Family Protection (94.140.14.15, 94.140.15.16), with every other resolver blocked on 53 and 853.
 - **FR-013**: Known public DoH resolvers MUST be blocked on 443. The list is committed and includes the unfiltered resolvers of AdGuard itself.
 - **FR-014**: The container MUST NOT reach the Pi, the home network, the tailnet or other containers.
 - **FR-015**: The lock MUST fail closed across boot, Docker restart and partial application, and MUST affect no other traffic. The mechanism is the plan's choice.
