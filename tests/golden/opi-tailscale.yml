@@ -97,8 +97,7 @@ jobs:
           body=$(api "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull") ||
             fail "the registry token request failed"
           [[ $body =~ \"token\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9._=-]+)\" ]] || fail "the registry gave no token"
-          body=$(api -i -H "Accept: application/vnd.oci.image.index.v1+json" -K - \
-            "https://registry-1.docker.io/v2/$repo/manifests/current" <<<"header = \"Authorization: Bearer ${BASH_REMATCH[1]}\"") ||
+          body=$(api -i -H "Accept: application/vnd.oci.image.index.v1+json" -K - "https://registry-1.docker.io/v2/$repo/manifests/current" <<<"header = \"Authorization: Bearer ${BASH_REMATCH[1]}\"") ||
             fail "the current image cannot be read"
           [[ $body =~ $'\n'[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*(sha256:[0-9a-f]{64})$'\r'?$'\n' ]] ||
             fail "the registry gave no digest for the current image"
