@@ -23,16 +23,17 @@ Status: revised after the security, devops and critic reviews (see Infrastructur
 | D7 | Refuse a Pi whose public route is the tailnet interface | AC-009, edge cases | A deployment there would run with no network. |
 | D8 | All IPv6 and TCP 25 dropped, also after address rewrites | AC-024, FR-014 | Neither is needed; SMTP invites abuse of the home address. |
 | D9 | The state volume stays in place, never copied or restored | FR-003, FR-007, AC-019 | Root copying a tree the container controls costs more than it protects. |
+| D10 | No update pull requests and no pin files: publish moves `current`, the Pi workflows deploy it by digest (owner decision) | AC-005, AC-009, AC-033 to AC-035, FR-001, FR-019 | Actions may not create pull requests. |
 
 One difference needs no spec edit: FR-020 asks for one change set, and the plan makes one constitution amendment (2.5.0) in S1, with each later step adding its own `tests/repo.sh` rules.
 
 ## Summary
 
-Build `sudtanj/honeygain` here from the official client's three files on `distroless/static`, publish it for arm64 and amd64, and let a daily job propose upstream and base bumps. Deploy it with `scripts/opi/honeygain.sh`, an idempotent, self-reverting script modelled on `scripts/opi/tailscale.sh`, from a dispatch-only workflow. The network lock is an nftables table of its own, and a systemd supervisor starts the container and watches it.
+Build `sudtanj/honeygain` here from the official client's three files on `distroless/static`, publish it for arm64 and amd64, and let a daily job rebuild it when upstream or a base changes. The Pi workflows deploy the newest published digest. Deploy it with `scripts/opi/honeygain.sh`, an idempotent, self-reverting script modelled on `scripts/opi/tailscale.sh`, from a dispatch-only workflow. The network lock is an nftables table of its own, and a systemd supervisor starts the container and watches it.
 
 ## Technical Context
 
-- **Execution Environment**: `docker.io/sudtanj/dilu-runner` by digest. Exceptions: the image jobs (now three), the new bump job and the new CI apply job run on bare hosted runners. The Pi script uses the Pi's own tools.
+- **Execution Environment**: `docker.io/sudtanj/dilu-runner` by digest. Exceptions: the image jobs (now three), the daily update job and the new CI apply job run on bare hosted runners. The Pi script uses the Pi's own tools.
 - **Language**: bash 5.3 builtins in CI; bash on the Pi; one Dockerfile.
 - **Secrets**: `HONEYGAIN_EMAIL`, `HONEYGAIN_PASSWORD`, `HONEYGAIN_DEVICE?`, and spec 022's `TAILSCALE_OAUTH_CLIENT_SECRET`, `OPI_TS_TAGS`, `OPI_TS_HOSTNAME?`, `OPI_SSH_USER`, `OPI_SSH_PASSWORD`, `OPI_SSH_PORT?`, `OPI_SSH_HOST_KEY?`.
 - **Dependencies**: Docker, systemd, `nft`, `ip`, `flock`, `od`, `cp` on the Pi. One new action, `docker/setup-qemu-action`, pinned by SHA.
@@ -87,14 +88,15 @@ Estimate for the new image: 9 to 10 MB compressed and 23 to 26 MB unpacked. That
 | Start order | container `--restart no`; `opi-honeygain.service` loads the lock, verifies, starts and watches; a oneshot also loads the lock before Docker | Docker restart policy plus a unit `After=docker` (the old race); a lock unit with `RequiredBy=docker` (a lock error would stop Docker, and Tailscale with it) |
 | Change machinery | copy the patterns of `tailscale.sh` into `honeygain.sh` | a shared sourced library (the script travels on stdin; a library changes the Tailscale golden file and workflow) |
 | Password on disk | the SSH session creates the new container, stopped, after the timer is armed; no env file | an `env` file as in 022 (a copy to delete on every path) |
-| Bump job | `honeygain-bump.sh` sources a parameterised `tailscale-bump.sh` | a second copy of propose and pin logic; a step inside `tailscale-versions.yml` (one failure would hide the other) |
+| Updates | the daily job compares the upstream inputs with a label on `current` and dispatches the build; each image resolves its own inputs in `upstream.sh` | bump pull requests (Actions may not create them); a state file in git (needs the same pull request); the digest record (expires) |
+| Newest published | moving tag `current`, pushed by `publish` only after both platforms verify | the Docker Hub tag list filtered by version: JSON parsing in builtins, old hand-pushed tags and a growing list of `sha-` tags, and the highest number wins forever, so a bad release cannot be withdrawn |
 
 ## Architecture
 
 ```text
 image:   upstream + cc (libs) + static -> job build-honeygain -> publish -> sudtanj/honeygain@manifest -> honeygain-digest record
-updates: honeygain-versions.yml -> bot/honeygain-version (pins) and bot/honeygain-image (Pi pin)
-deploy:  opi-honeygain.yml -> device API -> dilu-ssh -> bash -s honeygain.sh
+updates: honeygain-versions.yml -> upstream.sh vs label of :current -> dispatch docker-images.yml
+deploy:  opi-honeygain.yml -> registry (:current -> version, digest) -> device API -> dilu-ssh -> bash -s honeygain.sh
 Pi:      lock unit (before Docker); change unit -> supervisor -> nft table -> container on honeygain-net
          rollback timer (300 s) and boot unit revert anything unconfirmed
 ```
@@ -104,21 +106,22 @@ Pi:      lock unit (before Docker); change unit -> supervisor -> nft table -> co
 | Step | Files |
 |---|---|
 | S1 image and governance | new `docker-images/honeygain/{Dockerfile,versions.env,tags,platforms,max-unpacked,smoke.sh,README.md}`, `tests/honeygain-image.sh`; change `.github/workflows/docker-images.yml`, `scripts/ci/{image-inputs,feiyi-pins,detect-images}.sh`, `tests/{image-inputs,image-workflow,detect-images,repo}.sh`, fixtures, constitution, `CLAUDE.md`, `README.md` |
-| S2 updates | new `scripts/ci/honeygain-bump.sh`, `.github/workflows/honeygain-versions.yml`, `tests/honeygain-bump.sh`; change `scripts/ci/{tailscale-bump,feiyi-io}.sh`, `.github/workflows/ci.yml` (`scope`), `tests/{tailscale-bump,repo}.sh`, `README.md` |
+| S2a Tailscale update model | new `scripts/ci/{image-update,upstream-lib}.sh`, `docker-images/tailscale/upstream.sh`, `tests/image-update.sh`; delete `scripts/ci/tailscale-bump.sh`, `tests/tailscale-bump.sh`, `scripts/opi/tailscale.image`, `docker-images/tailscale/{versions.env,tags,go.mod,go.sum}`; change `.github/workflows/{docker-images,tailscale-versions,opi-tailscale,ci}.yml`, golden copy, `docker-images/tailscale/{smoke.sh,README.md}`, `tests/{repo,image-workflow,tailscale-image,opi-tailscale,scope-job,detect-images}.sh`, `tests/integration/opi-apply.sh`, `scripts/ci/detect-images.sh`, `.gitignore`, constitution, `README.md`, `specs/022-opi-tailscale/spec.md` |
+| S2b Honeygain updates | new `docker-images/honeygain/upstream.sh`, `.github/workflows/honeygain-versions.yml`; delete `docker-images/honeygain/{versions.env,tags}`; change `.github/workflows/docker-images.yml`, `tests/{image-update,honeygain-image,image-workflow,repo}.sh`, `.gitignore`, `README.md` |
 | S3 script | new `scripts/opi/honeygain.sh`, `tests/golden/honeygain.sh`, `tests/opi-honeygain.sh`, `tests/integration/honeygain-apply.sh`; change `scripts/opi/tailscale.sh`, `tests/golden/tailscale.sh`, `tests/{opi-tailscale,public,repo}.sh`, `.github/workflows/ci.yml` (`honeygain-apply`), `README.md` |
-| S4 workflow | new `.github/workflows/opi-honeygain.yml`, `scripts/opi/honeygain.image`, `tests/golden/opi-honeygain.yml`; change `tests/{repo,opi-honeygain}.sh`, `.specify/templates/plan-template.md`, `CLAUDE.md`, `README.md` |
+| S4 workflow | new `.github/workflows/opi-honeygain.yml`, `tests/golden/opi-honeygain.yml`; change `tests/{repo,opi-honeygain}.sh`, `.specify/templates/plan-template.md`, `CLAUDE.md`, `README.md` |
 **Structure decision**: the existing layout. No new top-level folder.
 
 ## Contracts
 
 ### Image
 
-- `versions.env`: `HONEYGAIN_VERSION`, `HONEYGAIN_SHA256` (upstream index digest), `CC_SHA256`, `STATIC_SHA256`; hex without `sha256:`. The Dockerfile holds no literal version or digest.
+- `versions.env`: `HONEYGAIN_VERSION`, `HONEYGAIN_SHA256` (upstream index digest), `CC_SHA256`, `STATIC_SHA256`; hex without `sha256:`. The Dockerfile holds no literal version or digest. S1 commits this file and `tags`; S2b replaces both with files that `upstream.sh` writes at build time.
 - distroless is usrmerged, so loaders go to their real paths: `/usr/lib64/ld-linux-x86-64.so.2` and `/usr/lib/ld-linux-aarch64.so.1`, never through the `/lib` or `/lib64` links.
 - Final image: user `65532`, `HOME` and `WORKDIR` `/home/nonroot`, `LD_LIBRARY_PATH=/usr/lib`, entrypoint `/usr/local/bin/honeygain`, label `org.opencontainers.image.version`.
 - Smoke in the build: `RUN --network=none ["/usr/local/bin/honeygain","-tou-get"]`. If `-tou-get` needs the network, use `-h`. No credential.
 - Sizes: `docker save | gzip | wc -c` at most 18,500,000 per platform; `docker export | wc -c` at most `max-unpacked`. After the first CI measurement the same pull request lowers both to that number plus 5%, measured the same way. This is not the registry's compressed size; report the registry layer sum beside it.
-- `platforms`: `linux/arm64`. `tags`: the version. Never `latest`.
+- `platforms`: `linux/arm64`. `tags`: the version in S1; S2b adds `current`. Never `latest`.
 - Publish record: artifact and summary line `honeygain-digest`, content `<version> sha256:<manifest> <commit sha>`, 30 days.
 
 ### Image jobs in `docker-images.yml`
@@ -136,9 +139,25 @@ Pi:      lock unit (before Docker); change unit -> supervisor -> nft table -> co
 - `publish` checks names before it merges anything: from `images` it drops an entry named `honeygain`, from `images-honeygain` it keeps only that name. It then merges `ids.txt`, `arm64.txt` and `tags.txt` from the accepted entries and loads each tar from its own directory. So a hostile client can poison its own image and no other.
 - The build-all list of `detect-images.sh` gains `scripts/ci/feiyi-pins.sh`.
 
-### Pin file `scripts/opi/honeygain.image`
+### Updates and the newest image (both images; S2a builds it, S2b adds Honeygain)
 
-One line: `docker.io/sudtanj/honeygain:<x.y.z>@sha256:<64 hex>`, each version part 1 to 3 digits. The script, workflow, bump job and `tests/repo.sh` accept this shape only.
+**Resolve.** `docker-images/<name>/upstream.sh` writes `versions.env` and `tags` into its own folder (Tailscale also `go.mod` and `go.sum`), in the grammar `image-inputs.sh` already reads. Both files are gitignored. `tags` is `<version>` then `current`. The build steps, `image-inputs.sh`, the Dockerfiles and `smoke.sh` read the same files as before.
+
+- Every input image (upstream, builder, base) is taken by its index digest, and the index must list `linux/amd64` and `linux/arm64`.
+- Versions match `^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$`. The floor is the version annotation of the published `current`, if there is one.
+- Honeygain: the highest such tag of `honeygain/honeygain`. If it is below the floor or lacks a platform, exit 3; no older tag is tried.
+- Tailscale: the rules `bump_version` applies today (stable release with an even minor, upstream's `go` line, newest Go patch, `go get` checked by `GOSUMDB`, no `replace` or `exclude`), with the floor in place of the pinned version. An unstable latest release keeps the floor, so base updates still go out; with no floor it fails.
+- Unreachable or unreadable: exit 1. Either exit leaves no files, so nothing builds or publishes for that image.
+
+**Build.** A step before the build loop runs `upstream.sh` for each selected image that has one, with `GH_TOKEN: ${{ github.token }}` on that step only. A failure counts the image in `failed`. The build adds the label `io.github.sudtanj.upstream` holding `versions.env` on one line.
+
+**Publish.** `publish` creates the manifest with `--annotation index:org.opencontainers.image.version=<version>`. `current` goes out through the existing extra-tags step: from the verified manifest digest, and only while the built commit is the head of `main`. The record holds the `x.y.z` tag, never `current`.
+
+**Daily check.** `scripts/ci/image-update.sh <name>` runs `upstream.sh` and compares the resulting `versions.env` with the label of `docker.io/sudtanj/<name>:current`. Equal: notice. Different or no `current`: `gh workflow run docker-images.yml --ref main -f image=<name>` from inside the job. Exit 3: notice. It writes nothing to git. Workflows `tailscale-versions.yml` (cron `43 4 * * *`) and `honeygain-versions.yml` (`29 5 * * *`) run it, from `main`, with `contents: read` and `actions: write`.
+
+**Deploy.** The Pi workflow step resolves before anything else, with the same private `curl` it uses for the device API: an anonymous pull token from `auth.docker.io`, then `GET registry-1.docker.io/v2/sudtanj/<name>/manifests/current`. The digest is the `Docker-Content-Digest` header, the version is the index annotation. Both must match their shapes or the run ends red before SSH. It prints `opi-<name>: image <x.y.z> sha256:<64 hex>` and passes `docker.io/sudtanj/<name>:<x.y.z>@sha256:<64 hex>` to the script, the same shape the pin file had, so the Pi scripts do not change.
+
+**Holding back a bad release.** Disable the daily workflow, then move the tag by hand with an owner login: `docker buildx imagetools create -t docker.io/sudtanj/<name>:current docker.io/sudtanj/<name>@<old digest>` (digests are in earlier run logs), and `apply`. The Tailscale script accepts the older version only if it is the previous confirmed image.
 
 ### Script
 
@@ -262,23 +281,13 @@ On `rollback-failed`, every Honeygain container is stopped with restart `no`. Ev
 
 ### Workflow `opi-honeygain.yml`
 
-A copy of `opi-tailscale.yml` with: one phase, no `settings` or `ip`; a connect command that does not append the client address (the script takes no client argument); script `scripts/opi/honeygain.sh`; pin `scripts/opi/honeygain.image`; `DILU_KEYS` as listed under Secrets; concurrency group `opi-health`; `timeout-minutes: 20`. It keeps the four-condition job `if:`, the first guard step, the checkout pin, `find_pi`, the output grammar filter, the masked change ID, the follow loop (status, then confirm over a new connection) and the cancelled-join cleanup.
+A copy of `opi-tailscale.yml` with: one phase, no `settings` or `ip`; a connect command that does not append the client address (the script takes no client argument); script `scripts/opi/honeygain.sh`; no pin file, the resolve step of "Updates and the newest image"; `DILU_KEYS` as listed under Secrets; concurrency group `opi-health`; `timeout-minutes: 20`. It keeps the four-condition job `if:`, the first guard step, the checkout pin, `find_pi`, the output grammar filter, the masked change ID, the follow loop (status, then confirm over a new connection) and the cancelled-join cleanup.
 
 The step moves `HONEYGAIN_*` into unexported variables and unsets the originals before it starts any program. It validates email and password (non-empty, no newline) and the device name before any connection, and sends Honeygain values only for `apply`. The OAuth secret stays on the runner.
 
-### Bump job
-
-`honeygain-versions.yml`: cron `29 5 * * *` and `workflow_dispatch`, from `main`, `github.token` with `contents`, `pull-requests`, `actions` write, no secret, concurrency `honeygain-versions`.
-
-1. Version: list tags of `honeygain/honeygain` and take the highest `^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$`. If it is older than the pin, or its manifest lacks amd64 or arm64, print a notice and push nothing; no older version is tried. Otherwise resolve its index digest and the two distroless digests. When any differs, write `versions.env` and `tags` on `bot/honeygain-version`, and dispatch `ci.yml` and `docker-images.yml image=honeygain`.
-   The pull request body lists the old and new index digests, the upstream push date and a warning when the same version was re-pushed. It says merging accepts Honeygain's terms for that version. A distroless rebuild alone also raises a pull request, and each one means two pull requests, a publish and an `apply`; the image README says so.
-2. Pin: `bump_pin` with image `honeygain`: only a digest from a `honeygain-digest` record of a successful `main` run, equal to the registry's `sha-<12>` tag, goes to `bot/honeygain-image`. Never from the version tag. It does nothing while the pin file does not exist.
-
-Unreachable or unreadable upstream: exit non-zero and push nothing.
-
 ## Ordered steps and engineer briefs
 
-S1 first. S2 and S3 may be developed beside it and merge after it, S2 before S3 (both edit `ci.yml` and `tests/repo.sh`). S4 needs S1 published and S2 and S3 merged. Each step is one pull request. Common constraints: public repository, placeholders only; no `set -x`; secrets never in a file, log or CI argv; private addresses in tests built from fragments; never contact the Pi, dispatch a workflow or run `gh workflow run`; on the planning VM run only `bash -n`, `tests/public.sh`, `git`, `grep` and push to read CI; load the anti-slop and edge-case skills first.
+Merge order: S1, S2a, S2b, S3, S4. S3 may be developed beside S1 to S2b and merges after S2a (both touch `tests/opi-tailscale.sh`, `ci.yml` and `tests/repo.sh`). S4 needs S2b published (a `current` to resolve) and S3 merged. Each step is one pull request. Common constraints: public repository, placeholders only; no `set -x`; secrets never in a file, log or CI argv; private addresses in tests built from fragments; never contact the Pi, dispatch a workflow or run `gh workflow run` by hand; on the planning VM run only `bash -n`, `tests/public.sh`, `git`, `grep` and push to read CI; load the anti-slop and edge-case skills first.
 
 ### S1. Image, publishing and governance (US1)
 
@@ -288,28 +297,40 @@ S1 first. S2 and S3 may be developed beside it and merge after it, S2 before S3 
 
 **Work**:
 
-1. Constitution 2.5.0: image-job exception gains `build-honeygain` and QEMU (`setup-qemu-action` and its binfmt image); third joined workflow `opi-honeygain.yml` with its golden pairs; container-less `check` of `honeygain-versions.yml` and `honeygain-apply` of `ci.yml`; the Principle II sentence about the Honeygain password. The pull request says it merges before S2.
+1. Constitution 2.5.0: image-job exception gains `build-honeygain` and QEMU (`setup-qemu-action` and its binfmt image); third joined workflow `opi-honeygain.yml` with its golden pairs; container-less `check` of `honeygain-versions.yml` (`contents: read`, `actions: write`, no pull requests) and `honeygain-apply` of `ci.yml`; the Principle II sentence about the Honeygain password. The pull request says it merges before S2a.
 2. `Dockerfile`: `ARG`s before the first `FROM`; stages `upstream`, `libs`, `base`, `rt-amd64`, `rt-arm64`, then `FROM rt-${TARGETARCH}`. Per-arch stages copy the loader to its real path; the last stage copies `libc`, `libpthread`, `libdl`, `libgcc_s` with `/usr/lib/*-linux-gnu/` wildcards, then the client and its two libraries, then the `RUN` smoke line. Check that `nsswitch.conf`, the CA bundle and tzdata come with `static`.
 3. `smoke.sh <image>`: for the image and `<image>-arm64`, no shell, package manager, setuid or setgid file, non-root user, both size gates, label equals `HONEYGAIN_VERSION`; run amd64 with `--network none --cap-drop ALL --read-only ... -tou-get`. Keep the size comparison in a function a test can source.
 4. `check_size_text` in `feiyi-pins.sh` (1 to 9 digits, no leading zero, final newline); `image-inputs.sh` prints `maxsize N`.
-5. `docker-images.yml` per "Image jobs"; `publish` runs the two conditional downloads and the merge, and writes `honeygain-digest` beside `tailscale-digest`. The `ma-rejected` rule in `tests/repo.sh` (only the load step reads `ids.txt`) must still hold: merge before that step, and extend the rule and its mutation to both directories.
+5. `docker-images.yml` per "Image jobs"; `publish` runs the two conditional downloads and the merge, and writes `honeygain-digest` (from the `x.y.z` tag) beside `tailscale-digest`. The `ma-rejected` rule in `tests/repo.sh` (only the load step reads `ids.txt`) must still hold: merge before that step, and extend the rule and its mutation to both directories.
 6. `tests/repo.sh`: allow the job name; the new `want_publish_if` string; four QEMU rules (action pinned by SHA, `image:` by digest, `platforms: arm64`, `cache-image: false`); QEMU only in `build-honeygain`; `build` never builds or runs honeygain; artifact name check in `publish`; record row; version 2.5.0. One mutation each.
 
 **Accept**: AC-001 to AC-006, FR-020. Tailscale, gh-runner and feiyi build and publish as before. The pull request reports measured sizes and registry layer sums per platform.
 
 **Tests**: `tests/honeygain-image.sh` (no literal pins; `tags` equals the version; `--network=none`; 18,500,000 passes, 18,500,001 fails), `tests/image-inputs.sh`, `tests/image-workflow.sh` (honeygain job; `publish` with honeygain only, Tailscale only, both, and one job failed; crossed artifact rejected; one platform failing), `tests/detect-images.sh`.
 
-### S2. Daily updates (US5)
+### S2a. Tailscale without bump pull requests (US5)
 
-**Goal**: version and pin pull requests.
+**Goal**: the daily job publishes, `opi-tailscale` deploys `current` by digest, no pin file or pull request remains. Keep it small: move `bump_version`'s checks into `upstream.sh`, delete the propose and pin code.
 
-**Files**: row S2.
+**Files**: row S2a.
 
-**Work**: in `tailscale-bump.sh`, parameterise the artifact file name in `io_image_record`, the repository passed to `io_registry_digest`, the stale-dispatch regex `docker images tailscale$`, `image=tailscale` in `bump_propose` and `bump_pin`, the commit titles and the `bump_err` and `bump_note` prefixes; no change in Tailscale behaviour. `honeygain-bump.sh` sources it, then sets `version_branch`, `image_branch`, `version_paths`, `image_paths` and defines its own version step. Make the cron and concurrency group of `tv_wf_rules` parameters. Add the `scope` branches `bot/honeygain-version` (non-empty subset of `versions.env`, `tags`) and `bot/honeygain-image` (exactly the pin). Correct the `ci.yml` comment that calls `scope` a required check: it is required only once the owner says so in the ruleset.
+**Work**: "Updates and the newest image" for Tailscale, including the generic build, publish and daily-check parts. Shared helpers (index digest with both platforms, floor and label of `current`) go in `upstream-lib.sh`; add it to the build-all list of `detect-images.sh`. `smoke.sh` keeps reading `versions.env`. Remove the `bot/tailscale-*` branches from `scope`. `tests/repo.sh`: drop the pin checks; `tv_wf_rules` for the two permissions and the new script name, no `git push`, `pr create` or `auth setup-git`; the resolve step in the golden. `opi-apply.sh` proves the annotation on a throwaway local registry (digest-pinned `registry` image): push two stub platforms, create the annotated index, read header and annotation back, retag by digest and read the same digest. Amend the constitution to 2.6.0: the `tailscale-versions` paragraph, and one sentence saying these two images resolve inputs at build time, `publish` moves `current` after both platforms verify, and the Pi deploys the digest it names; CI job containers stay pinned. Update spec 022 (FR-001, FR-009, FR-010, AC-021, AC-032) and the README rollback text.
 
-**Accept**: AC-033, AC-034, AC-035. No merge call anywhere.
+**Accept**: AC-033 to AC-035 for Tailscale; AC-005's `current` rule. The script `tailscale.sh` and its golden copy are untouched.
 
-**Tests**: `tests/honeygain-bump.sh` with every `io_*` stubbed: same, newer, older, re-pushed digest (warning in body), new base digest, four-digit version part, tag with shell characters, newest version missing amd64 or arm64 (nothing pushed, older complete version ignored), unreachable, unreadable, record and registry disagree, no pin file, merge stub never called. `tests/tailscale-bump.sh` stays green.
+**Tests**: `tests/image-update.sh` with every outside call stubbed: same, newer, older, re-pushed digest, new base, unstable latest with and without `current`, four-digit part, tag with shell characters, missing platform, unreachable, unreadable, no `current`, no git write. `tests/image-workflow.sh`: annotation, `current` only after verification and only from the head of `main`, record not `current`, failed resolve publishes nothing. `tests/opi-tailscale.sh`: resolve cases (no header, no annotation, malformed, 404) end before SSH; one lookup per run; the printed line. Delete `tests/tailscale-bump.sh`.
+
+### S2b. Honeygain updates (US5)
+
+**Goal**: the same for Honeygain.
+
+**Files**: row S2b.
+
+**Work**: `upstream.sh` (Honeygain rules) on the S2a helpers; the new daily workflow; delete the committed `versions.env` and `tags`; the resolve step also in `build-honeygain`; `tests/repo.sh` allows job `check` of the new workflow under the same rules. The image README says each new version is built and deployable without review and that running this accepts Honeygain's terms for it.
+
+**Accept**: AC-005, AC-033, AC-035.
+
+**Tests**: Honeygain rows in `tests/image-update.sh`; in `tests/honeygain-image.sh` replace the checks that read the committed `versions.env` and `tags` with the resolver's output under stubs; `current` for honeygain in `tests/image-workflow.sh`.
 
 ### S3. Pi script and real lock test (US2, US3)
 
@@ -325,17 +346,17 @@ S1 first. S2 and S3 may be developed beside it and merge after it, S2 before S3 
 
 **Tests**: `tests/opi-honeygain.sh` with every `io_*` stubbed and `tests/integration/honeygain-apply.sh`, covering the test plan rows for the ACs above (including `Before=docker.service`, `WantedBy`, `enable`, `systemd-analyze verify`, the planted DNAT rule, forwarding through another interface and a veth named `tailscale0`, and the CPU arithmetic); write the tests first.
 
-### S4. Workflow, pin and docs (US4)
+### S4. Workflow and docs (US4)
 
 **Goal**: the owner can dispatch `check` and `apply`.
 
-**Files**: row S4. The pin comes from a `honeygain-digest` record, never from the version tag. Records expire after 30 days: when S1's has expired, the lead asks the owner to approve a `docker-images.yml image=honeygain` dispatch from `main` and uses its record.
+**Files**: row S4. No pin file: S2b must have published `current` first.
 
-**Work**: the workflow contract; golden copy; `tests/repo.sh`: third entry in `check_tailnet_name`, shape check (trigger, `if:`, guard step, no `${{ }}` in `run:`), golden, pin and old-image checks; README with the owner actions, dashboard check, `check` schedule, console or LAN restore (FR-011), removal steps and the weaker-rules warning; `CLAUDE.md` names the third joined workflow and "never dispatch".
+**Work**: the workflow contract; golden copy; `tests/repo.sh`: third entry in `check_tailnet_name`, shape check (trigger, `if:`, guard step, no `${{ }}` in `run:`), golden and old-image checks; the S2a resolve step; README with the owner actions, dashboard check, `check` schedule, console or LAN restore (FR-011), removal steps and the weaker-rules warning; `CLAUDE.md` names the third joined workflow and "never dispatch".
 
-**Accept**: AC-028 to AC-031, FR-016 to FR-018.
+**Accept**: AC-028 to AC-031, AC-034, FR-016 to FR-018.
 
-**Tests**: `tests/opi-honeygain.sh` runs the workflow's `run:` blocks against stubbed `dilu-ssh` and API; `tests/repo.sh` mutation fixtures.
+**Tests**: `tests/opi-honeygain.sh` runs the workflow's `run:` blocks against stubbed `dilu-ssh`, registry and API; `tests/repo.sh` mutation fixtures.
 
 ## Test plan (qa)
 
@@ -359,7 +380,8 @@ S1 first. S2 and S3 may be developed beside it and merge after it, S2 before S3 
 | 028, 029 | `tests/repo.sh` | mutated workflow, script, extra joined file, non-owner, non-main all fail |
 | 030, 031 | stub | four bad lookups end before SSH; sentinel email, password, device, suffix, address and log text never appear in output or CI argv; `::add-mask::` and `::error` lines from a device command are dropped |
 | 032 | stub, CI | no file under the state folder or `/run` holds the sentinel password in any terminal state; `honeygain-next` absent |
-| 033 to 035 | `tests/honeygain-bump.sh` | listed under S2 |
+| 033, 035 | `tests/image-update.sh` | listed under S2a and S2b |
+| 034 | `tests/opi-tailscale.sh`, `tests/opi-honeygain.sh` | `current` resolved once before SSH; each bad answer ends red; version and digest printed |
 | 036 | CI | install, takeover of a deployment made by a copy of the old script's commands, confirm, missed confirm, failing container |
 | 037, 038 | live, owner | one new active device within 30 minutes; at most 40 MiB and 2% CPU after 10 minutes |
 
@@ -376,7 +398,7 @@ Harness rules: the network namespace targets must not use cloud metadata or wire
 7. Traffic from `br-honeygain` reaches nothing on the Pi, and leaves it only if the destination (before and after any DNAT) is public, not in `doh4`, not DNS outside the two AdGuard addresses, not TCP 25, and the egress is an uplink other than `tailscale0`.
 8. Traffic on any other incoming interface gets no drop from this table.
 9. `check` performs no write for any device state.
-10. A pin line is accepted by script, workflow and `repo.sh` if and only if it has the one shape.
+10. The image reference a workflow passes to a Pi script is `docker.io/sudtanj/<name>:<x.y.z>@sha256:<64 hex>` or nothing is passed.
 
 ## Failure modes
 
@@ -385,8 +407,9 @@ Harness rules: the network namespace targets must not use cloud metadata or wire
 | Build | upstream adds a library | smoke `RUN` | nothing publishes, PR red | 003 |
 | Build | QEMU or binfmt pull fails | build error | `build-honeygain` red; other images publish | 005 |
 | Publish | one platform push fails | digest check | no manifest, no record | 006 |
-| Bump | registry down or odd answer | exit code, regex | red, no push | 035 |
-| Pin | record expired, or record and tag disagree | compare | red or dispatch, no proposal | 034 |
+| Daily check | upstream or registry down or odd answer | exit code, regex | red, no dispatch | 035 |
+| Publish | `current` push fails, or `main` moved | digest check, head check | `current` stays; next daily check dispatches again | 005 |
+| Deploy | `current` missing or unreadable | shape checks | red before SSH | 034 |
 | Lookup | device offline or ambiguous | `find_pi` | red before SSH | 030 |
 | Preflight | old subnet or bridge differs | inspect | `fail network` | 009 |
 | Preflight | Pi routes through an exit node | `ip route get` | `fail network` | 009 |
@@ -408,19 +431,21 @@ Harness rules: the network namespace targets must not use cloud metadata or wire
 
 ## Pre-mortem
 
-It shipped and broke. The five likeliest causes:
+It shipped and broke. The likeliest causes:
 
-1. **The client needs something the small image dropped.** Prevention: dependency closure measured above, settle check, automatic rollback on exit. A silent idle client shows only in the dashboard, so the owner checks it after the first `apply` and each version bump.
+1. **The client needs something the small image dropped.** Prevention: dependency closure measured above, settle check, automatic rollback on exit. A silent idle client shows only in the dashboard, so the owner checks it after the first `apply` and whenever the logged version changes.
 2. **The lock blocks something the client needs** (local discovery, a DoH bootstrap in `doh4`, IPv6). Prevention: rollback covers a crash; AC-037 and the `health` line cover the rest. Fix by a reviewed change, never a run-time option.
 3. **The Pi's kernel or firewall differs from the runner's** (no `nft_fib`, interval sets or cgroup memory). Prevention: `check` first and the `nft -c` probes; failing closed otherwise.
 4. **Honeygain bans or rejects** (redistribution, many stale devices). Prevention: none in code; dashboard check.
 5. **A takeover rollback meets an old deployment in an unexpected shape.** Prevention: preflight refuses unknown network shapes; `check` runs first; `rollback-failed` keeps everything and the README gives console steps.
+6. **A bad upstream release goes straight to `current`.** Prevention: settle check and rollback catch a crash; the run log names the digest; holding back is documented.
 
 ## Edge cases (feiyi-edge-cases)
 
 | Group | Items |
 |---|---|
 | Inputs | empty, newline, 56/57 characters: handled (011, 012). Unicode device name rejected by the pattern; shell characters in a password pass as one quoted argv item (stub row). Malformed registry, API, pin: handled (030, 035). Several matching devices refused (030). |
+| Updates | no `current` yet: daily check dispatches, Pi run ends red. Two publishes racing: head-of-`main` gate; a stale winner is rebuilt next day. `current` moving between `check` and `apply`: both runs print their digest. Docker Hub or upstream slow: 30 s timeouts, red. Handled (005, 033 to 035). |
 | State | first install, takeover of older data, crash mid-change, partial failure, retry: handled (014 to 020, invariants 1, 5, 6). |
 | Time and concurrency | double run, cross-script lock, monotonic timer, confirm against timer (both take the flock), timeouts on every `docker`, `nft`, `systemctl` and API call: handled (017, 021). Wall clock only for the device key expiry on the runner, as in 022. |
 | Resources | disk 199/200 MB, one 1 MB log, one previous container, two images, 64 MiB: handled (010, 038). Volume growth and connection count are not capped (R11, R12). |
@@ -433,9 +458,8 @@ It shipped and broke. The five likeliest causes:
 
 | Action | Before |
 |---|---|
-| Turn on "Allow GitHub Actions to create and approve pull requests"; the repository reports it off, and the bump's `gh pr create` needs it | S2 |
 | Check that the Docker Hub token can push `sudtanj/honeygain` | S1 merge |
-| Require `test` and `scope` on `main`, and `honeygain-apply` after S3 | S2, S3 |
+| Require `test` and `scope` on `main`, and `honeygain-apply` after S3 | S2a, S3 |
 | Confirm that agent tokens cannot dispatch workflows or push branches that change them | S4 |
 | Stop `infrastructure-tools` rebuilding `sudtanj/honeygain` weekly, and remove or exclude `init-honeygain` from its Orange Pi script runner, which defaults to it | first `apply` |
 | Check the Bitwarden account can read the three `HONEYGAIN_*` keys | first `check` |
@@ -447,16 +471,16 @@ It shipped and broke. The five likeliest causes:
 ### Rollout
 
 1. Merge S1; confirm the manifest reads without login and note the record.
-2. Merge S2, S3, S4.
+2. Merge S2a (wait for its publish to create `tailscale:current` before any `opi-tailscale` dispatch), S2b, S3, S4.
 3. Owner: dispatch `check`, read the report, dispatch `apply`, look for one new device in the dashboard.
 4. Owner: run `check` after 10 minutes (SC-002, SC-003), at day 1, day 7 and after each `apply`, and read `health` with the dashboard. No scheduled job contacts the Pi.
 
 ### Rollback
 
 - Before confirm: automatic.
-- A bad image after confirm: revert the pin pull request, `apply` again, and leave the re-proposed pin pull request unmerged.
+- A bad image after confirm: "Holding back a bad release" under Contracts.
 - A bad script: revert on `main`, then `apply`.
-- A bad S1 or S2: revert. Published tags stay.
+- A bad S1, S2a or S2b: revert. Published tags stay.
 - After confirm there is no automatic way back to the `infrastructure-tools` deployment.
 
 Removal on the Pi, by hand: `systemctl disable --now` for `opi-honeygain`, `opi-honeygain-lock`, `opi-honeygain-rollback.timer` and `opi-honeygain-boot`, and `systemctl stop` for the change and rollback services; `docker rm -f honeygain honeygain-previous honeygain-next`; `nft delete table inet opi_honeygain`; `docker network rm honeygain-net`; delete the unit files and `/var/lib/honeygain-deploy`; `systemctl daemon-reload`. In the repository, revert in reverse order.
@@ -467,9 +491,10 @@ Removal on the Pi, by hand: `systemctl disable --now` for `opi-honeygain`, `opi-
 |---|---|---|
 | Third tailnet-joined workflow | deploys to the Pi | a mode in `opi-tailscale.yml` mixes two secret sets and two golden files |
 | Third image job | keeps the closed binary away from other images' artifact | the shared job lets it poison them |
-| Container-less bump and CI apply jobs | need Docker, `git`, `gh`, systemd, nftables | dilu-runner has none |
+| Container-less update and CI apply jobs | need Docker, `gh`, systemd, nftables | dilu-runner has none |
 | Private range literals in two files | the lock must name what it blocks and keep the old network | building them at run time hides them from the check and from review |
 | QEMU action | proves the arm64 client starts | static checks do not |
+| Moving tag `current` and a resolve step | the Pi needs the newest digest without a commit | a pin needs a pull request Actions may not create |
 | Supervisor and lock units | lock before first packet, fail closed, stay locked and watched after a restore | Docker restart policy races the lock |
 
 ## Infrastructure assessment
@@ -496,9 +521,9 @@ From the devops review of the first draft. No new paid service.
 | 6 usrmerged loader paths | real paths | S1; AC-003 |
 | 7 refuse on bad states | `supervise` refuses; `lock` does not (see Threat model) | S3; AC-018, 026 |
 | 8 restart storm, polling | `RestartSec=60`, `docker wait`, 5 s table poll | S3; AC-016 |
-| 9 bump parameters | full list in S2 | S2; AC-033, 034 |
-| 10 expired record | owner-approved publish dispatch | S4; AC-034 |
-| 11, 12 old repo still deploys; checks not required | owner actions; `ci.yml` comment fixed | S2, rollout |
+| 9 bump parameters | obsolete: no bump pull requests (D10) | none |
+| 10 expired record | obsolete: nothing reads the record to deploy | none |
+| 11, 12 old repo still deploys; checks not required | owner actions | rollout |
 | 13 `feiyi-pins.sh` paths | build-all list only; the push `paths:` entry would do nothing | S1; AC-005 |
 | 14 harness addresses and order | harness rules | S3; AC-024, 026 |
 | 15 removal steps | full list, no way back after confirm | S4; FR-011 |
@@ -517,7 +542,7 @@ From the devops review of the first draft. No new paid service.
 | M5 DoH on other ports | drop everything to `doh4` (D6) | S3; AC-023 |
 | M6 container config drift | verify before start and every 60 s | S3; AC-022, 026 |
 | M7 closed binary in the shared build job | `build-honeygain` with its own artifact | S1; AC-003, 005 |
-| M8 bump review is blind | digests, date, re-push warning; bounded version parts. No library or size report | S2; AC-033 |
+| M8 bump review is blind | superseded: no review at all (R15); bounded version parts | S2a, S2b; AC-035 |
 | M9 branch workflows can read the token | out of scope: recommended owner action and a future spec; it predates 023 and affects 022 | none |
 | L10 exported secrets | unexported variables, `export -n` | S3, S4; AC-031 |
 | L11 password hash in a label | compare `.Args` | S3; AC-014 |
@@ -552,10 +577,12 @@ R2 (the AdGuard secondary address) is closed by D1.
 - **R12** No cap on the client's connections; a flood can fill the Pi's connection table.
 - **R13** The Pi workflows' BWS token stays a repository secret until the future spec.
 - **R14** Kernel support on the Pi is unverified; see the assumption under Preflight.
+- **R15** Accepted by the owner: no review between upstream and the Pi. Whoever can push to the Docker Hub repository, or a bad upstream release, controls what the next `apply` runs; the reviewed digest pin that limited this is gone. Mitigations: owner-only dispatch, the digest in the log, the container limits and the network lock.
+- **R16** Rolling back after confirm takes a hand retag; there is no workflow input for an older digest.
 
 ## Critic review
 
-Findings on the plan at 9582d56 and what changed.
+Findings on the plan at 9582d56 and what changed. D10 came later and removed the bump pull requests, so rows 12 and 13 now apply to the daily build.
 
 | # | Finding | Change |
 |---|---|---|
