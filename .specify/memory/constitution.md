@@ -18,28 +18,36 @@ promise of support or stable interfaces.
 - A step that needs secrets MUST load them through `dilu-env`, list the keys it needs in
   `DILU_KEYS`, and set `BWS_ACCESS_TOKEN` on that step only, never on the job.
 - Moving to a new dilu-runner digest is one change that updates every pin together.
-- Only two CI job containers may join the tailnet: the one in `.github/workflows/opi-health.yml`, which reads
-  the Orange Pi's health, and the one in `.github/workflows/opi-tailscale.yml`, which the owner starts by hand
-  to deploy Tailscale there. They MUST equal `tests/golden/opi-health.yml` and `tests/golden/opi-tailscale.yml`.
-  The scripts they send to the device, `scripts/opi/health.sh` and `scripts/opi/tailscale.sh`, MUST equal
-  `tests/golden/health.sh` and `tests/golden/tailscale.sh`. Changing a file means changing it and its golden
+- Only three CI job containers may join the tailnet: the one in `.github/workflows/opi-health.yml`, which reads
+  the Orange Pi's health, and those in `.github/workflows/opi-tailscale.yml` and
+  `.github/workflows/opi-honeygain.yml`, which the owner starts by hand to deploy Tailscale and Honeygain there.
+  They MUST equal `tests/golden/opi-health.yml`, `tests/golden/opi-tailscale.yml` and
+  `tests/golden/opi-honeygain.yml`. The scripts they send to the device, `scripts/opi/health.sh`,
+  `scripts/opi/tailscale.sh` and `scripts/opi/honeygain.sh`, MUST equal `tests/golden/health.sh`,
+  `tests/golden/tailscale.sh` and `tests/golden/honeygain.sh`. `scripts/opi/earn-net.sh`, the shared network and
+  lock of the bandwidth-sharing apps, is sent to the device with the Honeygain script and MUST equal
+  `tests/golden/earn-net.sh`. Changing a file means changing it and its golden
   copy in one reviewed pull request. `tests/repo.sh` checks that each pair matches and that no file under
-  `.github`, `scripts` or `actions` literally names the tailnet switch, except those two workflows; review
-  judges the content of the golden files. A text check cannot stop names built at runtime, so review is the
-  real control. `opi-tailscale.yml` starts only on a dispatch from `main` by the repository owner, and calls
-  dilu's private `curl` for the device API. A joined step keeps Loki shipping on, workflow text holds no
-  tailnet name or address, and a self-hosted runner's repository never gets the token.
+  `.github`, `scripts` or `actions` literally names the tailnet switch, except the joined workflows; the change
+  that adds a pair also adds its rules. Review judges the content of the golden files. A text check cannot stop
+  names built at runtime, so review is the real control. `opi-tailscale.yml` and `opi-honeygain.yml` start only
+  on a dispatch from `main` by the repository owner, and call dilu's private `curl` for the device API. A joined
+  step keeps Loki shipping on, workflow text holds no tailnet name or address, and a self-hosted runner's
+  repository never gets the token.
 - A workflow declares an environment only as `environment: vm` or `environment: docker-hub`, and the only
   job-level `uses:` allowed is
   `./.github/workflows/gcp-vm-run.yml`.
-- Exception: the jobs of `.github/workflows/docker-images.yml` (`build` and `publish`) run without a job
+- Exception: the jobs of `.github/workflows/docker-images.yml` (`build`, `build-honeygain` and `publish`) run without a job
   container, on a GitHub-hosted runner, because dilu-runner has no Docker daemon or git. Every action is
   pinned by commit SHA, every checkout sets `persist-credentials: false`, permissions are `contents: read`
   only, and no build cache is used. Only `publish` reads `BWS_ACCESS_TOKEN`, only as the `env:` of its login
   step, from the environment `docker-hub`, which deploys only from `main`. No repository-controlled build or
   smoke code runs in a job that holds a secret. `main` is protected by a ruleset (pull request required, no
   bypass, no force push, no deletion). Images carry only content that is already public. `tests/repo.sh`
-  enforces each rule.
+  enforces each rule. `build-honeygain` alone builds and runs the closed Honeygain binary. It holds no secret,
+  uploads its own artifact, and `publish` takes from that artifact only the image named `honeygain`. Only this job
+  sets up QEMU, with `docker/setup-qemu-action` pinned by commit SHA and its binfmt image pinned by digest, for
+  `arm64` only and with its image cache off.
 - Exception: job `check` of `.github/workflows/feiyi-versions.yml` runs without a job container, because
   it needs `curl`, `gh`, `git`, `gpg` and `jq`. It holds no secret but `github.token` with `contents`,
   `pull-requests` and `actions` write, runs only from `main` on a schedule or a manual start, and has no
@@ -55,6 +63,13 @@ promise of support or stable interfaces.
   it needs `docker`, `gh`, `git` and `jq`. It holds no secret but `github.token` with `contents`,
   `pull-requests` and `actions` write, runs only from `main` on a schedule or a manual start, and has no
   pull request trigger. It never merges: its pull requests wait for a person.
+- Exception: job `check` of `.github/workflows/honeygain-versions.yml` runs without a job container, because
+  it needs `docker` and `gh`. It holds no secret but `github.token` with `contents: read` and `actions: write`,
+  runs only from `main` on a schedule or a manual start, and has no pull request trigger. It opens no pull
+  request and writes nothing to git.
+- Exception: job `honeygain-apply` of `.github/workflows/ci.yml` runs without a job container, because it
+  needs systemd, a Docker daemon and nftables. It runs on a bare `ubuntu-24.04` hosted runner, holds no
+  secret, has `permissions: contents: read`, joins no real tailnet and reaches no device.
 
 Rationale: one small, known image makes every job reproducible and keeps secret handling in one
 audited place, whichever CI vendor runs it.
@@ -65,7 +80,8 @@ audited place, whichever CI vendor runs it.
   Manager machine account. Every other secret and setting comes from Bitwarden at run time, by key.
 - The joined jobs (Principle I) read that secret, run only from `main` and need no approval. Any workflow
   that can read `BWS_ACCESS_TOKEN` can read the Pi credentials, which include `sudo` on the device and an
-  OAuth client that can edit devices and routes; the owner accepted this on 2026-12-31.
+  OAuth client that can edit devices and routes; the owner accepted this on 2026-12-31. It can also read the
+  Honeygain account email and password.
 - A machine account MUST be read-only and scoped to the secrets its jobs need.
 - A secret MUST NOT be committed in any file, including examples, fixtures and specs. Docs name
   a secret by its Bitwarden key, never by value.
@@ -159,4 +175,4 @@ every push.
   Complexity Tracking entry blocks merge.
 - Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 2.4.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-31
+**Version**: 2.7.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2027-01-01

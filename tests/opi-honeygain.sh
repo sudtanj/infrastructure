@@ -86,11 +86,17 @@ bad() {
 # the fake Pi: W holds facts, containers (c.NAME.FIELD), units and files (f:PATH, m:PATH). Every stub reloads it,
 # so calls made in subshells and in other processes (change unit, supervisor, rollback) see one machine.
 IFS= read -r -d '' body <<'EOF'
-load() { source "$WORLD"; }
+# sourcing the world is most of the run time, so it is read again only when another process changed it
+load() {
+	local s
+	s=$(<"$WORLD")
+	[[ $s == "${seen_world-}" ]] || { seen_world=$s; eval "$s"; }
+}
 save() {
 	local s
 	s=$(declare -p W)
-	printf 'declare -gA %s\n' "${s#declare -A }" >"$WORLD"
+	seen_world="declare -gA ${s#declare -A }"
+	printf '%s\n' "$seen_world" >"$WORLD"
 }
 rec() {
 	local a s=$1
@@ -198,10 +204,10 @@ io_docker_create() {
 	done
 	[[ -n $name && -n $image && -z ${W[nocreate]-} ]] || return 125
 	! has_ctr "$name" || return 125
+	[[ $net != "$net_name" || -n ${W[net.$net.subnet]-} ]] || return 125
 	seq_next
 	printf -v a 'c%063d' "${W[seq]}"
 	W[c.$name.state]=created W[c.$name.id]=$a W[c.$name.image]=$image W[c.$name.restart]=$restart
-	[[ $net != "$net_name" || -n ${W[net.$net.subnet]-} ]] || return 125
 	W[c.$name.net]=$net W[c.$name.nets]=$net W[c.$name.dns]=$dns W[c.$name.spec]=$spec W[c.$name.args]=$args
 	done_step
 }

@@ -8,7 +8,7 @@ defaults, names and limits chosen for one owner, and no promise of support or st
 ## How it runs
 
 Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.com/r/sudtanj/dilu-runner)
-([source](https://github.com/sudtanj/dilu)), pinned by digest. The two jobs in
+([source](https://github.com/sudtanj/dilu)), pinned by digest. The three jobs in
 `docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of
 `feiyi-versions.yml` and of `tailscale-versions.yml`, and job `scope` of `ci.yml`, are the others (they need
 `git` and `gh`), and so is job `opi-apply` of `ci.yml` (it needs systemd and Docker). The image has static bash 5.3,
@@ -142,6 +142,27 @@ retries. The directory holds the saved node state, so remove it only once the Pi
 request from `bot/tailscale-version`. Once `scripts/opi/tailscale.image` exists, a published image that differs
 from that pin goes to another from `bot/tailscale-image`. It never merges. It needs the repository setting that
 lets Actions create pull requests; without it the run ends red with a compare URL in its summary.
+
+### The Honeygain image (feature `023-opi-honeygain`)
+
+`docker-images/honeygain/` repackages the official Honeygain client on distroless as `sudtanj/honeygain`, for
+`linux/amd64` and `linux/arm64`, tagged with the client version and `sha-<commit>`, with no `latest`.
+`docker-images.yml` handles it in three jobs:
+
+- `build` builds and tests the other images and skips `honeygain`.
+- `build-honeygain` builds and starts the closed binary, with QEMU for arm64. It holds no secret and uploads its
+  own artifact.
+- `publish` takes from each artifact only its own image names, pushes both and writes the `honeygain-digest` and
+  `tailscale-digest` records.
+
+An image folder sets its unpacked size cap in `max-unpacked`; without the file the cap is 22,000,000 bytes.
+If one push fails, no image in that run gets its version tag. Details in `docker-images/honeygain/README.md`.
+
+`scripts/opi/honeygain.sh` deploys that image on the Orange Pi and rolls itself back unless confirmed within five
+minutes. `scripts/opi/earn-net.sh`, sent ahead of it, holds the `earn-net` network and the nftables lock that keeps
+its containers away from the Pi, the home network, the tailnet and each other. No workflow runs the pair yet. CI
+runs it for real in job `honeygain-apply` of `ci.yml`, against a stand-in image. Each script has a golden copy in
+`tests/golden/`, and a change needs both.
 
 ### Run VM scripts by hand (features `008-vm-run` and `009-gcp-vm-init`)
 
@@ -428,6 +449,8 @@ To change the workflow or the script, change the file and its golden copy (`test
 - `scripts/opi/health.sh`: a read-only health check for an Orange Pi, run on the device with its own tools.
   It prints one line each for kernel, uptime, root disk, memory, containers and Tailscale state.
   `tests/opi-health.sh` runs it, and the job block of `opi-health`, against stubs. A change to it needs the same change in `tests/golden/health.sh`.
+- `scripts/opi/honeygain.sh` and `scripts/opi/earn-net.sh`: the Honeygain apply script and the shared network and
+  lock for bandwidth-sharing apps, with their golden copies in `tests/golden/`.
 - `scripts/opi/tailscale.sh`: the Tailscale apply script for the Pi, with its golden copy in
   `tests/golden/tailscale.sh`. `scripts/opi/tailscale.image` is the image it deploys.
 - `scripts/gcp-vm/setup.sh`: the idempotent presetup the `vm-setup` job streams to the VM over IAP SSH.
@@ -436,7 +459,7 @@ To change the workflow or the script, change the file and its golden copy (`test
   runner container, each step checking state first. `scripts/gcp-vm/boot.sh`: the owner pastes it into the
   VM's `startup-script` metadata; it restores firewall rules and swap at boot, then starts the container.
 - `scripts/ci/gh-runner-api.sh`: the CI helper (`token` and `online` modes, the version check).
-- `docker-images/<name>/`: one folder per image. `gh-runner/` is the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`). `feiyi/` is the feiyi image, `tailscale/` the Tailscale image.
+- `docker-images/<name>/`: one folder per image. `gh-runner/` is the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`). `feiyi/` is the feiyi image, `tailscale/` the Tailscale image, `honeygain/` the Honeygain image.
 - `.github/workflows/runner-image.yml`: builds and smoke-tests the image on pull requests, publishes
   from `main`. `.github/dependabot.yml` bumps the action SHA pins.
 - `tests/vm-runner.sh`, `tests/runner-api.sh`, `tests/image.sh`: check the scripts above against stubs.

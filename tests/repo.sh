@@ -60,7 +60,7 @@ re_on_dispatch='(^|[^A-Za-z0-9_])workflow_dispatch([^A-Za-z0-9_]|$)'
 re_cron='cron:[[:space:]]*["'\'']?([^"'\''#]*[^"'\''#[:space:]])'
 re_cron_dow='^([0-7]|sun|mon|tue|wed|thu|fri|sat)$'
 want_vm_if="(github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'"
-want_publish_if="!cancelled() && github.ref == 'refs/heads/main' && needs.build.outputs.passed != '' && needs.build.outputs.passed != '0'"
+want_publish_if="!cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0'))"
 want_cancel="github.event_name == 'pull_request'"
 
 add() { msgs+=("FAIL $1: [$2] $3"); }
@@ -207,8 +207,10 @@ image_multiarch_rules() {
 	local name=$1 code b p l w s a_amd=0 a_arm=0 creates=0 version_create=0 ids_reads=0 record=0
 	ma_code "$2"
 	code=$REPLY
-	b=${code%%$'\n'"  publish:"*}
-	p=${code#*$'\n'"  publish:"}
+	job_text "$code" build
+	b=$REPLY
+	job_text "$code" publish
+	p=$REPLY
 
 	while IFS= read -r l; do
 		[[ $l == *'buildx build'* ]] || continue
@@ -242,7 +244,6 @@ image_multiarch_rules() {
 	s=0
 	while IFS= read -r l; do
 		[[ $l == *'image inspect'* && $l == *'{{.Id}}'* && $l == *'smoke-arm64'* ]] && s=1
-		[[ $l =~ done[[:space:]]*\<.*[/\"]ids\.txt ]] && ((ids_reads++))
 		[[ $l == *'imagetools create'* ]] || continue
 		((creates++))
 		[[ $l == *'$tag'* ]] && version_create=1
@@ -264,6 +265,17 @@ image_multiarch_rules() {
 		((srcs)) || add "$name" ma-manifest "imagetools create needs a source"
 	done <<<"$p"
 	((s)) || add "$name" ma-id 'publish must compare the {{.Id}} of "$name:smoke-arm64"'
+	# the step that merges the two artifacts comes before the load step and may read both; from the load step on,
+	# ids.txt of neither directory (nor the merged one) is read a second time
+	local loaded=0
+	step_blocks "$p"
+	for s in "${STEPS[@]}"; do
+		[[ $s == *'docker load'* ]] && loaded=1
+		((loaded)) || continue
+		while IFS= read -r l; do
+			[[ $l =~ done[[:space:]]*\<.*[/\"]ids\.txt ]] && ((ids_reads++))
+		done <<<"$s"
+	done
 	((ids_reads <= 1)) || add "$name" ma-rejected "only the load step reads ids.txt: a rejected image must not be pushed"
 	[[ $p == *'-amd64'* && $p == *'-arm64'* ]] || add "$name" ma-push-platform "publish pushes sha-<12>-amd64 and sha-<12>-arm64"
 	((creates)) || add "$name" ma-manifest "publish must join the digests with imagetools create"
@@ -276,6 +288,134 @@ image_multiarch_rules() {
 	((record)) || add "$name" ma-record "publish uploads the artifact tailscale-digest, kept 30 days"
 }
 
+# job_text CODE JOB: REPLY is the lines of that job.
+job_text() {
+	local l on=0
+	REPLY=""
+	while IFS= read -r l; do
+		if [[ $l =~ ^\ \ [A-Za-z0-9_-]+:[[:space:]]*$ ]]; then
+			on=0
+			[[ $l == "  $2:" ]] && on=1
+		fi
+		((on)) && REPLY+=$l$'\n'
+	done <<<"$1"
+}
+
+# --- 023 S1: the Honeygain image jobs ----------------------------------------------------------------------------
+# The closed binary is built and run only in build-honeygain, which holds no secret and has its own artifact; QEMU
+# is pinned four ways and lives only there; publish downloads only what a job produced and checks the names.
+# tests/image-workflow.sh runs the same steps.
+re_hg_name='(==|!=)[[:space:]]*"?honeygain|(^|[[:space:]|(])honeygain\)'
+image_honeygain_rules() {
+	local name=$1 code b h p w s l job cond want n_qemu=0 qemu_at=-1 buildx_at=-1 i=0 d_own=0 d_hg=0 record=0
+	local all rest
+	ma_code "$2"
+	code=$REPLY
+	job_text "$code" build
+	b=$REPLY
+	job_text "$code" build-honeygain
+	h=$REPLY
+	job_text "$code" publish
+	p=$REPLY
+	[[ -n $h ]] || add "$name" hg-job "the image workflow needs job build-honeygain"
+
+	build_loop "$b"
+	[[ $LOOP =~ $re_hg_name ]] || add "$name" hg-skip "the build loop must skip the image named honeygain"
+	[[ $b == *'docker-images/honeygain'* || $b == *'honeygain:'* ]] && add "$name" hg-skip "job build never builds or runs honeygain"
+
+	[[ $h == *secrets.* ]] && add "$name" hg-secrets "build-honeygain reads no secrets. context"
+	for w in 'docker login' 'docker push' 'login-action' 'dockerhub-login' 'BWS_ACCESS_TOKEN'; do
+		[[ $h == *"$w"* ]] && add "$name" hg-publish "build-honeygain must not log in or push ($w)"
+	done
+	for w in 'scripts/ci/detect-images.sh' 'fetch-depth: 2' 'setup-buildx-action@' 'scripts/ci/image-inputs.sh' 'smoke.sh' \
+		'GITHUB_OUTPUT' 'docker save' 'ids.txt' 'upload-artifact@' 'name: images-honeygain' 'retention-days: 1' \
+		'if-no-files-found: error' 'overwrite: true' 'outputs:' 'passed:'; do
+		[[ $h == *"$w"* ]] || add "$name" hg-text "build-honeygain is missing: $w"
+	done
+	any_line '(^|[^A-Za-z_])failed=[^(]' "$h" || add "$name" hg-text "build-honeygain must write failed=<n> to GITHUB_OUTPUT"
+	any_line '(^|[^A-Za-z_])passed=[^(]' "$h" || add "$name" hg-text "build-honeygain must write passed=<n> to GITHUB_OUTPUT"
+	while IFS= read -r l; do
+		[[ $l == *'buildx build'* ]] || continue
+		for w in '--load' '--provenance=false' '${args[@]}' 'GIT_REVISION=$GITHUB_SHA'; do
+			[[ $l == *"$w"* ]] || add "$name" hg-build "every buildx build of build-honeygain needs $w"
+		done
+		[[ $l == *--push* || $l == *type=registry* ]] && add "$name" hg-publish "build-honeygain must not push"
+	done <<<"$h"
+	for w in 'docker create' 'docker export' 'wc -c' 'maxsize '; do
+		[[ $h == *"$w"* ]] || add "$name" hg-size "build-honeygain must check the arm64 size against the image's maxsize: $w"
+	done
+
+	step_blocks "$h"
+	for s in "${STEPS[@]}"; do
+		((i++))
+		[[ $s == *'setup-buildx-action@'* ]] && ((buildx_at < 0)) && buildx_at=$i
+		if [[ $s == *'upload-artifact@'* ]]; then
+			[[ $s == *"github.ref == 'refs/heads/main'"* ]] || add "$name" hg-text "build-honeygain uploads only on main"
+		fi
+		[[ $s == *setup-qemu-action* ]] || continue
+		((n_qemu++))
+		qemu_at=$i
+		any_line 'uses:[[:space:]]+docker/setup-qemu-action@[0-9a-f]{40}([[:space:]]|$)' "$s" ||
+			add "$name" qemu-pin "setup-qemu-action must be pinned by commit SHA"
+		any_line "^[[:space:]]+image:[[:space:]]+[^[:space:]]+@sha256:$hex64([[:space:]]+#.*)?[[:space:]]*\$" "$s" ||
+			add "$name" qemu-image "setup-qemu-action needs image: pinned by digest"
+		any_line '^[[:space:]]+platforms:[[:space:]]+arm64[[:space:]]*$' "$s" || add "$name" qemu-platforms "setup-qemu-action needs platforms: arm64"
+		any_line '^[[:space:]]+cache-image:[[:space:]]+false[[:space:]]*$' "$s" || add "$name" qemu-cache "setup-qemu-action needs cache-image: false"
+	done
+	((n_qemu == 1)) || add "$name" qemu-job "build-honeygain needs exactly one setup-qemu-action step"
+	((qemu_at >= 0 && buildx_at > qemu_at)) || add "$name" qemu-order "QEMU must be set up before buildx"
+	all=${code//setup-qemu-action/}
+	rest=${h//setup-qemu-action/}
+	((${#code} - ${#all} == ${#h} - ${#rest})) || add "$name" qemu-job "only job build-honeygain may set up QEMU"
+
+	[[ $p =~ $re_hg_name ]] || add "$name" hg-names "publish must keep the name honeygain from images-honeygain only, and drop it from images"
+	step_blocks "$p"
+	for s in "${STEPS[@]}"; do
+		if [[ $s == *'upload-artifact@'* && $s == *'name: honeygain-digest'* ]]; then
+			[[ $s == *'retention-days: 30'* && $s == *'runner.temp }}/honeygain-digest'* ]] && record=1
+		fi
+		[[ $s == *'download-artifact@'* ]] || continue
+		job="" want=""
+		any_line '^[[:space:]]+name:[[:space:]]+images[[:space:]]*$' "$s" && { job=build want=images; ((d_own++)); }
+		any_line '^[[:space:]]+name:[[:space:]]+images-honeygain[[:space:]]*$' "$s" && { job=build-honeygain want=images-honeygain; ((d_hg++)); }
+		if [[ -z $job || $s == *pattern:* || $s == *merge-multiple:* ]]; then
+			add "$name" hg-download "every download in publish names images or images-honeygain; a nameless one takes every artifact"
+			continue
+		fi
+		any_line "^[[:space:]]+path:[[:space:]]+\\\$\\{\\{ runner.temp \\}\\}/$want[[:space:]]*\$" "$s" ||
+			add "$name" hg-download "artifact $want goes into \$RUNNER_TEMP/$want"
+		cond=""
+		while IFS= read -r l; do
+			[[ $l =~ ^[[:space:]]*(-[[:space:]]+)?if:[[:space:]]+(.*)$ ]] && cond=${BASH_REMATCH[2]}
+		done <<<"$s"
+		unwrap_expr "$cond"
+		[[ $REPLY == *"needs.$job.outputs.passed != ''"* && $REPLY == *"needs.$job.outputs.passed != '0'"* ]] ||
+			add "$name" hg-download-if "the download of $want runs only when job $job passed something"
+	done
+	((d_own == 1 && d_hg == 1)) || add "$name" hg-download "publish downloads images and images-honeygain once each"
+	((record)) || add "$name" hg-record "publish uploads the artifact honeygain-digest, kept 30 days"
+	[[ $p == *'$RUNNER_TEMP/honeygain-digest'* ]] || add "$name" hg-record "publish writes the record to \$RUNNER_TEMP/honeygain-digest"
+}
+
+# constitution_rules NAME TEXT: the constitution carries the amendments up to 2.7.0.
+constitution_rules() {
+	local name=$1 text=$2 f two
+	[[ $text == *'opi-apply'* ]] ||
+		msgs+=("FAIL $name: [constitution] must name the container-less exception for job opi-apply (022 FR-023)")
+	for f in 'tailscale-versions.yml' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
+		'.github/workflows/opi-health.yml' 'tests/golden/opi-health.yml' 'Loki' '.github/workflows/opi-tailscale.yml' \
+		'tests/golden/opi-tailscale.yml'; do
+		[[ $text == *"$f"* ]] || msgs+=("FAIL $name: [constitution] the 2.4.0 amendment must mention: $f (021 FR-013, FR-014; 022 S3, S5, S6)")
+	done
+	for f in '**Version**: 2.7.0' 'scripts/opi/earn-net.sh' 'tests/golden/earn-net.sh' 'build-honeygain' 'setup-qemu-action' 'binfmt' 'opi-honeygain.yml' 'tests/golden/opi-honeygain.yml' \
+		'scripts/opi/honeygain.sh' 'tests/golden/honeygain.sh' 'honeygain-versions.yml' 'honeygain-apply'; do
+		[[ $text == *"$f"* ]] || msgs+=("FAIL $name: [constitution] the 2.7.0 constitution must mention: $f (023 FR-020)")
+	done
+	two=${text#*'### II. '}
+	two=${two%%'### III. '*}
+	[[ $two == *Honeygain* ]] || msgs+=("FAIL $name: [constitution] Principle II needs the sentence about the Honeygain password (023 FR-020)")
+}
+
 # image_publish_rules NAME ENVIRONMENT NEEDS IF DILU_RUNNER_COUNT TOKEN_COUNT; the steps are in PUB_STEPS.
 # Publish runs from main only, holds the token in one step, and runs no repository code but the login script
 # (AC-003, 006, 007, 009, 011, 027, 028; FR-009 to FR-012).
@@ -283,7 +423,7 @@ image_publish_rules() {
 	local name=$1 text="" s l needle rest ind env_ind in_env n_tok=0 login_ok=0 lo=-1 lg
 	for s in "${PUB_STEPS[@]}"; do text+=$s; done
 	[[ $2 == docker-hub ]] || add "$name" image-publish-env "publish needs environment: docker-hub"
-	[[ $3 == build || $3 == "[build]" ]] || add "$name" image-publish-needs "publish needs: build"
+	[[ $3 == "[build, build-honeygain]" ]] || add "$name" image-publish-needs "publish needs: [build, build-honeygain]"
 	unwrap_expr "$4"
 	[[ $REPLY == "$want_publish_if" ]] || add "$name" publish-guard "publish needs exactly: if: $want_publish_if"
 	[[ $REPLY == *"github.ref == 'refs/heads/main'"* ]] || add "$name" publish-guard "publish must run only from refs/heads/main"
@@ -969,6 +1109,9 @@ scan_workflow() {
 		((skip)) && continue
 
 		# text rules, inside block scalars too
+		# 023: QEMU runs only where the closed Honeygain binary is built
+		[[ $line == *setup-qemu-action* ]] && ((!is_img)) &&
+			add "$name:$n" qemu-job "only job build-honeygain of $image_workflow may set up QEMU"
 		# the deploy script runs as root on the Pi: only the deploy workflow and its CI test may name it
 		if [[ $line == *scripts/opi/tailscale.sh* && $name != "$ots_wf_path" ]] && ! { ((is_ci)) && [[ $job == opi-apply ]]; }; then
 			add "$name:$n" ots-script "only $ots_wf_path and the opi-apply job may name scripts/opi/tailscale.sh"
@@ -1267,7 +1410,7 @@ scan_workflow() {
 			v=${v%%[[:space:]]#*}
 			if [[ $v == false ]]; then f_cancel_false[$job]=1; else f_cancel_true[$job]=1; fi
 		fi
-		if [[ $line =~ ^[[:space:]]*image:[[:space:]]+(.*)$ ]]; then
+		if ((!in_steps)) && [[ $line =~ ^[[:space:]]*image:[[:space:]]+(.*)$ ]]; then
 			v=${BASH_REMATCH[1]}
 			v=${v%%[[:space:]]#*}
 			v=${v%"${v##*[![:space:]]}"}
@@ -1294,11 +1437,12 @@ scan_workflow() {
 			elif ((is_tv)) && [[ $j == check ]]; then
 				# 022 constitution amendment: job check of tailscale-versions.yml has no container (it needs docker, gh, git, jq)
 				:
-			elif ((is_img)) && [[ $j == build || $j == publish ]]; then
+			elif ((is_img)) && [[ $j == build || $j == build-honeygain || $j == publish ]]; then
+				# 023 constitution amendment: build-honeygain is the third image job
 				img_job=1
 			elif ((is_img)); then
-				add "$name" image-job-name "job $j has no container; only build and publish may lack one"
-			elif [[ $j == build || $j == publish ]]; then
+				add "$name" image-job-name "job $j has no container; only build, build-honeygain and publish may lack one"
+			elif [[ $j == build || $j == build-honeygain || $j == publish ]]; then
 				add "$name" image-job-file "a job without a container is allowed only in $image_workflow"
 			else
 				add "$name" pin "job $j has no pinned dilu-runner image"
@@ -1337,6 +1481,9 @@ scan_workflow() {
 			for ((k = 0; k <= ${f_steps[$j]:-0}; k++)); do jt+=${f_stext[$j:$k]:-}; done
 			if [[ $j == build ]]; then
 				image_build_rules "$name" "$jt" "${f_env[$j]:-}" "${f_if[$j]:-}"
+			elif [[ $j == build-honeygain ]]; then
+				[[ -z ${f_env[$j]:-} ]] || add "$name" image-build-env "build-honeygain must use no environment:"
+				[[ -z ${f_if[$j]:-} ]] || add "$name" image-build-if "build-honeygain takes no job-level if:"
 			else
 				PUB_STEPS=()
 				for ((k = 1; k <= ${f_steps[$j]:-0}; k++)); do PUB_STEPS+=("${f_stext[$j:$k]:-}"); done
@@ -1439,6 +1586,7 @@ shopt -u dotglob
 cross_check
 [[ -f $image_workflow ]] || msgs+=("FAIL $image_workflow: [image-workflow] the image workflow does not exist yet (spec 006 T008)")
 [[ ! -f $image_workflow ]] || image_multiarch_rules "$image_workflow" "$(<"$image_workflow")"
+[[ ! -f $image_workflow ]] || image_honeygain_rules "$image_workflow" "$(<"$image_workflow")"
 if [[ -f $login_script ]]; then
 	check_login_script "$login_script" "$(<"$login_script")"
 else
@@ -1496,20 +1644,12 @@ elif [[ ! -x scripts/ci/tailscale-bump.sh ]]; then
 fi
 # FR-012 and spec 021 FR-013, FR-014, FR-017: the constitution and the docs carry the amendments
 constitution=.specify/memory/constitution.md
-if [[ -f $constitution ]]; then
-	ctext=$(<"$constitution")
-	[[ $ctext == *'opi-apply'* ]] ||
-		msgs+=("FAIL $constitution: [constitution] must name the container-less exception for job opi-apply (022 FR-023)")
-	for f in '**Version**: 2.7.0' 'scripts/opi/earn-net.sh' 'tests/golden/earn-net.sh' 'tailscale-versions.yml' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
-		'.github/workflows/opi-health.yml' 'tests/golden/opi-health.yml' 'Loki' '.github/workflows/opi-tailscale.yml' \
-		'tests/golden/opi-tailscale.yml'; do
-		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 2.7.0 constitution must mention: $f (021 FR-013, FR-014; 022 S3, S5, S6; 023 S3)")
-	done
-fi
+[[ ! -f $constitution ]] || constitution_rules "$constitution" "$(<"$constitution")"
 [[ $(<.specify/templates/plan-template.md) == *'Only the CI secrets Principle II names'* ]] ||
 	msgs+=("FAIL .specify/templates/plan-template.md: [constitution] gate II must read: Only the CI secrets Principle II names (021 step 1)")
 for f in README.md CLAUDE.md; do
 	[[ -f $f && $(<"$f") == *feiyi* ]] || msgs+=("FAIL $f: [docs] must describe the feiyi image and its checker (007 T018)")
+	[[ -f $f && $(<"$f") == *build-honeygain* ]] || msgs+=("FAIL $f: [docs] must describe the honeygain image and job build-honeygain (023 FR-020)")
 done
 [[ $(<CLAUDE.md) == *scripts/opi/* ]] || msgs+=("FAIL CLAUDE.md: [docs] must name scripts/opi/ (021 step 1)")
 for f in README.md CLAUDE.md .specify/templates/plan-template.md; do
@@ -1938,9 +2078,62 @@ jobs:
         if: ${{ steps.loop.outputs.failed != '0' }}
         run: exit 1
 
+  build-honeygain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      passed: ${{ steps.loop.outputs.passed }}
+      failed: ${{ steps.loop.outputs.failed }}
+    steps:
+      - uses: actions/checkout@@SHA@ # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: docker/setup-qemu-action@@SHA@ # v3
+        with:
+          image: docker.io/tonistiigi/binfmt@sha256:@QD@
+          platforms: arm64
+          cache-image: false
+      - uses: docker/setup-buildx-action@@SHA@ # v4
+      - name: Build and test Honeygain when it is selected
+        id: loop
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          images=$(bash scripts/ci/detect-images.sh)
+          [[ $images == *honeygain* ]] || { echo "passed=0" >>"$GITHUB_OUTPUT"; echo "failed=0" >>"$GITHUB_OUTPUT"; exit 0; }
+          args=()
+          max=22000000
+          while IFS= read -r l; do
+            [[ $l == "maxsize "* ]] && max=${l#maxsize }
+          done < <(bash scripts/ci/image-inputs.sh honeygain)
+          docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t honeygain:smoke docker-images/honeygain
+          docker buildx build --load --provenance=false --platform linux/arm64 --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t honeygain:smoke-arm64 docker-images/honeygain
+          cid=$(docker create honeygain:smoke-arm64)
+          size=$(docker export "$cid" | wc -c)
+          ((size <= max)) || { echo "failed=1" >>"$GITHUB_OUTPUT"; echo "passed=0" >>"$GITHUB_OUTPUT"; exit 0; }
+          bash docker-images/honeygain/smoke.sh honeygain:smoke
+          echo "failed=0" >>"$GITHUB_OUTPUT"
+          echo "passed=1" >>"$GITHUB_OUTPUT"
+      - name: Save the image
+        if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
+        run: |
+          docker save -o "$RUNNER_TEMP/images-honeygain/honeygain.tar" honeygain:smoke
+          echo "honeygain=x" >>"$RUNNER_TEMP/images-honeygain/ids.txt"
+      - uses: actions/upload-artifact@@SHA@ # v4
+        if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
+        with:
+          name: images-honeygain
+          path: ${{ runner.temp }}/images-honeygain
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
   publish:
-    needs: build
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}
+    needs: [build, build-honeygain]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: docker-hub
@@ -1953,9 +2146,24 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/download-artifact@@SHA@ # v4
+        if: ${{ needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}
         with:
           name: images
           path: ${{ runner.temp }}/images
+      - uses: actions/download-artifact@@SHA@ # v4
+        if: ${{ needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0' }}
+        with:
+          name: images-honeygain
+          path: ${{ runner.temp }}/images-honeygain
+      - name: Merge the two artifacts by name
+        run: |
+          : >"$RUNNER_TEMP/ids.txt"
+          while IFS== read -r name id; do
+            [[ $name != honeygain ]] && echo "$name=$id" >>"$RUNNER_TEMP/ids.txt"
+          done <"$RUNNER_TEMP/images/ids.txt"
+          while IFS== read -r name id; do
+            [[ $name == honeygain ]] && echo "$name=$id" >>"$RUNNER_TEMP/ids.txt"
+          done <"$RUNNER_TEMP/images-honeygain/ids.txt"
       - name: Load the images and check their IDs
         run: |
           while IFS== read -r name id; do
@@ -2002,6 +2210,7 @@ jobs:
 EOF
 img_base=${img_base//@SHA@/$sha}
 img_base=${img_base//@D1@/$d1}
+img_base=${img_base//@QD@/$(printf 'c%.0s' {1..64})}
 img_base+=$'\n'
 
 img_run() { # text
@@ -2056,7 +2265,8 @@ publish_part=${img_base#*$'\n'"  publish:"}
 
 img_pass "good image workflow" "$img_base"
 img_pass "good image workflow, CRLF" "${img_base//$'\n'/$'\r\n'}"
-img_pass "publish if guard without the expression wrapper, in double quotes, with a comment" "${img_base/'if: ${{ !cancelled() && github.ref == '"'refs/heads/main'"' && needs.build.outputs.passed != '"''"' && needs.build.outputs.passed != '"'0'"' }}'/'if: !cancelled() && github.ref == "refs/heads/main" && needs.build.outputs.passed != "" && needs.build.outputs.passed != "0" # main only'}"
+guard="!cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0'))"
+img_pass "publish if guard without the expression wrapper, in double quotes, with a comment" "${img_base/"if: \${{ $guard }}"/"if: ${guard//\'/\"} # main only"}"
 img_pass "push branches as a block list" "${img_base/'    branches: [main]'/$'    branches:\n      - main'}"
 
 # AC-014 and AC-025 of spec 002, invariant I1: the jobs may lack a container only in this file, under these names
@@ -2183,16 +2393,18 @@ imutate "build with a job-level if" image-build-if "    runs-on: ubuntu-24.04
     timeout-minutes: 30"
 
 # rule 3 (AC-011): publish runs from main, in docker-hub, after build, and runs no repository code but the login
-imutate "publish without needs" image-publish-needs "    needs: build
+imutate "publish without needs" image-publish-needs "    needs: [build, build-honeygain]
 " ""
-imutate "publish needs another job" image-publish-needs "needs: build" "needs: lint"
+imutate "publish needs another job" image-publish-needs "needs: [build, build-honeygain]" "needs: [lint, build-honeygain]"
+imutate "publish needs only build" image-publish-needs "needs: [build, build-honeygain]" "needs: build"
 idrop "publish without environment" image-publish-env "    environment: docker-hub"
 imutate "publish in the vm environment" image-publish-env "environment: docker-hub" "environment: vm"
-idrop "publish without the if guard" publish-guard "    if: \${{ !cancelled() && github.ref == 'refs/heads/main' && needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}"
-imutate "publish guard on another branch" publish-guard "github.ref == 'refs/heads/main' && needs" "github.ref == 'refs/heads/dev' && needs"
+idrop "publish without the if guard" publish-guard "    if: \${{ $guard }}"
+imutate "publish guard on another branch" publish-guard "github.ref == 'refs/heads/main' && ((needs" "github.ref == 'refs/heads/dev' && ((needs"
 imutate "publish guard without the ref test" publish-guard " && github.ref == 'refs/heads/main'" ""
-imutate "publish guard weakened with || true" publish-guard "needs.build.outputs.passed != '0' }}" "needs.build.outputs.passed != '0' || true }}"
-imutate "publish guard without the passed test" publish-guard " && needs.build.outputs.passed != '' && needs.build.outputs.passed != '0'" ""
+imutate "publish guard weakened with || true" publish-guard "needs.build-honeygain.outputs.passed != '0')) }}" "needs.build-honeygain.outputs.passed != '0')) || true }}"
+imutate "publish guard without the passed test" publish-guard " && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0'))" ""
+imutate "publish guard that forgets build-honeygain" publish-guard " || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0')" ""
 imutate "publish guard without !cancelled()" publish-guard "!cancelled() && " ""
 imutate "publish runs smoke.sh" image-publish-code "      - name: Log in to Docker Hub" '      - name: Log in to Docker Hub
         run: bash docker-images/x/smoke.sh x'
@@ -2419,6 +2631,10 @@ ma_add '              [[ $l == "arg "* ]] && args+=(--build-arg "${l#arg }")
 ' '              [[ $l == "arg "* ]] && args+=(--build-arg "${l#arg }")
               [[ $l == "platform "* ]] && platform=${l#platform }
 '
+ma_add '          while IFS= read -r name; do
+            mapfile' '          while IFS= read -r name; do
+            [[ $name == honeygain ]] && continue
+            mapfile'
 ma_add '            passed+=("$name")
 ' '            if [[ -n $platform ]]; then
               docker buildx build --load --provenance=false --platform "$platform" --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t "$name:smoke-arm64" "docker-images/$name" </dev/null || { failed+=("$name"); continue; }
@@ -2455,7 +2671,14 @@ ma_add '            docker tag "$name:smoke" "docker.io/sudtanj/$name:$tag"
 ' '            docker buildx imagetools create -t "docker.io/sudtanj/$name:$tag" "docker.io/sudtanj/$name@$manifest"
             docker tag "$name:smoke" "docker.io/sudtanj/$name:$tag"
 '
-ma_add '      - name: Log out and inspect anonymously' '      - uses: actions/upload-artifact@'"$sha"' # v7
+ma_add '      - name: Log out and inspect anonymously' '      - name: Keep the Honeygain record
+        run: echo x >"$RUNNER_TEMP/honeygain-digest"
+      - uses: actions/upload-artifact@'"$sha"' # v7
+        with:
+          name: honeygain-digest
+          path: ${{ runner.temp }}/honeygain-digest
+          retention-days: 30
+      - uses: actions/upload-artifact@'"$sha"' # v7
         with:
           name: tailscale-digest
           path: ${{ runner.temp }}/tailscale-digest
@@ -2465,6 +2688,7 @@ ma_add '      - name: Log out and inspect anonymously' '      - uses: actions/up
 ma_run() { # text
 	img_run "$1"
 	image_multiarch_rules "$image_workflow" "$1"
+	image_honeygain_rules "$image_workflow" "$1"
 }
 ma_run "$ma_base"
 if ((${#msgs[@]})); then
@@ -2511,7 +2735,75 @@ mm "version tag created from a tag" ma-manifest '"docker.io/sudtanj/$name@$manif
 mm "--raw check dropped" ma-raw 'imagetools inspect --raw' 'imagetools inspect'
 mm "no per-platform push" ma-push-platform '-amd64"' '-x86"'
 mm "digest record missing" ma-record 'name: tailscale-digest' 'name: other'
-mm "digest record kept one day" ma-record 'retention-days: 30' 'retention-days: 1'
+mm "digest record kept one day" ma-record "/tailscale-digest
+          retention-days: 30" "/tailscale-digest
+          retention-days: 1"
+
+# 023 S1 (AC-003, 005, 006): the Honeygain job, QEMU, the two downloads, the names and the record, one mutation each
+mm "rejected entry pushed from the honeygain directory" ma-rejected 'done <"$RUNNER_TEMP/ok.txt"' 'done <"$RUNNER_TEMP/images-honeygain/ids.txt"'
+mm "no build-honeygain job" hg-job "  build-honeygain:" "  build-other:"
+mm "build builds honeygain" hg-skip '[[ $name == honeygain ]] && continue' true
+mm "build names the honeygain folder" hg-skip '            passed+=("$name")' '            bash docker-images/honeygain/smoke.sh x </dev/null
+            passed+=("$name")'
+mm "QEMU pinned to a tag" qemu-pin "docker/setup-qemu-action@$sha # v3" "docker/setup-qemu-action@v3"
+mm "QEMU image by tag" qemu-image "binfmt@sha256:" "binfmt:latest-"
+mm "QEMU without an image" qemu-image "          image: docker.io/tonistiigi" "          other: docker.io/tonistiigi"
+mm "QEMU for every platform" qemu-platforms "platforms: arm64" "platforms: all"
+mm "QEMU image cache left on" qemu-cache "          cache-image: false
+" ""
+mm "QEMU image cache true" qemu-cache "cache-image: false" "cache-image: true"
+mm "QEMU after buildx" qemu-order "      - uses: docker/setup-qemu-action@$sha # v3" "      - uses: docker/setup-buildx-action@$sha # v4
+      - uses: docker/setup-qemu-action@$sha # v3"
+mm "QEMU also in build" qemu-job "      - uses: docker/setup-buildx-action@$sha # v4" "      - uses: docker/setup-qemu-action@$sha # v3
+      - uses: docker/setup-buildx-action@$sha # v4"
+must_fail "QEMU in another workflow" qemu-job "$no_vm"$'\n  other:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: docker/setup-qemu-action@'"$sha"$'\n'
+mm "build-honeygain reads a secret" hg-secrets "          images=\$(" '          echo ${{ secrets.BWS_ACCESS_TOKEN }}
+          images=$('
+mm "build-honeygain pushes" hg-publish '          cid=$(docker create honeygain:smoke-arm64)' '          docker push honeygain:smoke
+          cid=$(docker create honeygain:smoke-arm64)'
+mm "build-honeygain with the wrong artifact name" hg-text "name: images-honeygain
+          path" "name: images2
+          path"
+mm "build-honeygain without the build args" hg-build '"${args[@]}" -t honeygain:smoke-arm64' "-t honeygain:smoke-arm64"
+mm "build-honeygain ignores maxsize" hg-size "maxsize" "size" all
+mm "publish merges without a name check" hg-names '= honeygain ]] && echo' '= x ]] && echo' all
+mm "publish downloads every artifact" hg-download "          name: images-honeygain
+          path: \${{ runner.temp }}/images-honeygain
+      - name: Merge" "          pattern: images*
+      - name: Merge"
+mm "honeygain downloaded over the other images" hg-download "path: \${{ runner.temp }}/images-honeygain
+      - name: Merge" "path: \${{ runner.temp }}/images
+      - name: Merge"
+mm "unconditional download" hg-download-if "        if: \${{ needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0' }}
+        with:" "        with:"
+mm "download guarded by the other job" hg-download-if "        if: \${{ needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}" "        if: \${{ needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0' }}"
+mm "no honeygain record" hg-record "name: honeygain-digest" "name: other-digest"
+mm "honeygain record kept one day" hg-record "          path: \${{ runner.temp }}/honeygain-digest
+          retention-days: 30" "          path: \${{ runner.temp }}/honeygain-digest
+          retention-days: 1"
+
+# 023 FR-020: the constitution text rules
+con_good='### II. CI Secrets Come From Bitwarden Only
+The Honeygain password.
+### III. Next
+opi-apply tailscale-versions.yml feiyi-versions.yml scope FR-021 bot/feiyi-versions Loki .github/workflows/opi-health.yml
+tests/golden/opi-health.yml .github/workflows/opi-tailscale.yml tests/golden/opi-tailscale.yml build-honeygain
+setup-qemu-action binfmt opi-honeygain.yml tests/golden/opi-honeygain.yml scripts/opi/honeygain.sh
+tests/golden/honeygain.sh scripts/opi/earn-net.sh tests/golden/earn-net.sh honeygain-versions.yml honeygain-apply
+**Version**: 2.7.0'
+con_bad() { # old new
+	local t=${con_good/"$1"/"$2"}
+	clear_state
+	constitution_rules fixture "$t"
+	[[ $t != "$con_good" && "$(joined)" == *"[constitution]"* ]] || { echo "FAIL self-test: a constitution without $1 should fail"; st_fail=1; }
+}
+clear_state
+constitution_rules fixture "$con_good"
+((${#msgs[@]} == 0)) || { echo "FAIL self-test: the good constitution should pass: ${msgs[*]}"; st_fail=1; }
+for w in 2.7.0 scripts/opi/earn-net.sh tests/golden/earn-net.sh build-honeygain setup-qemu-action binfmt tests/golden/opi-honeygain.yml scripts/opi/honeygain.sh tests/golden/honeygain.sh \
+	honeygain-versions.yml honeygain-apply "The Honeygain password."; do
+	con_bad "$w" x
+done
 
 # the login script's text (AC-003, 006, 007, 027, 028)
 read -r -d '' login_base <<'EOF'
