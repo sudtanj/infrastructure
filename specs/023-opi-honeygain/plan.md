@@ -304,7 +304,7 @@ Merge order: S1, S2a, S2b, S3, S4. S3 may be developed beside S1 to S2b and merg
 5. `docker-images.yml` per "Image jobs"; `publish` runs the two conditional downloads and the merge, and writes `honeygain-digest` (from the `x.y.z` tag) beside `tailscale-digest`. The `ma-rejected` rule in `tests/repo.sh` (only the load step reads `ids.txt`) must still hold: merge before that step, and extend the rule and its mutation to both directories.
 6. `tests/repo.sh`: allow the job name; the new `want_publish_if` string; four QEMU rules (action pinned by SHA, `image:` by digest, `platforms: arm64`, `cache-image: false`); QEMU only in `build-honeygain`; `build` never builds or runs honeygain; artifact name check in `publish`; record row; version 2.5.0. One mutation each.
 
-**Accept**: AC-001 to AC-006, FR-020. Tailscale, gh-runner and feiyi build and publish as before. The pull request reports measured sizes and registry layer sums per platform.
+**Accept**: AC-001 to AC-006, FR-020. Tailscale, gh-runner and feiyi build and publish as before. The pull request reports measured sizes and registry layer sums per platform. S1 meets AC-005 with committed pins and the version and `sha-` tags; S2b adds build-time resolution and `current`.
 
 **Tests**: `tests/honeygain-image.sh` (no literal pins; `tags` equals the version; `--network=none`; 18,500,000 passes, 18,500,001 fails), `tests/image-inputs.sh`, `tests/image-workflow.sh` (honeygain job; `publish` with honeygain only, Tailscale only, both, and one job failed; crossed artifact rejected; one platform failing), `tests/detect-images.sh`.
 
