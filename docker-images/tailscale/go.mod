@@ -2,6 +2,11 @@ module github.com/sudtanj/infrastructure/docker-images/tailscale
 
 go 1.27.4
 
+tool (
+	tailscale.com/cmd/featuretags
+	tailscale.com/cmd/tailscaled
+)
+
 require (
 	9fans.net/go v0.0.8-0.20250307142834-96bdba94b63f // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect
@@ -111,9 +116,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 	software.sslmate.com/src/go-pkcs12 v0.7.3 // indirect
 	tailscale.com v1.106.7 // indirect
-)
-
-tool (
-	tailscale.com/cmd/featuretags
-	tailscale.com/cmd/tailscaled
 )
