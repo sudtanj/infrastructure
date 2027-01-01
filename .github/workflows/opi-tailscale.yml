@@ -20,7 +20,7 @@ jobs:
   opi-tailscale:
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     concurrency:
@@ -116,7 +116,7 @@ jobs:
           token=${BASH_REMATCH[1]}
 
           # find_pi: sets peer and host from the one device that is the Pi, else why
-          node= peer= host= why=
+          node= peer= host= why= refused=
           find_pi() {
             local body dev x list ok now matches=() online=()
             body=$(api -K - "$base/tailnet/-/devices" <<<"header = \"Authorization: Bearer $token\"") ||
@@ -126,6 +126,11 @@ jobs:
             while IFS= read -r dev; do
               if [[ -n $name ]]; then
                 [[ $dev == *"\"hostname\":\"$name\""* ]] || continue
+                # any device can claim the hostname; a tag takes a tag owner to give
+                [[ $dev =~ \"tags\":\[([^]]*)\] ]] || continue
+                list=,${BASH_REMATCH[1]}, ok=
+                for x in ${tags//,/ }; do [[ $list != *",\"$x\","* ]] || ok=1; done
+                [[ $ok ]] || continue
               else
                 [[ $dev =~ \"tags\":\[([^]]*)\] ]] || continue
                 list=,${BASH_REMATCH[1]}, ok=1
@@ -181,6 +186,7 @@ jobs:
               if [[ $line =~ ^opi-tailscale:\ node\ ([A-Za-z0-9]{1,32})$ ]]; then
                 said=${BASH_REMATCH[1]}
               elif [[ $line =~ $grammar || $line =~ $errline ]] && ((n++ < 40)); then
+                [[ $line != 'opi-tailscale: warn ip-refused' ]] || refused=1
                 echo "$line"
                 out+=$line$'\n'
               fi
@@ -191,9 +197,14 @@ jobs:
           # says LINE: the last connection printed it
           says() { [[ $out == *$'\n'"opi-tailscale: $1"$'\n'* ]]; }
 
-          # locate: find_pi for the node that is already known, or fail
+          # locate: find_pi, tried three times, for the node that is already known, or fail
           locate() {
-            find_pi || fail "$why"
+            local i
+            for i in 1 2 3; do
+              ! find_pi || break
+              ((i < 3)) || fail "$why"
+              read -r -t 5 <> <(:) || true
+            done
             [[ -z $node || $peer == "$node" ]] || fail "the node ID changed"
             node=$peer
           }
@@ -208,10 +219,14 @@ jobs:
               # only apply can recover an identity; a new ID counts once the Pi itself reports it
               [[ $peer == "$node" || $1 == apply ]] || fail "the node ID changed"
               connect status
+              state= cid=
+              if [[ $out =~ $'\n'opi-tailscale:\ state\ ([a-z-]+)(\ change\ ([0-9a-f]{16}))?$'\n' ]]; then
+                state=${BASH_REMATCH[1]} cid=${BASH_REMATCH[3]}
+              fi
               if [[ $peer != "$node" ]]; then
                 # 203: never connected, so the Pi saw nothing
                 ((rc != 203)) || continue
-                [[ $said == "$peer" ]] || fail "the Pi does not confirm the new node ID"
+                [[ $said == "$peer" && $cid == "$2" ]] || fail "the Pi does not confirm the new node ID"
                 node=$peer
               fi
               case $rc in
@@ -219,10 +234,6 @@ jobs:
               203 | 204 | 205 | 206) continue ;;
               *) fail "status ended with exit $rc" ;;
               esac
-              state= cid=
-              if [[ $out =~ $'\n'opi-tailscale:\ state\ ([a-z-]+)(\ change\ ([0-9a-f]{16}))?$'\n' ]]; then
-                state=${BASH_REMATCH[1]} cid=${BASH_REMATCH[3]}
-              fi
               [[ -z $state || $cid == "$2" ]] || fail "the Pi does not report the change of this run"
               case $state in
               confirmed) return ;;
@@ -252,6 +263,7 @@ jobs:
             ((rc == 0)) || fail "$1 ended with exit $rc"
             if [[ $out =~ $'\n'opi-tailscale:\ state\ changing\ change\ ([0-9a-f]{16})$'\n' ]]; then
               follow "$1" "${BASH_REMATCH[1]}"
+              [[ -z $refused ]] || fail "the address change was refused"
             else
               says 'change none' || fail "$1 did not report a change"
               ! says 'warn api-failed' && ! says 'warn ip-taken' || fail "$1 could not make its change"

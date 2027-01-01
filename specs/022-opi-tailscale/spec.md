@@ -109,7 +109,7 @@ The owner dispatches `opi-tailscale` from `main`. No other event starts it.
 - **FR-023**: The constitution and `tests/repo.sh` MUST be amended, with a minor version bump each time, to allow this second joined workflow and two container-less jobs (the daily update check and the CI `apply` test), and no other. README and CLAUDE.md change with them.
 - **FR-024**: Pull request and push CI MUST only check: lint, unit tests, image build and smoke test, and stubbed script runs. It MUST NOT contact the Pi, and no schedule, test or agent may. Only a run the owner starts by hand on `main` may, and that run may use `sudo` through `apply`. Nobody dispatches the Pi workflow until the owner says so.
 - **FR-025**: The image MUST keep every subcommand, flag, variable, path and runtime behaviour the source script relies on. The smoke test MUST exercise each against the built binary.
-- **FR-026**: Before any SSH, the workflow MUST find the Pi through the Tailscale API: exactly one device matching the hostname, else the tags, authorized and unexpired. It connects only to that device's current Tailscale address and pins `OPI_SSH_HOST_KEY` when set.
+- **FR-026**: Before any SSH, the workflow MUST find the Pi through the Tailscale API: exactly one device matching the hostname and at least one of the tags, else all of the tags, authorized and unexpired. It connects only to that device's current Tailscale address and pins `OPI_SSH_HOST_KEY` when set.
 - **FR-027**: CI MUST run the real script's `apply` with systemd and Docker against a throwaway control server: takeover from a packaged `tailscaled`, confirmation, a missed confirmation and a failing new container. It MUST verify the units and execute the generated script. It never touches the Pi.
 
 ### Key Entities

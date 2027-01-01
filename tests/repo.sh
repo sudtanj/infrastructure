@@ -786,7 +786,7 @@ ots_rules() {
 	[[ $'\n'$first != *$'\n      - if:'* && $'\n'$first != *$'\n        if:'* && $first != *continue-on-error* ]] ||
 		add "$name" ots-guard "the first step has no if: and no continue-on-error:"
 	[[ $text != *continue-on-error* ]] || add "$name" ots-continue "no step may fail and go on"
-	for v in '    timeout-minutes: 30' '      group: opi-health' '      cancel-in-progress: false' \
+	for v in '    timeout-minutes: 45' '      group: opi-health' '      cancel-in-progress: false' \
 		'      options: --user 0 --cap-add=NET_ADMIN --device=/dev/net/tun' \
 		'        shell: dilu-env bash --noprofile --norc -euo pipefail {0}' '          DILU_TAILNET: "1"' \
 		'          DILU_TAILNET_PASS_KEY: "1"' "$keys" '          OPI_MODE: ${{ inputs.mode }}' '        if: always()'; do
@@ -4694,7 +4694,7 @@ jobs:
   opi-tailscale:
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     concurrency:
       group: opi-health
       cancel-in-progress: false
@@ -4753,7 +4753,7 @@ otsm "if: without the event" ots-if "github.event_name == 'workflow_dispatch' &&
 otsm "if: without the actor" ots-if "github.actor == github.repository_owner && " ""
 otsm "if: without the triggering actor" ots-if " && github.triggering_actor == github.repository_owner" ""
 otsm "if: with an or" ots-if "$four" "$four || always()"
-otsm "a second if:" ots-if "    timeout-minutes: 30" $'    if: always()\n    timeout-minutes: 30'
+otsm "a second if:" ots-if "    timeout-minutes: 45" $'    if: always()\n    timeout-minutes: 45'
 otsm "a second job" ots-job $'jobs:\n' $'jobs:\n  other:\n    runs-on: ubuntu-24.04\n'
 
 # the first step
@@ -4780,7 +4780,7 @@ otsm "an optional key made required" ots-launch "OPI_TS_IP?" "OPI_TS_IP"
 otsm "another concurrency group" ots-launch "group: opi-health" "group: opi-tailscale"
 otsm "a running deploy gets cancelled" ots-launch "cancel-in-progress: false" "cancel-in-progress: true"
 otsm "no tun device" ots-launch " --device=/dev/net/tun" ""
-otsm "a shorter timeout" ots-launch "timeout-minutes: 30" "timeout-minutes: 5"
+otsm "a shorter timeout" ots-launch "timeout-minutes: 45" "timeout-minutes: 5"
 otsm "no dilu-env" ots-launch "dilu-env bash" "bash"
 otsm "mode not from the input" ots-launch 'OPI_MODE: ${{ inputs.mode }}' 'OPI_MODE: apply'
 otsm "cleanup only on success" ots-launch $'        if: always()\n' ""

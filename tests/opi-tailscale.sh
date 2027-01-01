@@ -2272,6 +2272,16 @@ exported() { [[ $(export -p) == *"$1"* ]]; }
 		text=${F_token-'{"access_token": "tok-sentinel-1", "token_type": "Bearer", "expires_in": 3600}'}
 		;;
 	https://api.tailscale.com/api/v2/tailnet/-/devices)
+		# F_flaky lookups fail right after the first connection of mode F_flaky_after
+		i=0 a=
+		while IFS= builtin read -r l; do
+			[[ $l != "SSH ${F_flaky_after-none} "* ]] || a=1
+			[[ $l != 'CURL flaky' ]] || ((++i))
+		done <"$JLOG"
+		if [[ $a ]] && ((i < ${F_flaky-0})); then
+			jl "CURL flaky"
+			return 22
+		fi
 		jl "CURL devices"
 		text=${F_DEV-}
 		while IFS= builtin read -r l; do
@@ -2721,9 +2731,16 @@ EOF
 	E[OPI_TS_TAGS]=$tag,tag:sentinelsecond
 	F_DEV=$(devs "$(other_dev)" "$(dev "$jnode" sentinelany "tag:sentinelsecond,tag:sentinelmore,$tag" "$jip")" "$(pi_dev "$jnode2" "$jip2")")
 	found
-	t "job: the hostname wins over the tags"
+	t "job: a device of that name without a tag is refused"
 	jreset
-	F_DEV=$(devs "$(dev nSENTINELX sentinelx "$tag" "$jip2")" "$(dev "$jnode" "$host" "" "$jip")")
+	no_device "$(devs "$(dev nSENTINELX sentinelx "$tag" "$jip2")" "$(dev "$jnode" "$host" "" "$jip")")"
+	t "job: a device of that name with another tag is refused"
+	jreset
+	no_device "$(devs "$(dev "$jnode" "$host" tag:sentinelother "$jip")")"
+	t "job: the hostname and one of the tags select the Pi, past an untagged impostor"
+	jreset
+	E[OPI_TS_TAGS]=$tag,tag:sentinelsecond
+	F_DEV=$(devs "$(dev nSENTINELX "$host" "" "$jip2")" "$(pi_dev)")
 	found
 	t "job: disabled key expiry ignores the date"
 	jreset
@@ -3182,6 +3199,30 @@ EOF
 	modes apply status confirm settings
 	never_host "$jip3"
 
+	t "job: a new node that reports its ID but not this run's change is not adopted"
+	for v in "" $'\n'"opi-tailscale: state awaiting-confirm change $jids"; do
+		jreset
+		recovered "$jnode2" "$jip3"
+		F_out_status="opi-tailscale: node $jnode2$v"
+		jrun apply
+		stopped
+		jsays 'the Pi does not confirm the new node ID'
+	done
+
+	# --- a device list that fails between phases ----------------------------------------------------
+	t "job: two failed device lookups between phases are retried"
+	jreset
+	F_flaky=2 F_flaky_after=confirm
+	jrun apply
+	green
+	modes apply status confirm settings
+	t "job: a device list that stays down between phases ends red"
+	jreset
+	F_flaky=3 F_flaky_after=confirm
+	jrun apply
+	red
+	modes apply status confirm
+
 	# --- OPI_TS_IP (FR-017) ---------------------------------------------------------------------------
 	for m in check apply; do
 		t "job: $m connects to the API's address, not to OPI_TS_IP"
@@ -3192,6 +3233,15 @@ EOF
 		never_host "$jip2"
 	done
 	modes apply status confirm settings ip
+	t "job: a refused address change is red"
+	jreset
+	E[OPI_TS_IP]=$jip2
+	F_out_ip=$(changed ip "$jidi")
+	F_out_status_2="opi-tailscale: node $jnode"$'\n''opi-tailscale: warn ip-refused'$'\n'"opi-tailscale: state awaiting-confirm change $jidi"
+	jrun apply
+	red
+	modes apply status confirm settings ip status confirm
+	jsays 'warn ip-refused'
 	t "job: the new address is used once ip changed it and the API shows this node holding it"
 	jreset
 	E[OPI_TS_IP]=$jip2

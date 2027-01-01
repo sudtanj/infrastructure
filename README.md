@@ -349,11 +349,12 @@ Only the repository owner can start it, from `main`, with one input:
   `OPI_TS_IP` is set. The job confirms each step over a new SSH connection. A step nobody confirms within five
   minutes rolls back on the Pi.
 
-The job finds the Pi through the Tailscale API: exactly one device with the hostname `OPI_TS_HOSTNAME`, or
-with every tag in `OPI_TS_TAGS` when that key is unset. The device must be authorized and its key unexpired.
-If the Pi comes back as another node after `apply`, the job asks it for its node ID before it goes on. That
-question takes one SSH connection, so the `sudo` password reaches that device before the job has confirmed
-it. The owner accepts that risk.
+The job finds the Pi through the Tailscale API: exactly one device with the hostname `OPI_TS_HOSTNAME` and at
+least one tag from `OPI_TS_TAGS`, or with every one of those tags when the hostname key is unset. A hostname
+alone is not enough, because any device on the tailnet can claim it. The device must be authorized and its key
+unexpired. If the Pi comes back as another node after `apply`, the job asks it for its node ID and this run's
+change ID before it goes on. That question takes one SSH connection, so the `sudo` password reaches that device
+before the job has confirmed it. The owner accepts that risk.
 
 **Before the first run:**
 
@@ -361,7 +362,8 @@ it. The owner accepts that risk.
    needed `OPI_TS_IP`, `OPI_TS_ROUTES`, `OPI_TS_HOSTNAME`, `OPI_TS_TAILSCALED_EXTRA_ARGS`, `OPI_TS_EXIT_NODE`,
    `OPI_TS_PORT`, `OPI_SSH_PORT` and `OPI_SSH_HOST_KEY`.
 2. Give the OAuth client the `auth_keys`, `devices:core` and `devices:routes` scopes, owning `tag:ci` and the
-   Pi's tags.
+   Pi's tags. Tag the Pi with one of `OPI_TS_TAGS` (all of them if you leave `OPI_TS_HOSTNAME` unset) before
+   the first run. The job cannot find an untagged Pi.
 3. Keep the tailnet ACL for `tag:ci` narrow: port 22 on the Pi and nothing else.
 4. Limit password SSH on the Pi to Tailscale sources. In `sshd_config`, set `PasswordAuthentication no`, then
    add this block at the end:
