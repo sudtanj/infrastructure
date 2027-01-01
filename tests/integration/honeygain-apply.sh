@@ -233,7 +233,9 @@ listen() {
 		ip netns exec "$ns" socat "UDP4-RECVFROM:$p,bind=$a,fork" 'SYSTEM:echo ok' >/dev/null 2>&1 &
 	done
 }
-for a in "$doh" "$public" "${private[@]}"; do listen wan "$a" 53 853 443 8443 25; done
+# port 53 of the DoH address belongs to its DNS stand-in below
+for a in "$public" "${private[@]}"; do listen wan "$a" 53 853 443 8443 25; done
+listen wan "$doh" 853 443 8443 25
 for a in "$dns1" "$dns2" "$resolver"; do listen wan "$a" 853 443; done
 listen oth "$other_if" 8443
 listen ts "$ts_if" 8443
@@ -249,7 +251,7 @@ dns_server() { # PIDFILE ADDR...
 		--address="/apply.test/$answer" "${args[@]}"
 }
 dns_server "$work/adguard.pid" "$dns1" "$dns2"
-dns_server "$work/resolver.pid" "$resolver" "$doh" "${private[0]}"
+dns_server "$work/resolver.pid" "$resolver" "$doh"
 
 host() { "$@"; }
 lan() { ip netns exec lan "$@"; }
