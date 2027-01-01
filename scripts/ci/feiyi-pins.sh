@@ -1,7 +1,7 @@
 #!/usr/bin/bash
-# Sourced. The grammar of an image folder's versions.env, tags and platforms, the stricter feiyi form of versions.env
-# and tags, and the version compare. Defines functions only, prints nothing. Bash builtins only (dilu-runner has no
-# coreutils).
+# Sourced. The grammar of an image folder's versions.env, tags, platforms and max-unpacked, the stricter feiyi form
+# of versions.env and tags, and the version compare. Defines functions only, prints nothing. Bash builtins only
+# (dilu-runner has no coreutils).
 # Every message goes to stderr as "<prefix>: <what>", with upstream or file text only through printf %q.
 
 # pins_fail PREFIX WHAT [VALUE]: prints one message and returns 1.
@@ -84,6 +84,15 @@ check_platforms_text() {
 	[[ -z $text ]] && return 0
 	[[ $text == $'linux/arm64\n' ]] || { pins_fail "$prefix" "platforms must be the one line linux/arm64" "$text"; return 1; }
 	PLATFORM_LINES=(linux/arm64)
+}
+
+# check_size_text PREFIX TEXT: the max-unpacked grammar, one byte count. Sets SIZE_LINES. An empty TEXT is fine.
+check_size_text() {
+	local LC_ALL=C prefix=$1 text=$2
+	SIZE_LINES=()
+	[[ -z $text ]] && return 0
+	[[ $text =~ ^[1-9][0-9]{0,8}$'\n'$ ]] || { pins_fail "$prefix" "max-unpacked must be one number of 1 to 9 digits" "$text"; return 1; }
+	SIZE_LINES=("${text%$'\n'}")
 }
 
 # validate_pins TEXT: TEXT is the feiyi versions.env of FR-002. Sets PIN_CLAUDE_V, PIN_CLAUDE_H, PIN_CODEX_V,

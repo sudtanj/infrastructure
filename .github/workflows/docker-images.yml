@@ -23,7 +23,8 @@ concurrency:
 
 jobs:
   # build and publish need a Docker daemon, which dilu-runner has not: the constitution's image-job exception.
-  # build runs repository code (Dockerfile, smoke.sh) and holds no secret; publish holds the token and runs none.
+  # build and build-honeygain run repository code (Dockerfile, smoke.sh) and hold no secret; publish holds the
+  # token and runs none. The closed Honeygain binary runs only in build-honeygain, which has its own artifact.
   # The image-ID check in publish detects a corrupt or truncated artifact. It does not stop poisoning:
   # the trust anchor is that only main-branch code produces the artifact.
   build:
@@ -49,12 +50,15 @@ jobs:
           failed=()
           passed=()
           while IFS= read -r name; do
+            [[ $name == honeygain ]] && continue
             inputs=$(bash scripts/ci/image-inputs.sh "$name" </dev/null) || { failed+=("$name"); continue; }
             args=()
             platform=""
+            max=22000000
             while IFS= read -r l; do
               if [[ $l == "arg "* ]]; then args+=(--build-arg "${l#arg }"); fi
               if [[ $l == "platform "* ]]; then platform=${l#platform }; fi
+              if [[ $l == "maxsize "* ]]; then max=${l#maxsize }; fi
             done <<<"$inputs"
             if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t "$name:smoke" "docker-images/$name" </dev/null; then
               failed+=("$name")
@@ -67,7 +71,7 @@ jobs:
               size=$(set -o pipefail; docker export "$cid" </dev/null | wc -c) || { failed+=("$name"); continue; }
               docker rm "$cid" </dev/null >/dev/null || { failed+=("$name"); continue; }
               echo "size: $name $platform unpacked $size bytes"
-              ((size <= 22000000)) || { echo "::error::$name $platform is over 22000000 bytes unpacked"; failed+=("$name"); continue; }
+              ((size <= max)) || { echo "::error::$name $platform is over $max bytes unpacked"; failed+=("$name"); continue; }
             fi
             if [[ -f docker-images/$name/smoke.sh ]]; then
               bash "docker-images/$name/smoke.sh" "$name:smoke" </dev/null || { failed+=("$name"); continue; }
@@ -112,9 +116,85 @@ jobs:
         if: ${{ steps.loop.outputs.failed != '0' }}
         run: exit 1
 
+  build-honeygain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      passed: ${{ steps.loop.outputs.passed }}
+      failed: ${{ steps.loop.outputs.failed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      # runs the arm64 client during its build
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+          cache-image: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build and test Honeygain when it is selected
+        id: loop
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.before }}
+          INPUT_IMAGE: ${{ inputs.image }}
+        run: |
+          selected=$(bash scripts/ci/detect-images.sh) || exit 1
+          if [[ $'\n'$selected$'\n' != *$'\nhoneygain\n'* ]]; then
+            echo "passed=0" >>"$GITHUB_OUTPUT"
+            echo "failed=0" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # the last value wins, so these stand when a command below fails
+          echo "passed=0" >>"$GITHUB_OUTPUT"
+          echo "failed=1" >>"$GITHUB_OUTPUT"
+          inputs=$(bash scripts/ci/image-inputs.sh honeygain) || exit 1
+          args=()
+          max=22000000
+          while IFS= read -r l; do
+            if [[ $l == "arg "* ]]; then args+=(--build-arg "${l#arg }"); fi
+            if [[ $l == "maxsize "* ]]; then max=${l#maxsize }; fi
+          done <<<"$inputs"
+          docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t honeygain:smoke docker-images/honeygain || exit 1
+          docker buildx build --load --provenance=false --platform linux/arm64 --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t honeygain:smoke-arm64 docker-images/honeygain || exit 1
+          cid=$(docker create honeygain:smoke-arm64) || exit 1
+          size=$(set -o pipefail; docker export "$cid" | wc -c) || exit 1
+          docker rm "$cid" >/dev/null || exit 1
+          echo "size: honeygain linux/arm64 unpacked $size bytes"
+          ((size <= max)) || { echo "::error::honeygain linux/arm64 is over $max bytes unpacked"; exit 1; }
+          bash docker-images/honeygain/smoke.sh honeygain:smoke || exit 1
+          echo "passed=1" >>"$GITHUB_OUTPUT"
+          echo "failed=0" >>"$GITHUB_OUTPUT"
+      - name: Save the image
+        if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
+        run: |
+          dir=$RUNNER_TEMP/images-honeygain
+          mkdir -p "$dir"
+          docker save -o "$dir/honeygain.tar" honeygain:smoke
+          docker save -o "$dir/honeygain.arm64.tar" honeygain:smoke-arm64
+          echo "honeygain=$(docker image inspect --format '{{.Id}}' honeygain:smoke)" >"$dir/ids.txt"
+          echo "honeygain=$(docker image inspect --format '{{.Id}}' honeygain:smoke-arm64)" >"$dir/arm64.txt"
+          : >"$dir/tags.txt"
+          inputs=$(bash scripts/ci/image-inputs.sh honeygain)
+          while IFS= read -r l; do
+            if [[ $l == "tag "* ]]; then echo "honeygain=${l#tag }" >>"$dir/tags.txt"; fi
+          done <<<"$inputs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
+        with:
+          name: images-honeygain
+          path: ${{ runner.temp }}/images-honeygain
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
   publish:
-    needs: build
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}
+    needs: [build, build-honeygain]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: docker-hub
@@ -127,20 +207,43 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}
         with:
           name: images
           path: ${{ runner.temp }}/images
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0' }}
+        with:
+          name: images-honeygain
+          path: ${{ runner.temp }}/images-honeygain
+      # Each artifact speaks only for its own images, so the closed client can poison no other image.
+      - name: Merge the artifact lists by image name
+        run: |
+          for f in ids.txt arm64.txt tags.txt; do
+            : >"$RUNNER_TEMP/$f"
+            if [[ -f $RUNNER_TEMP/images/$f ]]; then
+              while IFS= read -r l; do
+                [[ ${l%%=*} == honeygain ]] || printf '%s\n' "$l" >>"$RUNNER_TEMP/$f"
+              done <"$RUNNER_TEMP/images/$f"
+            fi
+            if [[ -f $RUNNER_TEMP/images-honeygain/$f ]]; then
+              while IFS= read -r l; do
+                [[ ${l%%=*} != honeygain ]] || printf '%s\n' "$l" >>"$RUNNER_TEMP/$f"
+              done <"$RUNNER_TEMP/images-honeygain/$f"
+            fi
+          done
       - name: Load the images and check their IDs
         run: |
-          dir=$RUNNER_TEMP/images
           : >"$RUNNER_TEMP/ok.txt"
           : >"$RUNNER_TEMP/rejected.txt"
           declare -A arm
           while IFS== read -r name id; do
             if [[ -n $name ]]; then arm[$name]=$id; fi
-          done <"$dir/arm64.txt"
+          done <"$RUNNER_TEMP/arm64.txt"
           while IFS== read -r name id; do
             [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || { echo "::error::rejected an artifact entry with an invalid image name"; echo "?" >>"$RUNNER_TEMP/rejected.txt"; continue; }
+            dir=$RUNNER_TEMP/images
+            [[ $name != honeygain ]] || dir=$RUNNER_TEMP/images-honeygain
             if ! { docker load -i "$dir/$name.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke") == "$id" ]]; }; then
               echo "::error::image $name did not load with the recorded ID"
               echo "$name" >>"$RUNNER_TEMP/rejected.txt"
@@ -154,7 +257,7 @@ jobs:
               continue
             fi
             echo "$name=$id" >>"$RUNNER_TEMP/ok.txt"
-          done <"$dir/ids.txt"
+          done <"$RUNNER_TEMP/ids.txt"
       - name: Log in to Docker Hub
         env:
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
@@ -196,7 +299,7 @@ jobs:
           declare -A arm_ids
           while IFS== read -r name id; do
             if [[ -n $name ]]; then arm_ids[$name]=$id; fi
-          done <"$RUNNER_TEMP/images/arm64.txt"
+          done <"$RUNNER_TEMP/arm64.txt"
           while IFS== read -r name id; do
             ref=docker.io/sudtanj/$name:sha-${GITHUB_SHA::12}
             if [[ -s docker-images/$name/platforms ]]; then
@@ -256,7 +359,7 @@ jobs:
               echo "::error::the registry digest of $name:$tag does not match the push"
               failed=1
             fi
-          done <"$RUNNER_TEMP/images/tags.txt"
+          done <"$RUNNER_TEMP/tags.txt"
           exit "$failed"
       - name: Log out and inspect anonymously
         if: always()
@@ -268,13 +371,18 @@ jobs:
           while IFS== read -r name digest size; do
             if docker buildx imagetools inspect "docker.io/sudtanj/$name@$digest" >/dev/null; then
               echo "docker.io/sudtanj/$name@$digest (unpacked bytes: $size)" >>"$GITHUB_STEP_SUMMARY"
-              if [[ $name == tailscale ]]; then
+              case $name in
+              tailscale) record=$RUNNER_TEMP/tailscale-digest ;;
+              honeygain) record=$RUNNER_TEMP/honeygain-digest ;;
+              *) record="" ;;
+              esac
+              if [[ -n $record ]]; then
                 while IFS== read -r tagged tag; do
-                  if [[ $tagged == "$name" ]]; then
-                    echo "$tag $digest $GITHUB_SHA" >"$RUNNER_TEMP/tailscale-digest"
-                    echo "tailscale-digest: $tag $digest $GITHUB_SHA" >>"$GITHUB_STEP_SUMMARY"
+                  if [[ $tagged == "$name" && $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                    echo "$tag $digest $GITHUB_SHA" >"$record"
+                    echo "$name-digest: $tag $digest $GITHUB_SHA" >>"$GITHUB_STEP_SUMMARY"
                   fi
-                done <"$RUNNER_TEMP/images/tags.txt"
+                done <"$RUNNER_TEMP/tags.txt"
               fi
             else
               echo "::error::$name is not readable anonymously: make the Docker Hub repository public"
@@ -295,6 +403,14 @@ jobs:
         with:
           name: tailscale-digest
           path: ${{ runner.temp }}/tailscale-digest
+          retention-days: 30
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: honeygain-digest
+          path: ${{ runner.temp }}/honeygain-digest
           retention-days: 30
           if-no-files-found: ignore
           overwrite: true

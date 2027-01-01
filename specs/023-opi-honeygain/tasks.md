@@ -59,20 +59,20 @@ Rules for every task: no contact with the Orange Pi, no workflow dispatch, no `g
 
 - [ ] T023 [US2] Write the `tests/opi-honeygain.sh` harness and `check`, `status` and `health` cases, including the CPU arithmetic, the `nft -c` probe names and the route through `tailscale0` (AC-007 to AC-012)
 - [ ] T024 [US2] Create `scripts/opi/honeygain.sh`: `io_*` wrappers, `say`, fd redirect and `export -n`, input validation, preflight with the route check and feature probes, CPU from `cpu.stat`, classification by `.Args`, `check`, `status`, `health` line
-- [ ] T025 [US2] Add the allow-list for exactly `scripts/opi/honeygain.sh` and `tests/golden/honeygain.sh` with self-test rows to `tests/public.sh`, and create `tests/golden/honeygain.sh`; no test file gets an entry
+- [ ] T025 [US2] Add the allow-list for exactly the two scripts and their golden copies, with self-test rows, to `tests/public.sh`, and create `tests/golden/{earn-net,honeygain}.sh`; no test file gets an entry
 
 ## Phase 6: S3, User Story 3 - Change the Pi and keep the way back (P1)
 
 **Goal**: `apply` keeps a confirmed change and restores everything else.
 **Independent test**: stubbed failure at each step and a missed confirmation, then the real run in CI.
 
-- [ ] T026 [US3] Add `apply`, `change`, `confirm`, `rollback`, boot and supervisor cases to `tests/opi-honeygain.sh`, including the restored old container under the supervisor, the rollback order, and `Before=docker.service`, `WantedBy` and `systemctl enable` (AC-013 to AC-021, AC-031, AC-032, invariants 1 to 6, 9)
-- [ ] T027 [US3] Add the ruleset (prerouting, input, forward and the shared `destinations` chain) and `lock` to `scripts/opi/honeygain.sh` (plan.md "Network lock"; AC-022 to AC-025, AC-027)
+- [ ] T026 [US3] Add `apply`, `change`, `confirm`, `rollback`, boot and supervisor cases to `tests/opi-honeygain.sh`, including the restored old container under the supervisor, the rollback order, and `Before=docker.service`, `WantedBy` and `systemctl enable`, unknown members, network and lock removal, takeover to `earn-net` and rollback to `honeygain-net` (AC-013 to AC-021, AC-031, AC-032, AC-039 to AC-042, invariants 1 to 6, 9)
+- [ ] T027 [US3] Create `scripts/opi/earn-net.sh`: ruleset (set `bridges`, prerouting, input, forward with the same-bridge drops, shared `destinations`), `br_netfilter`, network, member check, `lock.sh`, lock unit (plan.md "Shared network" and "Network lock"; AC-022 to AC-025, AC-027, AC-039, AC-040)
 - [ ] T028 [US3] Add `supervise`, configuration verification with the `mode` file, the health record and the unit files, supervisor enabled, to `scripts/opi/honeygain.sh` (plan.md "Units"; AC-026)
-- [ ] T029 [US3] Add the record, `apply`, change unit, confirm and rollback to `scripts/opi/honeygain.sh`; the volume is never read, copied or restored (plan.md "Change flow"; AC-015 to AC-020); refresh `tests/golden/honeygain.sh`
+- [ ] T029 [US3] Add the record, `apply`, change unit, confirm and rollback to `scripts/opi/honeygain.sh`; the volume is never read, copied or restored (plan.md "Change flow"; AC-015 to AC-020); refresh `tests/golden/honeygain.sh`; move to `earn-net` and back (AC-041, AC-042)
 - [ ] T030 [P] [US3] Add the honeygain pending check to `scripts/opi/tailscale.sh`, refresh `tests/golden/tailscale.sh`, add the busy case to `tests/opi-tailscale.sh` (AC-021)
-- [ ] T031 [US3] Create `tests/integration/honeygain-apply.sh` with the rows and harness rules of the test plan: second interface, veth named `tailscale0`, forwarding from another namespace, planted DNAT, counter on `br-honeygain`, failing lock, `is-enabled`, `systemd-analyze verify`, flush last (AC-019, AC-022 to AC-027, AC-036)
-- [ ] T032 [US3] Add job `honeygain-apply` to `.github/workflows/ci.yml` and its rules, plus the script-name rule, to `tests/repo.sh` with fixtures
+- [ ] T031 [US3] Create `tests/integration/honeygain-apply.sh` with the rows and harness rules of the test plan: second interface, veth named `tailscale0`, forwarding from another namespace, planted DNAT, two containers that cannot reach each other, counter on `br-earn`, failing lock, `is-enabled`, `systemd-analyze verify`, flush last (AC-019, AC-022 to AC-027, AC-036)
+- [ ] T032 [US3] Add job `honeygain-apply` to `.github/workflows/ci.yml` and its rules, the `earn-net.sh` golden pair and the two-script name rule to `tests/repo.sh` with fixtures; amend the constitution to 2.7.0
 - [ ] T033 [US3] Push, read CI until green; check the `test` job stays under 10 minutes
 
 ## Phase 7: S4, User Story 4 - Deploy from the Actions tab (P2)
@@ -82,7 +82,7 @@ Rules for every task: no contact with the Orange Pi, no workflow dispatch, no `g
 
 - [ ] T034 [P] [US4] Add workflow `run:` block cases to `tests/opi-honeygain.sh`, including unexported secrets, no Honeygain value in `check`, no client address on the connect command, and `note`, `usage` and `health` lines passing the filter (AC-011, AC-028, AC-030, AC-031)
 - [ ] T035 [P] [US4] Add resolve cases for `honeygain:current` to `tests/opi-honeygain.sh` (AC-034)
-- [ ] T036 [US4] Create `.github/workflows/opi-honeygain.yml` and its byte copy `tests/golden/opi-honeygain.yml`
+- [ ] T036 [US4] Create `.github/workflows/opi-honeygain.yml` and its byte copy `tests/golden/opi-honeygain.yml` (it sends `earn-net.sh` then `honeygain.sh`)
 - [ ] T037 [US4] Add the third joined workflow's shape, golden, script and old-digest rules, and the resolve step, with mutations to `tests/repo.sh` (AC-028, AC-029)
 - [ ] T038 [US4] Update `README.md` (owner actions, `check` at day 1, day 7 and after each apply, dashboard, console or LAN restore, removal steps, no way back after confirm), `CLAUDE.md` and `.specify/templates/plan-template.md`
 - [ ] T039 [US4] Push, read CI until green; do not dispatch the workflow
