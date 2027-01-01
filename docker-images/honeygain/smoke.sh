@@ -3,7 +3,8 @@
 #   smoke.sh <image>
 # <image>-arm64 must be on the daemon too; it is inspected and measured, and its client already ran in the
 # Dockerfile. Sourcing defines size_ok and max_compressed only (tests/honeygain-image.sh).
-max_compressed=18500000
+# The measured size plus 5% (amd64, the larger one: 9536518 bytes here, 25193472 for max-unpacked).
+max_compressed=10013344
 
 # size_ok BYTES LIMIT: BYTES is a number no larger than LIMIT.
 size_ok() { [[ $1 =~ ^[0-9]+$ ]] && (($1 <= $2)); }
