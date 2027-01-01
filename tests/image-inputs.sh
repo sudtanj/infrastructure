@@ -18,6 +18,9 @@
 #            sha- in any case, not "smoke", final newline, no empty line, no CR, no templating.
 #   platforms (022 S2, check_platforms_text in feiyi-pins.sh): NAME/platforms holds LF lines, each exactly
 #            linux/arm64, once, with a final newline and no NUL. No file or an empty file prints nothing.
+#   max-unpacked (023 S1, check_size_text in feiyi-pins.sh): NAME/max-unpacked holds one line of 1 to 9 digits with
+#            no leading zero and a final newline; prints "maxsize N" after the other lines. No file or an empty file
+#            prints nothing (the workflow then uses 22000000).
 #   The feiyi-specific rules (five keys in order, readable tag agrees with the pins) live in feiyi-pins.sh and
 #   are tested in tests/feiyi-resolve.sh, not here.
 set -uo pipefail
@@ -43,7 +46,7 @@ fi
 
 fx=$PWD/tests/fixtures/image-inputs
 work=$fx/work
-trap 'command -v rm >/dev/null && rm -f "$work/versions.env" "$work/tags" "$work/platforms" "$work/.err"' EXIT
+trap 'command -v rm >/dev/null && rm -f "$work/versions.env" "$work/tags" "$work/platforms" "$work/max-unpacked" "$work/.err"' EXIT
 hex=$(printf 'a%.0s' {1..64})
 good_env=$'CLAUDE_CODE_VERSION=2.1.358\nCLAUDE_CODE_SHA256='$hex$'\nCODEX_VERSION=0.180.0\nCODEX_SHA256='$hex$'\nFEIYI_SHA256='$hex$'\n'
 good_tags=$'latest\nclaude-2.1.358-codex-0.180.0\nfeiyi-aaaaaaaaaaaa\n'
@@ -63,6 +66,7 @@ put() {
 	: >"$work/versions.env"
 	: >"$work/tags"
 	: >"$work/platforms"
+	: >"$work/max-unpacked"
 	[[ $1 == - ]] || printf '%s' "$1" >"$work/versions.env"
 	[[ $2 == - ]] || printf '%s' "$2" >"$work/tags"
 }
@@ -307,6 +311,54 @@ for img in feiyi gh-runner; do
 	rc=$?
 	((rc == 0)) || bad "exit $rc"
 	[[ $'\n'$out != *$'\nplatform '* ]] || bad "$img must stay single platform"
+done
+
+# --- max-unpacked (023 S1) -----------------------------------------------------------------------------------
+for n in 1 28000000 999999999; do
+	t 023-AC-002 "max-unpacked: $n prints one maxsize line, last"
+	put "$good_env" "$good_tags"
+	printf 'linux/arm64\n' >"$work/platforms"
+	printf '%s\n' "$n" >"$work/max-unpacked"
+	run work
+	accept "$valid_out"$'\n'"$tag_out"$'\nplatform linux/arm64\nmaxsize '"$n"
+done
+size_bad() { # name text
+	t 023-AC-002 "max-unpacked: $1"
+	put "$good_env" "$good_tags"
+	printf '%s' "$2" >"$work/max-unpacked"
+	run work
+	reject max-unpacked
+}
+size_bad "ten digits" $'1000000000\n'
+size_bad "zero" $'0\n'
+size_bad "a leading zero" $'028000000\n'
+size_bad "no final newline" 28000000
+size_bad "CRLF" $'28000000\r\n'
+size_bad "two lines" $'28000000\n28000000\n'
+size_bad "an empty second line" $'28000000\n\n'
+size_bad "only a newline" $'\n'
+size_bad "a sign" $'-1\n'
+size_bad "digit separators" $'28_000_000\n'
+size_bad "a unit" $'28MB\n'
+size_bad "hex" $'0x10\n'
+size_bad "an arithmetic expression" $'a[$(id)]\n'
+size_bad "a leading space" $' 28000000\n'
+size_bad "a workflow command" $'::error::x\n'
+t 023-AC-002 "max-unpacked: a NUL byte"
+put "" ""
+printf '1\0\n' >"$work/max-unpacked"
+run work
+reject ""
+put "" ""
+
+t 023-AC-002 "honeygain prints its platform and its own cap"
+out=$(PATH= "$BASH" "$script" honeygain 2>"$errf")
+[[ $'\n'$out$'\n' == *$'\nplatform linux/arm64\n'* ]] || bad "no platform line: $(printf '%q' "$out")"
+[[ $'\n'$out$'\n' == *$'\nmaxsize '[1-9]* ]] || bad "no maxsize line: $(printf '%q' "$out")"
+for img in tailscale feiyi gh-runner; do
+	t 023-AC-002 "$img keeps the default cap: no maxsize line"
+	out=$(PATH= "$BASH" "$script" "$img" 2>"$errf")
+	[[ $'\n'$out != *$'\nmaxsize '* ]] || bad "$img prints a cap"
 done
 
 # --- the script uses bash builtins only ---------------------------------------------------------------------
