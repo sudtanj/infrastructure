@@ -1,6 +1,7 @@
 #!/usr/bin/bash
-# Runs the real scripts/opi/honeygain.sh with systemd, Docker and nftables against a stand-in image and network
-# namespaces (specs/023-opi-honeygain, AC-019, AC-022 to 027, AC-036). Only for a disposable ubuntu-24.04 runner:
+# Runs the real scripts/opi/earn-net.sh and honeygain.sh, joined as the workflow sends them, with systemd, Docker
+# and nftables against a stand-in image and network
+# namespaces (specs/023-opi-honeygain, AC-019, AC-022 to 027, AC-036, AC-039, AC-042). Disposable runners only:
 #   sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/honeygain-apply.sh
 # It rewrites the runner's firewall, and its last case flushes it. No real account, device or resolver takes part:
 # every address the probes reach lives in a namespace on the runner.
@@ -11,9 +12,12 @@ repo_root=$PWD
 [[ ${GITHUB_ACTIONS-} == true ]] || { echo "honeygain-apply: runs on a GitHub-hosted runner only" >&2; exit 1; }
 ((EUID == 0)) || { echo "honeygain-apply: needs root" >&2; exit 1; }
 
-script=$repo_root/scripts/opi/honeygain.sh
-[[ -f $script ]] || { echo "honeygain-apply: scripts/opi/honeygain.sh does not exist yet (023 S3)" >&2; exit 1; }
+parts=("$repo_root/scripts/opi/earn-net.sh" "$repo_root/scripts/opi/honeygain.sh")
+for f in "${parts[@]}"; do
+	[[ -f $f ]] || { echo "honeygain-apply: ${f#"$repo_root"/} does not exist yet (023 S3)" >&2; exit 1; }
+done
 sd=/var/lib/honeygain-deploy
+earn=/var/lib/opi-earn
 work=/run/honeygain-apply
 reg_image=docker.io/library/registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
 busybox=docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
@@ -25,7 +29,7 @@ password=ci-sentinel-password
 
 # private addresses are built from fragments, as tests/public.sh does
 # the network apply creates or joins; renaming it is a change to this line
-net_name=honeygain-net net_bridge=br-honeygain gw="10"".213.53.1"
+net_name=earn-net net_bridge=br-earn net_cidr="10"".213.54.0/27" gw="10"".213.54.1"
 # what infrastructure-tools left behind
 old_name=honeygain-net old_bridge=br-honeygain old_subnet="10"".213.53.0/29"
 dns1=94.140.14.15 dns2=94.140.15.16 dns_old=94.140.14.16
@@ -40,11 +44,13 @@ answer=192.0.2.99
 other_if=203.0.113.10
 ts_if=203.0.113.70
 mkdir -p "$work"
+cat "${parts[@]}" >"$work/script.sh"
+script=$work/script.sh
 
 fail() {
 	echo "honeygain-apply: $*" >&2
 	{
-		journalctl --no-pager -n 80 -u 'opi-honeygain*'
+		journalctl --no-pager -n 80 -u 'opi-honeygain*' -u 'opi-earn*'
 		docker ps -a
 		nft list ruleset
 	} >&2 2>&1 || true
@@ -120,10 +126,10 @@ wait_state() {
 inspect() { docker inspect -f "$2" "$1" 2>/dev/null; }
 running() { [[ $(inspect honeygain '{{.State.Running}}') == true ]]; }
 stopped() { ! running; }
-table() { nft list table inet opi_honeygain >/dev/null 2>&1; }
+table() { nft list table inet opi_earn >/dev/null 2>&1; }
 absent() { ! docker inspect "$1" >/dev/null 2>&1; }
 no_password_on_disk() {
-	! grep -rqF -- "$password" "$sd" /etc/systemd/system /run/opi-honeygain* 2>/dev/null ||
+	! grep -rqF -- "$password" "$sd" "$earn" /etc/systemd/system /run/opi-* 2>/dev/null ||
 		fail "the password is in a file after $1"
 	absent honeygain-next || fail "honeygain-next is left after $1"
 }
@@ -132,7 +138,7 @@ supervised() {
 	[[ $(inspect honeygain '{{.HostConfig.RestartPolicy.Name}}') == no ]] || fail "restart policy is not no ($1)"
 	systemctl is-active --quiet opi-honeygain || fail "the supervisor is not active ($1)"
 	systemctl is-enabled --quiet opi-honeygain || fail "the supervisor is not enabled ($1)"
-	systemctl is-enabled --quiet opi-honeygain-lock || fail "the lock unit is not enabled ($1)"
+	systemctl is-enabled --quiet opi-earn-lock || fail "the lock unit is not enabled ($1)"
 	table || fail "no lock table ($1)"
 }
 disarmed() {
@@ -155,7 +161,10 @@ nothing_left() {
 	! table || fail "the table is left ($1)"
 	! docker network inspect "$net_name" >/dev/null 2>&1 || fail "the network is left ($1)"
 	! systemctl is-enabled --quiet opi-honeygain 2>/dev/null || fail "the supervisor stays enabled ($1)"
+	! systemctl is-enabled --quiet opi-earn-lock 2>/dev/null || fail "the lock unit stays enabled ($1)"
+	[[ ! -e $earn && ! -e /etc/systemd/system/opi-earn-lock.service ]] || fail "lock files are left ($1)"
 }
+nets() { inspect honeygain '{{range $n, $_ := .NetworkSettings.Networks}}{{$n}} {{end}}'; }
 
 echo "== first install, failing container"
 OPI_IN_IMAGE=$broken opi apply || fail "apply failed"
@@ -165,118 +174,27 @@ no_password_on_disk "a failed install"
 
 echo "== first install and confirm"
 apply_and_wait install
-systemd-analyze verify /etc/systemd/system/opi-honeygain.service /etc/systemd/system/opi-honeygain-lock.service \
+systemd-analyze verify /etc/systemd/system/opi-honeygain.service /etc/systemd/system/opi-earn-lock.service \
 	/etc/systemd/system/opi-honeygain-change.service /etc/systemd/system/opi-honeygain-rollback.service \
 	/etc/systemd/system/opi-honeygain-rollback.timer /etc/systemd/system/opi-honeygain-boot.service ||
 	fail "systemd-analyze verify failed"
-systemctl show -p Before --value opi-honeygain-lock | grep -qw docker.service || fail "the lock unit is not before Docker"
+systemctl show -p Before --value opi-earn-lock | grep -qw docker.service || fail "the lock unit is not before Docker"
 confirm_change
 supervised install
 no_password_on_disk "a confirmed install"
+[[ $(nets) == "$net_name " ]] || fail "the container is on '$(nets)'"
+shape='{{(index .IPAM.Config 0).Subnet}} {{index .Options "com.docker.network.bridge.name"}}'
+shape+=' {{index .Options "com.docker.network.bridge.enable_icc"}} {{.EnableIPv6}}'
+[[ $(docker network inspect -f "$shape" "$net_name") == "$net_cidr $net_bridge false false" ]] ||
+	fail "$net_name was not created as planned"
 
 # the removal steps of the plan, so that the next cases start as a Pi with the old deployment
-systemctl disable --now opi-honeygain opi-honeygain-lock >/dev/null 2>&1
+systemctl disable --now opi-honeygain opi-earn-lock >/dev/null 2>&1
 docker rm -f honeygain >/dev/null
-nft delete table inet opi_honeygain
+nft delete table inet opi_earn
 docker network rm "$net_name" >/dev/null
-rm -rf "$sd" /etc/systemd/system/opi-honeygain*
+rm -rf "$sd" "$earn" /run/opi-earn.list /etc/systemd/system/opi-honeygain* /etc/systemd/system/opi-earn-lock.service
 systemctl daemon-reload
-
-echo "== the deployment of infrastructure-tools"
-# the commands of bash-scripts/init-honeygain.sh, with the stand-in as sudtanj/honeygain:latest
-docker tag "$repo:good" sudtanj/honeygain:latest
-docker network create --driver bridge --subnet "$old_subnet" -o com.docker.network.bridge.name="$old_bridge" "$old_name" >/dev/null
-{
-	echo '#!/bin/sh'
-	echo 'set -e'
-	echo 'C=HONEYGAIN-DNS'
-	echo 'iptables -N "$C" 2>/dev/null || iptables -F "$C"'
-	for d in "$dns1" "$dns_old"; do
-		for p in udp tcp; do
-			echo "iptables -A \"\$C\" -d $d -p $p --dport 53 -j RETURN"
-			echo "iptables -A \"\$C\" -d $d -p $p --dport 853 -j RETURN"
-		done
-	done
-	for p in udp tcp; do
-		echo "iptables -A \"\$C\" -p $p --dport 53 -j DROP"
-		echo "iptables -A \"\$C\" -p $p --dport 853 -j DROP"
-	done
-	echo 'iptables -N DOCKER-USER 2>/dev/null || true'
-	echo "iptables -C DOCKER-USER -s $old_subnet -j \"\$C\" 2>/dev/null || iptables -I DOCKER-USER 1 -s $old_subnet -j \"\$C\""
-} >/usr/local/sbin/honeygain-dns-lock
-chmod 755 /usr/local/sbin/honeygain-dns-lock
-printf '%s\n' '[Unit]' 'After=docker.service' 'Requires=docker.service' 'PartOf=docker.service' '' '[Service]' \
-	'Type=oneshot' 'RemainAfterExit=yes' 'ExecStart=/usr/local/sbin/honeygain-dns-lock' '' '[Install]' \
-	'WantedBy=docker.service' >/etc/systemd/system/honeygain-dns-lock.service
-systemctl daemon-reload
-systemctl enable --now honeygain-dns-lock >/dev/null 2>&1
-docker run -d --name honeygain --restart unless-stopped --hostname ci-base-abc123 --network "$old_name" \
-	--dns "$dns1" --dns "$dns_old" --label honeygain.config=ci-old-sum -v honeygain-data:/home/nonroot \
-	--read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=8m --cpus 0.25 --cpu-shares 256 --memory 64m \
-	--memory-swap 64m --oom-score-adj 500 --pids-limit 64 --cap-drop ALL --security-opt no-new-privileges \
-	sudtanj/honeygain:latest -tou-accept -email "$email" -pass "$password" -device ci-base-abc123 >/dev/null
-old_id=$(inspect honeygain '{{.Id}}')
-
-old_is_back() {
-	[[ $(inspect honeygain '{{.Id}}') == "$old_id" ]] || fail "the old container is not back"
-	supervised takeover-rollback
-	[[ $(inspect honeygain '{{join .HostConfig.Dns " "}}') == "$dns1 $dns_old" ]] || fail "its DNS pair changed"
-	iptables -C DOCKER-USER -s "$old_subnet" -j HONEYGAIN-DNS 2>/dev/null || fail "the old lock is gone"
-	absent honeygain-previous || fail "honeygain-previous is left"
-}
-
-echo "== takeover without a confirmation"
-apply_and_wait takeover
-wait_state rolled-back 200
-old_is_back
-disarmed takeover-rollback
-no_password_on_disk "a rolled back takeover"
-rc=0
-opi status || rc=$?
-((rc == 11)) || fail "status after a rollback exits $rc, expected 11"
-
-echo "== takeover and confirm"
-apply_and_wait takeover
-confirm_change
-supervised takeover
-[[ $(inspect honeygain '{{join .HostConfig.Dns " "}}') == "$dns1 $dns2" ]] || fail "the new DNS pair is not in use"
-! iptables -S HONEYGAIN-DNS >/dev/null 2>&1 || fail "the old chain is left"
-[[ ! -e /usr/local/sbin/honeygain-dns-lock && ! -e /etc/systemd/system/honeygain-dns-lock.service ]] ||
-	fail "the old lock script or unit is left"
-absent honeygain-previous || fail "honeygain-previous is left"
-no_password_on_disk "a confirmed takeover"
-opi check || fail "check failed"
-[[ $out == *'change none'* && $out == *'health running restarts 0 oom no lock present'* ]] || fail "check after takeover"
-[[ $out =~ usage\ memory-mib\ [0-9]+\ cpu-percent\ [0-9]+\.[0-9]{2}\ over-seconds\ [0-9]+ ]] || fail "no usage numbers"
-
-echo "== converged"
-before=$(inspect honeygain '{{.Id}} {{.State.StartedAt}}')
-opi apply || fail "second apply failed"
-[[ $out == *'change none'* ]] || fail "a converged host was not reported as such"
-[[ $(inspect honeygain '{{.Id}} {{.State.StartedAt}}') == "$before" ]] || fail "a converged apply restarted the container"
-
-same_as_before() {
-	[[ $(inspect honeygain '{{.Id}}') == "$prev_id" ]] || fail "the previous container is not back"
-	supervised replace-rollback
-	absent honeygain-previous || fail "honeygain-previous is left"
-}
-prev_id=$(inspect honeygain '{{.Id}}')
-
-echo "== replace without a confirmation"
-OPI_IN_HONEYGAIN_PASSWORD=ci-other-password apply_and_wait replace
-wait_state rolled-back 200
-same_as_before
-no_password_on_disk "a rolled back replace"
-
-echo "== failing new container"
-OPI_IN_IMAGE=$broken opi apply || fail "apply failed"
-wait_state rolled-back 200
-same_as_before
-
-# --- the network lock, on the deployment's own network and table ---------------------------------------------
-systemctl stop opi-honeygain
-retry 20 stopped || fail "stopping the supervisor left the container running"
-table || fail "stopping the supervisor removed the table"
 
 sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
 # netns NAME HOSTIF HOSTADDR NSADDR PREFIX
@@ -324,8 +242,6 @@ for p in 8443 53; do
 	socat "UDP4-RECVFROM:$p,bind=$wan_host,fork" 'SYSTEM:echo ok' >/dev/null 2>&1 &
 done
 socat "TCP4-LISTEN:8444,bind=0.0.0.0,fork,reuseaddr" 'SYSTEM:echo ok' >/dev/null 2>&1 &
-sysctl -qw net.ipv6.conf.$net_bridge.disable_ipv6=0
-socat "TCP6-LISTEN:8444,fork,reuseaddr,ipv6only=1" 'SYSTEM:echo ok' >/dev/null 2>&1 &
 dns_server() { # PIDFILE ADDR...
 	local f=$1 a args=()
 	for a in "${@:2}"; do args+=(--listen-address="$a"); done
@@ -335,14 +251,6 @@ dns_server() { # PIDFILE ADDR...
 dns_server "$work/adguard.pid" "$dns1" "$dns2"
 dns_server "$work/resolver.pid" "$resolver" "$doh" "${private[0]}"
 
-docker run -d --name probe --network "$net_name" --dns "$dns1" --dns "$dns2" \
-	--sysctl net.ipv6.conf.all.disable_ipv6=0 "$busybox" sleep 1800 >/dev/null
-docker run -d --name other "$busybox" sleep 1800 >/dev/null
-probe_pid=$(inspect probe '{{.State.Pid}}')
-other_pid=$(inspect other '{{.State.Pid}}')
-# the runner's own tools, inside each source's network namespace
-hg() { nsenter -t "$probe_pid" -n "$@"; }
-other() { nsenter -t "$other_pid" -n "$@"; }
 host() { "$@"; }
 lan() { ip netns exec lan "$@"; }
 
@@ -359,6 +267,132 @@ reaches() { # SOURCE tcp|udp|dns|dnst ADDR PORT
 }
 passes() { reaches "$@" || fail "$1 cannot reach $3 ($2 ${4-})"; }
 blocked() { ! reaches "$@" || fail "$1 reaches $3 ($2 ${4-})"; }
+
+echo "== the deployment of infrastructure-tools"
+# the commands of bash-scripts/init-honeygain.sh, with the stand-in as sudtanj/honeygain:latest
+docker tag "$repo:good" sudtanj/honeygain:latest
+docker network create --driver bridge --subnet "$old_subnet" -o com.docker.network.bridge.name="$old_bridge" "$old_name" >/dev/null
+{
+	echo '#!/bin/sh'
+	echo 'set -e'
+	echo 'C=HONEYGAIN-DNS'
+	echo 'iptables -N "$C" 2>/dev/null || iptables -F "$C"'
+	for d in "$dns1" "$dns_old"; do
+		for p in udp tcp; do
+			echo "iptables -A \"\$C\" -d $d -p $p --dport 53 -j RETURN"
+			echo "iptables -A \"\$C\" -d $d -p $p --dport 853 -j RETURN"
+		done
+	done
+	for p in udp tcp; do
+		echo "iptables -A \"\$C\" -p $p --dport 53 -j DROP"
+		echo "iptables -A \"\$C\" -p $p --dport 853 -j DROP"
+	done
+	echo 'iptables -N DOCKER-USER 2>/dev/null || true'
+	echo "iptables -C DOCKER-USER -s $old_subnet -j \"\$C\" 2>/dev/null || iptables -I DOCKER-USER 1 -s $old_subnet -j \"\$C\""
+} >/usr/local/sbin/honeygain-dns-lock
+chmod 755 /usr/local/sbin/honeygain-dns-lock
+printf '%s\n' '[Unit]' 'After=docker.service' 'Requires=docker.service' 'PartOf=docker.service' '' '[Service]' \
+	'Type=oneshot' 'RemainAfterExit=yes' 'ExecStart=/usr/local/sbin/honeygain-dns-lock' '' '[Install]' \
+	'WantedBy=docker.service' >/etc/systemd/system/honeygain-dns-lock.service
+systemctl daemon-reload
+systemctl enable --now honeygain-dns-lock >/dev/null 2>&1
+docker run -d --name honeygain --restart unless-stopped --hostname ci-base-abc123 --network "$old_name" \
+	--dns "$dns1" --dns "$dns_old" --label honeygain.config=ci-old-sum -v honeygain-data:/home/nonroot \
+	--read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=8m --cpus 0.25 --cpu-shares 256 --memory 64m \
+	--memory-swap 64m --oom-score-adj 500 --pids-limit 64 --cap-drop ALL --security-opt no-new-privileges \
+	sudtanj/honeygain:latest -tou-accept -email "$email" -pass "$password" -device ci-base-abc123 >/dev/null
+old_id=$(inspect honeygain '{{.Id}}')
+
+old_is_back() {
+	[[ $(inspect honeygain '{{.Id}}') == "$old_id" ]] || fail "the old container is not back"
+	supervised takeover-rollback
+	[[ $(inspect honeygain '{{join .HostConfig.Dns " "}}') == "$dns1 $dns_old" ]] || fail "its DNS pair changed"
+	[[ $(nets) == "$old_name " ]] || fail "the old container is on '$(nets)'"
+	! docker network inspect "$net_name" >/dev/null 2>&1 || fail "an empty $net_name is left"
+	iptables -C DOCKER-USER -s "$old_subnet" -j HONEYGAIN-DNS 2>/dev/null || fail "the old lock is gone"
+	absent honeygain-previous || fail "honeygain-previous is left"
+}
+
+echo "== takeover without a confirmation"
+apply_and_wait takeover
+wait_state rolled-back 200
+old_is_back
+
+echo "== the old deployment, back on $old_name, is still behind the lock"
+docker run -d --name ctl "$busybox" sleep 300 >/dev/null
+ctl_pid=$(inspect ctl '{{.State.Pid}}')
+old_pid=$(inspect honeygain '{{.State.Pid}}')
+ctl() { nsenter -t "$ctl_pid" -n "$@"; }
+restored() { nsenter -t "$old_pid" -n "$@"; }
+for row in "tcp ${private[0]} 443" "udp $doh 443" "tcp $public 25" "tcp $ts_if 8443"; do
+	read -r proto a port <<<"$row"
+	passes ctl "$proto" "$a" "$port"
+	blocked restored "$proto" "$a" "$port"
+done
+passes restored tcp "$public" 443
+docker rm -f ctl >/dev/null
+disarmed takeover-rollback
+no_password_on_disk "a rolled back takeover"
+rc=0
+opi status || rc=$?
+((rc == 11)) || fail "status after a rollback exits $rc, expected 11"
+
+echo "== takeover and confirm"
+apply_and_wait takeover
+confirm_change
+supervised takeover
+[[ $(nets) == "$net_name " ]] || fail "a confirmed takeover left the container on '$(nets)'"
+! docker network inspect "$old_name" >/dev/null 2>&1 || fail "the old network is left"
+! ip link show "$old_bridge" >/dev/null 2>&1 || fail "the old bridge is left"
+[[ $(inspect honeygain '{{join .HostConfig.Dns " "}}') == "$dns1 $dns2" ]] || fail "the new DNS pair is not in use"
+! iptables -S HONEYGAIN-DNS >/dev/null 2>&1 || fail "the old chain is left"
+[[ ! -e /usr/local/sbin/honeygain-dns-lock && ! -e /etc/systemd/system/honeygain-dns-lock.service ]] ||
+	fail "the old lock script or unit is left"
+absent honeygain-previous || fail "honeygain-previous is left"
+no_password_on_disk "a confirmed takeover"
+opi check || fail "check failed"
+[[ $out == *'change none'* && $out == *'health running restarts 0 oom no lock present'* ]] || fail "check after takeover"
+[[ $out =~ usage\ memory-mib\ [0-9]+\ cpu-percent\ [0-9]+\.[0-9]{2}\ over-seconds\ [0-9]+ ]] || fail "no usage numbers"
+
+echo "== converged"
+before=$(inspect honeygain '{{.Id}} {{.State.StartedAt}}')
+opi apply || fail "second apply failed"
+[[ $out == *'change none'* ]] || fail "a converged host was not reported as such"
+[[ $(inspect honeygain '{{.Id}} {{.State.StartedAt}}') == "$before" ]] || fail "a converged apply restarted the container"
+
+same_as_before() {
+	[[ $(inspect honeygain '{{.Id}}') == "$prev_id" ]] || fail "the previous container is not back"
+	supervised replace-rollback
+	absent honeygain-previous || fail "honeygain-previous is left"
+}
+prev_id=$(inspect honeygain '{{.Id}}')
+
+echo "== replace without a confirmation"
+OPI_IN_HONEYGAIN_PASSWORD=ci-other-password apply_and_wait replace
+wait_state rolled-back 200
+same_as_before
+no_password_on_disk "a rolled back replace"
+
+echo "== failing new container"
+OPI_IN_IMAGE=$broken opi apply || fail "apply failed"
+wait_state rolled-back 200
+same_as_before
+
+# --- the network lock, on the deployment's own network and table ---------------------------------------------
+systemctl stop opi-honeygain
+retry 20 stopped || fail "stopping the supervisor left the container running"
+table || fail "stopping the supervisor removed the table"
+
+sysctl -qw net.ipv6.conf.$net_bridge.disable_ipv6=0
+socat "TCP6-LISTEN:8444,fork,reuseaddr,ipv6only=1" 'SYSTEM:echo ok' >/dev/null 2>&1 &
+docker run -d --name probe --network "$net_name" --dns "$dns1" --dns "$dns2" \
+	--sysctl net.ipv6.conf.all.disable_ipv6=0 "$busybox" sleep 1800 >/dev/null
+docker run -d --name other "$busybox" sleep 1800 >/dev/null
+probe_pid=$(inspect probe '{{.State.Pid}}')
+other_pid=$(inspect other '{{.State.Pid}}')
+# the runner's own tools, inside each source's network namespace
+hg() { nsenter -t "$probe_pid" -n "$@"; }
+other() { nsenter -t "$other_pid" -n "$@"; }
 
 ll=$(ip -6 -o addr show dev "$net_bridge" scope link | awk '{print $4; exit}')
 ll=${ll%/*}
@@ -400,7 +434,7 @@ shout() {
 }
 
 echo "== without the lock every target answers (the control for what follows)"
-nft delete table inet opi_honeygain
+nft delete table inet opi_earn
 # the old deployment's chain is gone by now, so nothing else stands between the probe and the targets
 for row in "${denied[@]}" "${allowed[@]}"; do
 	read -r proto a port <<<"$row"
@@ -411,8 +445,8 @@ shout
 (($(counted multicast) > 0 && $(counted broadcast) > 0)) || fail "multicast or broadcast never arrives, even unlocked"
 
 echo "== with the lock"
-bash "$sd/run.sh" lock || fail "run.sh lock failed"
-table || fail "run.sh lock loaded no table"
+bash "$earn/lock.sh" load || fail "lock.sh load failed"
+table || fail "lock.sh load loaded no table"
 for row in "${denied[@]}"; do
 	read -r proto a port <<<"$row"
 	blocked hg "$proto" "$a" "$port"
@@ -453,11 +487,46 @@ for src in host other lan; do
 	done
 done
 
-# --- containers on the network must not reach each other ------------------------------------------------------
-# Room for that case: the plan is moving to one network for all bandwidth apps. It goes here, with a second
-# container on "$net_name" next to probe.
-
-docker rm -f probe other >/dev/null
+# --- containers on the shared network cannot reach each other (AC-039) --------------------------------------
+# run_peer NAME NETWORK: a container that answers on 9000
+run_peer() {
+	docker run -d --name "$1" --network "$2" "$busybox" sleep 1800 >/dev/null
+	local pid
+	pid=$(inspect "$1" '{{.State.Pid}}')
+	nsenter -t "$pid" -n socat TCP4-LISTEN:9000,fork,reuseaddr 'SYSTEM:echo ok' >/dev/null 2>&1 &
+	nsenter -t "$pid" -n socat UDP4-RECVFROM:9000,fork 'SYSTEM:echo ok' >/dev/null 2>&1 &
+}
+addr() { inspect "$1" '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}'; }
+meets() { # SOURCE ADDR WHAT
+	retry 3 tcp "$1" "$2" 9000 && udp "$1" "$2" 9000 && "$1" ping -c1 -W2 "$2" >/dev/null 2>&1 ||
+		fail "$1 cannot reach $2 $3"
+}
+apart() { # SOURCE ADDR WHAT
+	! tcp "$1" "$2" 9000 || fail "$1 connects to $2 by TCP $3"
+	! udp "$1" "$2" 9000 || fail "$1 reaches $2 by UDP $3"
+	! "$1" ping -c1 -W2 "$2" >/dev/null 2>&1 || fail "$1 pings $2 $3"
+}
+echo "== two containers on $net_name"
+docker network create hg-ctl >/dev/null
+run_peer peer "$net_name"
+run_peer ctl-b hg-ctl
+docker run -d --name ctl-a --network hg-ctl "$busybox" sleep 1800 >/dev/null
+ctl_pid=$(inspect ctl-a '{{.State.Pid}}')
+peer_ip=$(addr peer)
+meets ctl "$(addr ctl-b)" "on a control network, under the lock"
+[[ $(</proc/sys/net/bridge/bridge-nf-call-iptables) == 1 ]] || fail "bridged packets skip the IP hooks"
+apart hg "$peer_ip" "with both settings"
+nft delete table inet opi_earn
+apart hg "$peer_ip" "with Docker's icc setting alone"
+# DOCKER-USER runs before Docker's own drop, so this takes Docker's setting out of the way
+iptables -I DOCKER-USER -i "$net_bridge" -o "$net_bridge" -j ACCEPT
+retry 5 tcp hg "$peer_ip" 9000 || fail "the probe fails with neither setting, so the blocks prove nothing"
+meets hg "$peer_ip" "with neither setting"
+bash "$earn/lock.sh" load || fail "lock.sh load failed"
+apart hg "$peer_ip" "with the lock alone"
+iptables -D DOCKER-USER -i "$net_bridge" -o "$net_bridge" -j ACCEPT
+docker rm -f probe other peer ctl-a ctl-b >/dev/null
+docker network rm hg-ctl >/dev/null
 
 # --- boot, Docker restart and a lock that fails (AC-026) ------------------------------------------------------
 start() {
@@ -466,7 +535,7 @@ start() {
 }
 echo "== Docker restarts with no table, as after a boot"
 systemctl stop opi-honeygain
-nft delete table inet opi_honeygain
+nft delete table inet opi_earn
 stdbuf -oL nft monitor new tables 2>/dev/null | while IFS= read -r l; do
 	printf '%s %s\n' "$(date +%s%N)" "$l"
 done >"$work/monitor" &
@@ -474,30 +543,30 @@ sleep 1
 systemctl restart docker
 retry 60 running || fail "the container did not come back after a Docker restart"
 sleep 1
-loaded=$(awk '/opi_honeygain/ {print $1; exit}' "$work/monitor")
+loaded=$(awk '/opi_earn/ {print $1; exit}' "$work/monitor")
 [[ -n $loaded ]] || fail "the monitor saw no table being added"
 started=$(date -d "$(inspect honeygain '{{.State.StartedAt}}')" +%s%N)
 ((loaded < started)) || fail "the container started before its lock was loaded"
 
 echo "== a lock that cannot load"
-cp -p "$sd/lock.nft" "$work/lock.nft"
+cp -p "$earn/lock.nft" "$work/lock.nft"
 systemctl stop opi-honeygain
-nft delete table inet opi_honeygain
-echo 'not a ruleset' >"$sd/lock.nft"
+nft delete table inet opi_earn
+echo 'not a ruleset' >"$earn/lock.nft"
 systemctl start opi-honeygain >/dev/null 2>&1 || true
 sleep 10
 stopped || fail "the container started although the lock cannot load"
 systemctl is-active --quiet docker || fail "a lock error stopped Docker"
-cp -p "$work/lock.nft" "$sd/lock.nft"
+cp -p "$work/lock.nft" "$earn/lock.nft"
 systemctl stop opi-honeygain
 start "after repairing lock.nft"
-echo 'not a ruleset' >"$sd/lock.nft"
-nft delete table inet opi_honeygain
+echo 'not a ruleset' >"$earn/lock.nft"
+nft delete table inet opi_earn
 retry 10 stopped || fail "a running container stays up with no table and a broken lock"
 sleep 65
 stopped || fail "the restart started the container although the lock cannot load"
 systemctl is-active --quiet docker || fail "a lock error stopped Docker"
-cp -p "$work/lock.nft" "$sd/lock.nft"
+cp -p "$work/lock.nft" "$earn/lock.nft"
 
 echo "== a second network"
 systemctl stop opi-honeygain
@@ -505,6 +574,21 @@ start "before the second network"
 docker network connect bridge honeygain
 retry 75 stopped || fail "the container keeps running on a second network"
 docker network disconnect bridge honeygain
+
+echo "== an unknown container on the shared network"
+systemctl stop opi-honeygain
+start "before the unknown container"
+# created and never started: a stopped member counts too
+docker create --name intruder --network "$net_name" "$busybox" sleep 1800 >/dev/null
+retry 75 stopped || fail "the container keeps running beside an unknown member"
+systemctl restart opi-honeygain >/dev/null 2>&1 || true
+sleep 15
+stopped || fail "the container starts while an unknown member is attached"
+! absent intruder || fail "the unknown container was removed"
+docker rm -f intruder >/dev/null
+systemctl stop opi-honeygain
+systemctl reset-failed opi-honeygain 2>/dev/null || true
+start "once the unknown container is gone"
 
 echo "== the ruleset is flushed"
 systemctl stop opi-honeygain

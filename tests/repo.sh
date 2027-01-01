@@ -973,8 +973,8 @@ scan_workflow() {
 		if [[ $line == *scripts/opi/tailscale.sh* && $name != "$ots_wf_path" ]] && ! { ((is_ci)) && [[ $job == opi-apply ]]; }; then
 			add "$name:$n" ots-script "only $ots_wf_path and the opi-apply job may name scripts/opi/tailscale.sh"
 		fi
-		if [[ $line == *scripts/opi/honeygain.sh* && $name != .github/workflows/opi-honeygain.yml ]] && ! { ((is_ci)) && [[ $job == honeygain-apply ]]; }; then
-			add "$name:$n" ohg-script "only opi-honeygain.yml and the honeygain-apply job may name scripts/opi/honeygain.sh"
+		if [[ $line == *scripts/opi/@(honeygain|earn-net).sh* && $name != .github/workflows/opi-honeygain.yml ]] && ! { ((is_ci)) && [[ $job == honeygain-apply ]]; }; then
+			add "$name:$n" ohg-script "only opi-honeygain.yml and the honeygain-apply job may name scripts/opi/honeygain.sh and earn-net.sh"
 		fi
 		if [[ $name == "$ots_wf_path" ]] && { ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; }; then
 			[[ $line == *'${{'* ]] && add "$name:$n" ots-run-expr "no \${{ }} inside a run: block; inputs.mode comes through env:"
@@ -1500,10 +1500,10 @@ if [[ -f $constitution ]]; then
 	ctext=$(<"$constitution")
 	[[ $ctext == *'opi-apply'* ]] ||
 		msgs+=("FAIL $constitution: [constitution] must name the container-less exception for job opi-apply (022 FR-023)")
-	for f in '**Version**: 2.4.0' 'tailscale-versions.yml' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
+	for f in '**Version**: 2.7.0' 'scripts/opi/earn-net.sh' 'tests/golden/earn-net.sh' 'tailscale-versions.yml' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
 		'.github/workflows/opi-health.yml' 'tests/golden/opi-health.yml' 'Loki' '.github/workflows/opi-tailscale.yml' \
 		'tests/golden/opi-tailscale.yml'; do
-		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 2.4.0 amendment must mention: $f (021 FR-013, FR-014; 022 S3, S5, S6)")
+		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 2.7.0 constitution must mention: $f (021 FR-013, FR-014; 022 S3, S5, S6; 023 S3)")
 	done
 fi
 [[ $(<.specify/templates/plan-template.md) == *'Only the CI secrets Principle II names'* ]] ||
@@ -1539,6 +1539,9 @@ check_golden_script scripts/opi/health.sh tests/golden/health.sh
 [[ -f $ots_wf_path ]] || msgs+=("FAIL $ots_wf_path: [ots-workflow] the deploy workflow does not exist yet (022 S6)")
 check_golden_files .github/workflows/opi-tailscale.yml tests/golden/opi-tailscale.yml
 check_golden_script scripts/opi/tailscale.sh tests/golden/tailscale.sh
+# 023 S3: the Honeygain script and the shared network script sent ahead of it
+check_golden_script scripts/opi/honeygain.sh tests/golden/honeygain.sh
+check_golden_script scripts/opi/earn-net.sh tests/golden/earn-net.sh
 check_ots_pin scripts/opi/tailscale.image
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
@@ -4674,6 +4677,8 @@ for l in 'walk_tailnet .github scripts actions' 'check_golden_files .github/work
 	'check_golden_script scripts/opi/health.sh tests/golden/health.sh' \
 	'check_golden_files .github/workflows/opi-tailscale.yml tests/golden/opi-tailscale.yml' \
 	'check_golden_script scripts/opi/tailscale.sh tests/golden/tailscale.sh' \
+	'check_golden_script scripts/opi/honeygain.sh tests/golden/honeygain.sh' \
+	'check_golden_script scripts/opi/earn-net.sh tests/golden/earn-net.sh' \
 	'check_ots_pin scripts/opi/tailscale.image'; do
 	[[ $opi_real == *$'\n'"$l"$'\n'* ]] || opi_fail "[guard] the real run is missing the line: $l"
 done
@@ -4831,6 +4836,8 @@ hmut "honeygain-apply runs the other harness" opi-run "tests/integration/honeyga
 hmut "honeygain-apply ignores the harness result" opi-run "tests/integration/honeygain-apply.sh" "tests/integration/honeygain-apply.sh || true"
 scan_as "the honeygain script named in another job of ci.yml" "$ci_workflow" ohg-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/honeygain.sh; for t in tests/*.sh; do'}"
 scan_as "the honeygain script named in another workflow" .github/workflows/other.yml ohg-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/honeygain.sh; for t in tests/*.sh; do'}"
+scan_as "the network script named in another job of ci.yml" "$ci_workflow" ohg-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/earn-net.sh; for t in tests/*.sh; do'}"
+scan_as "the network script named in another workflow" .github/workflows/other.yml ohg-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/earn-net.sh; for t in tests/*.sh; do'}"
 
 # only the two reviewed workflows may name the tailnet switch
 clear_state

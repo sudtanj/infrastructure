@@ -1,17 +1,22 @@
 #!/usr/bin/bash
-# Stub tests of scripts/opi/honeygain.sh (specs/023-opi-honeygain, step S3; AC-007 to 021, 026, 031, 032).
+# Stub tests of scripts/opi/honeygain.sh on the shared network of scripts/opi/earn-net.sh (specs/023-opi-honeygain,
+# step S3; AC-007 to 021, 026, 031, 032, 039 to 042).
 # Bash builtins only: every device command is an io_* function, replaced here by a fake Pi kept in one file.
 # The real network lock (AC-022 to 027, 036) is tests/integration/honeygain-apply.sh.
 # Run: bash tests/opi-honeygain.sh
 #
-# INTERFACE the script must provide
-#   file      scripts/opi/honeygain.sh, mode 644. Top level holds definitions and constants and, last,
+# INTERFACE the scripts must provide
+#   files     scripts/opi/earn-net.sh then scripts/opi/honeygain.sh, mode 644, sent concatenated on stdin of
+#             bash -s. earn-net.sh only defines things. honeygain.sh ends with
 #             `if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then main "$@" </dev/null; fi`
-#   main      check | apply | status | confirm CHANGE_ID, and for the units change | rollback | lock | supervise
+#   lock.sh   $EARN_DIR/lock.sh, generated from earn-net.sh: defines earn_lock load|members and ends with
+#             `[[ ${BASH_SOURCE[0]} != "$0" ]] || earn_lock "$@"`. It holds all it needs; load reads lock.nft,
+#             adds the uplinks, loads it and writes the table listing to /run/opi-earn.list.
+#   main      check | apply | status | confirm CHANGE_ID, and for the units change | rollback | supervise
 #   inputs    OPI_IN_HONEYGAIN_EMAIL, OPI_IN_HONEYGAIN_PASSWORD, OPI_IN_HONEYGAIN_DEVICE (apply only),
 #             OPI_IN_IMAGE (check and apply). confirm, status and the units get no input.
-#   globals   STATE_DIR=/var/lib/honeygain-deploy UNIT_DIR=/etc/systemd/system LOCK_FILE=/run/opi-tailscale.lock
-#             image_re confirm_secs=300
+#   globals   STATE_DIR=/var/lib/honeygain-deploy EARN_DIR=/var/lib/opi-earn UNIT_DIR=/etc/systemd/system
+#             LOCK_FILE=/run/opi-tailscale.lock image_re confirm_secs=300
 #   function  cpu_percent USAGE_USEC SECONDS prints the percentage of one core with two decimals
 #   output and exit codes: plan.md "Script"
 #
@@ -30,10 +35,14 @@
 #     io_ctr_start NAME, io_ctr_stop NAME, io_ctr_rm NAME, io_ctr_rename OLD NEW
 #     io_ctr_wait NAME SECONDS     0 as soon as NAME is not running, 1 if it still runs after SECONDS. The
 #                                  supervisor's only clock: it counts these waits, not SECONDS or date.
-#     io_net_inspect NAME          lines "subnet X", "bridge Y", "ipv6 true|false", "member NAME"; 1 if absent
+#     io_net_inspect NAME          lines "subnet X", "bridge Y", "ipv6 true|false", "icc true|false"; 1 if absent
+#     io_net_members NAME          every attached container, stopped ones too, one per line
+#     io_ctr_ports NAME, io_ctr_caps NAME (added capabilities; empty when none), io_ctr_privileged NAME
+#     io_br_netfilter check|load   check changes nothing
+#     io_earn_lock load|members    runs the installed $EARN_DIR/lock.sh
 #     io_net_create ARGS..., io_net_rm NAME
 #     io_nft_check (ruleset on stdin, nft -c), io_nft_load (ruleset on stdin, nft -f), io_nft_delete
-#     io_nft_list                  the inet opi_honeygain table; 1 when absent, 2 when nft itself fails
+#     io_nft_list                  the inet opi_earn table; 1 when absent, 2 when nft itself fails
 #     io_route_dev ADDR (ip route get), io_uplinks (interfaces with a default route, one per line)
 #     io_cpu_usage PID (usage_usec of the cgroup), io_cgroup_mem PID (bytes), io_proc_age PID (seconds)
 #     io_iptables ARGS..., io_old_lock (runs the lock script of infrastructure-tools)
@@ -45,10 +54,10 @@ cd "${0%/*}/.." || exit 1
 root=$PWD
 
 script=$root/scripts/opi/honeygain.sh
-if [[ ! -f $script ]]; then
-	echo "FAIL opi-honeygain: scripts/opi/honeygain.sh does not exist yet (023 S3)"
-	exit 1
-fi
+earn=$root/scripts/opi/earn-net.sh
+for x in "$earn" "$script"; do
+	[[ -f $x ]] || { echo "FAIL opi-honeygain: ${x#"$root/"} does not exist yet (023 S3)"; exit 1; }
+done
 dir=${TMPDIR:-/tmp}
 [[ -d $dir && -w $dir ]] || dir=$root
 id=opihg.$$
@@ -57,9 +66,12 @@ log=$dir/$id.log
 stubs=$dir/$id.stubs
 outf=$dir/$id.out
 trap 'command -v rm >/dev/null && rm -f "$dir/$id".*' EXIT
+# the two files concatenated, as they arrive on the Pi
+printf '%s\n' "$(<"$earn")" "$(<"$script")" >"$dir/$id.both"
+script=$dir/$id.both
 # private addresses are built from fragments, as tests/public.sh does
 # the network apply creates or joins; renaming it is a change to this line
-net_name=honeygain-net net_bridge=br-honeygain net_cidr="10"".213.53.0/29"
+net_name=earn-net net_bridge=br-earn net_cidr="10"".213.54.0/27"
 # what infrastructure-tools left behind, whatever the script's network is called
 old_name=honeygain-net old_bridge=br-honeygain old_subnet="10"".213.53.0/29"
 
@@ -131,6 +143,11 @@ seq_next() {
 	save
 }
 has_ctr() { [[ -n ${W[c.$1.state]-} ]]; }
+app_ctr() {
+	local k
+	for k in "${!W[@]}"; do [[ $k != c.*.state ]] || return 0; done
+	return 1
+}
 
 io_arch() { rec io_arch; out "${W[arch]}"; }
 io_hostname() { rec io_hostname; out "${W[hostname]}"; }
@@ -184,6 +201,7 @@ io_docker_create() {
 	seq_next
 	printf -v a 'c%063d' "${W[seq]}"
 	W[c.$name.state]=created W[c.$name.id]=$a W[c.$name.image]=$image W[c.$name.restart]=$restart
+	[[ $net != "$net_name" || -n ${W[net.$net.subnet]-} ]] || return 125
 	W[c.$name.net]=$net W[c.$name.nets]=$net W[c.$name.dns]=$dns W[c.$name.spec]=$spec W[c.$name.args]=$args
 	done_step
 }
@@ -278,10 +296,17 @@ happen() {
 		netmode) W[c.honeygain.net]=bridge W[c.honeygain.nets]=bridge ;;
 		dns) W[c.honeygain.dns]=192.0.2.53 ;;
 		ctrid) W[c.honeygain.id]=sentinel-other-id ;;
-		bridge) W[net.bridge]=br-other ;;
-		ipv6) W[net.ipv6]=true ;;
-		member) W[net.member]=sentinel-intruder ;;
+		bridge) W[net.$net_name.bridge]=br-other ;;
+		ipv6) W[net.$net_name.ipv6]=true ;;
+		icc) W[net.$net_name.icc]=true ;;
+		member) W[net.$net_name.extra]=sentinel-intruder ;;
+		port) W[c.honeygain.ports]=8080/tcp ;;
+		cap) W[c.honeygain.caps]=NET_RAW ;;
+		priv) W[c.honeygain.priv]=true ;;
 		uplink) W[uplinks]="end0 wwan0" ;;
+		tablechange) W[table]+=" tampered" ;;
+		# another app's supervisor reloaded the lock: table and saved listing change together
+		reload) W[table]+=" reloaded" W[f:/run/opi-earn.list]=${W[table]} ;;
 		exit) W[c.honeygain.state]=exited ;;
 		oom) W[c.honeygain.state]=exited W[c.honeygain.oom]=true ;;
 		esac
@@ -306,30 +331,70 @@ io_sleep() {
 }
 io_net_inspect() {
 	rec io_net_inspect "$@"
-	[[ $1 == "$net_name" && -n ${W[net.subnet]-} ]] || return 1
-	printf 'subnet %s\nbridge %s\nipv6 %s\n' "${W[net.subnet]}" "${W[net.bridge]}" "${W[net.ipv6]}"
-	[[ -z ${W[net.member]-} ]] || printf 'member %s\n' "${W[net.member]}"
-	[[ ${W[c.honeygain.state]-} != running ]] || printf 'member honeygain\n'
+	[[ -n ${W[net.$1.subnet]-} ]] || return 1
+	printf 'subnet %s\nbridge %s\nipv6 %s\nicc %s\n' "${W[net.$1.subnet]}" "${W[net.$1.bridge]}" "${W[net.$1.ipv6]}" \
+		"${W[net.$1.icc]}"
+}
+io_net_members() {
+	rec io_net_members "$@"
+	[[ -n ${W[net.$1.subnet]-} ]] || return 1
+	local k n
+	for k in "${!W[@]}"; do
+		[[ $k == c.*.nets && " ${W[$k]} " == *" $1 "* ]] || continue
+		n=${k#c.}
+		printf '%s\n' "${n%.nets}"
+	done
+	[[ -z ${W[net.$1.extra]-} ]] || printf '%s\n' "${W[net.$1.extra]}"
 }
 io_net_create() {
 	step io_net_create "$@" || return 1
-	[[ -z ${W[net.subnet]-} ]] || return 1
-	local s= b=
+	local s= b= icc=true name=${*: -1}
+	[[ -z ${W[net.$name.subnet]-} ]] || return 1
 	while (($#)); do
 		case $1 in
 		--subnet) s=$2; shift ;;
 		com.docker.network.bridge.name=*) b=${1#*=} ;;
+		com.docker.network.bridge.enable_icc=false) icc=false ;;
 		esac
 		shift
 	done
-	W[net.subnet]=$s W[net.bridge]=$b W[net.ipv6]=false
+	W[net.$name.subnet]=$s W[net.$name.bridge]=$b W[net.$name.ipv6]=false W[net.$name.icc]=$icc
 	done_step
 }
 io_net_rm() {
 	step io_net_rm "$@" || return 1
-	unset 'W[net.subnet]' 'W[net.bridge]' 'W[net.ipv6]'
+	local k
+	for k in "${!W[@]}"; do [[ $k != c.*.nets || " ${W[$k]} " != *" $1 "* ]] || return 1; done
+	[[ -n ${W[net.$1.subnet]-} && -z ${W[net.$1.extra]-} ]] || return 1
+	unset "W[net.$1.subnet]" "W[net.$1.bridge]" "W[net.$1.ipv6]" "W[net.$1.icc]"
 	done_step
 }
+io_ctr_ports() { rec io_ctr_ports "$@"; ctr_field "$1" ports; }
+io_ctr_caps() { rec io_ctr_caps "$@"; ctr_field "$1" caps; }
+io_ctr_privileged() { rec io_ctr_privileged "$@"; has_ctr "$1" && out "${W[c.$1.priv]:-false}"; }
+io_br_netfilter() {
+	if [[ $1 == check ]]; then
+		rec io_br_netfilter "$@"
+		[[ -z ${W[nobr]-} ]]
+		return
+	fi
+	step io_br_netfilter "$@" || return 1
+	[[ -z ${W[nobr]-}${W[brfail]-} ]] || return 1
+	done_step
+}
+# run_lock load|members: the installed lock.sh in a process of its own, with none of the test's copy of the scripts
+# (its stderr is the journal of the unit, or /dev/null under main, never the CI log)
+run_lock() {
+	local rc
+	[[ -v W[f:$earn_dir/lock.sh] ]] || return 1
+	fdata "$earn_dir/lock.sh" >"$WORLD.locksh.$BASHPID"
+	save
+	PATH='' "$BASH" -c 'source "$1"; source "$2"; earn_lock "$3"' _ "$WORLD.locksh.$BASHPID" "$STUBS" "$1" >>"$WORLD.units" 2>/dev/null
+	rc=$?
+	load
+	return "$rc"
+}
+io_earn_lock() { rec io_earn_lock "$@"; run_lock "$1"; }
 io_nft_check() {
 	local r
 	r=$(</dev/stdin)
@@ -355,7 +420,7 @@ io_nft_list() {
 io_nft_delete() {
 	step io_nft_delete || return 1
 	local k
-	for k in "${!W[@]}"; do [[ $k != c.*.state ]] || W[bare_delete]=1; done
+	! app_ctr || W[bare_delete]=1
 	unset 'W[table]'
 	done_step
 }
@@ -374,7 +439,7 @@ run_unit() {
 	save
 	(
 		unset ${!OPI_IN_@}
-		MODE=$mode PATH='' "$BASH" -c 'source "$1"; source "$2"; shift 2; main "$@" </dev/null' _ "$SCRIPT" "$STUBS" "$mode"
+		MODE=$mode PATH='' exec "$BASH" -c 'source "$1"; source "$2"; shift 2; main "$@" </dev/null' _ "$SCRIPT" "$STUBS" "$mode"
 	) >>"$WORLD.units" 2>&1
 	rc=$?
 	load
@@ -384,16 +449,16 @@ start_unit() {
 	case $1 in
 	opi-honeygain.service)
 		[[ -n ${W[f:$(unit_path "$1")]-} ]] || return 1
-		run_unit lock || return 1
+		MODE=lock run_lock load || return 1
 		local rc=0
 		ONESHOT=1 run_unit supervise || rc=$?
 		if ((rc == 99)) && [[ -z ${W[nostay]-} ]]; then W[active:$1]=1; else unset "W[active:$1]"; fi
 		save
 		return 0
 		;;
-	opi-honeygain-lock.service)
+	opi-earn-lock.service)
 		[[ -n ${W[f:$(unit_path "$1")]-} ]] || return 1
-		run_unit lock || return 1
+		MODE=lock run_lock load || return 1
 		;;
 	opi-honeygain-rollback.timer)
 		local u=${W[f:$(unit_path "$1")]-}
@@ -442,7 +507,7 @@ io_systemctl() {
 		case $verb in
 		start | restart) start_unit "$u" || return 1 ;;
 		stop) stop_unit "$u" ;;
-		reload) run_unit lock || return 1 ;;
+		reload) MODE=lock run_lock load || return 1 ;;
 		enable) W[enabled:$u]=1; [[ -z $now ]] || start_unit "$u" || return 1 ;;
 		disable) unset "W[enabled:$u]"; [[ -z $now ]] || stop_unit "$u" ;;
 		esac
@@ -493,6 +558,8 @@ io_rm() {
 	local p k
 	for p; do
 		[[ $p != -* ]] || continue
+		[[ $p != @("$earn_dir"|"$earn_dir/lock.sh"|"$earn_dir/lock.nft"|*/opi-earn-lock.service) ]] || ! app_ctr ||
+			W[bare_delete]=1
 		for k in "${!W[@]}"; do
 			[[ $k != [fmd]:"$p" && $k != [fmd]:"$p"/* ]] || unset 'W[$k]'
 		done
@@ -520,7 +587,8 @@ command_not_found_handle() {
 	return 127
 }
 EOF
-printf '%s\n' "net_name=$net_name net_bridge=$net_bridge" "$body" >"$stubs"
+earn_dir=/var/lib/opi-earn
+printf '%s\n' "net_name=$net_name net_bridge=$net_bridge earn_dir=$earn_dir" "$body" >"$stubs"
 
 # --- driving the script -----------------------------------------------------------------------------
 # sentinels: nothing with these values may be printed
@@ -545,7 +613,7 @@ old_unit=/etc/systemd/system/honeygain-dns-lock.service
 old_script=/usr/local/sbin/honeygain-dns-lock
 num='[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}'
 grammar="^opi-honeygain: (preflight pass"
-grammar+="|preflight fail (arch|tools|systemd|docker|cgroup|firewall-(base|fib|sets|ipopt)|disk|image|version|network|rollback-failed)"
+grammar+="|preflight fail (arch|tools|systemd|docker|cgroup|firewall-(base|fib|sets|ipopt|bridge)|disk|image|version|network|rollback-failed)"
 grammar+="|preflight fail input (HONEYGAIN_EMAIL|HONEYGAIN_PASSWORD|HONEYGAIN_DEVICE|IMAGE)"
 grammar+="|change (none|install|takeover|replace|repair)|note credentials-not-compared"
 grammar+="|version (deployed|target) ($num|unknown)"
@@ -588,7 +656,8 @@ old_pi() {
 		[c.honeygain.restart]=unless-stopped [c.honeygain.net]=$old_name [c.honeygain.nets]=$old_name
 		[c.honeygain.dns]="$dns1 $dns_old" [c.honeygain.cfg]=oldsum [c.honeygain.args]=$args
 		[c.honeygain.started]=t0 ["img:$img_legacy"]=1 ["imgver:$img_legacy"]=0.8.0
-		[net.subnet]=$old_subnet [net.bridge]=$old_bridge [net.ipv6]=false
+		["net.$old_name.subnet"]=$old_subnet ["net.$old_name.bridge"]=$old_bridge ["net.$old_name.ipv6"]=false
+		["net.$old_name.icc"]=true
 		["f:$old_script"]=old-lock-script ["f:$old_unit"]=old-lock-unit [enabled:honeygain-dns-lock.service]=1
 		[active:honeygain-dns-lock.service]=1)
 	save
@@ -606,10 +675,15 @@ run() {
 		check) export OPI_IN_IMAGE=${IN[IMAGE]-} ;;
 		apply) for k in "${!IN[@]}"; do export "OPI_IN_$k=${IN[$k]}"; done ;;
 		esac
-		WORLD=$world LOG=$log MODE=$mode SCRIPT=$script STUBS=$stubs PASSWORD_SENTINEL=$password \
-			EMAIL_SENTINEL=$email FAIL_AT=${FAIL_AT-} FAIL_HOW=${FAIL_HOW-} FAIL_MODE=${FAIL_MODE-} PATH=''
-		export WORLD LOG SCRIPT STUBS PASSWORD_SENTINEL EMAIL_SENTINEL FAIL_AT FAIL_HOW FAIL_MODE
-		MODE=$mode "$BASH" -c 'source "$1"; source "$2"; shift 2; main "$@" </dev/null' _ "$script" "$stubs" "$@"
+		export WORLD=$world LOG=$log SCRIPT=$script STUBS=$stubs PASSWORD_SENTINEL=$password EMAIL_SENTINEL=$email
+		export FAIL_AT=${FAIL_AT-} FAIL_HOW=${FAIL_HOW-} FAIL_MODE=${FAIL_MODE-} MODE=$mode
+		if [[ $mode == lock ]]; then
+			# opi-earn-lock.service: the installed lock.sh and nothing else
+			file "$earn_dir/lock.sh" >"$world.locksh"
+			PATH='' exec "$BASH" -c 'source "$1"; source "$2"; earn_lock load' _ "$world.locksh" "$stubs" 2>/dev/null
+		else
+			PATH='' exec "$BASH" -c 'source "$1"; source "$2"; shift 2; main "$@" </dev/null' _ "$script" "$stubs" "$@"
+		fi
 	) >"$outf" 2>&1; } 2>/dev/null
 	rc=$?
 	out=$(<"$outf")
@@ -635,7 +709,7 @@ check_invariants() {
 	[[ -z ${W[twice]-} ]] || bad "[$mode] two Honeygain containers ran at once"
 	[[ -z ${W[naked]-} ]] || bad "[$mode] a container was started with no lock loaded"
 	[[ -z ${W[unsupervised]-} ]] || bad "[$mode] a container was started by something other than the supervisor"
-	[[ -z ${W[bare_delete]-} ]] || bad "[$mode] the table was deleted while a Honeygain container existed"
+	[[ -z ${W[bare_delete]-} ]] || bad "[$mode] the lock or its table was removed while an app container existed"
 	[[ -z ${W[flock_in_unit]-} ]] || bad "[$mode] lock or supervise took the change flock"
 	[[ -z ${W[pwfile]-} ]] || bad "[$mode] the password was written to${W[pwfile]}"
 	[[ -z ${W[emailfile]-} ]] || bad "[$mode] the email was written to${W[emailfile]}"
@@ -673,7 +747,7 @@ boot() {
 	load
 	local k
 	for k in "${!W[@]}"; do
-		[[ $k != active:* && $k != deadline && $k != table && $k != pending ]] || unset 'W[$k]'
+		[[ $k != active:* && $k != deadline && $k != table && $k != pending && $k != [fm]:/run/* ]] || unset 'W[$k]'
 	done
 	for k in honeygain honeygain-previous honeygain-next; do
 		[[ -n ${W[c.$k.state]-} ]] || continue
@@ -683,7 +757,7 @@ boot() {
 			[[ ${W[c.$k.state]} != running ]] || W[c.$k.state]=exited
 		fi
 	done
-	local en_lock=${W[enabled:opi-honeygain-lock.service]-} en_boot=${W[enabled:opi-honeygain-boot.service]-}
+	local en_lock=${W[enabled:opi-earn-lock.service]-} en_boot=${W[enabled:opi-honeygain-boot.service]-}
 	local en_sup=${W[enabled:opi-honeygain.service]-}
 	save
 	[[ -z $en_lock ]] || lock_unit
@@ -709,7 +783,7 @@ idx() {
 	done <<<"$calls"
 	echo 0
 }
-mutating='^(io_(write|mkdir|rm|mv|cp|pull|rmi|docker_create|ctr_(stop|start|rm|rename|restart_set)|net_(create|rm)|nft_(load|delete)|iptables|old_lock)(\||$)|io_systemctl\|([^|]*\|)*(enable|disable|start|stop|restart|reload|daemon-reload)(\||$))'
+mutating='^(io_(write|br_netfilter\|load|earn_lock\|load|mkdir|rm|mv|cp|pull|rmi|docker_create|ctr_(stop|start|rm|rename|restart_set)|net_(create|rm)|nft_(load|delete)|iptables|old_lock)(\||$)|io_systemctl\|([^|]*\|)*(enable|disable|start|stop|restart|reload|daemon-reload)(\||$))'
 no_writes() {
 	local l
 	while IFS= read -r l; do
@@ -770,7 +844,9 @@ old_is_back() { # the infrastructure-tools container, now locked and supervised
 	[[ -n ${W[table]-} ]] || bad "no lock table"
 	[[ -n ${W[enabled:opi-honeygain.service]-} && -n ${W[active:opi-honeygain.service]-} ]] ||
 		bad "the supervisor does not guard it"
-	[[ -n ${W[enabled:opi-honeygain-lock.service]-} ]] || bad "the lock unit is not enabled"
+	[[ -n ${W[enabled:opi-earn-lock.service]-} && -v W[f:$earn_dir/lock.sh] ]] || bad "the lock unit or lock.sh is gone"
+	[[ ${W[c.honeygain.net]-} == "$old_name" && -n ${W[net.$old_name.subnet]-} ]] || bad "not on $old_name"
+	[[ -z ${W[net.$net_name.subnet]-} ]] || bad "an empty $net_name is left"
 	local mode
 	mode=$(file "$sd/mode")
 	[[ ${mode%$'\n'} == "restored $dns1 $dns_old" ]] || bad "mode is '$mode'"
@@ -782,6 +858,7 @@ own_is_back() { # OLD_ID OLD_IMAGE
 	[[ ${W[c.honeygain.id]-} == "$1" && ${W[c.honeygain.image]-} == "$2" && ${W[c.honeygain.state]-} == running ]] ||
 		bad "the previous container does not run"
 	[[ ${W[c.honeygain.restart]-} == no ]] || bad "restart policy ${W[c.honeygain.restart]-}"
+	[[ ${W[c.honeygain.net]-} == "$net_name" && -n ${W[net.$net_name.subnet]-} ]] || bad "not on $net_name"
 	[[ -n ${W[active:opi-honeygain.service]-} && -n ${W[table]-} ]] || bad "not supervised or not locked"
 	[[ $(file "$sd/mode") == own* ]] || bad "mode is '$(file "$sd/mode")'"
 	[[ -z ${W[c.honeygain-next.state]-}${W[c.honeygain-previous.state]-} ]] || bad "a second container is left"
@@ -791,8 +868,11 @@ nothing_left() {
 	[[ -z ${W[c.honeygain.state]-}${W[c.honeygain-next.state]-}${W[c.honeygain-previous.state]-} ]] ||
 		bad "a Honeygain container is left"
 	[[ -z ${W[table]-} ]] || bad "the table is left"
-	[[ -z ${W[net.subnet]-} ]] || bad "the network the change created is left"
-	[[ -z ${W[enabled:opi-honeygain.service]-}${W[enabled:opi-honeygain-lock.service]-} ]] || bad "a unit stays enabled"
+	[[ -z ${W[net.$net_name.subnet]-} ]] || bad "the network the change created is left"
+	local k
+	for k in "${!W[@]}"; do [[ $k != [fd]:"$earn_dir"* ]] || bad "${k#?:} is left"; done
+	[[ -z ${W[enabled:opi-honeygain.service]-}${W[enabled:opi-earn-lock.service]-} ]] || bad "a unit stays enabled"
+	[[ ! -v W[f:/etc/systemd/system/opi-earn-lock.service] ]] || bad "the lock unit file is left"
 	[[ ! -v W[f:$u.service] ]] || bad "the supervisor unit file is left"
 }
 
@@ -930,20 +1010,43 @@ firewall-base nft:base 1
 firewall-fib nft:fib 1
 firewall-sets nft:sets 1
 firewall-ipopt nft:ipopt 1
+firewall-bridge nobr 1
 disk free_docker 199
 disk free_lib 199
 disk free_docker garbage
 image noimage 1
 network route tailscale0
-network net.bridge br-other
-network net.ipv6 true
-network net.member sentinel-intruder
 EOF
-t "preflight network (another subnet)"
-all=""
+while IFS=' ' read -r key value; do
+	t "preflight network (old network, $key=$value)"
+	all=""
+	old_pi
+	put "net.$old_name.$key" "$value"
+	refused network
+done <<EOF
+subnet $other_subnet
+bridge br-other
+ipv6 true
+extra sentinel-intruder
+EOF
+while IFS=' ' read -r key value; do
+	t "preflight network ($net_name, $key=$value)"
+	all=""
+	empty_pi
+	deploy "$img"
+	put "net.$net_name.$key" "$value"
+	refused network
+done <<EOF
+subnet $other_subnet
+bridge br-other
+ipv6 true
+icc true
+extra sentinel-intruder
+EOF
+t "check asks about br_netfilter without loading it"
 old_pi
-put net.subnet "$other_subnet"
-refused network
+check
+[[ $calls == *'io_br_netfilter|check'* && $calls != *'io_br_netfilter|load'* ]] || bad "got: $(grep_calls io_br_netfilter)"
 for k in free_docker free_lib; do
 	t "200 MB on $k passes"
 	empty_pi
@@ -1020,7 +1123,8 @@ exits 0
 create=$(grep_calls 'io_docker_create|')
 create=${create%; }'|'
 net=$(grep_calls 'io_net_create|')
-[[ $net == *"|--subnet|$net_cidr|"* && $net == *"com.docker.network.bridge.name=$net_bridge|"* && $net == *"|$net_name; " ]] ||
+[[ $net == *"|--subnet|$net_cidr|"* && $net == *"com.docker.network.bridge.name=$net_bridge|"* &&
+	$net == *"com.docker.network.bridge.enable_icc=false|"* && $net == *"|$net_name; " ]] ||
 	bad "network created: $net"
 dev=$(load; printf '%s' "${W[c.honeygain-next.args]-}")
 [[ $dev =~ -device$'\n'("$device"-[0-9a-f]{6}) ]] || bad "no device argument"
@@ -1067,11 +1171,14 @@ for pi in empty_pi old_pi; do
 	says_like 'state changing change [0-9a-f]{16}'
 	load
 	[[ -n ${W[deadline]-} && -n ${W[enabled:opi-honeygain-boot.service]-} ]] || bad "timer and boot unit armed"
-	[[ -n ${W[enabled:opi-honeygain-lock.service]-} && -n ${W[active:opi-honeygain-change.service]-} ]] ||
+	[[ -n ${W[enabled:opi-earn-lock.service]-} && -n ${W[active:opi-honeygain-change.service]-} ]] ||
 		bad "lock unit enabled and change unit started"
 	[[ ${W[d:$sd]-} == 700 ]] || bad "$sd must be mode 700"
 	a=$(idx "io_pull|$img") b=$(idx "io_systemctl*$timer*") c=$(idx 'io_write|'"$sd"'/change/state*')
 	d=$(idx io_nft_load) e=$(idx 'io_docker_create*')
+	[[ $pi == empty_pi || -n $(get "net.$old_name.subnet") ]] || bad "$old_name is gone before the confirmation"
+	f=$(idx "io_net_create*")
+	((f > d && f < e)) || bad "network create at $f, lock $d, create $e"
 	((a > 0 && a < b && b < c && c < d && d < e)) ||
 		bad "order: pull $a, arm $b, changing $c, lock $d, create $e"
 	! [[ $calls == *'io_ctr_stop|honeygain'* ]] || bad "the SSH session stopped the running container"
@@ -1100,10 +1207,12 @@ for pi in empty_pi old_pi; do
 	[[ -z ${W[deadline]-} && -z ${W[enabled:opi-honeygain-boot.service]-} ]] || bad "confirm disarms"
 	[[ -z ${W[c.honeygain-previous.state]-}${W[c.honeygain-next.state]-} ]] || bad "previous container left"
 	[[ $(file "$sd/confirmed") == *"$hex_a"* ]] || bad "confirmed lacks the digest"
+	[[ $(get c.honeygain.net) == "$net_name" && -n $(get "net.$net_name.subnet") ]] || bad "not on $net_name"
 	if [[ $pi == old_pi ]]; then
 		[[ ! -v W[f:$old_script] && ! -v W[f:$old_unit] && -z ${W[enabled:honeygain-dns-lock.service]-} ]] ||
 			bad "the old lock unit or script is left"
 		[[ $calls == *'io_iptables|'*'-X'*'HONEYGAIN-DNS'* ]] || bad "the old chain is left: $(grep_calls io_iptables)"
+		[[ -z $(get "net.$old_name.subnet") ]] || bad "$old_name is left after a confirmed takeover"
 	fi
 	no_leak
 
@@ -1172,8 +1281,9 @@ while read -r what; do
 	before=${W[c.honeygain.id]}
 	case $what in
 	unit) unset "W[f:$u.service]" ;;
-	lockunit) unset "W[f:$u-lock.service]" ;;
-	lockfile) W[f:$sd/lock.nft]=other ;;
+	lockunit) unset "W[f:/etc/systemd/system/opi-earn-lock.service]" ;;
+	lockscript) unset "W[f:$earn_dir/lock.sh]" ;;
+	lockfile) W[f:$earn_dir/lock.nft]=other ;;
 	disabled) unset 'W[enabled:opi-honeygain.service]' ;;
 	esac
 	save
@@ -1193,6 +1303,7 @@ done <<'EOF'
 unit
 lockunit
 lockfile
+lockscript
 disabled
 EOF
 
@@ -1297,6 +1408,17 @@ apply
 tick 301
 is_state rolled-back
 nothing_left
+t "a first-install rollback keeps the network and the lock while a container is attached to it"
+all=""
+empty_pi
+apply
+put "net.$net_name.extra" sentinel-intruder
+rollback
+is_state rolled-back
+[[ $(count_running) == 0 && -z $(get c.honeygain.state)$(get c.honeygain-next.state) ]] || bad "a Honeygain container is left"
+[[ -n $(get "net.$net_name.subnet") && -n $(get table) && -n $(get enabled:opi-earn-lock.service) ]] ||
+	bad "the network or its lock was removed"
+no_leak
 t "a takeover rollback that runs twice ends the same"
 old_pi
 apply
@@ -1565,6 +1687,15 @@ put nftfail 1
 drop table
 lock_unit
 [[ $rc != 0 ]] || bad "lock succeeded"
+t "the lock loads br_netfilter, and fails without it"
+deployed
+drop table
+lock_unit
+exits 0
+[[ $calls == *'io_br_netfilter|load'* ]] || bad "br_netfilter was not loaded"
+put brfail 1
+lock_unit
+[[ $rc != 0 ]] || bad "lock succeeded without br_netfilter"
 t "supervise starts the container after verifying it, then watches it"
 deployed
 put c.honeygain.state exited
@@ -1573,7 +1704,7 @@ running honeygain || bad "not started"
 [[ $calls == *'io_ctr_wait|honeygain|5'* ]] || bad "waits: $(grep_calls io_ctr_wait)"
 a=$(idx 'io_ctr_id*') b=$(idx 'io_ctr_start*')
 ((a > 0 && a < b)) || bad "verify at $a, start at $b"
-for ev in droptable network netmode dns ctrid bridge ipv6 member; do
+for ev in droptable tablechange network netmode dns ctrid bridge ipv6 icc member port cap priv; do
 	t "supervise stops the container on $ev"
 	all=""
 	deployed
@@ -1581,10 +1712,10 @@ for ev in droptable network netmode dns ctrid bridge ipv6 member; do
 	supervise
 	[[ $(count_running) == 0 ]] || bad "still running after $ev"
 	[[ $rc != 0 && $rc != 99 ]] || bad "exit $rc: systemd would not restart a supervisor that stays"
-	[[ $ev == droptable || $all == *'opi-honeygain: warn config-mismatch'* ]] || bad "no warn config-mismatch"
+	[[ $ev == @(droptable|tablechange) || $all == *'opi-honeygain: warn config-mismatch'* ]] || bad "no warn config-mismatch"
 	no_leak
 done
-for ev in network netmode dns ctrid bridge ipv6 member; do
+for ev in network netmode dns ctrid bridge ipv6 icc member port cap priv; do
 	t "supervise refuses to start on $ev"
 	deployed
 	put c.honeygain.state exited
@@ -1593,13 +1724,62 @@ for ev in network netmode dns ctrid bridge ipv6 member; do
 	netmode) put c.honeygain.net bridge ;;
 	dns) put c.honeygain.dns "192.0.2.53" ;;
 	ctrid) put c.honeygain.id other ;;
-	bridge) put net.bridge br-other ;;
-	ipv6) put net.ipv6 true ;;
-	member) put net.member sentinel-intruder ;;
+	bridge) put "net.$net_name.bridge" br-other ;;
+	ipv6) put "net.$net_name.ipv6" true ;;
+	icc) put "net.$net_name.icc" true ;;
+	member) put "net.$net_name.extra" sentinel-intruder ;;
+	port) put c.honeygain.ports 8080/tcp ;;
+	cap) put c.honeygain.caps NET_RAW ;;
+	priv) put c.honeygain.priv true ;;
 	esac
 	supervise
 	[[ $(count_running) == 0 ]] || bad "started"
 done
+# --- the other members of the network (AC-040) ---------------------------------------------------------
+# previous FIELD VALUE: a stopped honeygain-previous on the network, as during a replace
+previous() {
+	deployed
+	load
+	W[c.honeygain-previous.state]=exited W[c.honeygain-previous.nets]=$net_name W[c.honeygain-previous.net]=$net_name
+	W[c.honeygain-previous.dns]="$dns1 $dns2" W[c.honeygain-previous.restart]=no
+	[[ -z ${1-} ]] || W[c.honeygain-previous.$1]=$2
+	save
+}
+t "a stopped previous container is a known member"
+previous
+supervise
+[[ $rc == 99 && $(count_running) == 1 ]] || bad "exit $rc: a known member tripped the check"
+while IFS=' ' read -r field value; do
+	t "another member with $field=$value stops Honeygain"
+	all=""
+	previous "$field" "$value"
+	supervise
+	[[ $(count_running) == 0 ]] || bad "Honeygain still runs"
+	[[ $all == *'opi-honeygain: warn config-mismatch'* ]] || bad "no warn config-mismatch"
+	[[ $(get c.honeygain-previous.state) == exited ]] || bad "the other container was touched"
+	no_leak
+done <<EOF
+dns 192.0.2.53
+nets $net_name bridge
+ports 8080/tcp
+caps NET_RAW
+priv true
+EOF
+t "on the old network only honeygain is allowed"
+old_pi
+apply
+change
+rollback
+put "net.$old_name.extra" sentinel-intruder
+put ticks 0
+supervise
+[[ $(count_running) == 0 ]] || bad "restored Honeygain runs beside an unknown container"
+t "a reload by another supervisor does not trip this one"
+deployed
+put ev:3 reload
+supervise
+[[ $rc == 99 && $(count_running) == 1 ]] || bad "exit $rc after a reload"
+
 t "the restored pair is accepted in restored mode, and only it"
 old_pi
 apply
@@ -1614,8 +1794,9 @@ t "a new uplink reloads the lock"
 deployed
 put ev:3 uplink
 supervise
-[[ $calls == *io_nft_load* ]] || bad "not reloaded"
+[[ $calls == *'io_earn_lock|load'* && $calls == *io_nft_load* ]] || bad "not reloaded: $(grep_calls io_earn_lock)"
 [[ $(get table) == *wwan0* ]] || bad "the new uplink is not in the table"
+[[ $rc == 99 && $(count_running) == 1 ]] || bad "exit $rc: the reload tripped the table check"
 t "no default route: no uplink is allowed out"
 deployed
 put uplinks ""
@@ -1649,11 +1830,12 @@ t "ruleset"
 empty_pi
 deploy "$img"
 rules=$(get table)
-for v in 'table inet opi_honeygain' 'delete table inet opi_honeygain' 'chain destinations' 'chain prerouting' \
-	'chain input' 'chain forward' "$net_bridge" 'priority raw' 'lsrr' 'ssrr' 'fib daddr type' 'tailscale0' \
+for v in 'table inet opi_earn' 'delete table inet opi_earn' 'set bridges' 'chain destinations' 'chain prerouting' \
+	'chain input' 'chain forward' br-earn br-honeygain 'priority raw' 'lsrr' 'ssrr' 'fib daddr type' 'tailscale0' \
 	'end0' 'flags interval' 'policy accept' "$dns1" "$dns2"; do
 	[[ $rules == *"$v"* ]] || bad "the ruleset lacks '$v'"
 done
+[[ $rules != *opi_honeygain* ]] || bad "a Honeygain table of its own"
 for v in 0.0.0.0/8 "10"".0.0.0/8" "172"".16.0.0/12" "192"".168.0.0/16" 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
 	192.0.0.0/24 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4; do
 	[[ $rules == *"$v"* ]] || bad "the ruleset does not drop $v"
@@ -1663,66 +1845,93 @@ for v in $doh; do
 	[[ $norm == *" $v "* ]] || bad "doh4 lacks $v"
 done
 [[ $rules != *"$dns_old"* ]] || bad "the ruleset allows the old secondary resolver"
-[[ $rules =~ input\ *\{[^\}]*"$net_bridge"[^\}]*drop ]] || bad "input does not drop the bridge"
+chain() { local r=${rules#*"chain $1"}; printf '%s' "${r%%chain *}"; }
+[[ $(chain input) == *'iifname @bridges drop'* ]] || bad "input does not drop the bridges"
+fwd=$(chain forward)
+for v in br-earn br-honeygain; do
+	[[ $fwd =~ iifname\ \"$v\"\ oifname\ \"$v\"\ drop ]] || bad "no drop between containers on $v"
+done
 dest=${rules#*chain destinations}
 dest=${dest%%chain *}
 a=${dest%%"$dns1"*} b=${dest%%@doh4*} c=${dest%%dport 25*}
 ((${#a} < ${#b} && ${#b} < ${#dest} && ${#c} < ${#dest})) || bad "order: AdGuard return, then doh4, then the rest"
 t "the lock file on disk matches what was loaded"
-[[ $(file "$sd/lock.nft") == *'table inet opi_honeygain'* ]] || bad "no lock.nft"
+[[ $(file "$earn_dir/lock.nft") == *'table inet opi_earn'* ]] || bad "no lock.nft"
+[[ $(file /run/opi-earn.list) == *opi_earn* ]] || bad "no saved table listing"
 
 # --- units, run.sh and what is on disk (AC-026, AC-032) ---------------------------------------------
 t "units"
 empty_pi
 apply
+ud=/etc/systemd/system
+lu=opi-earn-lock.service su=opi-honeygain.service
 has() { # UNIT LINE
 	local f
-	f=$(file "$u$1")
-	[[ $'\n'$f$'\n' == *$'\n'"$2"$'\n'* ]] || bad "opi-honeygain$1 lacks '$2'"
+	f=$(file "$ud/$1")
+	[[ $'\n'$f$'\n' == *$'\n'"$2"$'\n'* ]] || bad "$1 lacks '$2'"
 }
 word() { # UNIT KEY WORD
 	local f l
-	f=$(file "$u$1")
+	f=$(file "$ud/$1")
 	while IFS= read -r l; do
 		[[ $l != "$2="* || " ${l#*=} " != *" $3 "* ]] || return 0
 	done <<<"$f"
-	bad "opi-honeygain$1: $2 lacks $3"
+	bad "$1: $2 lacks $3"
 }
-has -lock.service Type=oneshot
-has -lock.service RemainAfterExit=yes
-word -lock.service Before docker.service
-word -lock.service Wants network-online.target
-word -lock.service After network-online.target
-word -lock.service WantedBy multi-user.target
-word -lock.service PartOf nftables.service
-word -lock.service ReloadPropagatedFrom nftables.service
-has -lock.service "ExecStart=/bin/bash $sd/run.sh lock"
-f=$(file "$u-lock.service")
+[[ ! -v W[f:$u-lock.service] ]] || bad "a Honeygain lock unit of its own"
+has $lu Type=oneshot
+has $lu RemainAfterExit=yes
+word $lu Before docker.service
+word $lu Wants network-online.target
+word $lu After network-online.target
+word $lu WantedBy multi-user.target
+word $lu PartOf nftables.service
+word $lu ReloadPropagatedFrom nftables.service
+has $lu "ExecStart=/bin/bash $earn_dir/lock.sh load"
+f=$(file "$ud/$lu")
 [[ $f != *Requires=* && $f != *RequiredBy=* ]] || bad "a lock error would stop Docker"
-for w in docker.service opi-honeygain-lock.service opi-honeygain-boot.service; do word .service After "$w"; done
-word .service Requires docker.service
-word .service PartOf docker.service
-word .service PartOf nftables.service
-word .service ReloadPropagatedFrom nftables.service
-word .service WantedBy multi-user.target
-word .service WantedBy docker.service
-has .service "ExecStartPre=/bin/bash $sd/run.sh lock"
-has .service "ExecStart=/bin/bash $sd/run.sh supervise"
-has .service "ExecReload=/bin/bash $sd/run.sh lock"
-has .service Restart=always
-has .service RestartSec=60
-has .service StartLimitIntervalSec=0
-[[ $(file "$u.service") =~ ExecStopPost=[^$'\n']*docker\ stop[^$'\n']*honeygain ]] || bad "no ExecStopPost docker stop"
-has -change.service RuntimeMaxSec=200
+for w in docker.service $lu opi-honeygain-boot.service; do word $su After "$w"; done
+word $su Requires docker.service
+word $su PartOf docker.service
+word $su PartOf nftables.service
+word $su ReloadPropagatedFrom nftables.service
+word $su WantedBy multi-user.target
+word $su WantedBy docker.service
+has $su "ExecStartPre=/bin/bash $earn_dir/lock.sh load"
+has $su "ExecStart=/bin/bash $sd/run.sh supervise"
+has $su "ExecReload=/bin/bash $earn_dir/lock.sh load"
+has $su Restart=always
+has $su RestartSec=60
+has $su StartLimitIntervalSec=0
+[[ $(file "$ud/$su") =~ ExecStopPost=[^$'\n']*docker\ stop[^$'\n']*honeygain ]] || bad "no ExecStopPost docker stop"
+has opi-honeygain-change.service RuntimeMaxSec=200
 [[ $(file "$u-change.service") == *"$sd/change/run.sh change"* || $(file "$u-change.service") == *"$sd/run.sh change"* ]] ||
 	bad "change unit runs no run.sh"
-has -rollback.timer OnActiveSec=300
-[[ $(file "$u-rollback.timer") != *OnCalendar* ]] || bad "the timer must be monotonic"
+has $timer OnActiveSec=300
+[[ $(file "$ud/$timer") != *OnCalendar* ]] || bad "the timer must be monotonic"
 [[ $(file "$u-rollback.service") == *run.sh\ rollback* ]] || bad "rollback unit"
 [[ $(file "$u-boot.service") == *run.sh\ rollback* && $(file "$u-boot.service") == *WantedBy=* ]] || bad "boot unit"
-[[ $calls == *'io_systemctl|enable|'*opi-honeygain-lock.service* ]] || bad "the lock unit is not enabled"
+[[ $calls == *'io_systemctl|enable|'*$lu* ]] || bad "the lock unit is not enabled"
 change
 [[ $calls == *'io_systemctl|'*'enable'*'opi-honeygain.service'* ]] || bad "systemctl enable of the supervisor"
+t "lock.sh parses, is mode 700 territory and holds no credential"
+load
+[[ ${W[d:$earn_dir]-} == 700 ]] || bad "$earn_dir must be mode 700"
+file "$earn_dir/lock.sh" >"$dir/$id.locksh"
+printf '\n' >>"$dir/$id.locksh"
+"$BASH" -n "$dir/$id.locksh" || bad "lock.sh does not parse"
+l=$(<"$dir/$id.locksh")
+[[ $l == *'earn_lock'* && $l != *"$password"* && $l != *"$email"* ]] || bad "lock.sh is not the network's script"
+t "the installed io_earn_lock runs the installed lock.sh"
+got=$(PATH='' "$BASH" -c 'source "$1"; declare -f io_earn_lock; printf "%s\n" "$EARN_DIR"' _ "$script" 2>&1)
+[[ $got == *lock.sh* && ${got##*$'\n'} == "$earn_dir" ]] || bad "got: $got"
+t "the network script defines things and does nothing else"
+got=$(PATH='' "$BASH" -c 'source "$1"' _ "$earn" 2>&1)
+[[ $? == 0 && -z $got ]] || bad "sourcing it printed: $got"
+t "both files on stdin of bash -s, as the workflow sends them, run main once"
+got=$(PATH='' "$BASH" -s -- status <"$script" 2>&1)
+rc=$?
+[[ $rc == 0 && $'\n'$got == *$'\n''opi-honeygain: state '* && $got != *$'state '*$'state '* ]] || bad "exit $rc: ${got//$'\n'/ | }"
 t "run.sh parses, and drives a change on its own, as the unit would"
 empty_pi
 apply
