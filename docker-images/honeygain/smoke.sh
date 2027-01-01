@@ -48,7 +48,7 @@ main() {
 	done
 
 	timeout 60 docker run --rm --network none --cap-drop ALL --read-only --security-opt no-new-privileges \
-		"$img" -tou-get >/dev/null || fail "the client did not start"
+		"$img" -tou-get >/dev/null 2>&1 || fail "the client did not start"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

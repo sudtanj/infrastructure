@@ -345,6 +345,16 @@ image_honeygain_rules() {
 		[[ $h == *"$w"* ]] || add "$name" hg-size "build-honeygain must check the arm64 size against the image's maxsize: $w"
 	done
 
+	local sb jn
+	for jn in "$b" "$h"; do
+		step_blocks "$jn"
+		for sb in "${STEPS[@]}"; do
+			[[ $sb == *'setup-buildx-action@'* ]] || continue
+			any_line "^[[:space:]]+driver-opts:[[:space:]]+image=(docker\\.io/)?moby/buildkit(:[A-Za-z0-9._-]+)?@sha256:$hex64([[:space:]]+#.*)?[[:space:]]*\$" "$sb" ||
+				add "$name" buildkit-pin "every setup-buildx-action step needs driver-opts: image=moby/buildkit@sha256:<digest>"
+		done
+	done
+
 	step_blocks "$h"
 	for s in "${STEPS[@]}"; do
 		((i++))
@@ -369,19 +379,37 @@ image_honeygain_rules() {
 	((${#code} - ${#all} == ${#h} - ${#rest})) || add "$name" qemu-job "only job build-honeygain may set up QEMU"
 
 	[[ $p =~ $re_hg_name ]] || add "$name" hg-names "publish must keep the name honeygain from images-honeygain only, and drop it from images"
+	local key id js push_id="" tag_step=""
+	[[ $b == *'failed: ${{ steps.'*'.outputs.failed }}'* ]] || add "$name" hg-failed "job build exposes the output failed"
 	step_blocks "$p"
 	for s in "${STEPS[@]}"; do
+		[[ $s != *'sha-${GITHUB_SHA::12}'* ]] || { [[ $s =~ [[:space:]]id:[[:space:]]+([A-Za-z0-9_-]+) ]] && push_id=${BASH_REMATCH[1]}; }
+		[[ $s != *ls-remote* ]] || tag_step=$s
 		if [[ $s == *'upload-artifact@'* && $s == *'name: honeygain-digest'* ]]; then
 			[[ $s == *'retention-days: 30'* && $s == *'runner.temp }}/honeygain-digest'* ]] && record=1
 		fi
 		[[ $s == *'download-artifact@'* ]] || continue
-		job="" want=""
-		any_line '^[[:space:]]+name:[[:space:]]+images[[:space:]]*$' "$s" && { job=build want=images; ((d_own++)); }
-		any_line '^[[:space:]]+name:[[:space:]]+images-honeygain[[:space:]]*$' "$s" && { job=build-honeygain want=images-honeygain; ((d_hg++)); }
-		if [[ -z $job || $s == *pattern:* || $s == *merge-multiple:* ]]; then
-			add "$name" hg-download "every download in publish names images or images-honeygain; a nameless one takes every artifact"
+		job="" want="" key=""
+		if [[ $s =~ artifact-ids:[[:space:]]+\$\{\{\ needs\.(build|build-honeygain)\.outputs\.([A-Za-z0-9_-]+)\ \}\} ]]; then
+			job=${BASH_REMATCH[1]} key=${BASH_REMATCH[2]}
+		fi
+		[[ $job != build ]] || { want=images; ((d_own++)); }
+		[[ $job != build-honeygain ]] || { want=images-honeygain; ((d_hg++)); }
+		if [[ -z $job || $s == *pattern:* || $s == *merge-multiple:* ]] || any_line '^          name:' "$s"; then
+			add "$name" hg-download "every download in publish takes artifact-ids from a build job output, never a name or pattern"
 			continue
 		fi
+		js=$b
+		[[ $job == build ]] || js=$h
+		id=""
+		[[ $js =~ $'\n'"      $key: \${{ steps."([A-Za-z0-9_-]+)".outputs.artifact-id }}" ]] && id=${BASH_REMATCH[1]}
+		local ub up=0
+		step_blocks "$js"
+		for ub in "${STEPS[@]}"; do
+			[[ -n $id && $ub == *'upload-artifact@'* && $ub == *"id: $id"$'\n'* && $ub == *"name: $want"$'\n'* ]] && up=1
+		done
+		((up)) ||
+			add "$name" hg-artifact-id "job $job output $key must be the artifact-id of the upload step of $want"
 		any_line "^[[:space:]]+path:[[:space:]]+\\\$\\{\\{ runner.temp \\}\\}/$want[[:space:]]*\$" "$s" ||
 			add "$name" hg-download "artifact $want goes into \$RUNNER_TEMP/$want"
 		cond=""
@@ -391,13 +419,23 @@ image_honeygain_rules() {
 		unwrap_expr "$cond"
 		[[ $REPLY == *"needs.$job.outputs.passed != ''"* && $REPLY == *"needs.$job.outputs.passed != '0'"* ]] ||
 			add "$name" hg-download-if "the download of $want runs only when job $job passed something"
+		if [[ $job == build-honeygain ]]; then
+			any_line '^[[:space:]]+continue-on-error:[[:space:]]+true[[:space:]]*$' "$s" ||
+				add "$name" hg-download-continue "the Honeygain download needs continue-on-error: true"
+		else
+			[[ $s != *continue-on-error* ]] || add "$name" hg-download-continue "the images download must fail the job"
+		fi
 	done
+	[[ -n $push_id && $tag_step == *"if: \${{ !cancelled() && steps.$push_id.outcome != 'skipped' }}"* ]] ||
+		add "$name" hg-tag-if "the extra-tags step needs if: \${{ !cancelled() && steps.<push step id>.outcome != 'skipped' }}"
+	[[ $p == *'scripts/ci/image-inputs.sh honeygain'* ]] ||
+		add "$name" hg-tags "publish takes the tags of honeygain from the checkout: scripts/ci/image-inputs.sh honeygain"
 	((d_own == 1 && d_hg == 1)) || add "$name" hg-download "publish downloads images and images-honeygain once each"
 	((record)) || add "$name" hg-record "publish uploads the artifact honeygain-digest, kept 30 days"
 	[[ $p == *'$RUNNER_TEMP/honeygain-digest'* ]] || add "$name" hg-record "publish writes the record to \$RUNNER_TEMP/honeygain-digest"
 }
 
-# constitution_rules NAME TEXT: the constitution carries the amendments up to 2.5.0.
+# constitution_rules NAME TEXT: the constitution carries the amendments up to 2.6.0.
 constitution_rules() {
 	local name=$1 text=$2 f two
 	[[ $text == *'opi-apply'* ]] ||
@@ -407,7 +445,9 @@ constitution_rules() {
 		'tests/golden/opi-tailscale.yml'; do
 		[[ $text == *"$f"* ]] || msgs+=("FAIL $name: [constitution] the 2.4.0 amendment must mention: $f (021 FR-013, FR-014; 022 S3, S5, S6)")
 	done
-	for f in '**Version**: 2.5.0' 'build-honeygain' 'setup-qemu-action' 'binfmt' 'opi-honeygain.yml' 'tests/golden/opi-honeygain.yml' \
+	[[ $text == *'**Version**: 2.6.0'* ]] ||
+		msgs+=("FAIL $name: [constitution] Version must be 2.6.0 (023 S2a)")
+	for f in 'build-honeygain' 'setup-qemu-action' 'binfmt' 'opi-honeygain.yml' 'tests/golden/opi-honeygain.yml' \
 		'scripts/opi/honeygain.sh' 'tests/golden/honeygain.sh' 'honeygain-versions.yml' 'honeygain-apply'; do
 		[[ $text == *"$f"* ]] || msgs+=("FAIL $name: [constitution] the 2.5.0 amendment must mention: $f (023 FR-020)")
 	done
@@ -470,7 +510,8 @@ image_publish_rules() {
 	any_line '(^|[^A-Za-z0-9_-])buildx[[:space:]]+build([[:space:]]|$)' "$text" && add "$name" image-publish-code "publish must not run buildx build"
 	rest=$text
 	while [[ $rest =~ scripts/[A-Za-z0-9_./-]+ ]]; do
-		[[ ${BASH_REMATCH[0]} == "$login_script" ]] || add "$name" image-publish-code "publish may run no repository script but $login_script, found ${BASH_REMATCH[0]}"
+		[[ ${BASH_REMATCH[0]} == "$login_script" || ${BASH_REMATCH[0]} == scripts/ci/image-inputs.sh ]] ||
+			add "$name" image-publish-code "publish may run no repository script but $login_script and image-inputs.sh (parses files only), found ${BASH_REMATCH[0]}"
 		rest=${rest#*"${BASH_REMATCH[0]}"}
 	done
 	for needle in 'actions/download-artifact@' 'ids.txt' 'docker load' '^[a-z0-9]+([_-][a-z0-9]+)*$' "$login_script \"\$DILU_RUNNER\"" \
@@ -563,12 +604,10 @@ scope_rules() {
 	[[ $text == *secrets.* ]] && add "$name" scope-secrets "the scope job reads no secrets. context"
 	[[ $text == *GH_TOKEN* ]] && add "$name" scope-token "the scope job has no GH_TOKEN"
 	[[ $text == *id-token* ]] && add "$name" id-token "no id-token permission is allowed"
-	# the pin file is a path in the inline list, not a script the job runs
-	[[ ${text//scripts\/opi\/tailscale.image/} == *scripts/* ]] && add "$name" scope-script "the scope job runs no repository script: the diff command and the allowed files stay inline"
+	[[ $text == *tailscale* ]] && add "$name" scope-text "Tailscale opens no bump pull request: the scope job names none of it (023 S2a)"
+	[[ $text == *scripts/* ]] && add "$name" scope-script "the scope job runs no repository script: the diff command and the allowed files stay inline"
 	for needle in 'fetch-depth: 0' 'persist-credentials: false' 'HEAD_REF: ${{ github.head_ref || github.ref_name }}' 'bot/feiyi-versions' \
-		'git diff --name-only --no-renames origin/main...HEAD' 'docker-images/feiyi/tags' 'docker-images/feiyi/versions.env' \
-		'bot/tailscale-version' 'docker-images/tailscale/versions.env' 'docker-images/tailscale/go.mod' 'docker-images/tailscale/go.sum' \
-		'docker-images/tailscale/tags' 'bot/tailscale-image' 'scripts/opi/tailscale.image'; do
+		'git diff --name-only --no-renames origin/main...HEAD' 'docker-images/feiyi/tags' 'docker-images/feiyi/versions.env'; do
 		[[ $text == *"$needle"* ]] || add "$name" scope-text "the scope job is missing: $needle"
 	done
 }
@@ -698,12 +737,12 @@ tv_wf_rules() {
 	while IFS= read -r p; do
 		[[ -n $p ]] || continue
 		((n++))
-		[[ $p == 'contents: write' || $p == 'pull-requests: write' || $p == 'actions: write' ]] || add "$name" tv-perms "unexpected job permission: $p"
+		[[ $p == 'contents: read' || $p == 'actions: write' ]] || add "$name" tv-perms "unexpected job permission: $p"
 	done <<<"$perms"
-	for p in 'contents: write' 'pull-requests: write' 'actions: write'; do
+	for p in 'contents: read' 'actions: write'; do
 		[[ $'\n'$perms == *$'\n'"$p"$'\n'* ]] || add "$name" tv-perms "job permissions must include $p"
 	done
-	((n == 3)) || add "$name" tv-perms "exactly three job permissions, found $n"
+	((n == 2)) || add "$name" tv-perms "exactly two job permissions, found $n"
 	((n_jobs == 1)) && [[ $code == *$'\n  check:\n'* ]] || add "$name" tv-job "one job, named check"
 	unwrap_expr "$jif"
 	[[ $REPLY == "github.ref == 'refs/heads/main'" ]] || add "$name" tv-if "job check needs exactly: if: github.ref == 'refs/heads/main'"
@@ -715,10 +754,10 @@ tv_wf_rules() {
 	# what the script gets in production
 	[[ $code == *'GH_TOKEN: ${{ github.token }}'* ]] || add "$name" tv-env-vars "the script step needs GH_TOKEN: \${{ github.token }}"
 	[[ $code == *'REPO: ${{ github.repository }}'* ]] || add "$name" tv-env-vars "the script step needs REPO: \${{ github.repository }}"
-	[[ $code == *' WORK: ${{ runner.temp }}'* ]] || add "$name" tv-env-vars "the script step needs WORK under \${{ runner.temp }}"
-	[[ $code == *'mkdir -p "$WORK"'* ]] || add "$name" tv-env-vars "WORK must be created before the script runs"
-	[[ $code == *'gh auth setup-git'* ]] || add "$name" tv-git-auth "git push needs gh auth setup-git (the checkout keeps no credential)"
-	[[ $code == *scripts/ci/tailscale-bump.sh* ]] || add "$name" tv-script "the job must run scripts/ci/tailscale-bump.sh"
+	for p in 'git push' 'git commit' 'pr create' 'auth setup-git' tailscale-bump; do
+		[[ $code != *"$p"* ]] || add "$name" tv-git-write "the daily check writes nothing to git: $p"
+	done
+	[[ $code == *'scripts/ci/image-update.sh tailscale'* ]] || add "$name" tv-script "the job must run scripts/ci/image-update.sh tailscale"
 	for p in 'pr merge' '--auto' '/merge' mergePullRequest enablePullRequestAutoMerge io_gh_pr_merge_auto 'git merge'; do
 		[[ $2 != *"$p"* ]] || add "$name" tv-merge "the bump workflow never merges: $p"
 	done
@@ -932,21 +971,6 @@ ots_rules() {
 		'          DILU_TAILNET_PASS_KEY: "1"' "$keys" '          OPI_MODE: ${{ inputs.mode }}' '        if: always()'; do
 		[[ $'\n'$text == *$'\n'"$v"$'\n'* ]] || add "$name" ots-launch "missing the line: $v"
 	done
-}
-
-# pin_rules PATH TEXT: the image line that the workflow sends to the Pi
-pin_rules() {
-	local t=${2%$'\n'}
-	[[ $t =~ ^docker\.io/sudtanj/tailscale:1\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]] ||
-		add "$1" ots-pin "one line: docker.io/sudtanj/tailscale:1.x.y@sha256:<64 hex>"
-}
-check_ots_pin() { # PATH
-	if [[ ! -f $1 ]]; then
-		add "$1" ots-pin "the pin does not exist"
-		return
-	fi
-	read_exact "$1"
-	pin_rules "$1" "$REPLY"
 }
 
 # --- spec 021: only the reviewed opi-health workflow may join the tailnet ------------------------------------
@@ -1633,11 +1657,15 @@ if [[ -f $feiyi_dir/.dockerignore ]]; then
 fi
 # --- 022 S3: the daily tailscale bump ------------------------------------------------------------------------
 [[ -f $tailscale_workflow ]] || msgs+=("FAIL $tailscale_workflow: [tv-workflow] the bump workflow does not exist yet (022 S3)")
-if [[ ! -f scripts/ci/tailscale-bump.sh ]]; then
-	msgs+=("FAIL scripts/ci/tailscale-bump.sh: [tailscale-script] the script does not exist yet (022 S3)")
-elif [[ ! -x scripts/ci/tailscale-bump.sh ]]; then
-	msgs+=("FAIL scripts/ci/tailscale-bump.sh: [exec-bit] the script must have mode 755")
-fi
+for f in scripts/ci/image-update.sh docker-images/tailscale/upstream.sh; do
+	if [[ ! -f $f ]]; then
+		msgs+=("FAIL $f: [tailscale-script] the script does not exist yet (023 S2a)")
+	elif [[ ! -x $f ]]; then
+		msgs+=("FAIL $f: [exec-bit] the script must have mode 755")
+	fi
+done
+[[ -f scripts/ci/upstream-lib.sh ]] || msgs+=("FAIL scripts/ci/upstream-lib.sh: [tailscale-script] the script does not exist yet (023 S2a)")
+[[ ! -e scripts/ci/tailscale-bump.sh ]] || msgs+=("FAIL scripts/ci/tailscale-bump.sh: [tailscale-script] the bump script is deleted (023 S2a)")
 # FR-012 and spec 021 FR-013, FR-014, FR-017: the constitution and the docs carry the amendments
 constitution=.specify/memory/constitution.md
 [[ ! -f $constitution ]] || constitution_rules "$constitution" "$(<"$constitution")"
@@ -1671,11 +1699,11 @@ shopt -u dotglob
 walk_tailnet .github scripts actions
 check_golden_files .github/workflows/opi-health.yml tests/golden/opi-health.yml
 check_golden_script scripts/opi/health.sh tests/golden/health.sh
-# 022 S6: the deploy workflow, the script it sends and the image it pins
+# 022 S6: the deploy workflow and the script it sends
 [[ -f $ots_wf_path ]] || msgs+=("FAIL $ots_wf_path: [ots-workflow] the deploy workflow does not exist yet (022 S6)")
 check_golden_files .github/workflows/opi-tailscale.yml tests/golden/opi-tailscale.yml
 check_golden_script scripts/opi/tailscale.sh tests/golden/tailscale.sh
-check_ots_pin scripts/opi/tailscale.image
+[[ ! -e scripts/opi/tailscale.image ]] || msgs+=("FAIL scripts/opi/tailscale.image: [ots-pin] no pin file: the workflow deploys current by digest (023 S2a)")
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
 	fail=1
@@ -2678,6 +2706,73 @@ ma_add '      - name: Log out and inspect anonymously' '      - name: Keep the H
           retention-days: 30
       - name: Log out and inspect anonymously'
 
+ma_add '      passed: ${{ steps.loop.outputs.passed }}
+    steps:' '      passed: ${{ steps.loop.outputs.passed }}
+      failed: ${{ steps.loop.outputs.failed }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:'
+ma_add '      - uses: actions/upload-artifact@'"$sha"' # v4
+        if: ${{ github.ref == '\''refs/heads/main'\'' && steps.loop.outputs.passed != '\''0'\'' }}
+        with:
+          name: images
+' '      - uses: actions/upload-artifact@'"$sha"' # v4
+        id: upload
+        if: ${{ github.ref == '\''refs/heads/main'\'' && steps.loop.outputs.passed != '\''0'\'' }}
+        with:
+          name: images
+'
+ma_add '      failed: ${{ steps.loop.outputs.failed }}
+    steps:
+      - uses: actions/checkout@'"$sha"' # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: docker/setup-qemu' '      failed: ${{ steps.loop.outputs.failed }}
+      artifact: ${{ steps.upload-hg.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@'"$sha"' # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: docker/setup-qemu'
+ma_add '      - uses: actions/upload-artifact@'"$sha"' # v4
+        if: ${{ github.ref == '\''refs/heads/main'\'' && steps.loop.outputs.passed != '\''0'\'' }}
+        with:
+          name: images-honeygain
+' '      - uses: actions/upload-artifact@'"$sha"' # v4
+        id: upload-hg
+        if: ${{ github.ref == '\''refs/heads/main'\'' && steps.loop.outputs.passed != '\''0'\'' }}
+        with:
+          name: images-honeygain
+'
+bk="      - uses: docker/setup-buildx-action@$sha # v4
+        with:
+          driver-opts: image=moby/buildkit:v0.1.0@sha256:$d1
+"
+ma_base=${ma_base//"      - uses: docker/setup-buildx-action@$sha # v4"$'\n'/"$bk"}
+ma_add '          name: images
+          path: ${{ runner.temp }}/images
+      - uses: actions/download-artifact' '          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/images
+      - uses: actions/download-artifact'
+ma_add '          name: images-honeygain
+          path: ${{ runner.temp }}/images-honeygain
+      - name: Merge' '          artifact-ids: ${{ needs.build-honeygain.outputs.artifact }}
+          path: ${{ runner.temp }}/images-honeygain
+        continue-on-error: true
+      - name: Merge'
+ma_add '      - name: Push and verify
+        run: |
+' '      - name: Push and verify
+        id: push
+        run: |
+          bash scripts/ci/image-inputs.sh honeygain >>"$RUNNER_TEMP/hg-inputs.txt"
+'
+ma_add '      - name: Push the extra tags
+        run: |' '      - name: Push the extra tags
+        if: ${{ !cancelled() && steps.push.outcome != '\''skipped'\'' }}
+        run: |'
+
 ma_run() { # text
 	img_run "$1"
 	image_multiarch_rules "$image_workflow" "$1"
@@ -2760,16 +2855,26 @@ mm "build-honeygain with the wrong artifact name" hg-text "name: images-honeygai
 mm "build-honeygain without the build args" hg-build '"${args[@]}" -t honeygain:smoke-arm64' "-t honeygain:smoke-arm64"
 mm "build-honeygain ignores maxsize" hg-size "maxsize" "size" all
 mm "publish merges without a name check" hg-names '= honeygain ]] && echo' '= x ]] && echo' all
-mm "publish downloads every artifact" hg-download "          name: images-honeygain
-          path: \${{ runner.temp }}/images-honeygain
-      - name: Merge" "          pattern: images*
-      - name: Merge"
+mm "publish downloads every artifact" hg-download "          artifact-ids: \${{ needs.build-honeygain.outputs.artifact }}" "          pattern: images*"
+mm "download by name" hg-download "artifact-ids: \${{ needs.build.outputs.artifact }}" "name: images"
+mm "artifact id of another step" hg-artifact-id "steps.upload.outputs.artifact-id" "steps.loop.outputs.artifact-id"
 mm "honeygain downloaded over the other images" hg-download "path: \${{ runner.temp }}/images-honeygain
-      - name: Merge" "path: \${{ runner.temp }}/images
-      - name: Merge"
+        continue" "path: \${{ runner.temp }}/images
+        continue"
 mm "unconditional download" hg-download-if "        if: \${{ needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0' }}
         with:" "        with:"
 mm "download guarded by the other job" hg-download-if "        if: \${{ needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}" "        if: \${{ needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0' }}"
+mm "honeygain download may not fail" hg-download-continue "
+        continue-on-error: true" ""
+mm "build without the failed output" hg-failed "      failed: \${{ steps.loop.outputs.failed }}
+      artifact: \${{ steps.upload.outputs" "      artifact: \${{ steps.upload.outputs"
+mm "buildkit unpinned" buildkit-pin "          driver-opts: image=moby/buildkit:v0.1.0@sha256:$d1
+" ""
+mm "buildkit by tag" buildkit-pin "moby/buildkit:v0.1.0@sha256:$d1" "moby/buildkit:v0.1.0"
+mm "tag step skipped after a failed push" hg-tag-if "        if: \${{ !cancelled() && steps.push.outcome != 'skipped' }}
+" ""
+mm "tag step runs without a push" hg-tag-if "steps.push.outcome != 'skipped'" "steps.push.outcome != 'x'"
+mm "honeygain tags from the artifact" hg-tags "bash scripts/ci/image-inputs.sh honeygain >>" "true >>"
 mm "no honeygain record" hg-record "name: honeygain-digest" "name: other-digest"
 mm "honeygain record kept one day" hg-record "          path: \${{ runner.temp }}/honeygain-digest
           retention-days: 30" "          path: \${{ runner.temp }}/honeygain-digest
@@ -2783,7 +2888,7 @@ opi-apply tailscale-versions.yml feiyi-versions.yml scope FR-021 bot/feiyi-versi
 tests/golden/opi-health.yml .github/workflows/opi-tailscale.yml tests/golden/opi-tailscale.yml build-honeygain
 setup-qemu-action binfmt opi-honeygain.yml tests/golden/opi-honeygain.yml scripts/opi/honeygain.sh
 tests/golden/honeygain.sh honeygain-versions.yml honeygain-apply
-**Version**: 2.5.0'
+**Version**: 2.6.0'
 con_bad() { # old new
 	local t=${con_good/"$1"/"$2"}
 	clear_state
@@ -2793,7 +2898,7 @@ con_bad() { # old new
 clear_state
 constitution_rules fixture "$con_good"
 ((${#msgs[@]} == 0)) || { echo "FAIL self-test: the good constitution should pass: ${msgs[*]}"; st_fail=1; }
-for w in 2.5.0 build-honeygain setup-qemu-action binfmt tests/golden/opi-honeygain.yml scripts/opi/honeygain.sh tests/golden/honeygain.sh \
+for w in 2.6.0 build-honeygain setup-qemu-action binfmt tests/golden/opi-honeygain.yml scripts/opi/honeygain.sh tests/golden/honeygain.sh \
 	honeygain-versions.yml honeygain-apply "The Honeygain password."; do
 	con_bad "$w" x
 done
@@ -2885,9 +2990,6 @@ IFS= read -r -d '' scope_job <<EOF
           [[ \$HEAD_REF == bot/feiyi-versions ]] || exit 0
           changed=\$(git diff --name-only --no-renames origin/main...HEAD)
           [[ \$changed == \$'docker-images/feiyi/tags\ndocker-images/feiyi/versions.env' ]]
-          bump='docker-images/tailscale/versions.env docker-images/tailscale/go.mod docker-images/tailscale/go.sum docker-images/tailscale/tags'
-          [[ \$HEAD_REF != bot/tailscale-version ]] || for f in \$changed; do [[ \$bump == *\$f* ]]; done
-          [[ \$HEAD_REF != bot/tailscale-image || \$changed == scripts/opi/tailscale.image ]]
 EOF
 scope_job+=$'\n'
 # 022 S5: the job opi-apply, the only other job of ci.yml without a container
@@ -3080,13 +3182,10 @@ cmut "scope with id-token" id-token "    permissions:
           fetch-depth: 0"
 cmut "ci.yml reads vars.FEIYI_AUTOMERGE (only the checker may)" vars "          HEAD_REF: \${{ github.head_ref || github.ref_name }}" "          HEAD_REF: \${{ vars.FEIYI_AUTOMERGE }}"
 
-# 022 S3: each tailscale branch of the scope job
-for x in bot/tailscale-version docker-images/tailscale/versions.env docker-images/tailscale/go.mod \
-	docker-images/tailscale/go.sum docker-images/tailscale/tags bot/tailscale-image scripts/opi/tailscale.image; do
-	cmut "scope without $x" scope-text "$x" "other"
-done
-cmut "scope runs a script next to the pin path" scope-script "          bump='" "          bash scripts/opi/tailscale.sh
-          bump='"
+# 023 S2a: no tailscale branch comes back, and no script runs
+cmut "scope knows a tailscale branch again" scope-text "bot/feiyi-versions ]] ||" "bot/feiyi-versions || \$HEAD_REF == bot/tailscale-version ]] ||"
+cmut "scope runs a script" scope-script "          [[ \$HEAD_REF == bot/feiyi-versions" "          bash scripts/opi/tailscale.sh
+          [[ \$HEAD_REF == bot/feiyi-versions"
 
 # --- 022 S3: the daily tailscale bump workflow ----------------------------------------------------------------
 IFS= read -r -d '' tv_base <<EOT
@@ -3109,25 +3208,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
       actions: write
     steps:
       - uses: actions/checkout@$sha # v7.0.1
         with:
           persist-credentials: false
-      - name: Let git push with the workflow token
-        env:
-          GH_TOKEN: \${{ github.token }}
-        run: gh auth setup-git
-      - name: Propose the bumps
+      - name: Dispatch a build when upstream changed
         env:
           GH_TOKEN: \${{ github.token }}
           REPO: \${{ github.repository }}
-          WORK: \${{ runner.temp }}/bump
         run: |
-          mkdir -p "\$WORK"
-          scripts/ci/tailscale-bump.sh
+          scripts/ci/image-update.sh tailscale
 EOT
 tv_run() {
 	clear_state
@@ -3172,7 +3264,9 @@ tvm "an extra job permission" tv-perms "      actions: write" "      actions: wr
       packages: write"
 tvm "no actions permission" tv-perms "      actions: write
 " ""
-tvm "contents read" tv-perms "contents: write" "contents: read"
+tvm "contents write" tv-perms "contents: read" "contents: write"
+tvm "pull requests" tv-perms "      actions: write" "      actions: write
+      pull-requests: write"
 tvm "a secret" tv-secrets "          REPO: \${{ github.repository }}" "          REPO: \${{ github.repository }}
           T: \${{ secrets.BWS_ACCESS_TOKEN }}"
 tvm "a container" tv-container "    timeout-minutes: 20" "    timeout-minutes: 20
@@ -3190,16 +3284,18 @@ tvm "a second job" tv-job "  check:" "  other:
   check:"
 tvm "another job name without a container" pin "  check:" "  bump:"
 tvm "no GH_TOKEN" tv-env-vars "          GH_TOKEN: \${{ github.token }}
-          REPO:" "          REPO:"$'\n'
+" ""
 tvm "no REPO" tv-env-vars "          REPO: \${{ github.repository }}
 " ""
-tvm "no WORK" tv-env-vars "          WORK: \${{ runner.temp }}/bump
-" ""
-tvm "no git auth" tv-git-auth "gh auth setup-git" "true"
-tvm "an expression in run" tv-run-expr 'mkdir -p "$WORK"' 'mkdir -p "$WORK" ${{ github.sha }}'
+tvm "a git push" tv-git-write "          scripts/ci/image-update.sh tailscale" "          scripts/ci/image-update.sh tailscale
+          git push"
+tvm "git auth" tv-git-write "          scripts/ci/image-update.sh tailscale" "          gh auth setup-git
+          scripts/ci/image-update.sh tailscale"
+tvm "another script" tv-script "image-update.sh tailscale" "image-update.sh honeygain"
+tvm "an expression in run" tv-run-expr 'image-update.sh tailscale' 'image-update.sh tailscale ${{ github.sha }}'
 tvm "continue-on-error" tv-continue "        run: |" "        continue-on-error: true
         run: |"
-tvm "a merge step" tv-merge "          scripts/ci/tailscale-bump.sh" "          scripts/ci/tailscale-bump.sh
+tvm "a merge step" tv-merge "          scripts/ci/image-update.sh tailscale" "          scripts/ci/image-update.sh tailscale
           gh pr merge 1 --auto"
 
 # --- the checker workflow (FR-006, D1) -------------------------------------------------------------------------
@@ -4959,8 +5055,7 @@ opi_real=${opi_self%%$'\n''jobs=${#dilu_digests[@]}'*}
 for l in 'walk_tailnet .github scripts actions' 'check_golden_files .github/workflows/opi-health.yml tests/golden/opi-health.yml' \
 	'check_golden_script scripts/opi/health.sh tests/golden/health.sh' \
 	'check_golden_files .github/workflows/opi-tailscale.yml tests/golden/opi-tailscale.yml' \
-	'check_golden_script scripts/opi/tailscale.sh tests/golden/tailscale.sh' \
-	'check_ots_pin scripts/opi/tailscale.image'; do
+	'check_golden_script scripts/opi/tailscale.sh tests/golden/tailscale.sh'; do
 	[[ $opi_real == *$'\n'"$l"$'\n'* ]] || opi_fail "[guard] the real run is missing the line: $l"
 done
 
@@ -5111,29 +5206,6 @@ check_golden_files README.md CLAUDE.md
 [[ "$(joined)" == *README.md*CLAUDE.md* ]] || opi_fail "[golden] must name the two files compared"
 
 
-# the pin
-pinfix() { # NAME TAG TEXT
-	clear_state
-	pin_rules pin "$3"
-	opi_expect "$1" "$2"
-}
-pin=docker.io/sudtanj/tailscale:1.106.7@sha256:$d1
-pinfix "a pin line" "" "$pin"$'\n'
-pinfix "a pin without a final newline" "" "$pin"
-pinfix "an empty pin" ots-pin ""
-pinfix "a tag without a digest" ots-pin "${pin%@*}"
-pinfix "a digest without a tag" ots-pin "${pin/:1.106.7/}"
-pinfix "another repository" ots-pin "${pin/sudtanj/other}"
-pinfix "version 2" ots-pin "${pin/:1./:2.}"
-pinfix "latest" ots-pin "${pin/1.106.7/latest}"
-pinfix "a short digest" ots-pin "${pin%a}"
-pinfix "two pins" ots-pin "$pin"$'\n'"$pin"$'\n'
-pinfix "a blank second line" ots-pin "$pin"$'\n\n'
-pinfix "CRLF" ots-pin "$pin"$'\r\n'
-pinfix "a comment" ots-pin "# pin"$'\n'"$pin"$'\n'
-clear_state
-check_ots_pin no-such-file
-opi_expect "no pin file" ots-pin
 # opi END
 
 ((st_fail)) && fail=1

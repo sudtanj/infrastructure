@@ -169,7 +169,7 @@ A new Honeygain release is built and published the same day. The owner's next `a
 | AC-032 | WHEN a change reaches any terminal state, and on boot, THE SYSTEM SHALL delete every copy of the password it wrote outside Docker's own record of a kept container | Stub |
 | AC-033 | WHEN upstream has a newer `x.y.z` version than `current`, re-pushes that version, a base image digest changes or there is no `current`, THE SYSTEM SHALL start the image build from `main`; otherwise do nothing. It SHALL never commit, push to git or open a pull request | Stub |
 | AC-034 | WHEN `check` or `apply` runs, THE SYSTEM SHALL resolve `current` to a version and digest once, before contacting the Pi, deploy that digest and print only that version and digest; WHEN it cannot resolve them, end red | Stub |
-| AC-035 | WHEN upstream is unreachable, returns an unreadable or older version, or lacks arm64 or amd64 in the index of any input image, THE SYSTEM SHALL push nothing; an unreachable or unreadable answer SHALL end the run red | Stub |
+| AC-035 | WHEN upstream is unreachable, returns an unreadable version, or lacks arm64 or amd64 in the index of any input image, THE SYSTEM SHALL push nothing; an unreachable or unreadable answer SHALL end the run red. An older upstream version SHALL never replace a newer one: Honeygain builds nothing, and Tailscale keeps the `current` version and may rebuild it for a new base | Stub |
 | AC-036 | WHEN `apply` runs in CI against a stand-in image with real Docker, systemd and firewall, THE SYSTEM SHALL pass install, takeover of the old script's deployment, confirmation, missed confirmation and failing container | CI |
 
 ### Live

@@ -132,5 +132,46 @@ else
 	fi
 fi
 
+# security L4: the closed client's own output, stderr too, never reaches the public log. The real main runs with
+# every tool faked; only docker run says something.
+if declare -F main >/dev/null; then
+	# smoke_run STATUS: REPLY is what main prints when the client exits STATUS, RRC main's status
+	smoke_run() {
+		REPLY=$(
+			run_status=$1
+			docker() {
+				case "$1 ${2-}" in
+				"image inspect")
+					if [[ $* == *Config.User* ]]; then echo 65532:65532; else echo "${pin[HONEYGAIN_VERSION]}"; fi
+					;;
+				create\ *) echo cid ;;
+				run\ *)
+					echo out-sentinel
+					echo err-sentinel >&2
+					return "$run_status"
+					;;
+				esac
+			}
+			mktemp() { echo "${TMPDIR:-/tmp}"; }
+			timeout() { shift; "$@"; }
+			wc() { echo 1; }
+			gzip() { :; }
+			tar() { echo 'drwxr-xr-x 0/0 0 1970-01-01 00:00 usr/'; }
+			grep() { return 1; }
+			rm() { :; }
+			# the export goes into the scratch folder, which need not exist
+			set -uo pipefail
+			main sentinel-image 2>&1
+		)
+		RRC=$?
+	}
+	smoke_run 0
+	[[ $REPLY != *out-sentinel* ]] || bad AC-004 "the client's stdout reaches the log"
+	[[ $REPLY != *err-sentinel* ]] || bad AC-004 "the client's stderr reaches the log (security L4)"
+	smoke_run 1
+	[[ $RRC != 0 && $REPLY == *"did not start"* ]] || bad AC-004 "a client that fails must fail the smoke test (exit $RRC): $REPLY"
+	[[ $REPLY != *err-sentinel* ]] || bad AC-004 "the stderr of a failing client reaches the log (security L4)"
+fi
+
 ((fail)) || echo "ok honeygain-image"
 exit "$fail"
