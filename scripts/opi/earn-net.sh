@@ -17,12 +17,12 @@ OLD_SUBNET=10.213.53.0/29
 EARN_DNS='94.140.14.15 94.140.15.16'
 EARN_APPS=(honeygain)
 EARN_PRIVATE='0.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
-	192.0.0.0/24, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4'
+192.0.0.0/24, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4'
 EARN_DOH='1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2, 1.1.1.3, 1.0.0.3, 8.8.8.8, 8.8.4.4, 9.9.9.9, 149.112.112.112,
-	9.9.9.10, 149.112.112.10, 9.9.9.11, 149.112.112.11, 208.67.222.222, 208.67.220.220, 208.67.222.123,
-	208.67.220.123, 94.140.14.14, 94.140.15.15, 94.140.14.140, 94.140.14.141, 185.228.168.9, 185.228.169.9,
-	185.228.168.168, 185.228.169.168, 45.90.28.0/24, 45.90.30.0/24, 194.242.2.0/24, 76.76.2.0/24, 76.76.10.0/24,
-	185.222.222.222, 45.11.45.11, 223.5.5.5, 223.6.6.6, 1.12.12.12, 120.53.53.53, 77.88.8.8, 77.88.8.1'
+9.9.9.10, 149.112.112.10, 9.9.9.11, 149.112.112.11, 208.67.222.222, 208.67.220.220, 208.67.222.123,
+208.67.220.123, 94.140.14.14, 94.140.15.15, 94.140.14.140, 94.140.14.141, 185.228.168.9, 185.228.169.9,
+185.228.168.168, 185.228.169.168, 45.90.28.0/24, 45.90.30.0/24, 194.242.2.0/24, 76.76.2.0/24, 76.76.10.0/24,
+185.222.222.222, 45.11.45.11, 223.5.5.5, 223.6.6.6, 1.12.12.12, 120.53.53.53, 77.88.8.8, 77.88.8.1'
 
 # --- device commands ----------------------------------------------------------------------------------------
 io_br_netfilter() {
@@ -267,11 +267,12 @@ earn_remove() {
 }
 # earn_preflight: the kernel features the lock needs; prints the code of the first one missing
 earn_preflight() {
-	local head='table inet opi_probe { chain c { type filter hook prerouting priority raw;'
-	io_nft_check <<<"$head } }" || { echo firewall-base; return 1; }
-	io_nft_check <<<"$head fib daddr type local drop; } }" || { echo firewall-fib; return 1; }
-	io_nft_check <<<'table inet opi_probe { set s { type ipv4_addr; flags interval; elements = { 192.0.2.0/24 }; } }' ||
+	# nft wants a line break after every inner block
+	local head=$'table inet opi_probe {\nchain c {\ntype filter hook prerouting priority raw;\n' tail=$'\n}\n}'
+	io_nft_check <<<"$head$tail" || { echo firewall-base; return 1; }
+	io_nft_check <<<"${head}fib daddr type local drop$tail" || { echo firewall-fib; return 1; }
+	io_nft_check <<<$'table inet opi_probe {\nset s {\ntype ipv4_addr\nflags interval\nelements = { 192.0.2.0/24 }\n}\n}' ||
 		{ echo firewall-sets; return 1; }
-	io_nft_check <<<"$head ip option lsrr exists drop; } }" || { echo firewall-ipopt; return 1; }
+	io_nft_check <<<"${head}ip option lsrr exists drop$tail" || { echo firewall-ipopt; return 1; }
 	io_br_netfilter check || { echo firewall-bridge; return 1; }
 }
