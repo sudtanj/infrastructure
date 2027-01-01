@@ -745,6 +745,7 @@ table_ok() {
 	now=$(io_nft_list) && [[ $now == "$(io_read "$EARN_LIST")" ]]
 }
 mismatch() {
+	{ io_ctr_netmode "$CTR"; io_ctr_networks "$CTR"; io_ctr_dns "$CTR"; echo "p=$(io_ctr_ports "$CTR") c=$(io_ctr_caps "$CTR") v=$(io_ctr_privileged "$CTR")"; io_ctr_id "$CTR"; io_read "$STATE_DIR/container.id"; echo; io_read "$STATE_DIR/mode"; echo; io_net_inspect "$EARN_NET"; io_net_members "$EARN_NET"; io_earn_lock members; echo "members=$?"; bash -x "$EARN_DIR/lock.sh" members 2>&1 | tail -30; } >&3 2>&1
 	warn config-mismatch
 	io_ctr_stop "$CTR"
 }
