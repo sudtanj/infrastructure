@@ -37,7 +37,11 @@ io_free_mb() {
 io_docker_ok() { timeout 30 docker info >/dev/null 2>&1; }
 io_docker_memlimit() { [[ $(timeout 30 docker info --format '{{.MemoryLimit}}' 2>/dev/null) == true ]]; }
 io_docker_root() { timeout 30 docker info --format '{{.DockerRootDir}}' 2>/dev/null; }
-io_manifest() { timeout 60 docker manifest inspect "$1" >/dev/null 2>&1; }
+# by digest alone: docker manifest looks a name with both a tag and a digest up as one string and finds nothing
+io_manifest() {
+	local repo=${1%@*}
+	timeout 60 docker manifest inspect "${repo%:*}@${1##*@}" >/dev/null 2>&1
+}
 io_pull() {
 	local i
 	for i in 1 2 3; do

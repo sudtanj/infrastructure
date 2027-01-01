@@ -49,7 +49,6 @@ script=$work/script.sh
 
 fail() {
 	echo "honeygain-apply: $*" >&2
-	{ echo diag; docker version -f "{{.Server.Version}}"; tail -c 600 /run/manifest.err; echo; docker manifest inspect --insecure "${img:-x}" 2>&1 | head -5; docker manifest inspect --insecure "${img%@*}" 2>&1 | head -5; docker manifest inspect --insecure "${repo}@${img##*@}" 2>&1 | head -5; } >&2
 	{
 		journalctl --no-pager -n 80 -u 'opi-honeygain*' -u 'opi-earn*'
 		docker ps -a
@@ -93,7 +92,10 @@ image_re='^localhost:5000/honeygain:[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}@sha256:[0
 confirm_secs=90
 io_arch() { echo aarch64; }
 # docker manifest does not try plain HTTP by itself, even on localhost
-io_manifest() { timeout 60 docker manifest inspect --insecure "$1" >/run/manifest.err 2>&1; }
+io_manifest() {
+	local r=${1%@*}
+	timeout 60 docker manifest inspect --insecure "${r%:*}@${1##*@}" >/dev/null 2>&1
+}
 # the harness veths stand for the default route; tailscale0 is listed so only its own rule can drop it
 io_uplinks() { printf '%s\n' hg-wan tailscale0; }
 EOF
