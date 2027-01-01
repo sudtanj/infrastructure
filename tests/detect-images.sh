@@ -338,6 +338,10 @@ t 023-AC-033 "PR, upstream-lib.sh edited: all images"
 PATHS=(scripts/ci/upstream-lib.sh)
 run pull_request "" ""
 ok "a b c"
+t 023-AC-033 "PR, feiyi-io.sh edited (upstream-lib.sh sources it): all images"
+PATHS=(scripts/ci/feiyi-io.sh)
+run pull_request "" ""
+ok "a b c"
 # 023 S1: image-inputs.sh sources feiyi-pins.sh, which holds the grammar of max-unpacked
 t 023-AC-005 "PR, feiyi-pins.sh edited: all images"
 PATHS=(scripts/ci/feiyi-pins.sh)

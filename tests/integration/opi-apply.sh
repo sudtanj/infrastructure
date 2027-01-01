@@ -92,9 +92,10 @@ for arch in amd64 arm64; do
 		fail "stub build for $arch failed"
 	docker push -q "$stub:$arch" >/dev/null || fail "stub push for $arch failed"
 	# as publish does: the daemon pushes Docker media types, and an index of those cannot carry an annotation
-	skopeo copy --quiet --format oci --src-tls-verify=false --dest-tls-verify=false "docker://$stub:$arch" "docker://$stub:$arch" ||
-		fail "the $arch manifest was not rewritten as OCI"
-	ref=$(docker buildx imagetools inspect "$stub:$arch" --format '{{.Manifest.Digest}}')
+	ref=$(docker image inspect -f '{{index .RepoDigests 0}}' "$stub:$arch")
+	skopeo copy --quiet --format oci --digestfile "$work/oci.digest" --src-tls-verify=false --dest-tls-verify=false \
+		"docker://$stub@${ref##*@}" "docker://$stub:$arch" || fail "the $arch manifest was not rewritten as OCI"
+	ref=$(<"$work/oci.digest")
 	children+=("$stub@$ref")
 done
 docker buildx imagetools create --annotation index:org.opencontainers.image.version=1.2.3 -t "$stub:sha" "${children[@]}" ||

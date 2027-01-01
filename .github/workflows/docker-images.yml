@@ -263,10 +263,15 @@ jobs:
           done <<<"$inputs"
       - name: Load the images and check their IDs
         env:
+          BUILD_PASSED: ${{ needs.build.outputs.passed }}
           HG_PASSED: ${{ needs.build-honeygain.outputs.passed }}
         run: |
           : >"$RUNNER_TEMP/ok.txt"
           : >"$RUNNER_TEMP/rejected.txt"
+          if [[ -n $BUILD_PASSED && $BUILD_PASSED != 0 && ! -s $RUNNER_TEMP/images/ids.txt ]]; then
+            echo "::error::images were built but their artifact was not downloaded"
+            echo images >>"$RUNNER_TEMP/rejected.txt"
+          fi
           if [[ -n $HG_PASSED && $HG_PASSED != 0 && ! -s $RUNNER_TEMP/images-honeygain/ids.txt ]]; then
             echo "::error::honeygain was built but its artifact was not downloaded"
             echo honeygain >>"$RUNNER_TEMP/rejected.txt"
@@ -315,13 +320,15 @@ jobs:
               [[ $(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') == "$REPLY" ]] ||
               { echo "::error::the registry digest of $ref does not match the push"; return 1; }
           }
-          # to_oci REF: rewrites the pushed manifest as OCI, without which the index cannot carry an annotation
-          # (the daemon pushes Docker media types). Blobs stay as they are; REPLY is the new digest.
+          # to_oci REPO DIGEST REF: rewrites the manifest just pushed as OCI, without which the index cannot carry an
+          # annotation (the daemon pushes Docker media types), and tags it REF. The source is the digest and the
+          # result comes from skopeo, so another run moving a tag cannot slip its half in. REPLY is the new digest.
           to_oci() {
-            timeout 300 skopeo copy --quiet --format oci --authfile "$DOCKER_CONFIG/config.json" "docker://$1" "docker://$1" &&
-              REPLY=$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}') &&
-              [[ $REPLY =~ ^sha256:[0-9a-f]{64}$ ]] ||
-              { echo "::error::$1 was not rewritten as an OCI manifest"; return 1; }
+            : >"$RUNNER_TEMP/oci.digest"
+            timeout 300 skopeo copy --quiet --format oci --digestfile "$RUNNER_TEMP/oci.digest" \
+              --authfile "$DOCKER_CONFIG/config.json" "docker://$1@$2" "docker://$3" &&
+              REPLY=$(<"$RUNNER_TEMP/oci.digest") && [[ $REPLY =~ ^sha256:[0-9a-f]{64}$ ]] ||
+              { echo "::error::$3 was not rewritten as an OCI manifest"; return 1; }
           }
           # count TEXT PART: REPLY is how often PART occurs in TEXT.
           count() {
@@ -359,9 +366,9 @@ jobs:
               done <"$RUNNER_TEMP/tags.txt"
               annotate=()
               if [[ -n $version ]]; then
-                to_oci "$ref-amd64" || { failed=1; continue; }
+                to_oci "docker.io/sudtanj/$name" "$amd" "$ref-amd64" || { failed=1; continue; }
                 amd=$REPLY
-                to_oci "$ref-arm64" || { failed=1; continue; }
+                to_oci "docker.io/sudtanj/$name" "$arm" "$ref-arm64" || { failed=1; continue; }
                 arm=$REPLY
                 annotate=(--annotation "index:org.opencontainers.image.version=$version")
               fi
@@ -395,6 +402,14 @@ jobs:
             [[ $tag =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || continue
             [[ -n ${ids[$name]:-} && -n ${manifests[$name]:-} ]] || continue
             ref=docker.io/sudtanj/$name:$tag
+            # main may have moved while the images were tagged, and current is what the Pi deploys
+            if [[ $tag == current ]]; then
+              head=$(timeout 60 git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main) || head=""
+              if [[ ${head%%[[:space:]]*} != "$GITHUB_SHA" ]]; then
+                echo "$name:current skipped: GITHUB_SHA is not the head of main" >>"$GITHUB_STEP_SUMMARY"
+                continue
+              fi
+            fi
             # A two-platform image is tagged from its manifest digest, never by pushing one platform.
             if [[ -s docker-images/$name/platforms ]]; then
               digest=${manifests[$name]}

@@ -243,15 +243,24 @@ docker() {
 		;;
 	esac
 }
-# the manifest rewrite leaves the fake registry's digests alone
+# the manifest rewrite leaves the fake registry's digests alone: --digestfile gets the digest of the source
 skopeo() {
 	log "skopeo $*"
-	[[ -z $SIM_OCI_FAIL || ${!#} != $SIM_OCI_FAIL ]]
+	[[ -z $SIM_OCI_FAIL || ${!#} != $SIM_OCI_FAIL ]] || return 1
+	local src=${@: -2:1} file=""
+	while (($#)); do
+		[[ $1 != --digestfile ]] || file=$2
+		shift
+	done
+	printf '%s' "${SIM_OCI_DIGEST:-${src##*@}}" >"$file"
 }
 git() {
 	log "git $*"
 	[[ $1 == ls-remote ]] || return 99
-	printf '%s\trefs/heads/main\n' "${SIM_HEAD:-$GITHUB_SHA}"
+	local head=${SIM_HEAD:-$GITHUB_SHA}
+	calls '^git ls-remote '
+	((${#CALLS[@]} < 2)) || head=${SIM_HEAD_LATER:-$head}
+	printf '%s\trefs/heads/main\n' "$head"
 }
 bash() {
 	case $1 in
@@ -384,7 +393,7 @@ reset() {
 	for f in "$W"/*/* "$W"/*/*/*; do [[ ! -f $f ]] || : >"$f"; done
 	: >"$W/loaded"
 	copy_images
-	SIM_UPSTREAM_FAIL="" SIM_UPSTREAM_RC=1 SIM_OCI_FAIL="" SIM_TAG_FAIL="" SIM_DOWNLOAD_FAIL=""
+	SIM_UPSTREAM_FAIL="" SIM_UPSTREAM_RC=1 SIM_OCI_FAIL="" SIM_OCI_DIGEST="" SIM_HEAD_LATER="" SIM_TAG_FAIL="" SIM_DOWNLOAD_FAIL=""
 	SIM_HG_BYTES=1000000 SIM_DETECT_FAIL=0 NP_BUILD="" NP_HG="" UPLOADED=" " RUNNER_TEMP=$W
 	SIM_IMAGES=tailscale SIM_ARM_BYTES=20000000 SIM_BUILD_FAIL="" SIM_SMOKE_FAIL="" SIM_WRONG_ID="" SIM_PUSH_FAIL=""
 	SIM_RAW=two SIM_HEAD="" SIM_PHASE=build SIM_CREATE_FAIL="" SIM_PRIVATE=0
@@ -544,8 +553,9 @@ else
 		[[ $l != *"imagetools create"*"-t $repo:current "* ]] || cur_at=$n
 	done <"$W/calls"
 	((raw_at > 0 && cur_at > raw_at)) || bad "023-AC-005: current must go out only after both platforms were verified"
-	for a in amd64 arm64; do
-		want_count 1 "^skopeo copy .*--format oci .*docker://$repo:sha-$short-$a docker://$repo:sha-$short-$a\$" "023-AC-005: the $a manifest rewritten as OCI"
+	for a in amd64:$d_amd arm64:$d_arm; do
+		want_count 1 "^skopeo copy .*--format oci --digestfile .* docker://$repo@${a#*:} docker://$repo:sha-$short-${a%%:*}\$" \
+			"023-AC-005: the ${a%%:*} manifest rewritten as OCI from the pushed digest"
 	done
 	count 'imagetools inspect .*--raw'
 	((REPLY >= 1)) || bad "the manifest children were not read with --raw"
@@ -599,6 +609,15 @@ else
 	[[ $(<"$W/summary") != *"$repo:current@"* ]] || bad "the summary lists a current tag that was not created"
 	record
 	[[ $REPLY == "$ver $d_list $sha" ]] || bad "record is '$REPLY'"
+
+	reset
+	case_name="023-AC-005 main moves after the version tag: current stays"
+	build
+	SIM_HEAD_LATER=$(printf '9%.0s' {1..40})
+	publish
+	((pub_rc == 0)) || bad "publish failed: $(<"$W/log")"
+	want_count 1 "imagetools create .*-t $repo:$ver " "the version tag"
+	want_count 0 "imagetools create .*-t $repo:current " "current after main moved"
 
 	reset
 	case_name="022-AC-007 the version tag cannot be created: publish ends red"
@@ -1148,6 +1167,23 @@ moved_current "$repo" "$d_list"
 untouched "$hg" "no artifact"
 ((pub_rc != 0)) || bad "a Honeygain that was built and not published must not look green"
 [[ $(<"$W/log") == *"::error::honeygain was built but its artifact was not downloaded"* ]] || bad "no error annotation: $(<"$W/log")"
+
+reset
+case_name="023-AC-005 the rewrite reports no digest: no manifest"
+build_jobs
+SIM_OCI_DIGEST=nonsense
+run_publish
+((pub_rc != 0)) || bad "publish must end red"
+want_count 0 "imagetools create .*$repo[:@]" "a manifest after a rewrite without a digest"
+
+reset
+case_name="023-AC-005 build passed and the images artifact is empty: the load step says so"
+SIM_IMAGES=tailscale
+build
+: >"$W/images/ids.txt"
+publish
+((pub_rc != 0)) || bad "publish must end red"
+[[ $(<"$W/log") == *"::error::images were built but their artifact was not downloaded"* ]] || bad "no error annotation: $(<"$W/log")"
 
 reset
 case_name="023-AC-005 the OCI rewrite fails: no manifest, no current, no record"
