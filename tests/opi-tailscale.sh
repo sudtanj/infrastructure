@@ -2488,6 +2488,8 @@ jrun() {
 	done <<<"$jout"
 	v=${jout,,}
 	[[ $v != *sentinel* && $jout != *"$net."* && $jout != *fd7a:* ]] || bad "a value reached the public log: ${jout//$'\n'/ | }"
+	# whoever reads a change ID in the log can pose as the node that runs that change
+	[[ $jout != *"$jida"* && $jout != *"$jids"* && $jout != *"$jidi"* ]] || bad "a change ID reached the public log: ${jout//$'\n'/ | }"
 }
 green() { [[ $jrc == 0 ]] || bad "exit $jrc, expected 0; calls: $seq; output: ${jout//$'\n'/ | }"; }
 red() { [[ $jrc != 0 && $jrc != 99 && $jrc != 127 ]] || bad "exit $jrc, expected a failure; calls: $seq; output: ${jout//$'\n'/ | }"; }
@@ -2976,7 +2978,7 @@ EOF
 	modes apply status confirm settings
 	confirmed_ids
 	[[ $REPLY == "$jida" ]] || bad "confirmed '$REPLY'"
-	jsays "state confirmed change $jida"
+	jsays "state confirmed"
 	t "job: a converged Pi still gets settings"
 	jreset
 	F_out_apply=$'opi-tailscale: preflight pass\nopi-tailscale: change none'
@@ -3046,7 +3048,7 @@ EOF
 		jrun apply
 		red
 		modes apply status
-		jsays "state ${v#* } change $jida"
+		jsays "state ${v#* }"
 	done
 	t "job: another run's change awaits confirmation: not confirmed"
 	jreset
@@ -3097,7 +3099,7 @@ EOF
 		jrun apply
 		red
 		modes apply
-		jsays "state $v change $jids"
+		jsays "state $v"
 	done
 	for m in settings ip; do
 		for rc in 10 13; do

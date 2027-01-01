@@ -354,7 +354,8 @@ least one tag from `OPI_TS_TAGS`, or with every one of those tags when the hostn
 alone is not enough, because any device on the tailnet can claim it. The device must be authorized and its key
 unexpired. If the Pi comes back as another node after `apply`, the job asks it for its node ID and this run's
 change ID before it goes on. That question takes one SSH connection, so the `sudo` password reaches that device
-before the job has confirmed it. The owner accepts that risk.
+before the job has confirmed it. The owner accepts that risk. The job leaves change IDs out of its public log, so a
+node posing as the Pi cannot read one there and pass the check.
 
 **Before the first run:**
 

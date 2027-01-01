@@ -170,7 +170,7 @@ jobs:
           # connect MODE [CHANGE_ID]: one connection to host. MODE probe only checks the sudo password.
           # Sets rc, out (the lines it printed) and said (the node ID status reports, never printed).
           connect() {
-            local cmd="sudo -k -S -p '' true" in=$pw$'\n' line fd pid
+            local cmd="sudo -k -S -p '' true" in=$pw$'\n' line fd pid shown
             if [[ $1 != probe ]]; then
               cmd="sudo -k -S -p '' bash -c 'c=\$1; while IFS= read -r l; do case \$l in OPI_BEGIN) exec bash -s -- $* \"\$c\";; $pats) export \"\$l\";; esac; done; exit 90' _ \"\${SSH_CONNECTION%% *}\""
               case $1 in
@@ -187,7 +187,10 @@ jobs:
                 said=${BASH_REMATCH[1]}
               elif [[ $line =~ $grammar || $line =~ $errline ]] && ((n++ < 40)); then
                 [[ $line != 'opi-tailscale: warn ip-refused' ]] || refused=1
-                echo "$line"
+                # the log is public, and a node must not learn the change ID from it
+                shown=$line
+                [[ $line != 'opi-tailscale: state '*' change '* ]] || shown=${line% change *}
+                echo "$shown"
                 out+=$line$'\n'
               fi
             done
