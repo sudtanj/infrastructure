@@ -122,7 +122,8 @@ wait_state() {
 	local i s=""
 	for ((i = 0; i < $2; i += 2)); do
 		s=$(state)
-		[[ $s == "$1" ]] && return 0
+		# the unit writes the state before it is done: an apply right now would be told it is busy
+		[[ $s == "$1" ]] && { flock -w 120 /run/opi-tailscale.lock true; return; }
 		[[ $s != rollback-failed ]] || break
 		sleep 2
 	done
