@@ -858,23 +858,23 @@ api_retry() {
 	done
 	return 1
 }
-# Each marker stays until its undo succeeded. Setting the old value twice is harmless, but a call that was refused
-# or never answered may have changed nothing: then nothing is written, so a client without the right to write
-# does not leave the rollback failed for good.
+# Each marker stays until its undo succeeded. The old value is written first, because the daemon and the control
+# server may still report it. A refused call may have changed nothing, so an unapplied change is then compared:
+# a client without the right to write does not leave the rollback failed for good.
 restore_api() {
 	local c=$STATE_DIR/change ok=0
 	load_record settings.prev
 	if io_exists "$c/did-tags"; then
-		if [[ $(record did-tags) != applied ]] && same_set "$(node_tags)" "$old_tags" ||
-			api_retry io_api_tags_set "$node" "$old_tags"; then
+		if api_retry io_api_tags_set "$node" "$old_tags" ||
+			{ [[ $(record did-tags) != applied ]] && same_set "$(node_tags)" "$old_tags"; }; then
 			io_rm "$c/did-tags"
 		else
 			ok=1
 		fi
 	fi
 	if io_exists "$c/did-routes"; then
-		if [[ $(record did-routes) != applied ]] && routes_are "$old_routes" ||
-			api_retry io_api_routes_set "$node" "$old_routes"; then
+		if api_retry io_api_routes_set "$node" "$old_routes" ||
+			{ [[ $(record did-routes) != applied ]] && routes_are "$old_routes"; }; then
 			io_rm "$c/did-routes"
 		else
 			ok=1
@@ -928,7 +928,9 @@ rollback() {
 	if ! pending && ! retryable; then
 		# an apply may be arming a new change right now; look again under its lock
 		io_lock || return 13
-		if ! pending && ! retryable; then
+		# a change armed while this waited has its own timer
+		! pending || return 0
+		if ! retryable; then
 			io_rm "$STATE_DIR/change/env"
 			disarm
 			[[ $(current_state) == confirmed ]] || say_state
@@ -988,11 +990,12 @@ confirm() { # CHANGE_ID
 
 # --- modes ----------------------------------------------------------------------------------------------------
 status() {
-	local w
+	local w id
 	while IFS= read -r w; do
 		[[ $w != @(serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed|settings-not-applied) ]] ||
 			say "warn $w"
 	done <<<"$(record warn)"
+	! id=$(node_id) || say "node $id"
 	say_state
 }
 # pending: true while a change waits for its unit or its confirmation

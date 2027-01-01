@@ -17,6 +17,7 @@ Nobody dispatches `opi-tailscale.yml` until the owner says so. This covers the l
 | Stop `infrastructure-tools` publishing and deploying `sudtanj/tailscale` | S3 |
 | Give the CI OAuth client `auth_keys`, `devices:core` and `devices:routes`, owning `tag:ci` and the Pi's tags | first dispatch |
 | Allow `tag:ci` to reach port 22 on the Pi in the tailnet policy | first dispatch |
+| Make sure the Pi carries a tag listed in `OPI_TS_TAGS` (all of them without `OPI_TS_HOSTNAME`) | first dispatch |
 | Have console or LAN access ready, then say the Pi may be touched | first dispatch |
 
 ## Settled by the owner
@@ -226,7 +227,10 @@ The job never merges, never calls a merge API and never edits `features.txt` or 
 ^opi-tailscale: version (deployed|target) ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)$
 ^opi-tailscale: state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?$
 ^opi-tailscale: warn (serve-configured|ssh-enabled|quad100-dns|untagged-node|routes-not-approved|ip-refused|ip-taken|api-failed|settings-not-applied)$
+^opi-tailscale: node [A-Za-z0-9]{1,32}$
 ```
+
+The `node` line comes from `status` only. The workflow reads it and never prints it.
 
 Exit: 0 success, 1 when `apply` on a converged node could not reapply its kernel settings or firewall rules (`warn settings-not-applied`), 10 preflight refusal, 11 rolled back, 12 rollback failed, 13 busy.
 
@@ -244,6 +248,8 @@ Exit: 0 success, 1 when `apply` on a converged node could not reapply its kernel
 **Units**: the change unit has `RuntimeMaxSec=280`. `opi-tailscale-rollback.timer` has `OnActiveSec=300` (monotonic). `opi-tailscale-boot.service` is enabled while a change is pending and rolls back at boot. Arming failure refuses the change.
 
 - `rollback`: if `state` is `confirmed`, exit. Stop the change unit, take the `flock`, read `state` again, then restore. It never needs the new image.
+  When the state turns pending while it waits for the lock, it leaves the new change and its units alone.
+  It writes the old tags and routes back first, and compares them with the current ones only when that write fails.
 - `confirm <id>`: take the `flock`, require a matching ID and `awaiting-confirm`, write `state.tmp`, `sync`, rename to `state`, `sync`, then disable the timer and boot unit, delete `env` and `tailscaled.state.prev`, and remove `sudtanj/tailscale` images other than the current and previous confirmed ones.
 - Before `awaiting-confirm`: daemon ready, `tailscale0` present, the `ts-` nft chains present, forwarding sysctls set, `tailscale get advertise-routes` equal to the request. Otherwise roll back now.
 - A second `apply` while a change is pending prints `state <state> change <id>` and exits 13.
@@ -277,12 +283,16 @@ It runs on the CI runner and never touches the Pi.
 - Job `if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner`.
 - First step, no `if:` or `continue-on-error`, testing the same four conditions from variables set in `env:`. Bot tokens with `actions: write` therefore cannot deploy.
 - `inputs.mode` enters through `env: OPI_MODE:` and a `case` allowlist. No `${{ inputs.` inside `run:`.
-- `timeout-minutes: 30`, `DILU_TAILNET: "1"`, `DILU_TAILNET_PASS_KEY: "1"`, `DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP? OPI_TS_ROUTES? OPI_TS_HOSTNAME? OPI_TS_TAILSCALED_EXTRA_ARGS? OPI_TS_EXIT_NODE? OPI_TS_PORT? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"`.
+- `timeout-minutes: 45` (worst case: three 300 s pull attempts, the 120 s version check and three 8-minute waits come to about 41 minutes; a shorter limit would cancel a slow `apply` halfway), `DILU_TAILNET: "1"`, `DILU_TAILNET_PASS_KEY: "1"`, `DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP? OPI_TS_ROUTES? OPI_TS_HOSTNAME? OPI_TS_TAILSCALED_EXTRA_ARGS? OPI_TS_EXIT_NODE? OPI_TS_PORT? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"`.
 - Secret handling: copy it to an unexported variable and `unset TAILSCALE_OAUTH_CLIENT_SECRET` at once, so no `dilu-ssh` or other child inherits it. It goes on stdin for `apply`, `settings` and `ip`, never for `check`, `status` or `confirm`.
 - Pin: `scripts/opi/tailscale.image` must match `^docker\.io/sudtanj/tailscale:(1\.[0-9]+\.[0-9]+)@sha256:[0-9a-f]{64}$`; the group is `OPI_IN_VERSION`.
 - Values holding a newline are refused, naming the key.
 
-**Find the Pi before any SSH**: get an API token with the OAuth client and list devices, using `/usr/local/libexec/dilu/curl` (the image's only HTTP client; justified below). Match `OPI_TS_HOSTNAME` when set, else all of `OPI_TS_TAGS`. Require exactly one match, authorized, with key expiry disabled or in the future. Remember its node ID. SSH only to that device's current Tailscale IPv4. With `OPI_SSH_HOST_KEY` set, pin it. Contact a requested `OPI_TS_IP` only after the `ip` phase returned `change ip`, and only when the API shows the same node ID holding it. Every reconnect re-queries the API and requires the same node ID.
+**Find the Pi before any SSH**: get an API token with the OAuth client and list devices, using `/usr/local/libexec/dilu/curl` (the image's only HTTP client; justified below). Match `OPI_TS_HOSTNAME` plus at least one tag of `OPI_TS_TAGS` when the hostname is set, else all of `OPI_TS_TAGS`: any device can claim a hostname, and only a tag owner can tag one. So the Pi must carry an owned tag before the first run. Require exactly one match, authorized, with key expiry disabled or in the future. Remember its node ID. SSH only to that device's current Tailscale IPv4. With `OPI_SSH_HOST_KEY` set, pin it. Contact a requested `OPI_TS_IP` only after the `ip` phase returned `change ip`, and only when the API shows the same node ID holding it. Every reconnect re-queries the API and requires the same node ID, with one exception for identity recovery during `apply`:
+
+- When two devices match on a later lookup, take the connected one: the replaced machine stays listed, offline. Two matches at the first lookup stop the job.
+- A new node ID counts only when `status` on that device prints `node <ID>` with the same ID and a state line with this run's change ID. Until then the job sends it that one connection and nothing else, and after it the node ID is fixed again.
+- Recovery can leave the node holding `OPI_TS_IP`. The workflow may contact it there only under the same confirmation.
 
 **Transport**: first a connection running `sudo -k -S -p '' true` with only the password on stdin; a non-zero status ends the job, so a wrong password never makes `sudo` read later lines as passwords. Then, on stdin: password, one `OPI_IN_NAME=value` line per input, `OPI_BEGIN`, the script. Remote command:
 
@@ -292,7 +302,9 @@ sudo -k -S -p '' bash -c 'c=$1; while IFS= read -r l; do case $l in OPI_BEGIN) e
 
 `NAME_PATTERNS` is the literal alternation of the ten input names followed by `=*`. A password line that `sudo` left unread matches none and is dropped. `MODE` and the change ID are literals the workflow validated.
 
-**Flow**: the workflow prints only grammar lines from S5. Stderr passes through only for lines matching `^dilu-ssh: error\[(usage|auth|hostkey|tunnel|ssh|status|lost|internal)\]: [A-Za-z0-9_ ,;-]{1,100}$`. For `apply`: run `apply`; every 10 s for at most 8 minutes, over a new connection, run `status`; on `awaiting-confirm` run `confirm <id>`. Then `settings` and `ip` when needed, the same way. Green only when each started phase read `confirmed`. Exit 13 ends red without confirming.
+**Flow**: the workflow prints only grammar lines from S5, with ` change <id>` cut from `state` lines. Stderr passes through only for lines matching `^dilu-ssh: error\[(usage|auth|hostkey|tunnel|ssh|status|lost|internal)\]: [A-Za-z0-9_ ,;-]{1,100}$`. For `apply`: run `apply`; every 10 s for at most 8 minutes, over a new connection, run `status`; on `awaiting-confirm` run `confirm <id>`. Then `settings` and `ip` when needed, the same way. Green only when each started phase read `confirmed`. Exit 13 ends red without confirming. `settings` or `ip` ending with `change none` after `warn api-failed` or `warn ip-taken` ends red, and so does `settings` returning `change replace`. An `ip` phase that printed `warn ip-refused` ends red after its confirmation.
+
+Between phases the workflow tries the device list three times, 5 s apart, before it ends red.
 
 **Tests**: `tests/opi-tailscale.sh` runs the job block against stubs (the curl path is replaced by a function of that name): zero, two, unauthorized and expired devices stop before any SSH; address taken from the API; `OPI_TS_IP` untouched before the `ip` phase and when another node holds it; secret absent from `check` stdin and from the `dilu-ssh` stub's variables; wrong sudo password stops after one connection; wrong actor or ref fails; bad mode; newline value; malformed pin; hostile remote output and stderr; the reader command with an unread password line. `tests/repo.sh`: golden copies of workflow and script; only trigger `workflow_dispatch`; the four-part `if:` and first step, one mutation each; no `${{ inputs.` in `run:`; `check_tailnet_name` allows exactly `opi-health.yml` and this file; this file refuses the old dilu-runner digests; no other workflow names `scripts/opi/tailscale.sh` outside `ci.yml`'s `opi-apply`; the pin shape.
 
@@ -399,8 +411,9 @@ Findings from the devops review, applied above.
 Findings from the security review, applied above.
 
 - **Accepted reach (owner decision).** Anyone who can push a branch can add a workflow that reads `BWS_ACCESS_TOKEN`, and so reach the Pi with `sudo` and use an OAuth client with `devices:core` and `devices:routes`. The `main` and actor guards stop mistakes and bot tokens, not that person. Forks get no secrets. The README says this.
-- **No host key.** The owner has no `OPI_SSH_HOST_KEY` and uses the existing keys only. The address comes from the control plane: one authorized, unexpired device that matches, rechecked by node ID. Whoever controls the tailnet is trusted. Setting the key later adds a pin with no code change.
+- **No host key.** The owner has no `OPI_SSH_HOST_KEY` and uses the existing keys only. The address comes from the control plane: one authorized, unexpired device that carries the Pi's tag (and its hostname when set), rechecked by node ID. Whoever controls the tailnet is trusted. Setting the key later adds a pin with no code change.
 - The OAuth secret reaches the Pi only for changing phases, and is deleted in every terminal state.
+- **Accepted risk.** Checking a new node ID costs one `status` connection, so the `sudo` password reaches that device before its ID is confirmed. It has already passed the tag match (and the hostname match when set), authorization and expiry checks, so only someone who can tag a device can receive it. Such a node is not adopted: it must report the run's change ID, and the workflow strips change IDs from every line it prints, so the public log does not give one away.
 - Bot pull requests cannot edit a Dockerfile or workflow (`scope`), once `scope` is a required check (owner action).
 - The pin comes from a publish run on `main`, checked against the registry.
 - The image runs as root with `NET_ADMIN` and `NET_RAW` on the host network, by design.

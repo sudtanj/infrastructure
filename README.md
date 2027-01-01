@@ -129,8 +129,8 @@ amd64 runner, pushes `sha-<commit>-amd64` and `sha-<commit>-arm64`, and joins th
 manifest digest to the run artifact `tailscale-digest`. Details in `docker-images/tailscale/README.md`.
 
 `scripts/opi/tailscale.sh` deploys that image on the Orange Pi and rolls itself back unless confirmed within five
-minutes. No workflow runs it on the Pi yet. The `opi-apply` job runs its `apply` on a throwaway CI runner against
-a local control server.
+minutes. The `opi-tailscale` workflow, below, runs it on the Pi. The `opi-apply` job runs its `apply` on a
+throwaway CI runner against a local control server.
 
 If a rollback fails, the script records `rollback-failed` and refuses further changes. When the failed change was
 to the container or the host service, the Pi tries the rollback again on every boot. After you have repaired the
@@ -241,7 +241,7 @@ before the merge; merge; dispatch `tailscale`, then `feiyi`, then all three.
 The owner sets these in the repository settings; the tests cannot read them:
 
 - Environment `vm`: deployment branches limited to exactly `main`, with `BWS_ACCESS_TOKEN` as its only secret.
-- One repository-level Actions secret, `BWS_ACCESS_TOKEN`, which `opi-health` reads.
+- One repository-level Actions secret, `BWS_ACCESS_TOKEN`, which `opi-health` and `opi-tailscale` read.
 - Ruleset on `main`: pull request required, `test` check required, no bypass, no force push or deletion.
 - `GH_TOKEN` has Administration read and write on the `GH_RUNNER_REPO` repository. The service account has IAP SSH rights only.
 
@@ -337,6 +337,73 @@ reads it only on its next fresh login.
 - A public run history shows when the check ran and whether it passed.
 - A one-word lowercase host name used as a kernel release suffix passes the `kernel` pattern.
 
+### Orange Pi Tailscale deploy (feature `022-opi-tailscale`)
+
+The `opi-tailscale` workflow runs `scripts/opi/tailscale.sh` on the Pi. It moves the Pi to the image pinned in
+`scripts/opi/tailscale.image`. **Do not dispatch it, in either mode, until the owner says so.**
+
+Only the repository owner can start it, from `main`, with one input:
+
+- `check` (default) changes nothing. It prints whether `apply` would pass, what it would change, and both versions.
+- `apply` changes the image, or takes over from a host `tailscaled`, then the tags and routes, then the IP when
+  `OPI_TS_IP` is set. The job confirms each step over a new SSH connection. A step nobody confirms within five
+  minutes rolls back on the Pi.
+
+The job finds the Pi through the Tailscale API: exactly one device with the hostname `OPI_TS_HOSTNAME` and at
+least one tag from `OPI_TS_TAGS`, or with every one of those tags when the hostname key is unset. A hostname
+alone is not enough, because any device on the tailnet can claim it. The device must be authorized and its key
+unexpired. If the Pi comes back as another node after `apply`, the job asks it for its node ID and this run's
+change ID before it goes on. That question takes one SSH connection, so the `sudo` password reaches that device
+before the job has confirmed it. The owner accepts that risk. The job leaves change IDs out of its public log, so a
+node posing as the Pi cannot read one there and pass the check.
+
+**Before the first run:**
+
+1. Bitwarden keys: `TAILSCALE_OAUTH_CLIENT_SECRET`, `OPI_TS_TAGS`, `OPI_SSH_USER`, `OPI_SSH_PASSWORD`, and as
+   needed `OPI_TS_IP`, `OPI_TS_ROUTES`, `OPI_TS_HOSTNAME`, `OPI_TS_TAILSCALED_EXTRA_ARGS`, `OPI_TS_EXIT_NODE`,
+   `OPI_TS_PORT`, `OPI_SSH_PORT` and `OPI_SSH_HOST_KEY`.
+2. Give the OAuth client the `auth_keys`, `devices:core` and `devices:routes` scopes, owning `tag:ci` and the
+   Pi's tags. Tag the Pi with one of `OPI_TS_TAGS` (all of them if you leave `OPI_TS_HOSTNAME` unset) before
+   the first run. The job cannot find an untagged Pi.
+3. Keep the tailnet ACL for `tag:ci` narrow: port 22 on the Pi and nothing else.
+4. Limit password SSH on the Pi to Tailscale sources. In `sshd_config`, set `PasswordAuthentication no`, then
+   add this block at the end:
+
+   ```
+   Match Address 100.64.0.0/10,fd7a:115c:a1e0::/48
+       PasswordAuthentication yes
+   ```
+
+5. Have console or LAN access to the Pi ready.
+
+**Who else can reach the Pi.** Anyone who can push a branch to this repository can add a workflow that reads
+`BWS_ACCESS_TOKEN`. That gives them `sudo` on the Pi and the OAuth client, which can edit devices and routes.
+The `main` and owner guards stop mistakes and bot tokens. They do not stop that person.
+
+**Restore by console or LAN**, when a run ends with `state rollback-failed` or the Pi is off the tailnet:
+
+1. Try the rollback again: `sudo bash /var/lib/tailscale-docker/run.sh rollback`. The Pi repeats it on each
+   boot when the failed change was to the image.
+2. If it fails, read `/var/lib/tailscale-docker/change/prev`. `was_host=1` means a host `tailscaled` ran
+   before, `was_ctr=1` a container.
+3. Stop the new container: `sudo docker stop tailscale`.
+4. In `/var/lib/tailscale-docker`, copy `change/tailscaled.state.prev` over `state/tailscaled.state` when
+   `had_state=1`, and `change/tailscaled.json.prev` over `tailscaled.json` when `had_json=1`.
+5. For a host service: `sudo docker rm tailscale`, then `sudo systemctl unmask tailscaled` and
+   `sudo systemctl enable --now tailscaled`. For a container: if `tailscale-previous` exists,
+   `sudo docker rm tailscale` and `sudo docker rename tailscale-previous tailscale`, then
+   `sudo docker start tailscale`.
+6. After a failed tag, route or address change, set the old values in the Tailscale admin console.
+7. Once the Pi is back on your tailnet, remove `/var/lib/tailscale-docker/change`.
+
+**Roll back a bad release.** First disable the `tailscale-versions` workflow or revert the version bump, so
+that no new pin pull request undoes your work. Then restore the older line in `scripts/opi/tailscale.image`
+through a pull request and run `apply`. The script accepts an older version only when it is the digest
+confirmed before the current one.
+
+To change the workflow or the script, change the file and its golden copy (`tests/golden/opi-tailscale.yml`,
+`tests/golden/tailscale.sh`) in one pull request.
+
 ## Layout
 
 - `.github/workflows/ci.yml`: syntax-checks every `*.sh`, runs `tests/*.sh` inside dilu-runner and,
@@ -345,10 +412,12 @@ reads it only on its next fresh login.
 - `.github/workflows/gcp-vm-tailscale-update.yml`: weekly schedule and manual dispatch; calls `gcp-vm-run` with `tailscale` only.
 - `.github/workflows/opi-health.yml`: manual Orange Pi health check over the tailnet, `main` only. Its copy in
   `tests/golden/opi-health.yml` must match it.
+- `.github/workflows/opi-tailscale.yml`: owner-only Tailscale deploy to the Orange Pi, `main` only. Its copy in
+  `tests/golden/opi-tailscale.yml` must match it.
 - `tests/repo.sh`: fails if a workflow job is not pinned to the same dilu-runner digest, if a
   workflow reads a secret the constitution does not name, if any other workflow, script or action names
-  the switch or token reserved for `opi-health.yml`, if `scripts/opi/health.sh` differs from
-  `tests/golden/health.sh`, or if `vm-setup` drops its guards (environment, `main` only, `needs: test`,
+  the switch or token reserved for `opi-health.yml` and `opi-tailscale.yml`, if a script under `scripts/opi/`
+  differs from its golden copy, or if `vm-setup` drops its guards (environment, `main` only, `needs: test`,
   read-only permissions, 20 minute limit). These rules catch mistakes in the merged file, not a pull
   request that edits the tests.
 - `tests/public.sh`: fails if a tracked file holds a key, token, private IP, personal email or
@@ -359,6 +428,8 @@ reads it only on its next fresh login.
 - `scripts/opi/health.sh`: a read-only health check for an Orange Pi, run on the device with its own tools.
   It prints one line each for kernel, uptime, root disk, memory, containers and Tailscale state.
   `tests/opi-health.sh` runs it, and the job block of `opi-health`, against stubs. A change to it needs the same change in `tests/golden/health.sh`.
+- `scripts/opi/tailscale.sh`: the Tailscale apply script for the Pi, with its golden copy in
+  `tests/golden/tailscale.sh`. `scripts/opi/tailscale.image` is the image it deploys.
 - `scripts/gcp-vm/setup.sh`: the idempotent presetup the `vm-setup` job streams to the VM over IAP SSH.
 - `scripts/gcp-vm/tailscale.sh` and `scripts/gcp-vm/feiyi.sh`: run by `gcp-vm-run` only. The first joins the VM to the tailnet, the second runs the feiyi daemon in Docker.
 - `scripts/gcp-vm/runner.sh`: the second stream. Swap, firewall rules, image pull, registration and the

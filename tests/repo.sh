@@ -30,6 +30,9 @@ re_explicit_key='(^|[{[,])[[:space:]]*(-[[:space:]]+)*\?([[:space:]]|$)'
 re_yaml_escape='\\[xuU]|\\[[:space:]]*$'
 opi_wf_path=.github/workflows/opi-health.yml
 opi_golden=tests/golden/opi-health.yml
+ots_wf_path=.github/workflows/opi-tailscale.yml
+# dilu-runner releases without the OAuth pass-through that opi-tailscale.yml needs
+re_ots_old='(cd825a668a96|71ed007517a8)'
 tsu_path=.github/workflows/gcp-vm-tailscale-update.yml
 re_token_line='^[[:space:]]+BWS_ACCESS_TOKEN:[[:space:]]+\$\{\{[[:space:]]*secrets\.BWS_ACCESS_TOKEN[[:space:]]*\}\}[[:space:]]*(#.*)?$'
 re_checkout_step='^[[:space:]]*-[[:space:]]+uses:[[:space:]]+actions/checkout@[0-9a-f]{40}([[:space:]]|$)'
@@ -741,13 +744,78 @@ opi_apply_rules() {
 		add "$name" opi-run "the opi-apply job must run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/opi-apply.sh"
 }
 
+# --- 022 S6: the dispatch-only workflow opi-tailscale.yml, which deploys to the Orange Pi ---------------------
+# ots_rules NAME TEXT: who can start it, and what the step that reaches the Pi is launched with (AC-017, AC-023,
+# AC-030). What its run: blocks do is tested in tests/opi-tailscale.sh.
+ots_rules() {
+	local name=$1 text=$2 l on="" first="" v want_on want_if keys
+	local in_on=0 in_steps=0 items=0 jobs_seen=0 in_jobs=0
+	want_on=$'on:\n  workflow_dispatch:\n    inputs:\n      mode:\n        type: choice\n        default: check\n        options:\n          - check\n          - apply\n'
+	want_if="    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner"
+	keys='          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP? OPI_TS_ROUTES? OPI_TS_HOSTNAME? OPI_TS_TAILSCALED_EXTRA_ARGS? OPI_TS_EXIT_NODE? OPI_TS_PORT? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"'
+	while IFS= read -r l; do
+		[[ ! $l =~ ^[[:space:]]*(#.*)?$ ]] || continue
+		if [[ $l != ' '* ]]; then
+			in_on=0 in_jobs=0 in_steps=0
+			[[ ! $l =~ ^[\"\']?(on|true)[\"\']?[[:space:]]*: ]] || in_on=1
+			[[ $l != 'jobs:' ]] || in_jobs=1
+		fi
+		((!in_on)) || [[ $l == '        description:'* ]] || on+=$l$'\n'
+		((!in_jobs)) || [[ ! $l =~ ^\ \ [^\ ] ]] || ((++jobs_seen))
+		if [[ $l == '    steps:' ]]; then
+			in_steps=1
+			continue
+		fi
+		((in_steps)) && [[ $l == '      - '* ]] && ((++items))
+		((in_steps && items == 1)) && first+=$l$'\n'
+	done <<<"$text"
+	[[ $on == "$want_on" ]] ||
+		add "$name" ots-trigger "the only trigger is workflow_dispatch with the one choice input mode: check (default), apply"
+	((jobs_seen == 1)) || add "$name" ots-job "one job only"
+	[[ $'\n'$text == *$'\n'"$want_if"$'\n'* ]] ||
+		add "$name" ots-if "the job needs exactly: ${want_if#    }"
+	v=$'\n'$text
+	v=${v/$'\n'"$want_if"$'\n'/$'\n'}
+	[[ $v != *$'\n    if:'* ]] || add "$name" ots-if "one job-level if: only"
+	for v in github.ref github.event_name github.actor github.triggering_actor github.repository_owner; do
+		[[ $first == *": \${{ $v }}"$'\n'* ]] || add "$name" ots-guard "the first step tests $v from its env:"
+	done
+	[[ $first == *'refs/heads/main'* && $first == *'workflow_dispatch'* && $first == *'run: '* && $first == *'shell: bash '* &&
+		$first != *'uses:'* ]] ||
+		add "$name" ots-guard "the first step is a bash run: that tests the ref and the event (the image has no sh)"
+	[[ $'\n'$first != *$'\n      - if:'* && $'\n'$first != *$'\n        if:'* && $first != *continue-on-error* ]] ||
+		add "$name" ots-guard "the first step has no if: and no continue-on-error:"
+	[[ $text != *continue-on-error* ]] || add "$name" ots-continue "no step may fail and go on"
+	for v in '    timeout-minutes: 45' '      group: opi-health' '      cancel-in-progress: false' \
+		'      options: --user 0 --cap-add=NET_ADMIN --device=/dev/net/tun' \
+		'        shell: dilu-env bash --noprofile --norc -euo pipefail {0}' '          DILU_TAILNET: "1"' \
+		'          DILU_TAILNET_PASS_KEY: "1"' "$keys" '          OPI_MODE: ${{ inputs.mode }}' '        if: always()'; do
+		[[ $'\n'$text == *$'\n'"$v"$'\n'* ]] || add "$name" ots-launch "missing the line: $v"
+	done
+}
+
+# pin_rules PATH TEXT: the image line that the workflow sends to the Pi
+pin_rules() {
+	local t=${2%$'\n'}
+	[[ $t =~ ^docker\.io/sudtanj/tailscale:1\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]] ||
+		add "$1" ots-pin "one line: docker.io/sudtanj/tailscale:1.x.y@sha256:<64 hex>"
+}
+check_ots_pin() { # PATH
+	if [[ ! -f $1 ]]; then
+		add "$1" ots-pin "the pin does not exist"
+		return
+	fi
+	read_exact "$1"
+	pin_rules "$1" "$REPLY"
+}
+
 # --- spec 021: only the reviewed opi-health workflow may join the tailnet ------------------------------------
 # check_tailnet_name PATH TEXT: no other file may name the tailnet switch or its token, in any case.
 check_tailnet_name() {
-	[[ $1 == "$opi_wf_path" ]] && return
+	[[ $1 == "$opi_wf_path" || $1 == "$ots_wf_path" ]] && return
 	local text=${2,,} w
 	for w in dilu_tailnet tailnet_bws_access_token; do
-		[[ $text == *"$w"* ]] && add "$1" tailnet-name "only $opi_wf_path may name ${w^^}"
+		[[ $text == *"$w"* ]] && add "$1" tailnet-name "only $opi_wf_path and $ots_wf_path may name ${w^^}"
 	done
 }
 # check_yaml_escapes PATH TEXT: on every line, no \x, \u or \U escape and no trailing \ continuation,
@@ -792,17 +860,19 @@ read_exact() {
 	printf -v REPLY '%s' "${parts[@]}"
 }
 # check_golden WORKFLOW GOLDEN HAVE_WORKFLOW HAVE_GOLDEN: the two texts must match, except for the SHA and
-# version of the first checkout, which Dependabot bumps in the workflow only.
+# version of the first checkout, which Dependabot bumps in the workflow only. The fifth and sixth arguments name
+# the two files in the message.
 check_golden() {
+	local wfp=${5:-$opi_wf_path} goldp=${6:-$opi_golden}
 	local wf=$1 gold=$2 re='actions/checkout@[0-9a-f]{40} # v[0-9]+(\.[0-9]+)*'
 	(($3)) || return 0
 	if ((!$4)); then
-		add "$opi_wf_path" golden "$opi_golden does not exist"
+		add "$wfp" golden "$goldp does not exist"
 		return
 	fi
 	[[ $wf =~ $re ]] && wf=${wf/"${BASH_REMATCH[0]}"/CHECKOUT}
 	[[ $gold =~ $re ]] && gold=${gold/"${BASH_REMATCH[0]}"/CHECKOUT}
-	[[ $wf == "$gold" ]] || add "$opi_wf_path" golden "differs from $opi_golden; change both in one reviewed pull request"
+	[[ $wf == "$gold" ]] || add "$wfp" golden "differs from $goldp; change both in one reviewed pull request"
 }
 # check_golden_files WORKFLOW_PATH GOLDEN_PATH
 check_golden_files() {
@@ -815,7 +885,7 @@ check_golden_files() {
 		read_exact "$2"
 		gold=$REPLY have_gold=1
 	fi
-	check_golden "$wf" "$gold" "$have_wf" "$have_gold"
+	check_golden "$wf" "$gold" "$have_wf" "$have_gold" "$1" "$2"
 }
 # check_golden_script SCRIPT GOLDEN: the script sent to the device matches its golden copy byte for byte.
 check_golden_script() {
@@ -877,6 +947,8 @@ scan_workflow() {
 		fi
 		[[ $name == "$opi_wf_path" && $line == *cd825a668a96* ]] &&
 			add "$name:$n" old-image "this dilu-runner digest predates the tailnet join"
+		[[ $name == "$ots_wf_path" && $line =~ $re_ots_old ]] &&
+			add "$name:$n" old-image "this dilu-runner digest predates the OAuth pass-through"
 		# a # line is content inside a block scalar, and may be the tail of a multi-line quoted string
 		skip=0
 		if [[ $line =~ ^[[:space:]]*# ]] && ((!in_blk)); then
@@ -897,6 +969,13 @@ scan_workflow() {
 		((skip)) && continue
 
 		# text rules, inside block scalars too
+		# the deploy script runs as root on the Pi: only the deploy workflow and its CI test may name it
+		if [[ $line == *scripts/opi/tailscale.sh* && $name != "$ots_wf_path" ]] && ! { ((is_ci)) && [[ $job == opi-apply ]]; }; then
+			add "$name:$n" ots-script "only $ots_wf_path and the opi-apply job may name scripts/opi/tailscale.sh"
+		fi
+		if [[ $name == "$ots_wf_path" ]] && { ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; }; then
+			[[ $line == *'${{'* ]] && add "$name:$n" ots-run-expr "no \${{ }} inside a run: block; inputs.mode comes through env:"
+		fi
 		[[ $line == *id-token* ]] && add "$name:$n" id-token "no id-token permission is allowed"
 		# 007 amendment: the checker workflow, and only it, reads the one repository variable FEIYI_AUTOMERGE
 		vline=$line
@@ -1324,6 +1403,9 @@ scan_workflow() {
 	if ((is_tv)); then
 		tv_wf_rules "$name" "$fulltext"
 	fi
+	if [[ $name == "$ots_wf_path" ]]; then
+		ots_rules "$name" "$fulltext"
+	fi
 }
 
 # cross_check: rules that span files.
@@ -1414,9 +1496,10 @@ if [[ -f $constitution ]]; then
 	ctext=$(<"$constitution")
 	[[ $ctext == *'opi-apply'* ]] ||
 		msgs+=("FAIL $constitution: [constitution] must name the container-less exception for job opi-apply (022 FR-023)")
-	for f in '**Version**: 2.3.0' 'tailscale-versions.yml' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
-		'.github/workflows/opi-health.yml' 'tests/golden/opi-health.yml' 'Loki'; do
-		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 2.3.0 amendment must mention: $f (021 FR-013, FR-014; 022 S3, S5)")
+	for f in '**Version**: 2.4.0' 'tailscale-versions.yml' 'feiyi-versions.yml' 'scope' 'FR-021' 'bot/feiyi-versions' '### II. CI Secrets' \
+		'.github/workflows/opi-health.yml' 'tests/golden/opi-health.yml' 'Loki' '.github/workflows/opi-tailscale.yml' \
+		'tests/golden/opi-tailscale.yml'; do
+		[[ $ctext == *"$f"* ]] || msgs+=("FAIL $constitution: [constitution] the 2.4.0 amendment must mention: $f (021 FR-013, FR-014; 022 S3, S5, S6)")
 	done
 fi
 [[ $(<.specify/templates/plan-template.md) == *'Only the CI secrets Principle II names'* ]] ||
@@ -1425,6 +1508,11 @@ for f in README.md CLAUDE.md; do
 	[[ -f $f && $(<"$f") == *feiyi* ]] || msgs+=("FAIL $f: [docs] must describe the feiyi image and its checker (007 T018)")
 done
 [[ $(<CLAUDE.md) == *scripts/opi/* ]] || msgs+=("FAIL CLAUDE.md: [docs] must name scripts/opi/ (021 step 1)")
+for f in README.md CLAUDE.md .specify/templates/plan-template.md; do
+	[[ $(<"$f") == *opi-tailscale.yml* ]] || msgs+=("FAIL $f: [docs] must name the second joined workflow, opi-tailscale.yml (022 S6)")
+done
+[[ $(<"$ci_workflow") == */usr/local/libexec/dilu/curl* ]] ||
+	msgs+=("FAIL $ci_workflow: [ots-curl] the test job must check that the image holds /usr/local/libexec/dilu/curl (022 S6)")
 # A workflow that runs a repo script by path (not via bash or <) needs its exec bit, or the step exits 126.
 shopt -s dotglob
 for f in .github/workflows/*.yml .github/workflows/*.yaml; do
@@ -1443,6 +1531,11 @@ shopt -u dotglob
 walk_tailnet .github scripts actions
 check_golden_files .github/workflows/opi-health.yml tests/golden/opi-health.yml
 check_golden_script scripts/opi/health.sh tests/golden/health.sh
+# 022 S6: the deploy workflow, the script it sends and the image it pins
+[[ -f $ots_wf_path ]] || msgs+=("FAIL $ots_wf_path: [ots-workflow] the deploy workflow does not exist yet (022 S6)")
+check_golden_files .github/workflows/opi-tailscale.yml tests/golden/opi-tailscale.yml
+check_golden_script scripts/opi/tailscale.sh tests/golden/tailscale.sh
+check_ots_pin scripts/opi/tailscale.image
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
 	fail=1
@@ -4572,9 +4665,183 @@ done
 opi_self=$(<tests/repo.sh)
 opi_real=${opi_self%%$'\n''jobs=${#dilu_digests[@]}'*}
 for l in 'walk_tailnet .github scripts actions' 'check_golden_files .github/workflows/opi-health.yml tests/golden/opi-health.yml' \
-	'check_golden_script scripts/opi/health.sh tests/golden/health.sh'; do
+	'check_golden_script scripts/opi/health.sh tests/golden/health.sh' \
+	'check_golden_files .github/workflows/opi-tailscale.yml tests/golden/opi-tailscale.yml' \
+	'check_golden_script scripts/opi/tailscale.sh tests/golden/tailscale.sh' \
+	'check_ots_pin scripts/opi/tailscale.image'; do
 	[[ $opi_real == *$'\n'"$l"$'\n'* ]] || opi_fail "[guard] the real run is missing the line: $l"
 done
+
+# --- 022 S6: opi-tailscale.yml (AC-017, AC-023, AC-030) -------------------------------------------------------
+IFS= read -r -d '' ots_wf <<EOF
+name: opi-tailscale
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: check changes nothing, apply deploys
+        type: choice
+        default: check
+        options:
+          - check
+          - apply
+
+permissions:
+  contents: read
+
+jobs:
+  opi-tailscale:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: opi-health
+      cancel-in-progress: false
+    container:
+      image: docker.io/sudtanj/dilu-runner@sha256:$d1
+      options: --user 0 --cap-add=NET_ADMIN --device=/dev/net/tun
+    steps:
+      - name: Only the owner may start this, from main
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          REF: \${{ github.ref }}
+          EVENT: \${{ github.event_name }}
+          ACTOR: \${{ github.actor }}
+          TRIGGERING: \${{ github.triggering_actor }}
+          OWNER: \${{ github.repository_owner }}
+        run: |
+          [[ \$REF == refs/heads/main && \$EVENT == workflow_dispatch ]] || exit 1
+      - uses: actions/checkout@$sha # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Deploy Tailscale to the Orange Pi
+        shell: dilu-env bash --noprofile --norc -euo pipefail {0}
+        env:
+          BWS_ACCESS_TOKEN: \${{ secrets.BWS_ACCESS_TOKEN }}
+          DILU_TAILNET: "1"
+          DILU_TAILNET_PASS_KEY: "1"
+          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP? OPI_TS_ROUTES? OPI_TS_HOSTNAME? OPI_TS_TAILSCALED_EXTRA_ARGS? OPI_TS_EXIT_NODE? OPI_TS_PORT? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"
+          OPI_MODE: \${{ inputs.mode }}
+        run: |
+          dilu-ssh < scripts/opi/tailscale.sh
+      - name: End a cancelled join
+        if: always()
+        shell: bash --noprofile --norc {0}
+        run: |
+          true
+EOF
+scan_as "the deploy workflow" "$ots_wf_path" "" "$ots_wf"
+# otsm NAME TAG OLD NEW
+otsm() { swap "$1" "$ots_wf_path" "$2" "$ots_wf" "$3" "$4"; }
+
+# the only trigger
+for v in 'push:' 'schedule:' 'pull_request:' 'workflow_call:' 'repository_dispatch:' 'issue_comment:'; do
+	otsm "a second trigger $v" ots-trigger "  workflow_dispatch:" "  $v"$'\n'"  workflow_dispatch:"
+done
+otsm "another trigger instead" ots-trigger "  workflow_dispatch:" "  push:"
+otsm "a list of triggers" ots-trigger $'on:\n' $'on: [workflow_dispatch, push]\nx:\n'
+otsm "another default mode" ots-trigger "default: check" "default: apply"
+otsm "a free text mode" ots-trigger "type: choice" "type: string"
+otsm "a third mode" ots-trigger "          - apply" $'          - apply\n          - ip'
+otsm "a second input" ots-trigger "      mode:" $'      host:\n        type: string\n      mode:'
+
+# the four-part if:
+four="github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner"
+otsm "if: without the ref" ots-if "$four" "${four#*&& }"
+otsm "if: without the event" ots-if "github.event_name == 'workflow_dispatch' && " ""
+otsm "if: without the actor" ots-if "github.actor == github.repository_owner && " ""
+otsm "if: without the triggering actor" ots-if " && github.triggering_actor == github.repository_owner" ""
+otsm "if: with an or" ots-if "$four" "$four || always()"
+otsm "a second if:" ots-if "    timeout-minutes: 45" $'    if: always()\n    timeout-minutes: 45'
+otsm "a second job" ots-job $'jobs:\n' $'jobs:\n  other:\n    runs-on: ubuntu-24.04\n'
+
+# the first step
+for v in ref event_name actor triggering_actor repository_owner; do
+	otsm "guard without github.$v" ots-guard ": \${{ github.$v }}"$'\n' ": x"$'\n'
+done
+otsm "guard with an if:" ots-guard "      - name: Only the owner may start this, from main" $'      - name: Only the owner may start this, from main\n        if: false'
+otsm "guard that may fail" ots-guard "      - name: Only the owner may start this, from main" $'      - name: Only the owner may start this, from main\n        continue-on-error: true'
+otsm "guard without a ref test" ots-guard "\$REF == refs/heads/main && " ""
+otsm "guard without an event test" ots-guard " && \$EVENT == workflow_dispatch" ""
+otsm "guard in the default shell" ots-guard $'        shell: bash --noprofile --norc -euo pipefail {0}\n        env:\n          REF' $'        env:\n          REF'
+otsm "a step before the guard" ots-guard "    steps:" $'    steps:\n      - uses: actions/checkout@'"$sha"$' # v7.0.1\n        with:\n          persist-credentials: false'
+
+# inputs never reach a shell as text
+otsm "inputs in a run block" ots-run-expr "dilu-ssh < scripts" 'echo ${{ inputs.mode }}; dilu-ssh < scripts'
+otsm "inputs in an inline run" ots-run-expr $'        run: |\n          true' '        run: echo ${{inputs.mode}}'
+otsm "github.event.inputs in a run block" ots-run-expr "dilu-ssh < scripts" 'echo ${{ github.event.inputs.mode }}; dilu-ssh < scripts'
+
+# launch: what dilu-env and the runner get
+otsm "no key pass-through" ots-launch $'          DILU_TAILNET_PASS_KEY: "1"\n' ""
+otsm "no tailnet join" ots-launch $'          DILU_TAILNET: "1"\n' ""
+otsm "a key added to DILU_KEYS" ots-launch 'OPI_SSH_PORT?"' 'OPI_SSH_PORT? OPI_OTHER?"'
+otsm "an optional key made required" ots-launch "OPI_TS_IP?" "OPI_TS_IP"
+otsm "another concurrency group" ots-launch "group: opi-health" "group: opi-tailscale"
+otsm "a running deploy gets cancelled" ots-launch "cancel-in-progress: false" "cancel-in-progress: true"
+otsm "no tun device" ots-launch " --device=/dev/net/tun" ""
+otsm "a shorter timeout" ots-launch "timeout-minutes: 45" "timeout-minutes: 5"
+otsm "no dilu-env" ots-launch "dilu-env bash" "bash"
+otsm "mode not from the input" ots-launch 'OPI_MODE: ${{ inputs.mode }}' 'OPI_MODE: apply'
+otsm "cleanup only on success" ots-launch $'        if: always()\n' ""
+
+# digests
+for v in cd825a668a96 71ed007517a8; do
+	o=$v$(printf 'a%.0s' {1..52})
+	scan_as "old digest $v in the deploy workflow" "$ots_wf_path" old-image "${ots_wf/"$d1"/"$o"}"
+done
+
+# the script's name
+for f in .github/workflows/other.yml "$opi_wf_path" .github/workflows/x-opi-tailscale.yml; do
+	scan_as "the deploy script named in $f" "$f" ots-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/tailscale.sh; for t in tests/*.sh; do'}"
+done
+scan_as "the deploy script named in another job of ci.yml" "$ci_workflow" ots-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/tailscale.sh; for t in tests/*.sh; do'}"
+clear_state
+scan_workflow "$ci_workflow" <<<"$base"$'\n''  opi-apply:'$'\n''    runs-on: ubuntu-24.04'$'\n''    steps:'$'\n''      - run: bash -n scripts/opi/tailscale.sh'
+[[ "$(joined)" != *"[ots-script]"* ]] || opi_fail "the opi-apply job may name the deploy script"
+clear_state
+scan_workflow fixture <<<"${base/'for t in tests/*.sh; do'/'bash scripts/gcp-vm/tailscale.sh; for t in tests/*.sh; do'}"
+[[ "$(joined)" != *"[ots-script]"* ]] || opi_fail "another script of that name is not the deploy script"
+
+# only the two reviewed workflows may name the tailnet switch
+clear_state
+check_tailnet_name "$ots_wf_path" "$ots_wf"
+opi_expect "the deploy workflow may name the switch" ""
+for f in .github/workflows/opi-tailscale.yaml .github/workflows/x-opi-tailscale.yml .github/workflows/third.yml scripts/opi/tailscale.sh; do
+	clear_state
+	check_tailnet_name "$f" "DILU_TAILNET_PASS_KEY=1"
+	opi_expect "the switch in $f" tailnet-name
+done
+
+golden "another golden pair differs" golden "a" "b" 1 1
+clear_state
+check_golden_files README.md CLAUDE.md
+[[ "$(joined)" == *README.md*CLAUDE.md* ]] || opi_fail "[golden] must name the two files compared"
+
+
+# the pin
+pinfix() { # NAME TAG TEXT
+	clear_state
+	pin_rules pin "$3"
+	opi_expect "$1" "$2"
+}
+pin=docker.io/sudtanj/tailscale:1.106.7@sha256:$d1
+pinfix "a pin line" "" "$pin"$'\n'
+pinfix "a pin without a final newline" "" "$pin"
+pinfix "an empty pin" ots-pin ""
+pinfix "a tag without a digest" ots-pin "${pin%@*}"
+pinfix "a digest without a tag" ots-pin "${pin/:1.106.7/}"
+pinfix "another repository" ots-pin "${pin/sudtanj/other}"
+pinfix "version 2" ots-pin "${pin/:1./:2.}"
+pinfix "latest" ots-pin "${pin/1.106.7/latest}"
+pinfix "a short digest" ots-pin "${pin%a}"
+pinfix "two pins" ots-pin "$pin"$'\n'"$pin"$'\n'
+pinfix "a blank second line" ots-pin "$pin"$'\n\n'
+pinfix "CRLF" ots-pin "$pin"$'\r\n'
+pinfix "a comment" ots-pin "# pin"$'\n'"$pin"$'\n'
+clear_state
+check_ots_pin no-such-file
+opi_expect "no pin file" ots-pin
 # opi END
 
 ((st_fail)) && fail=1
