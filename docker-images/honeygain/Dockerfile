@@ -23,7 +23,7 @@ LABEL org.opencontainers.image.source="https://github.com/sudtanj/infrastructure
       org.opencontainers.image.revision="${GIT_REVISION}" \
       org.opencontainers.image.version="${HONEYGAIN_VERSION}"
 COPY --from=libs /usr/lib/*-linux-gnu/libc.so.6 /usr/lib/*-linux-gnu/libpthread.so.0 \
-     /usr/lib/*-linux-gnu/libdl.so.2 /usr/lib/*-linux-gnu/libgcc_s.so.1 /usr/lib/
+     /usr/lib/*-linux-gnu/libgcc_s.so.1 /usr/lib/
 COPY --from=upstream /app/honeygain /usr/local/bin/honeygain
 COPY --from=upstream /usr/lib/libhg.so* /usr/lib/
 COPY --from=upstream /usr/lib/libmsquic.so.2* /usr/lib/
