@@ -117,7 +117,7 @@ A new Honeygain release shows up as a pull request. After the merge publishes th
 |---|---|---|
 | AC-007 | WHEN `check` runs, THE SYSTEM SHALL write no file, change no container, network or firewall rule, and send no Honeygain value to the Pi | Stub |
 | AC-008 | WHEN `check` runs, THE SYSTEM SHALL report preflight pass or fail, the change `apply` would make (none, take over, install, replace, repair lock; judged without credentials, and the report says so), the deployed and target versions, and the running container's memory and CPU as numbers | Stub; live |
-| AC-009 | WHEN the Pi is not `aarch64`; a required tool, systemd or Docker is missing; Docker cannot limit memory; the firewall cannot enforce FR-012 to FR-015; the pinned image cannot be pulled or reports another version; or an earlier change ended `rollback-failed`, THE SYSTEM SHALL change nothing, exit non-zero and name the condition | Stub: each condition |
+| AC-009 | WHEN the Pi is not `aarch64`; a required tool, systemd or Docker is missing; Docker cannot limit memory; the firewall cannot enforce FR-012 to FR-015; the pinned image cannot be pulled or its version label differs from the pin; the Pi reaches the public internet through its tailnet interface; or an earlier change ended `rollback-failed`, THE SYSTEM SHALL change nothing, exit non-zero and name the condition | Stub: each condition |
 | AC-010 | WHEN Docker's data root or `/var/lib` has less than 200 MB free, THE SYSTEM SHALL refuse; WHEN it has 200 MB, it SHALL pass | Stub: 199 and 200 |
 | AC-011 | WHEN `HONEYGAIN_EMAIL` or `HONEYGAIN_PASSWORD` is missing or holds a newline, THE SYSTEM SHALL end before connecting to the Pi and name the key only | Stub |
 | AC-012 | WHEN `HONEYGAIN_DEVICE` is 1 to 56 characters of letters, digits, `.`, `_` or `-`, THE SYSTEM SHALL accept it; WHEN it is 57 characters or holds another character, refuse it; WHEN it is empty, use the Pi's host name | Stub |
@@ -132,7 +132,7 @@ A new Honeygain release shows up as a pull request. After the merge publishes th
 | AC-016 | WHEN the new container exits, restarts or is killed for memory within the settle window of at least 20 s, THE SYSTEM SHALL restore the previous setup and end red | Stub: install, takeover, replace |
 | AC-017 | WHEN no confirmation arrives within 5 minutes of the change, THE SYSTEM SHALL roll back; WHEN one arrives over a new tailnet connection before the deadline, keep the change | Stub with a fake clock at both sides |
 | AC-018 | WHEN the SSH session drops, the run is cancelled or the Pi reboots during a change, THE SYSTEM SHALL end in `confirmed` or `rolled-back` with at most one Honeygain container running | Stub |
-| AC-019 | WHEN a rollback restores a previous deployment, THE SYSTEM SHALL bring back that container, its network, lock and state volume; WHEN there was none, leave no Honeygain container | Stub |
+| AC-019 | WHEN a rollback restores a previous deployment, THE SYSTEM SHALL bring back that container and its network under the new lock and the supervisor, with the state volume left as it is; WHEN that deployment came from `infrastructure-tools`, its own lock rules stay too and only its recorded DNS pair is accepted; WHEN there was none, leave no Honeygain container | Stub |
 | AC-020 | WHEN a rollback fails, THE SYSTEM SHALL keep the saved data, leave no Honeygain container running without a lock, and report `rollback-failed` | Stub |
 | AC-021 | WHEN a second run starts during a change, or a Tailscale change from spec 022 is unconfirmed, THE SYSTEM SHALL change nothing and exit busy | Stub |
 
@@ -141,8 +141,8 @@ A new Honeygain release shows up as a pull request. After the merge publishes th
 | ID | Criterion | Test |
 |---|---|---|
 | AC-022 | WHEN the Honeygain container sends DNS over UDP or TCP 53 or 853 to any server but 94.140.14.15 and 94.140.15.16, including an address of the Pi, THE SYSTEM SHALL block it; queries to those two SHALL pass | CI with real Docker and a probe container |
-| AC-023 | WHEN the container opens TCP or UDP 443 to a resolver on the committed DoH list, THE SYSTEM SHALL block it; HTTPS to an address outside the list SHALL pass | CI, as AC-022 |
-| AC-024 | WHEN the container addresses the Pi itself, a private, shared-range (tailnet), link-local or multicast destination, over IPv4 or IPv6, THE SYSTEM SHALL block it | CI, as AC-022 |
+| AC-023 | WHEN the container sends anything, on any protocol or port, to a resolver on the committed DoH list, THE SYSTEM SHALL block it; HTTPS to an address outside the list SHALL pass | CI, as AC-022 |
+| AC-024 | WHEN the container addresses the Pi itself, a private, shared-range (tailnet), link-local or multicast destination, including after an address rewrite on the Pi, sends any IPv6 packet, or opens TCP 25, THE SYSTEM SHALL block it | CI, as AC-022 |
 | AC-025 | WHEN the lock is applied, THE SYSTEM SHALL leave the traffic of the host, other containers, tailnet clients and the exit node as before | CI, as AC-022 |
 | AC-026 | WHEN the Pi boots or Docker restarts, THE SYSTEM SHALL have the lock in place before the Honeygain container can send a packet; WHEN the lock cannot be applied, the container SHALL not run | CI: restart Docker, then fail the lock |
 | AC-027 | WHEN AdGuard does not answer, THE SYSTEM SHALL give the container no other resolver | CI, as AC-022 |
@@ -179,11 +179,11 @@ A new Honeygain release shows up as a pull request. After the merge publishes th
 
 **Deploy script** (`scripts/opi/`)
 
-- **FR-003**: The script MUST be adapted from `init-honeygain.sh`, keep its idempotence, own network, settle check, random device suffix, state volume and small rotated logs, and drop what only an interactive run needs. It MUST deploy one committed line `docker.io/sudtanj/honeygain:<version>@sha256:<digest>`.
+- **FR-003**: The script MUST be adapted from `init-honeygain.sh`, keep its idempotence, own network, settle check, random device suffix, state volume (kept in place, never copied or restored) and small rotated logs, and drop what only an interactive run needs. It MUST deploy one committed line `docker.io/sudtanj/honeygain:<version>@sha256:<digest>`.
 - **FR-004**: Runtime limits MUST be at least as tight as today: 0.25 CPU, 64 MiB without swap, 64 processes, first to be killed under memory pressure, read-only root, a small non-executable `/tmp`, all capabilities dropped, no new privileges, no published port, capped logs. The plan MAY tighten them after measuring. Nothing overrides the image, DNS or limits at run time.
 - **FR-005**: It MUST have a `check` mode that writes nothing and an `apply` mode.
 - **FR-006**: Every printed line MUST come from a fixed set of messages whose values match fixed patterns. No container log, host name, address or API body is printed.
-- **FR-007**: The change MUST run independently of the SSH session, save what ran before (container, network, lock, state volume), arm a rollback before the first change, and survive the loss of the runner and a reboot. The image is pulled and checked before the timer starts.
+- **FR-007**: The change MUST run independently of the SSH session, save what ran before (container, network, lock), leave the state volume in place, arm a rollback before the first change, and survive the loss of the runner and a reboot. The image is pulled and checked before the timer starts.
 - **FR-008**: Confirmation MUST come over a new SSH connection through the tailnet and name the change. The previous container and image stay until then.
 - **FR-009**: Rollback MUST work without the new image.
 - **FR-010**: One change at a time on the device, shared with the Tailscale script.
@@ -192,8 +192,8 @@ A new Honeygain release shows up as a pull request. After the merge publishes th
 **Network safety** (never weaker than `init-honeygain.sh`, not configurable)
 
 - **FR-012**: The container MUST resolve only through AdGuard Family Protection (94.140.14.15, 94.140.15.16), with every other resolver blocked on 53 and 853.
-- **FR-013**: Known public DoH resolvers MUST be blocked on 443. The list is committed and includes the unfiltered resolvers of AdGuard itself.
-- **FR-014**: The container MUST NOT reach the Pi, the home network, the tailnet or other containers.
+- **FR-013**: All traffic to known public DoH resolvers MUST be blocked, on every protocol and port. The list is committed and includes the unfiltered resolvers of AdGuard itself.
+- **FR-014**: The container MUST NOT reach the Pi, the home network, the tailnet or other containers. It MUST send no IPv6 and no TCP 25.
 - **FR-015**: The lock MUST fail closed across boot, Docker restart and partial application, and MUST affect no other traffic. The mechanism is the plan's choice.
 
 **Workflow** (`.github/workflows/opi-honeygain.yml`)
@@ -208,7 +208,7 @@ A new Honeygain release shows up as a pull request. After the merge publishes th
 
 **Governance**
 
-- **FR-020**: One change set MUST amend the constitution (minor version) and `tests/repo.sh` to allow a third tailnet-joined workflow, the daily checker job and the CI lock test, and nothing else. If the script needs address ranges that `tests/public.sh` rejects, the allow-list grows by those literals in that file only, justified in the plan. README and CLAUDE.md change with them.
+- **FR-020**: One change set MUST amend the constitution (minor version) and `tests/repo.sh` to allow a third tailnet-joined workflow, the daily checker job and the CI lock test, and nothing else. If the script needs address ranges that `tests/public.sh` rejects, the allow-list grows by those literals in the script and its golden copy only, justified in the plan. README and CLAUDE.md change with them.
 
 ### Key Entities
 
@@ -228,7 +228,7 @@ A new Honeygain release shows up as a pull request. After the merge publishes th
 | Registry down | Refuse before any change. |
 | Lock network exists with another range | Refuse and say so, without printing the range. |
 | `infrastructure-tools` deploys afterwards | It replaces the container and rewrites the weaker rules. Owner action 2 prevents it. |
-| Pi routes its own traffic through a cloud exit node | Honeygain may reject the address. The owner sees it in the dashboard. |
+| Pi routes its own traffic through a cloud exit node | Refuse with `network`: the route to a public address leaves through the tailnet interface. If the exit node is turned on later, the container gets no network and the next `check` reports `network`. |
 | Many redeploys | The dashboard collects stale devices. Accepted: the owner asked for a fresh name each time. |
 | New upstream version needs a library the image lacks | CI fails the pull request (AC-003). |
 
@@ -288,8 +288,8 @@ The size, memory and CPU figures are targets. Nobody has measured the client's u
 ## Owner actions
 
 1. Read the redistribution risk and keep or change decision 2.
-2. Before the first publish and deploy from here, stop `infrastructure-tools` publishing `sudtanj/honeygain` (including its scheduled dispatch and Dependabot entry) and stop running its `init-honeygain` on the Pi.
+2. Before the first `apply`, stop `infrastructure-tools` publishing `sudtanj/honeygain` (including its scheduled dispatch and Dependabot entry) and stop running its `init-honeygain` on the Pi.
 3. Check that the CI Bitwarden account can read the three `HONEYGAIN_*` keys and that the Docker Hub token can push `sudtanj/honeygain`.
 4. Delete or keep the old `latest` and `v0.1.x` tags. Nothing here moves them.
-5. Keep "Allow GitHub Actions to create and approve pull requests" enabled.
+5. Turn on "Allow GitHub Actions to create and approve pull requests" and keep it on.
 6. Have console or LAN access ready for the first `apply`, then say when the Pi may be touched.
