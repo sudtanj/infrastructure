@@ -5,7 +5,7 @@
 #   sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/honeygain-apply.sh
 # It rewrites the runner's firewall, and its last case flushes it. No real account, device or resolver takes part:
 # every address the probes reach lives in a namespace on the runner.
-# Overrides, and nothing else: io_arch, image_re, confirm_secs and io_uplinks.
+# Overrides, and nothing else: io_arch, io_manifest, image_re, confirm_secs and io_uplinks.
 set -euo pipefail
 cd "${0%/*}/../.."
 repo_root=$PWD
@@ -91,6 +91,8 @@ cat >"$work/overrides.sh" <<'EOF'
 image_re='^localhost:5000/honeygain:[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}@sha256:[0-9a-f]{64}$'
 confirm_secs=90
 io_arch() { echo aarch64; }
+# docker manifest does not try plain HTTP by itself, even on localhost
+io_manifest() { timeout 60 docker manifest inspect --insecure "$1" >/dev/null 2>&1; }
 # the harness veths stand for the default route; tailscale0 is listed so only its own rule can drop it
 io_uplinks() { printf '%s\n' hg-wan tailscale0; }
 EOF
