@@ -78,7 +78,8 @@ io_ctr_state() { timeout 30 docker inspect -f '{{.State.Status}}' "$1" 2>/dev/nu
 io_ctr_networks() {
 	timeout 30 docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{println $n}}{{end}}' "$1" 2>/dev/null
 }
-io_ctr_dns() { timeout 30 docker inspect -f '{{join .HostConfig.Dns " "}}' "$1" 2>/dev/null; }
+# not join: newer Docker types these addresses, and join takes strings only
+io_ctr_dns() { timeout 30 docker inspect -f '{{range $i, $d := .HostConfig.Dns}}{{if $i}} {{end}}{{$d}}{{end}}' "$1" 2>/dev/null; }
 io_ctr_ports() {
 	local f='{{range $p, $_ := .HostConfig.PortBindings}}{{$p}} {{end}}{{if .HostConfig.PublishAllPorts}}all{{end}}'
 	timeout 30 docker inspect -f "$f" "$1" 2>/dev/null
