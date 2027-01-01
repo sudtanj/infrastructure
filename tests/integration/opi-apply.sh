@@ -86,13 +86,16 @@ push() { # tag -> the digest reference
 stub=localhost:5000/stub
 children=()
 for arch in amd64 arm64; do
-	printf 'FROM scratch\nCOPY %s /arch\n' "$arch" >"$work/Dockerfile.stub"
+	printf 'FROM scratch\nCOPY %s /arch\nLABEL io.github.sudtanj.upstream="A=1 B=2"\n' "$arch" >"$work/Dockerfile.stub"
 	printf '%s\n' "$arch" >"$work/$arch"
 	docker buildx build --load --provenance=false --platform "linux/$arch" -f "$work/Dockerfile.stub" -t "$stub:$arch" "$work" >/dev/null ||
 		fail "stub build for $arch failed"
 	docker push -q "$stub:$arch" >/dev/null || fail "stub push for $arch failed"
-	ref=$(docker image inspect -f '{{index .RepoDigests 0}}' "$stub:$arch")
-	children+=("$stub@${ref##*@}")
+	# as publish does: the daemon pushes Docker media types, and an index of those cannot carry an annotation
+	skopeo copy --quiet --format oci --src-tls-verify=false --dest-tls-verify=false "docker://$stub:$arch" "docker://$stub:$arch" ||
+		fail "the $arch manifest was not rewritten as OCI"
+	ref=$(docker buildx imagetools inspect "$stub:$arch" --format '{{.Manifest.Digest}}')
+	children+=("$stub@$ref")
 done
 docker buildx imagetools create --annotation index:org.opencontainers.image.version=1.2.3 -t "$stub:sha" "${children[@]}" ||
 	fail "the annotated index was not created"
@@ -117,6 +120,15 @@ docker buildx imagetools create -t "$stub:current" "$stub@$first" || fail "the r
 read_index current
 [[ $digest == "$first" ]] || fail "current has digest $digest, the verified index was $first"
 jq -e '.annotations["org.opencontainers.image.version"] == "1.2.3"' <<<"$body" >/dev/null || fail "the retag lost the annotation"
+# the wrappers that read current, against the same index
+(
+	source scripts/ci/upstream-lib.sh
+	index_digest "$stub:current" && [[ $REPLY == "$first" ]] || fail "io_index reads $REPLY, not $first"
+	got=$(io_ref_annotation "$stub:current" org.opencontainers.image.version) && [[ $got == 1.2.3 ]] ||
+		fail "io_ref_annotation reads '${got-}'"
+	got=$(io_ref_label "$stub:current" io.github.sudtanj.upstream) && [[ $got == "A=1 B=2" ]] ||
+		fail "io_ref_label reads '${got-}'"
+) || exit 1
 
 docker build -q "${versions[@]}" -t "$repo:$ver" docker-images/tailscale >/dev/null || fail "image build failed"
 digest=$(push "$ver")

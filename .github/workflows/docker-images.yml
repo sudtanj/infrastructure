@@ -1,5 +1,5 @@
 name: docker images
-# tailscale-bump.sh reads this title to tell which image a dispatch asked for; empty keeps the default title.
+# the title says which image a dispatch asked for; empty keeps the default title
 run-name: ${{ github.event_name == 'workflow_dispatch' && format('docker images {0}', inputs.image || 'all') || '' }}
 
 on:
@@ -34,12 +34,29 @@ jobs:
       contents: read
     outputs:
       passed: ${{ steps.loop.outputs.passed }}
+      failed: ${{ steps.loop.outputs.failed }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      # upstream.sh writes the build inputs into the image folder; only this step holds the token
+      - name: Resolve the upstream inputs of the selected images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.before }}
+          INPUT_IMAGE: ${{ inputs.image }}
+        run: |
+          : >"$RUNNER_TEMP/unresolved.txt"
+          while IFS= read -r name; do
+            [[ $name != honeygain && -f docker-images/$name/upstream.sh ]] || continue
+            bash "docker-images/$name/upstream.sh" </dev/null || echo "$name" >>"$RUNNER_TEMP/unresolved.txt"
+          done < <(bash scripts/ci/detect-images.sh)
       - name: Build and test the selected images
         id: loop
         env:
@@ -49,17 +66,22 @@ jobs:
         run: |
           failed=()
           passed=()
+          unresolved=$(<"$RUNNER_TEMP/unresolved.txt")
           while IFS= read -r name; do
             [[ $name == honeygain ]] && continue
+            [[ $'\n'$unresolved$'\n' != *$'\n'"$name"$'\n'* ]] || { failed+=("$name"); continue; }
             inputs=$(bash scripts/ci/image-inputs.sh "$name" </dev/null) || { failed+=("$name"); continue; }
             args=()
             platform=""
             max=22000000
+            upstream=""
             while IFS= read -r l; do
-              if [[ $l == "arg "* ]]; then args+=(--build-arg "${l#arg }"); fi
+              if [[ $l == "arg "* ]]; then args+=(--build-arg "${l#arg }"); upstream+="${upstream:+ }${l#arg }"; fi
               if [[ $l == "platform "* ]]; then platform=${l#platform }; fi
               if [[ $l == "maxsize "* ]]; then max=${l#maxsize }; fi
             done <<<"$inputs"
+            # image-update.sh compares this label of the published image with what upstream.sh resolves
+            [[ ! -f docker-images/$name/upstream.sh ]] || args+=(--label "io.github.sudtanj.upstream=$upstream")
             if ! docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t "$name:smoke" "docker-images/$name" </dev/null; then
               failed+=("$name")
               continue
@@ -105,6 +127,7 @@ jobs:
             done <<<"$inputs"
           done <"$RUNNER_TEMP/passed.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
         with:
           name: images
@@ -124,6 +147,7 @@ jobs:
     outputs:
       passed: ${{ steps.loop.outputs.passed }}
       failed: ${{ steps.loop.outputs.failed }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -136,6 +160,8 @@ jobs:
           platforms: arm64
           cache-image: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
       - name: Build and test Honeygain when it is selected
         id: loop
         env:
@@ -178,12 +204,8 @@ jobs:
           docker save -o "$dir/honeygain.arm64.tar" honeygain:smoke-arm64
           echo "honeygain=$(docker image inspect --format '{{.Id}}' honeygain:smoke)" >"$dir/ids.txt"
           echo "honeygain=$(docker image inspect --format '{{.Id}}' honeygain:smoke-arm64)" >"$dir/arm64.txt"
-          : >"$dir/tags.txt"
-          inputs=$(bash scripts/ci/image-inputs.sh honeygain)
-          while IFS= read -r l; do
-            if [[ $l == "tag "* ]]; then echo "honeygain=${l#tag }" >>"$dir/tags.txt"; fi
-          done <<<"$inputs"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
         with:
           name: images-honeygain
@@ -207,14 +229,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' }}
+        if: ${{ needs.build.outputs.passed != '' && needs.build.outputs.passed != '0' && needs.build.outputs.artifact != '' }}
         with:
-          name: images
+          artifact-ids: ${{ needs.build.outputs.artifact }}
           path: ${{ runner.temp }}/images
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0' }}
+        if: ${{ needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0' && needs.build-honeygain.outputs.artifact != '' }}
+        # the other images still publish; the load step reports the miss
+        continue-on-error: true
         with:
-          name: images-honeygain
+          artifact-ids: ${{ needs.build-honeygain.outputs.artifact }}
           path: ${{ runner.temp }}/images-honeygain
       # Each artifact speaks only for its own images, so the closed client can poison no other image.
       - name: Merge the artifact lists by image name
@@ -226,16 +250,29 @@ jobs:
                 [[ ${l%%=*} == honeygain ]] || printf '%s\n' "$l" >>"$RUNNER_TEMP/$f"
               done <"$RUNNER_TEMP/images/$f"
             fi
-            if [[ -f $RUNNER_TEMP/images-honeygain/$f ]]; then
+            if [[ $f != tags.txt && -f $RUNNER_TEMP/images-honeygain/$f ]]; then
               while IFS= read -r l; do
                 [[ ${l%%=*} != honeygain ]] || printf '%s\n' "$l" >>"$RUNNER_TEMP/$f"
               done <"$RUNNER_TEMP/images-honeygain/$f"
             fi
           done
+          # Honeygain's tags come from the checkout, never from its artifact
+          inputs=$(bash scripts/ci/image-inputs.sh honeygain)
+          while IFS= read -r l; do
+            if [[ $l == "tag "* ]]; then echo "honeygain=${l#tag }" >>"$RUNNER_TEMP/tags.txt"; fi
+          done <<<"$inputs"
       - name: Load the images and check their IDs
+        env:
+          HG_PASSED: ${{ needs.build-honeygain.outputs.passed }}
         run: |
           : >"$RUNNER_TEMP/ok.txt"
           : >"$RUNNER_TEMP/rejected.txt"
+          if [[ -n $HG_PASSED && $HG_PASSED != 0 && ! -s $RUNNER_TEMP/images-honeygain/ids.txt ]]; then
+            echo "::error::honeygain was built but its artifact was not downloaded"
+            echo honeygain >>"$RUNNER_TEMP/rejected.txt"
+          fi
+          # an ID goes to docker tag, so it must be an ID and not a name
+          id_re='^sha256:[0-9a-f]{64}$'
           declare -A arm
           while IFS== read -r name id; do
             if [[ -n $name ]]; then arm[$name]=$id; fi
@@ -244,14 +281,14 @@ jobs:
             [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || { echo "::error::rejected an artifact entry with an invalid image name"; echo "?" >>"$RUNNER_TEMP/rejected.txt"; continue; }
             dir=$RUNNER_TEMP/images
             [[ $name != honeygain ]] || dir=$RUNNER_TEMP/images-honeygain
-            if ! { docker load -i "$dir/$name.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke") == "$id" ]]; }; then
+            if ! { [[ $id =~ $id_re ]] && docker load -i "$dir/$name.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke") == "$id" ]]; }; then
               echo "::error::image $name did not load with the recorded ID"
               echo "$name" >>"$RUNNER_TEMP/rejected.txt"
               continue
             fi
             # The checkout, not the artifact, says which images need a second platform.
             if [[ -s docker-images/$name/platforms ]] &&
-              ! { docker load -i "$dir/$name.arm64.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke-arm64") == "${arm[$name]:-}" ]]; }; then
+              ! { [[ ${arm[$name]:-} =~ $id_re ]] && docker load -i "$dir/$name.arm64.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke-arm64") == "${arm[$name]:-}" ]]; }; then
               echo "::error::the arm64 image of $name did not load with the recorded ID"
               echo "$name" >>"$RUNNER_TEMP/rejected.txt"
               continue
@@ -263,6 +300,7 @@ jobs:
           BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
         run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"
       - name: Push and verify
+        id: push
         run: |
           : >"$RUNNER_TEMP/pushed.txt"
           : >"$RUNNER_TEMP/pushed-tags.txt"
@@ -270,12 +308,20 @@ jobs:
           # push_image ID REF: pushes and compares the registry digest; REPLY is that digest.
           push_image() {
             local id=$1 ref=$2 out
-            docker tag "$id" "$ref"
+            docker tag "$id" "$ref" || return 1
             out=$(docker push "$ref" 2>&1) || { echo "$out"; echo "::error::push of $ref failed"; return 1; }
             echo "$out"
             [[ $out =~ digest:\ (sha256:[0-9a-f]{64}) ]] && REPLY=${BASH_REMATCH[1]} &&
               [[ $(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') == "$REPLY" ]] ||
               { echo "::error::the registry digest of $ref does not match the push"; return 1; }
+          }
+          # to_oci REF: rewrites the pushed manifest as OCI, without which the index cannot carry an annotation
+          # (the daemon pushes Docker media types). Blobs stay as they are; REPLY is the new digest.
+          to_oci() {
+            timeout 300 skopeo copy --quiet --format oci --authfile "$DOCKER_CONFIG/config.json" "docker://$1" "docker://$1" &&
+              REPLY=$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}') &&
+              [[ $REPLY =~ ^sha256:[0-9a-f]{64}$ ]] ||
+              { echo "::error::$1 was not rewritten as an OCI manifest"; return 1; }
           }
           # count TEXT PART: REPLY is how often PART occurs in TEXT.
           count() {
@@ -307,7 +353,19 @@ jobs:
               amd=$REPLY
               push_image "${arm_ids[$name]}" "$ref-arm64" || { failed=1; continue; }
               arm=$REPLY
-              docker buildx imagetools create -t "$ref" "docker.io/sudtanj/$name@$amd" "docker.io/sudtanj/$name@$arm" || { echo "::error::the manifest of $name was not created"; failed=1; continue; }
+              version=""
+              while IFS== read -r tagged tag; do
+                if [[ $tagged == "$name" && $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then version=$tag; fi
+              done <"$RUNNER_TEMP/tags.txt"
+              annotate=()
+              if [[ -n $version ]]; then
+                to_oci "$ref-amd64" || { failed=1; continue; }
+                amd=$REPLY
+                to_oci "$ref-arm64" || { failed=1; continue; }
+                arm=$REPLY
+                annotate=(--annotation "index:org.opencontainers.image.version=$version")
+              fi
+              docker buildx imagetools create "${annotate[@]}" -t "$ref" "docker.io/sudtanj/$name@$amd" "docker.io/sudtanj/$name@$arm" || { echo "::error::the manifest of $name was not created"; failed=1; continue; }
               two_platforms "$ref" "$amd" "$arm" || { echo "::error::the manifest of $name is not linux/amd64 plus linux/arm64"; failed=1; continue; }
               digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') || digest=""
               [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no manifest digest for $name"; failed=1; continue; }
@@ -319,6 +377,8 @@ jobs:
           done <"$RUNNER_TEMP/ok.txt"
           exit "$failed"
       - name: Push the extra tags
+        # a failed push of one image keeps back only its own tags
+        if: ${{ !cancelled() && steps.push.outcome != 'skipped' }}
         run: |
           head=$(timeout 60 git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main) || head=""
           if [[ ${head%%[[:space:]]*} != "$GITHUB_SHA" ]]; then
@@ -333,12 +393,11 @@ jobs:
           while IFS== read -r name tag; do
             [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || continue
             [[ $tag =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || continue
-            [[ -n ${ids[$name]:-} ]] || continue
+            [[ -n ${ids[$name]:-} && -n ${manifests[$name]:-} ]] || continue
             ref=docker.io/sudtanj/$name:$tag
             # A two-platform image is tagged from its manifest digest, never by pushing one platform.
             if [[ -s docker-images/$name/platforms ]]; then
-              digest=${manifests[$name]:-}
-              [[ -n $digest ]] || continue
+              digest=${manifests[$name]}
               docker buildx imagetools create -t "docker.io/sudtanj/$name:$tag" "docker.io/sudtanj/$name@$digest" || { echo "::error::tag $name:$tag was not created"; failed=1; continue; }
               if [[ $(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') == "$digest" ]]; then
                 echo "$name=$tag" >>"$RUNNER_TEMP/pushed-tags.txt"
@@ -349,7 +408,7 @@ jobs:
               fi
               continue
             fi
-            docker tag "${ids[$name]}" "$ref"
+            docker tag "${ids[$name]}" "$ref" || { failed=1; continue; }
             out=$(docker push "$ref" 2>&1) || { echo "$out"; echo "::error::push of $name:$tag failed"; failed=1; continue; }
             if [[ $out =~ digest:\ (sha256:[0-9a-f]{64}) ]] &&
               [[ $(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}') == "${BASH_REMATCH[1]}" ]]; then

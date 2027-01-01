@@ -243,6 +243,11 @@ docker() {
 		;;
 	esac
 }
+# the manifest rewrite leaves the fake registry's digests alone
+skopeo() {
+	log "skopeo $*"
+	[[ -z $SIM_OCI_FAIL || ${!#} != $SIM_OCI_FAIL ]]
+}
 git() {
 	log "git $*"
 	[[ $1 == ls-remote ]] || return 99
@@ -379,7 +384,7 @@ reset() {
 	for f in "$W"/*/* "$W"/*/*/*; do [[ ! -f $f ]] || : >"$f"; done
 	: >"$W/loaded"
 	copy_images
-	SIM_UPSTREAM_FAIL="" SIM_UPSTREAM_RC=1 SIM_TAG_FAIL="" SIM_DOWNLOAD_FAIL=""
+	SIM_UPSTREAM_FAIL="" SIM_UPSTREAM_RC=1 SIM_OCI_FAIL="" SIM_TAG_FAIL="" SIM_DOWNLOAD_FAIL=""
 	SIM_HG_BYTES=1000000 SIM_DETECT_FAIL=0 NP_BUILD="" NP_HG="" UPLOADED=" " RUNNER_TEMP=$W
 	SIM_IMAGES=tailscale SIM_ARM_BYTES=20000000 SIM_BUILD_FAIL="" SIM_SMOKE_FAIL="" SIM_WRONG_ID="" SIM_PUSH_FAIL=""
 	SIM_RAW=two SIM_HEAD="" SIM_PHASE=build SIM_CREATE_FAIL="" SIM_PRIVATE=0
@@ -539,6 +544,9 @@ else
 		[[ $l != *"imagetools create"*"-t $repo:current "* ]] || cur_at=$n
 	done <"$W/calls"
 	((raw_at > 0 && cur_at > raw_at)) || bad "023-AC-005: current must go out only after both platforms were verified"
+	for a in amd64 arm64; do
+		want_count 1 "^skopeo copy .*--format oci .*docker://$repo:sha-$short-$a docker://$repo:sha-$short-$a\$" "023-AC-005: the $a manifest rewritten as OCI"
+	done
 	count 'imagetools inspect .*--raw'
 	((REPLY >= 1)) || bad "the manifest children were not read with --raw"
 	record
@@ -723,6 +731,12 @@ expr_true() {
 	e=${e//'always()'/a == a}
 	v="'refs/heads/main'"
 	e=${e//github.ref/$v}
+	v="''"
+	[[ $UPLOADED != *" images-honeygain "* ]] || v="'1'"
+	e=${e//needs.build-honeygain.outputs.artifact/$v}
+	v="''"
+	[[ $UPLOADED != *" images "* ]] || v="'1'"
+	e=${e//needs.build.outputs.artifact/$v}
 	v="'$NP_HG'"
 	e=${e//needs.build-honeygain.outputs.passed/$v}
 	v="'$NP_BUILD'"
@@ -1132,6 +1146,17 @@ run_publish
 published "$repo" "$ver" "$d_list"
 moved_current "$repo" "$d_list"
 untouched "$hg" "no artifact"
+((pub_rc != 0)) || bad "a Honeygain that was built and not published must not look green"
+[[ $(<"$W/log") == *"::error::honeygain was built but its artifact was not downloaded"* ]] || bad "no error annotation: $(<"$W/log")"
+
+reset
+case_name="023-AC-005 the OCI rewrite fails: no manifest, no current, no record"
+build_jobs
+SIM_OCI_FAIL="docker://$repo:sha-$short-arm64"
+run_publish
+((pub_rc != 0)) || bad "publish must end red"
+want_count 0 "imagetools create .*$repo[:@]" "a manifest or tag after a failed rewrite"
+records "" ""
 
 for bogus in "docker.io/sudtanj/dilu-runner:latest" "sha256:abc" "${id_hg_amd}0" "${id_hg_amd/sha256:/sha256:g}" "-a"; do
 	reset

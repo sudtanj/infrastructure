@@ -56,7 +56,7 @@ main() {
 			return 1
 		}
 		for p in "${paths[@]}"; do
-			[[ $EVENT == pull_request && $p == @(.github/workflows/docker-images.yml|scripts/ci/detect-images.sh|scripts/ci/image-inputs.sh|scripts/ci/feiyi-pins.sh) ]] && all=1
+			[[ $EVENT == pull_request && $p == @(.github/workflows/docker-images.yml|scripts/ci/detect-images.sh|scripts/ci/image-inputs.sh|scripts/ci/feiyi-pins.sh|scripts/ci/upstream-lib.sh) ]] && all=1
 			[[ $p == docker-images/*/* ]] || continue
 			p=${p#docker-images/}
 			cands+=("${p%%/*}")

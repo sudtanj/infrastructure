@@ -1,5 +1,5 @@
 #!/usr/bin/bash
-# Sourced, also by tailscale-bump.sh. Every external tool of the feiyi checker (curl, gh, git, gpg, jq, sha256sum)
+# Sourced, also by upstream-lib.sh. Every external tool of the feiyi checker (curl, gh, git, gpg, jq, sha256sum)
 # lives in one small function here; the scripts call only these, and the tests replace them with stubs. These
 # wrappers run only on the hosted runner and are proven by the first live run. Each prints the normalised lines
 # the callers parse and exits non-zero on failure. $REPO is the repository (owner/name) and must be set for the

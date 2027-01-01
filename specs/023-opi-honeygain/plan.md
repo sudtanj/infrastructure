@@ -153,7 +153,7 @@ Pi:      lock unit (before Docker); change unit -> supervisor -> nft table -> co
 
 **Build.** A step before the build loop runs `upstream.sh` for each selected image that has one, with `GH_TOKEN: ${{ github.token }}` on that step only. A failure counts the image in `failed`. The build adds the label `io.github.sudtanj.upstream` holding `versions.env` on one line.
 
-**Publish.** `publish` creates the manifest with `--annotation index:org.opencontainers.image.version=<version>`. `current` goes out through the existing extra-tags step: from the verified manifest digest, and only while the built commit is the head of `main`. The record holds the `x.y.z` tag, never `current`.
+**Publish.** `publish` creates the manifest with `--annotation index:org.opencontainers.image.version=<version>`. The runner's Docker pushes Docker media types, and buildx refuses annotations on a list of those, so `publish` first rewrites both pushed manifests as OCI with the runner's `skopeo`. `current` goes out through the existing extra-tags step: from the verified manifest digest, and only while the built commit is the head of `main`. The record holds the `x.y.z` tag, never `current`.
 
 **Daily check.** `scripts/ci/image-update.sh <name>` runs `upstream.sh` and compares the resulting `versions.env` with the label of `docker.io/sudtanj/<name>:current`. Equal: notice. Different or no `current`: `gh workflow run docker-images.yml --ref main -f image=<name>` from inside the job. Exit 3: notice. It writes nothing to git. Workflows `tailscale-versions.yml` (cron `43 4 * * *`) and `honeygain-versions.yml` (`29 5 * * *`) run it, from `main`, with `contents: read` and `actions: write`.
 
