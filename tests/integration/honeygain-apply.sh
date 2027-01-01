@@ -402,6 +402,8 @@ probe_pid=$(inspect probe '{{.State.Pid}}')
 other_pid=$(inspect other '{{.State.Pid}}')
 # the runner's own tools, inside each source's network namespace
 hg() { nsenter -t "$probe_pid" -n "$@"; }
+# Docker switches IPv6 off on the interfaces of an IPv4-only network; switch it on, so that only the lock is in the way
+hg sysctl -qw net.ipv6.conf.eth0.disable_ipv6=0
 other() { nsenter -t "$other_pid" -n "$@"; }
 
 ll=$(ip -6 -o addr show dev "$net_bridge" scope link | awk '{print $4; exit}')
