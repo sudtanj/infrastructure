@@ -114,6 +114,21 @@ jobs:
       - name: Run the real apply against a throwaway control server
         run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/opi-apply.sh
 
+  # The real apply of the Honeygain script with its network lock, against a stand-in image and network namespaces
+  # (specs/023-opi-honeygain, S3). No secret, no account, no device.
+  honeygain-apply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the real apply and probe the network lock
+        run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/honeygain-apply.sh
+
   vm-setup:
     needs: test
     if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'

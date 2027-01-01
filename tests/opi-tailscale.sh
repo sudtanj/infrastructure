@@ -1677,6 +1677,30 @@ got=$(PATH='' "$BASH" -c 'source "$1"; LOCK_FILE=$2; mode=apply; flock() { :; }
 exec() { umask; command exec "$@"; }; umask 022; io_lock; umask' _ "$script" "$dir/$id.lock" 2>&1)
 [[ $got == $'0077\n0022' ]] || bad "got: ${got//$'\n'/ | }"
 
+# --- a pending Honeygain change makes this script busy too (023 AC-021) -------------------------------
+for v in changing awaiting-confirm; do
+	for mode in apply settings ipmode; do
+		t "$mode is busy while a Honeygain change is $v"
+		all=""
+		ctr_pi
+		IN[OPI_TS_IP]=$ip2
+		put "f:/var/lib/honeygain-deploy/change/state" "$v"
+		"$mode"
+		exits 13
+		untouched
+		[[ $calls != *io_api_* && $calls != *opi-tailscale-change* && $calls != *"io_write|$sd/change/"* ]] ||
+			bad "a change was started next to Honeygain's"
+		no_leak
+	done
+done
+for v in confirmed rolled-back rollback-failed; do
+	t "a finished Honeygain change ($v) does not block apply"
+	ctr_pi
+	put "f:/var/lib/honeygain-deploy/change/state" "$v"
+	apply
+	exits 0
+done
+
 # --- the secret on disk -------------------------------------------------------------------------------
 t "the secret is written only after the rollback is armed"
 ctr_pi

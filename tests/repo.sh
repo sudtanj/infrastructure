@@ -727,21 +727,21 @@ feiyi_smoke_rules() {
 	[[ $text == *'--version'* && $text == *sha256sum* && $text == *'--help'* && $text == *'sh -n'* ]] || add "$name" feiyi-smoke-text "smoke checks both --version outputs, the feiyi sha256sum, feiyi --help and sh -n of the scripts"
 }
 
-# --- 022 S5: the job opi-apply of ci.yml, the second bare hosted job there ------------------------------------
-# opi_apply_rules NAME JOBTEXT PERM_READ PERM_OTHER IMAGE IF TIMEOUT: the real apply of scripts/opi/tailscale.sh
-# (FR-027, AC-031). It needs systemd and a Docker daemon, so it has no container; it holds no secret.
+# --- the apply jobs of ci.yml (022 S5, 023 S3), bare hosted jobs -------------------------------------------
+# opi_apply_rules NAME JOBTEXT PERM_READ PERM_OTHER IMAGE IF TIMEOUT JOB: the real apply of a scripts/opi script
+# (022 AC-031, 023 AC-036). It needs systemd and a Docker daemon, so it has no container; it holds no secret.
 opi_apply_rules() {
-	local name=$1 text=$2
-	[[ -n $3 && -z $4 ]] || add "$name" opi-perms "the opi-apply job needs permissions: contents: read and nothing else"
-	[[ -z $5 && $text != *container:* ]] || add "$name" opi-container "the opi-apply job runs on the bare hosted runner with no container:"
-	[[ -z $6 ]] || add "$name" opi-if "the opi-apply job has no job-level if:, tests never skip"
-	[[ $7 == 20 ]] || add "$name" opi-timeout "the opi-apply job needs timeout-minutes: 20"
-	any_line '^    runs-on: ubuntu-24\.04[[:space:]]*$' "$text" || add "$name" opi-runner "the opi-apply job needs runs-on: ubuntu-24.04"
-	[[ $text == *environment:* ]] && add "$name" opi-env "the opi-apply job uses no environment:"
-	[[ $text == *GH_TOKEN* || $text == *github.token* ]] && add "$name" opi-token "the opi-apply job holds no token"
+	local name=$1 text=$2 j=$8
+	[[ -n $3 && -z $4 ]] || add "$name" opi-perms "the $j job needs permissions: contents: read and nothing else"
+	[[ -z $5 && $text != *container:* ]] || add "$name" opi-container "the $j job runs on the bare hosted runner with no container:"
+	[[ -z $6 ]] || add "$name" opi-if "the $j job has no job-level if:, tests never skip"
+	[[ $7 == 20 ]] || add "$name" opi-timeout "the $j job needs timeout-minutes: 20"
+	any_line '^    runs-on: ubuntu-24\.04[[:space:]]*$' "$text" || add "$name" opi-runner "the $j job needs runs-on: ubuntu-24.04"
+	[[ $text == *environment:* ]] && add "$name" opi-env "the $j job uses no environment:"
+	[[ $text == *GH_TOKEN* || $text == *github.token* ]] && add "$name" opi-token "the $j job holds no token"
 	[[ $text == *continue-on-error* ]] && add "$name" opi-continue "a failed scenario must fail the job"
-	any_line '^ +(- )?(run: )?sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/opi-apply\.sh[[:space:]]*$' "$text" ||
-		add "$name" opi-run "the opi-apply job must run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/opi-apply.sh"
+	any_line '^ +(- )?(run: )?sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/'"$j"'\.sh[[:space:]]*$' "$text" ||
+		add "$name" opi-run "the $j job must run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/$j.sh"
 }
 
 # --- 022 S6: the dispatch-only workflow opi-tailscale.yml, which deploys to the Orange Pi ---------------------
@@ -973,6 +973,9 @@ scan_workflow() {
 		if [[ $line == *scripts/opi/tailscale.sh* && $name != "$ots_wf_path" ]] && ! { ((is_ci)) && [[ $job == opi-apply ]]; }; then
 			add "$name:$n" ots-script "only $ots_wf_path and the opi-apply job may name scripts/opi/tailscale.sh"
 		fi
+		if [[ $line == *scripts/opi/honeygain.sh* && $name != .github/workflows/opi-honeygain.yml ]] && ! { ((is_ci)) && [[ $job == honeygain-apply ]]; }; then
+			add "$name:$n" ohg-script "only opi-honeygain.yml and the honeygain-apply job may name scripts/opi/honeygain.sh"
+		fi
 		if [[ $name == "$ots_wf_path" ]] && { ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; }; then
 			[[ $line == *'${{'* ]] && add "$name:$n" ots-run-expr "no \${{ }} inside a run: block; inputs.mode comes through env:"
 		fi
@@ -988,8 +991,8 @@ scan_workflow() {
 			[[ $line == *secrets.* ]] && add "$name:$n" scope-secrets "the scope job reads no secrets. context"
 			[[ $line == *GH_TOKEN* ]] && add "$name:$n" scope-token "the scope job has no GH_TOKEN"
 		fi
-		if ((is_ci)) && [[ $job == opi-apply ]]; then
-			[[ ${line,,} =~ $re_secrets_word ]] && add "$name:$n" opi-secrets "the opi-apply job reads no secret"
+		if ((is_ci)) && [[ $job == @(opi-apply|honeygain-apply) ]]; then
+			[[ ${line,,} =~ $re_secrets_word ]] && add "$name:$n" opi-secrets "the $job job reads no secret"
 		fi
 		[[ $line == *pull_request_target* ]] && add "$name:$n" pull-request-target "pull_request_target is not allowed"
 		[[ $line == *pull_request_target* || $line == *workflow_run* ]] && add "$name:$n" wf-triggers "pull_request_target and workflow_run are not allowed in any workflow"
@@ -1282,8 +1285,8 @@ scan_workflow() {
 			if ((is_ci)) && [[ $j == scope ]]; then
 				# 007 amendment D10: the job scope of ci.yml, and only it, runs on a bare hosted runner
 				:
-			elif ((is_ci)) && [[ $j == opi-apply ]]; then
-				# 022 constitution amendment: job opi-apply of ci.yml needs systemd and Docker
+			elif ((is_ci)) && [[ $j == @(opi-apply|honeygain-apply) ]]; then
+				# constitution amendments of 022 and 023: the apply jobs of ci.yml need systemd and Docker
 				:
 			elif ((is_fv)) && [[ $j == check ]]; then
 				# 007 constitution amendment: job check of feiyi-versions.yml has no container (it needs curl, gh, git, gpg)
@@ -1311,10 +1314,10 @@ scan_workflow() {
 			for ((k = 0; k <= ${f_steps[$j]:-0}; k++)); do jt+=${f_stext[$j:$k]:-}; done
 			scope_rules "$name" "$jt" "${f_env[$j]:-}" "${f_perm_read[$j]:-}" "${f_perm_other[$j]:-}" "$v" "${f_if[$j]:-}"
 		fi
-		if ((is_ci)) && [[ $j == opi-apply ]]; then
+		if ((is_ci)) && [[ $j == @(opi-apply|honeygain-apply) ]]; then
 			jt=""
 			for ((k = 0; k <= ${f_steps[$j]:-0}; k++)); do jt+=${f_stext[$j:$k]:-}; done
-			opi_apply_rules "$name" "$jt" "${f_perm_read[$j]:-}" "${f_perm_other[$j]:-}" "$v" "${f_if[$j]:-}" "${f_timeout[$j]:-}"
+			opi_apply_rules "$name" "$jt" "${f_perm_read[$j]:-}" "${f_perm_other[$j]:-}" "$v" "${f_if[$j]:-}" "${f_timeout[$j]:-}" "$j"
 		fi
 		if [[ -n ${f_self[$j]:-} ]]; then
 			v=${f_timeout[$j]:-}
@@ -1395,6 +1398,7 @@ scan_workflow() {
 	if ((is_ci)); then
 		[[ -n ${seen[scope]:-} ]] || add "$name" scope-job "ci.yml needs a job named scope (FR-009)"
 		[[ -n ${seen[opi-apply]:-} ]] || add "$name" opi-job "ci.yml needs a job named opi-apply (022 FR-027)"
+		[[ -n ${seen[honeygain-apply]:-} ]] || add "$name" opi-job "ci.yml needs a job named honeygain-apply (023 AC-036)"
 		((wf_dispatch)) || add "$name" ci-dispatch "ci.yml needs a workflow_dispatch trigger (FR-009, AC-022)"
 	fi
 	if ((is_fv)); then
@@ -2598,7 +2602,7 @@ IFS= read -r -d '' scope_job <<EOF
           [[ \$HEAD_REF != bot/tailscale-image || \$changed == scripts/opi/tailscale.image ]]
 EOF
 scope_job+=$'\n'
-# 022 S5: the job opi-apply, the only other job of ci.yml without a container
+# 022 S5: the job opi-apply, a job of ci.yml without a container
 IFS= read -r -d '' opi_job <<EOF
 
   opi-apply:
@@ -2614,8 +2618,10 @@ IFS= read -r -d '' opi_job <<EOF
         run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/opi-apply.sh
 EOF
 opi_job+=$'\n'
+# 023 S3: the same job for the Honeygain script
+hg_job=${opi_job//opi-apply/honeygain-apply}
 ci_base=${base/"  schedule:"/"  workflow_dispatch:
-  schedule:"}$scope_job$opi_job
+  schedule:"}$scope_job$opi_job$hg_job
 ci_run() {
 	clear_state
 	scan_workflow "$ci_workflow" <<<"$1"
@@ -4802,6 +4808,29 @@ scan_workflow "$ci_workflow" <<<"$base"$'\n''  opi-apply:'$'\n''    runs-on: ubu
 clear_state
 scan_workflow fixture <<<"${base/'for t in tests/*.sh; do'/'bash scripts/gcp-vm/tailscale.sh; for t in tests/*.sh; do'}"
 [[ "$(joined)" != *"[ots-script]"* ]] || opi_fail "another script of that name is not the deploy script"
+# the honeygain-apply job is held to the same rules (023 S3)
+hmut() { # name tag old new
+	local t=${hg_job/"$3"/"$4"}
+	if [[ $t == "$hg_job" ]]; then
+		echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"
+		st_fail=1
+		return
+	fi
+	ci_fail "$1" "$2" "${ci_base/"$hg_job"/"$t"}"
+}
+ci_fail "ci.yml without a honeygain-apply job" opi-job "${ci_base/"$hg_job"/}"
+ci_fail "another name for the honeygain-apply job" pin "${ci_base/  honeygain-apply:/  honeygain-apply2:}"
+must_fail "honeygain-apply without a container in another workflow file" pin "$no_vm$hg_job"
+hmut "honeygain-apply on ubuntu-latest" opi-runner "runs-on: ubuntu-24.04" "runs-on: ubuntu-latest"
+hmut "honeygain-apply with contents: write" opi-perms "contents: read" "contents: write"
+hmut "honeygain-apply reads the Bitwarden token" opi-secrets "    steps:" $'    env:\n      T: ${{ secrets.BWS_ACCESS_TOKEN }}\n    steps:'
+hmut "honeygain-apply with the workflow token" opi-token "    steps:" $'    env:\n      GH_TOKEN: ${{ github.token }}\n    steps:'
+hmut "honeygain-apply without a timeout" opi-timeout $'    timeout-minutes: 20\n' ""
+hmut "honeygain-apply with a job-level if:" opi-if "    steps:" $'    if: github.event_name == \'push\'\n    steps:'
+hmut "honeygain-apply runs the other harness" opi-run "tests/integration/honeygain-apply.sh" "tests/integration/opi-apply.sh"
+hmut "honeygain-apply ignores the harness result" opi-run "tests/integration/honeygain-apply.sh" "tests/integration/honeygain-apply.sh || true"
+scan_as "the honeygain script named in another job of ci.yml" "$ci_workflow" ohg-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/honeygain.sh; for t in tests/*.sh; do'}"
+scan_as "the honeygain script named in another workflow" .github/workflows/other.yml ohg-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/honeygain.sh; for t in tests/*.sh; do'}"
 
 # only the two reviewed workflows may name the tailnet switch
 clear_state
