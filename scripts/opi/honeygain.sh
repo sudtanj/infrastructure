@@ -77,7 +77,8 @@ io_ctr_started() { timeout 30 docker inspect -f '{{.State.StartedAt}}' "$1" 2>/d
 io_ctr_oom() { timeout 30 docker inspect -f '{{.State.OOMKilled}}' "$1" 2>/dev/null; }
 io_ctr_pid() { timeout 30 docker inspect -f '{{.State.Pid}}' "$1" 2>/dev/null; }
 io_ctr_start() { timeout 60 docker start "$1" >/dev/null 2>&1; }
-io_ctr_stop() { timeout 60 docker stop -t 10 "$1" >/dev/null 2>&1; }
+# io_ctr_stop NAME [GRACE_SECONDS]
+io_ctr_stop() { timeout 60 docker stop -t "${2:-10}" "$1" >/dev/null 2>&1; }
 io_ctr_rm() { timeout 60 docker rm -f "$1" >/dev/null 2>&1; }
 io_ctr_rename() { timeout 30 docker rename "$1" "$2" >/dev/null 2>&1; }
 # 1 when NAME still runs after SECONDS
@@ -763,16 +764,17 @@ supervise() {
 	changing) [[ $(io_read "$CHANGE_MARK") == "$(current_id)" ]] || return 1 ;;
 	esac
 	verify || { mismatch; return 1; }
-	table_ok || { io_ctr_stop "$CTR"; return 1; }
+	table_ok || { io_ctr_stop "$CTR" 1; return 1; }
 	[[ $(io_ctr_state "$CTR") == running ]] || io_ctr_start "$CTR" || return 1
 	up=$(io_uplinks)
 	while ! io_ctr_wait "$CTR" 5; do
 		now=$(io_uplinks)
 		if [[ $now != "$up" ]]; then
-			io_earn_lock load || { io_ctr_stop "$CTR"; return 1; }
+			io_earn_lock load || { io_ctr_stop "$CTR" 1; return 1; }
 			up=$now
 		fi
-		table_ok || { io_ctr_stop "$CTR"; return 1; }
+		# without its lock the container may reach anything, so it gets no time to wind down
+		table_ok || { io_ctr_stop "$CTR" 1; return 1; }
 		# docker inspect costs CPU on the Pi, so the shape is checked once a minute
 		((++n % 12)) || verify || { mismatch; return 1; }
 	done
