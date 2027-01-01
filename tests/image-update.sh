@@ -126,7 +126,8 @@ stubs() {
 	# dilu-runner has no coreutils: a removed file may stay empty
 	rm() {
 		local f
-		if command -v -p rm >/dev/null 2>&1; then command -p rm "$@"; return; fi
+		# type -P, not command -v: that one finds this function and claims rm exists
+		if type -P rm >/dev/null; then command rm "$@"; return; fi
 		for f; do [[ $f != -* && -f $f ]] && : >"$f"; done
 		return 0
 	}
