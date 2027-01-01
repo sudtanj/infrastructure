@@ -123,6 +123,8 @@ wait_state() {
 	done
 	fail "state is $s, wanted $1"
 }
+# not join: newer Docker types these addresses, and join takes strings only
+dns_of='{{range $i, $d := .HostConfig.Dns}}{{if $i}} {{end}}{{$d}}{{end}}'
 inspect() { docker inspect -f "$2" "$1" 2>/dev/null; }
 running() { [[ $(inspect honeygain '{{.State.Running}}') == true ]]; }
 stopped() { ! running; }
@@ -308,7 +310,7 @@ old_id=$(inspect honeygain '{{.Id}}')
 old_is_back() {
 	[[ $(inspect honeygain '{{.Id}}') == "$old_id" ]] || fail "the old container is not back"
 	supervised takeover-rollback
-	[[ $(inspect honeygain '{{join .HostConfig.Dns " "}}') == "$dns1 $dns_old" ]] || fail "its DNS pair changed"
+	[[ $(inspect honeygain "$dns_of") == "$dns1 $dns_old" ]] || fail "its DNS pair changed"
 	[[ $(nets) == "$old_name " ]] || fail "the old container is on '$(nets)'"
 	! docker network inspect "$net_name" >/dev/null 2>&1 || fail "an empty $net_name is left"
 	iptables -C DOCKER-USER -s "$old_subnet" -j HONEYGAIN-DNS 2>/dev/null || fail "the old lock is gone"
@@ -346,7 +348,7 @@ supervised takeover
 [[ $(nets) == "$net_name " ]] || fail "a confirmed takeover left the container on '$(nets)'"
 ! docker network inspect "$old_name" >/dev/null 2>&1 || fail "the old network is left"
 ! ip link show "$old_bridge" >/dev/null 2>&1 || fail "the old bridge is left"
-[[ $(inspect honeygain '{{join .HostConfig.Dns " "}}') == "$dns1 $dns2" ]] || fail "the new DNS pair is not in use"
+[[ $(inspect honeygain "$dns_of") == "$dns1 $dns2" ]] || fail "the new DNS pair is not in use"
 ! iptables -S HONEYGAIN-DNS >/dev/null 2>&1 || fail "the old chain is left"
 [[ ! -e /usr/local/sbin/honeygain-dns-lock && ! -e /etc/systemd/system/honeygain-dns-lock.service ]] ||
 	fail "the old lock script or unit is left"
