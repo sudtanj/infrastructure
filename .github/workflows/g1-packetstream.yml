@@ -1,0 +1,169 @@
+# Temporary gate G1 of specs/024-opi-packetstream. Never merged. PacketStream binaries run only with no network.
+name: g1-packetstream
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, platform: linux_amd64 }
+          - { runner: ubuntu-24.04-arm, platform: linux_arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: G5 catalog signature
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/g1" && cd "$RUNNER_TEMP/g1"
+          get() {
+            local code
+            code=$(curl -sS --proto '=https' --max-redirs 0 --connect-timeout 15 --max-time 120 --max-filesize 1000000 \
+              -o "$2" -w '%{http_code}' "https://client-dl.packetstream.io/$1")
+            [[ $code == 200 ]] || { echo "$1 answered $code"; exit 1; }
+          }
+          get dist/linux-v1/catalog.json catalog.json
+          get dist/linux-v1/catalog.signatures.json signatures.json
+          get dist/linux-v1/trust.json trust.json
+          for f in catalog.json signatures.json trust.json; do echo "$f $(stat -c %s $f) bytes $(sha256sum < $f)"; done
+          jq -c '{schema, sequence, trust_generation, client: .releases.current.client.version, supervisor: .releases.current.supervisor.version}' catalog.json
+          key_id=$(jq -er '.signatures[0].key_id' signatures.json)
+          echo "key_id $key_id"
+          jq -er '.signatures[0].signature' signatures.json | base64 -d > sig.bin
+          pub=$(jq -er --arg id "$key_id" '.catalog_keys[] | select(.key_id == $id and .algorithm == "ed25519") | .public_key' trust.json)
+          echo "public_key $pub"
+          # RFC 8410 SubjectPublicKeyInfo prefix for a raw ed25519 key
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; base64 -d <<<"$pub"; } > pub.der
+          verify() { openssl pkeyutl -verify -pubin -inkey pub.der -keyform DER -rawin -in "$1" -sigfile sig.bin; }
+          cp catalog.json raw
+          printf '%s' "$(<catalog.json)" > no-trailing-newline
+          jq -cSj . catalog.json > canonical
+          form=
+          for f in raw no-trailing-newline canonical; do
+            if verify $f; then echo "G5 $f: verifies"; form=$f; break; fi
+            echo "G5 $f: does not verify"
+          done
+          [[ $form ]] || { echo "G5 FAIL"; exit 1; }
+          { cat $form; printf x; } > tampered
+          if verify tampered; then echo "G5 FAIL: a changed file verifies"; exit 1; fi
+          echo "G5 PASS: signed form is $form; one appended byte fails"
+
+      - name: Build the throwaway image
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/g1"
+          mkdir ctx
+          for role in client:psclient supervisor:psbootstrap; do
+            art=$(jq -c ".releases.current.${role%:*}.artifacts.$PLATFORM" catalog.json)
+            sha=$(jq -er .sha256 <<<"$art")
+            size=$(jq -er .size <<<"$art")
+            [[ $sha =~ ^[0-9a-f]{64}$ && $size =~ ^[1-9][0-9]{0,8}$ ]]
+            out=ctx/${role#*:}
+            code=$(curl -sS --proto '=https' --max-redirs 0 --connect-timeout 15 --max-time 300 --max-filesize "$size" \
+              -o $out -w '%{http_code}' "https://client-dl.packetstream.io/dist/linux-v1/blobs/sha256/$sha")
+            [[ $code == 200 && $(stat -c %s $out) == "$size" ]]
+            echo "$sha  $out" | sha256sum -c
+            echo "${role#*:} $sha $size $(file -b $out)"
+          done
+          cat > ctx/Dockerfile <<'DOCKERFILE'
+          FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+          COPY --chmod=0555 psclient psbootstrap /usr/local/bin/
+          ENV PS_IS_DOCKER=true HOME=/var/lib/packetstream
+          USER 65532:65532
+          ENTRYPOINT ["/usr/local/bin/psclient"]
+          DOCKERFILE
+          timeout 300 docker build -q -t g1:probe ctx
+
+      - name: G1 and G3 runs with no network
+        run: |
+          set -uo pipefail
+          cd "$RUNNER_TEMP/g1"
+          locked=(--read-only
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=8m
+            --tmpfs /var/lib/packetstream:rw,noexec,nosuid,nodev,size=16m,uid=65532,gid=65532,mode=0700)
+          writable=(--tmpfs /tmp:rw,exec,size=8m
+            --tmpfs /var/lib/packetstream:rw,exec,size=16m,uid=65532,gid=65532,mode=0700)
+
+          sample() {
+            local p exe
+            for p in $(sudo cat "$cg/cgroup.procs" 2>/dev/null); do
+              exe=$(sudo readlink "/proc/$p/exe") || continue
+              echo "pid=$p ppid=$(awk '/^PPid:/{print $2}' "/proc/$p/status") exe=$exe sha256=$(sudo sha256sum "/proc/$p/exe" | cut -c1-64)" >> procs
+            done
+            sudo find "/proc/$pid/root/var/lib/packetstream" "/proc/$pid/root/tmp" "/proc/$pid/root/dev/shm" -mindepth 1 \
+              -printf '%y %m %s %p\n' 2>/dev/null | sed "s|/proc/$pid/root||" >> state
+            for d in var/lib/packetstream tmp dev/shm; do
+              sudo find "/proc/$pid/root/$d" -type f -exec sh -c \
+                'for f; do [ "$(head -c4 "$f" | od -An -tx1 | tr -d " ")" = 7f454c46 ] && echo "$f"; done' sh {} + 2>/dev/null |
+                sed "s|/proc/$pid/root||" >> elf
+            done
+            sudo du -sbx "/proc/$pid/root/var/lib/packetstream" 2>/dev/null | cut -f1 >> bytes
+            sudo cat "$cg/memory.peak" >> peak 2>/dev/null
+            sudo grep -E '^oom' "$cg/memory.events" > events 2>/dev/null
+          }
+
+          probe() {
+            local name=$1 entry=$2 start
+            local -n flags=$3
+            shift 3
+            rm -f procs state elf bytes peak events
+            touch procs state elf bytes peak events
+            echo "::group::$name"
+            start=$SECONDS
+            if ! timeout 60 docker run -d --name "$name" --network none "${flags[@]}" --cap-drop ALL \
+              --security-opt no-new-privileges --memory 128m --memory-swap 128m --pids-limit 64 \
+              -e CID=1TestCid "$@" --entrypoint "/usr/local/bin/$entry" g1:probe; then
+              echo "$name did not start"; echo "::endgroup::"; return
+            fi
+            pid=$(docker inspect -f '{{.State.Pid}}' "$name")
+            cg=/sys/fs/cgroup$(cut -d: -f3 "/proc/$pid/cgroup" 2>/dev/null)
+            while ((SECONDS - start < 180)) && [[ $(docker inspect -f '{{.State.Running}}' "$name") == true ]]; do
+              sample
+              if ((SECONDS - start < 10)); then sleep 0.2; else sleep 2; fi
+            done
+            echo "--- after $((SECONDS - start)) s"
+            docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$name"
+            echo "--- processes seen"; sort -u procs
+            echo "--- state, /tmp, /dev/shm entries seen"; sort -u state | head -100
+            echo "--- ELF files in them"; sort -u elf
+            echo "--- max state bytes: $(sort -n bytes | tail -1)"
+            echo "--- memory.peak: $(sort -n peak | tail -1)"
+            echo "--- memory.events"; cat events
+            echo "--- docker diff"; timeout 60 docker diff "$name" | head -50
+            echo "--- output"; docker logs "$name" 2>&1 | head -150
+            docker logs "$name" 2>&1 | tail -30 | sed 's/^/tail: /'
+            docker rm -f "$name" >/dev/null
+            echo "::endgroup::"
+          }
+
+          uname -rm
+          probe g1-psbootstrap psbootstrap locked
+          probe g3-psclient psclient locked -e GOMEMLIMIT=64MiB
+          probe g3-control-writable psclient writable -e GOMEMLIMIT=64MiB
+
+      - name: G4 compare with the legacy image
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/g1"
+          img=packetstream/psclient@sha256:d606cb554996f6d08952bf102f46f48c13776d5fc70f05e5292b5d9bf1e1a522
+          timeout 300 docker pull -q $img
+          docker image inspect -f 'entrypoint={{json .Config.Entrypoint}} env={{json .Config.Env}}' $img
+          cid=$(docker create --network none $img)
+          mkdir legacy
+          docker export "$cid" | tar -x -C legacy usr/local/bin
+          docker rm "$cid" >/dev/null
+          ours=$(sha256sum ctx/psclient | cut -c1-64)
+          sha256sum legacy/usr/local/bin/*
+          echo "catalog psclient $ours"
+          if sha256sum legacy/usr/local/bin/* | grep -q "^$ours "; then echo "G4 equal"; else echo "G4 unequal"; fi
