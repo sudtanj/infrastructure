@@ -459,13 +459,15 @@ To change the workflow or the script, change the file and its golden copy (`test
 The `opi-honeygain` workflow sends `scripts/opi/earn-net.sh` and `scripts/opi/honeygain.sh` to the Pi. It deploys
 the image that `docker.io/sudtanj/honeygain:current` names: the job resolves it to a version and digest once,
 before it contacts the Pi, and prints both. Nobody reviews an upstream release before your next `apply` runs it.
-**Do not dispatch it, in either mode, until the owner says so.**
+**Do not dispatch it, in any mode, until the owner says so.**
 
 Only the repository owner can start it, from `main`, with one input:
 
 - `check` (default) changes nothing and sends no Honeygain value. It prints whether `apply` would pass, what it
   would change, both versions, memory and CPU use, and a `health` line. It does not compare the account or device
   name with what runs.
+- `rollback` undoes a change that is not confirmed and retries a failed rollback. Otherwise it changes no container.
+  It prints the state and a `health` line.
 - `apply` installs, replaces or repairs the container, or takes over the one from `infrastructure-tools`. Every
   change, repair included, starts a new container with a new random device name suffix. The job
   confirms over a new SSH connection. A change nobody confirms within five minutes rolls back on the Pi. **After a
@@ -498,7 +500,9 @@ connects. No scheduled job contacts the Pi.
 
 **Restore by console or LAN**, when a run ends with `state rollback-failed` or the Pi is off the tailnet:
 
-1. Try the rollback again: `sudo bash /var/lib/honeygain-deploy/change/run.sh rollback`.
+1. If the Pi is on the tailnet, run the `opi-honeygain` workflow with mode `rollback`. The run is green when the
+   state is `rolled-back`, `confirmed` or `idle`. Otherwise, try the rollback on the Pi:
+   `sudo bash /var/lib/honeygain-deploy/change/run.sh rollback`.
 2. If it fails, stop the traffic with `sudo systemctl stop opi-honeygain` and `sudo docker stop honeygain`, then
    read `/var/lib/honeygain-deploy/change/prev`. `had` says what ran before: `none`, `own` (this script),
    `restored` or `old` (`infrastructure-tools`, the last two after a takeover).

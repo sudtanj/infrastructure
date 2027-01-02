@@ -1024,6 +1024,7 @@ ots_rules() {
 	keys='          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP? OPI_TS_ROUTES? OPI_TS_HOSTNAME? OPI_TS_TAILSCALED_EXTRA_ARGS? OPI_TS_EXIT_NODE? OPI_TS_PORT? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"'
 	if [[ $name == "$ohg_wf_path" ]]; then
 		p=ohg minutes=20
+		want_on+=$'          - rollback\n'
 		keys='          DILU_KEYS: "HONEYGAIN_EMAIL HONEYGAIN_PASSWORD HONEYGAIN_DEVICE? TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_HOSTNAME? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_PORT? OPI_SSH_HOST_KEY?"'
 	fi
 	while IFS= read -r l; do
@@ -1043,7 +1044,7 @@ ots_rules() {
 		((in_steps && items == 1)) && first+=$l$'\n'
 	done <<<"$text"
 	[[ $on == "$want_on" ]] ||
-		add "$name" "$p-trigger" "the only trigger is workflow_dispatch with the one choice input mode: check (default), apply"
+		add "$name" "$p-trigger" "the only trigger is workflow_dispatch with the one choice input mode: check (default), apply and, for ohg, rollback"
 	((jobs_seen == 1)) || add "$name" "$p-job" "one job only"
 	[[ $'\n'$text == *$'\n'"$want_if"$'\n'* ]] ||
 		add "$name" "$p-if" "the job needs exactly: ${want_if#    }"
@@ -5518,6 +5519,7 @@ scan_as "the network script named in another workflow" .github/workflows/other.y
 ohg_wf=${ots_wf//opi-tailscale/opi-honeygain}
 ohg_wf=${ohg_wf/'timeout-minutes: 45'/'timeout-minutes: 20'}
 ohg_wf=${ohg_wf/'Deploy Tailscale to'/'Deploy Honeygain to'}
+ohg_wf=${ohg_wf/'          - apply'/$'          - apply\n          - rollback'}
 ohg_wf=${ohg_wf/'TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP? OPI_TS_ROUTES? OPI_TS_HOSTNAME? OPI_TS_TAILSCALED_EXTRA_ARGS? OPI_TS_EXIT_NODE? OPI_TS_PORT? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?'/'HONEYGAIN_EMAIL HONEYGAIN_PASSWORD HONEYGAIN_DEVICE? TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_HOSTNAME? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_PORT? OPI_SSH_HOST_KEY?'}
 ohg_wf=${ohg_wf/'          dilu-ssh < scripts/opi/tailscale.sh'/'          api https://registry-1.docker.io/v2/sudtanj/honeygain/manifests/current
           dilu-ssh < <(printf %s "$(<scripts/opi/earn-net.sh)$(<scripts/opi/honeygain.sh)")'}
@@ -5531,7 +5533,8 @@ done
 ohgm "another trigger instead" ohg-trigger "  workflow_dispatch:" "  push:"
 ohgm "another default mode" ohg-trigger "default: check" "default: apply"
 ohgm "a free text mode" ohg-trigger "type: choice" "type: string"
-ohgm "a third mode" ohg-trigger "          - apply" $'          - apply\n          - rollback'
+ohgm "a fourth mode" ohg-trigger "          - rollback" $'          - rollback\n          - confirm'
+ohgm "no rollback mode" ohg-trigger $'\n          - rollback' ""
 ohgm "a second input" ohg-trigger "      mode:" $'      image:\n        type: string\n      mode:'
 ohgm "if: without the ref" ohg-if "$four" "${four#*&& }"
 ohgm "if: without the event" ohg-if "github.event_name == 'workflow_dispatch' && " ""
