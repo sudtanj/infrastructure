@@ -459,7 +459,7 @@ To change the workflow or the script, change the file and its golden copy (`test
 The `opi-honeygain` workflow sends `scripts/opi/earn-net.sh` and `scripts/opi/honeygain.sh` to the Pi. It deploys
 the image that `docker.io/sudtanj/honeygain:current` names: the job resolves it to a version and digest once,
 before it contacts the Pi, and prints both. Nobody reviews an upstream release before your next `apply` runs it.
-**Do not dispatch it, in either mode, until the owner says so.**
+**Do not dispatch it, in any mode, until the owner says so.**
 
 Only the repository owner can start it, from `main`, with one input:
 

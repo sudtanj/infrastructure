@@ -3321,6 +3321,20 @@ EOF
 	rollback_job 13 '' idle 0
 	red
 	modes rollback
+	t "job: rollback sends no Honeygain value on either connection"
+	rollback_job 11 "opi-honeygain: state rolled-back change $jida" "rolled-back change $jida" 11
+	each_conn
+	while read -r m n; do
+		stdin_of "$n"
+		[[ $REPLY != *"$jmail"* && $REPLY != *"$jhgpw"* && $REPLY != *"$jdevice"* ]] || bad "$m was sent an account value"
+	done <<<"$REPLY"
+	[[ $jlog != *"$jmail"* && $jlog != *"$jhgpw"* ]] || bad "an account value is an argument of a call"
+	for v in 203 206; do
+		t "job: rollback whose own connection fails with $v is red and asks no status"
+		rollback_job "$v" '' "confirmed change $jida" 0
+		red
+		modes rollback
+	done
 	for v in rollback-failed changing awaiting-confirm; do
 		t "job: rollback that exits 0 while status says $v fails"
 		rollback_job 0 '' "$v change $jida" 0
@@ -3963,6 +3977,84 @@ EOF
 	on_pi rolled-back "$img_legacy"
 	[[ $calls == *'io_systemctl|'*start*opi-honeygain.service* ]] || bad "the supervisor was not started"
 	[[ $(count_running) == 1 ]] || bad "$(count_running) containers run"
+
+	failed_own() {
+		empty_pi
+		deploy "$img"
+		IN[IMAGE]=$img_new
+		apply
+		change
+		put nftfail 1
+		tick 301
+		is_state rollback-failed
+		drop nftfail
+	}
+	local setup a b c
+	for setup in failed_pi failed_own; do
+		t "job on the fake Pi: $setup, rollback after the table is gone loads the lock before anything starts"
+		"$setup"
+		drop table
+		keep_pi() { :; }
+		pi_job keep_pi rollback
+		green
+		is_state rolled-back
+		a=$(idx io_nft_load)
+		b=$(idx 'io_systemctl|*start*opi-honeygain.service*')
+		c=$(idx 'io_ctr_start|honeygain*')
+		((a > 0 && a < b && b < c)) || bad "lock $a, supervisor $b, container $c"
+		[[ $(count_running) == 1 && $(get c.honeygain.state) == running ]] || bad "$(count_running) containers run"
+	done
+
+	local knob
+	for knob in nftfail nostay nostart; do
+		t "job on the fake Pi: rollback that fails again ($knob) is red and no container runs"
+		failed_pi
+		put "$knob" 1
+		pi_job keep_pi rollback
+		red
+		modes rollback
+		jsays 'state rollback-failed'
+		is_state rollback-failed
+		[[ $(count_running) == 0 ]] || bad "$(count_running) containers run"
+	done
+
+	t "job on the fake Pi: rollback while the lock is held is red and changes nothing"
+	failed_pi
+	put lock_busy 1
+	pi_job keep_pi rollback
+	red
+	modes rollback
+	is_state rollback-failed
+	[[ $(count_running) == 0 ]] || bad "$(count_running) containers run"
+
+	unconfirmed_changing() { old_pi; apply; }
+	unconfirmed_awaiting() { old_pi; apply; change; is_state awaiting-confirm; }
+	for setup in unconfirmed_changing unconfirmed_awaiting; do
+		t "job on the fake Pi: rollback undoes a change that is not confirmed ($setup)"
+		pi_job "$setup" rollback
+		green
+		jsays 'state rolled-back'
+		on_pi rolled-back "$img_legacy"
+		[[ $(count_running) == 1 ]] || bad "$(count_running) containers run"
+	done
+
+	confirmed_pi() { empty_pi; deploy "$img"; }
+	pi_snapshot() { printf '%s|' "$(state)" "$(get c.honeygain.id)" "$(get c.honeygain.image)" "$(get c.honeygain.state)" "$(get c.honeygain.restart)" "$(get table)"; }
+	local before
+	for setup in confirmed_pi old_pi; do
+		t "job on the fake Pi: rollback with nothing to undo changes nothing ($setup)"
+		"$setup"
+		before=$(pi_snapshot)
+		pi_job keep_pi rollback
+		green
+		modes rollback status
+		[[ $(pi_snapshot) == "$before" ]] || bad "the deployment changed"
+		while IFS= read -r l; do
+			# disarm stops the rollback timer and disables the boot unit of a change that is over
+			[[ $l == 'io_systemctl|stop|opi-honeygain-rollback.timer'* || $l == 'io_systemctl|disable|opi-honeygain-boot.service'* ]] ||
+				[[ ! $l =~ $mutating ]] || bad "rollback wrote: ${l:0:120}"
+		done <<<"$calls"
+	done
 
 	printf '%s\n' "$jbody" >"$jstubs"
 }
