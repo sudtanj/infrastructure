@@ -1,0 +1,293 @@
+name: opi-packetstream
+
+# Deploys a PacketStream image on the Orange Pi (specs/024-opi-packetstream, step P5). The log is public:
+# the job prints only its own lines, the script's output grammar and known dilu-ssh error lines.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: check changes nothing, apply deploys
+        type: choice
+        default: check
+        options:
+          - check
+          - apply
+      digest:
+        description: sha256 digest of an earlier image to deploy, empty for current
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  opi-packetstream:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    concurrency:
+      group: opi-health
+      cancel-in-progress: false
+    container:
+      image: docker.io/sudtanj/dilu-runner@sha256:e742e08e8baf4bdfe90301ea0175866d787128ca4b8e326ba1e78e3c3e4ced5f
+      options: --user 0 --cap-add=NET_ADMIN --device=/dev/net/tun
+    steps:
+      - name: Only the owner may start this, from main
+        shell: bash --noprofile --norc -euo pipefail {0}
+        env:
+          REF: ${{ github.ref }}
+          EVENT: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          [[ $REF == refs/heads/main && $EVENT == workflow_dispatch && -n $OWNER && $ACTOR == "$OWNER" && $TRIGGERING == "$OWNER" ]] ||
+            { echo "opi-packetstream: only the owner may start this, from main"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the PacketStream script on the Orange Pi
+        shell: dilu-env bash --noprofile --norc -euo pipefail {0}
+        env:
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+          DILU_TAILNET: "1"
+          DILU_TAILNET_PASS_KEY: "1"
+          DILU_KEYS: "PACKETSTREAM_CID PACKETSTREAM_DEVICE? TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_HOSTNAME? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_PORT? OPI_SSH_HOST_KEY?"
+          OPI_MODE: ${{ inputs.mode }}
+          OPI_DIGEST: ${{ inputs.digest }}
+        run: |
+          export TZ=UTC0
+          LC_ALL=C
+          fail() { echo "opi-packetstream: $1"; exit 1; }
+          # no child may inherit the OAuth secret, the password or the PacketStream values
+          secret=${TAILSCALE_OAUTH_CLIENT_SECRET-}
+          pw=${OPI_SSH_PASSWORD-}
+          pscid=${PACKETSTREAM_CID-}
+          device=${PACKETSTREAM_DEVICE-}
+          unset TAILSCALE_OAUTH_CLIENT_SECRET OPI_SSH_PASSWORD PACKETSTREAM_CID PACKETSTREAM_DEVICE
+          [[ -z ${ALL_PROXY:-}${all_proxy:-} ]] || fail "ALL_PROXY is set; the join is not in TUN mode"
+          [[ $secret != *$'\n'* ]] || fail "TAILSCALE_OAUTH_CLIENT_SECRET holds a newline"
+          [[ $pw != *$'\n'* ]] || fail "OPI_SSH_PASSWORD holds a newline"
+          for k in OPI_TS_TAGS OPI_TS_HOSTNAME OPI_SSH_USER OPI_SSH_HOST_KEY OPI_SSH_PORT; do
+            [[ ${!k-} != *$'\n'* ]] || fail "$k holds a newline"
+          done
+
+          mode=${OPI_MODE-}
+          case $mode in
+          check | apply) ;;
+          *) fail "the mode is not check or apply" ;;
+          esac
+          [[ $pscid =~ ^[1-9A-Za-z][0-9A-Za-z]{0,10}$ ]] || fail "PACKETSTREAM_CID is missing or malformed"
+          [[ -z $device || $device =~ ^[A-Za-z0-9._-]{1,56}$ ]] || fail "PACKETSTREAM_DEVICE is not a device name"
+          digest=${OPI_DIGEST-}
+          [[ -z $digest || $digest =~ ^sha256:[0-9a-f]{64}$ ]] || fail "the digest is not sha256: and 64 hex characters"
+          [[ $secret =~ ^tskey-client-[A-Za-z0-9-]+$ ]] || fail "TAILSCALE_OAUTH_CLIENT_SECRET is missing or malformed"
+          tags=${OPI_TS_TAGS-} name=${OPI_TS_HOSTNAME-}
+          user=${OPI_SSH_USER-} port=${OPI_SSH_PORT:-22}
+          [[ $tags =~ ^tag:[A-Za-z0-9_-]+(,tag:[A-Za-z0-9_-]+)*$ ]] || fail "OPI_TS_TAGS is missing or malformed"
+          octet='(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])'
+          cgnat="100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.$octet\.$octet"
+          [[ -z $name || $name =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,62}$ ]] || fail "OPI_TS_HOSTNAME is not a host name"
+          [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail "OPI_SSH_USER is missing or not a plain user name"
+          [[ -n $pw ]] || fail "OPI_SSH_PASSWORD is missing"
+          [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || fail "OPI_SSH_PORT is not a port number"
+          # read keeps each file's last newline, which $(<file) would drop before the two are joined
+          IFS= read -r -d '' earn <scripts/opi/earn-net.sh || true
+          IFS= read -r -d '' machinery <scripts/opi/honeygain.sh || true
+          IFS= read -r -d '' app <scripts/opi/packetstream.sh || true
+          script=$earn$machinery$app
+
+          # api CURL_ARGS...: credentials reach curl on stdin only
+          api() {
+            local opts=(--silent --fail --globoff --noproxy '*' --proto =https --tlsv1.2 --max-redirs 0)
+            /usr/local/libexec/dilu/curl -q "${opts[@]}" --connect-timeout 10 --max-time 30 "$@" 2>/dev/null
+          }
+
+          # the image: the digest given, else what current names now, resolved once before anything reaches the Pi
+          repo=sudtanj/packetstream
+          body=$(api "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull") ||
+            fail "the registry token request failed"
+          [[ $body =~ \"token\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9._=-]+)\" ]] || fail "the registry gave no token"
+          body=$(api -i -H "Accept: application/vnd.oci.image.index.v1+json" -K - "https://registry-1.docker.io/v2/$repo/manifests/${digest:-current}" <<<"header = \"Authorization: Bearer ${BASH_REMATCH[1]}\"") ||
+            fail "the image cannot be read"
+          [[ $body =~ $'\n'[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*(sha256:[0-9a-f]{64})$'\r'?$'\n' ]] ||
+            fail "the registry gave no digest for the image"
+          [[ -z $digest || ${BASH_REMATCH[1]} == "$digest" ]] || fail "the registry answered with another digest"
+          digest=${BASH_REMATCH[1]}
+          [[ $body =~ \"org\.opencontainers\.image\.version\"[[:space:]]*:[[:space:]]*\"([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\" ]] ||
+            fail "the image names no usable version"
+          version=${BASH_REMATCH[1]}
+          image=docker.io/$repo:$version@$digest
+          echo "opi-packetstream: image $version $digest"
+
+          # what goes to the script's stdin after the password, and the names its reader accepts
+          pats='OPI_IN_APP=*|OPI_IN_PACKETSTREAM_CID=*|OPI_IN_PACKETSTREAM_DEVICE=*|OPI_IN_IMAGE=*'
+          image_in="OPI_IN_IMAGE=$image"$'\n'
+          account_in="OPI_IN_PACKETSTREAM_CID=$pscid"$'\n'
+          [[ -z $device ]] || account_in+="OPI_IN_PACKETSTREAM_DEVICE=$device"$'\n'
+
+          base=https://api.tailscale.com/api/v2
+          id=${secret#tskey-client-}
+          id=${id%%-*}
+          body=$(api -d @- "$base/oauth/token" <<<"client_id=$id&client_secret=$secret") ||
+            fail "the API token request failed"
+          [[ $body =~ \"access_token\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9._~+/=-]+)\" ]] ||
+            fail "the API gave no token"
+          token=${BASH_REMATCH[1]}
+
+          # find_pi: sets peer and host from the one device that is the Pi, else why
+          node= peer= host= why=
+          find_pi() {
+            local body dev x list ok now matches=()
+            body=$(api -K - "$base/tailnet/-/devices" <<<"header = \"Authorization: Bearer $token\"") ||
+              { why="the device list request failed"; return 1; }
+            body=${body//[[:space:]]/}
+            [[ $body == '{"devices":['*']}' ]] || { why="the device list is not readable"; return 1; }
+            while IFS= read -r dev; do
+              if [[ -n $name ]]; then
+                [[ $dev == *"\"hostname\":\"$name\""* ]] || continue
+                # any device can claim the hostname; a tag takes a tag owner to give
+                [[ $dev =~ \"tags\":\[([^]]*)\] ]] || continue
+                list=,${BASH_REMATCH[1]}, ok=
+                for x in ${tags//,/ }; do [[ $list != *",\"$x\","* ]] || ok=1; done
+                [[ $ok ]] || continue
+              else
+                [[ $dev =~ \"tags\":\[([^]]*)\] ]] || continue
+                list=,${BASH_REMATCH[1]}, ok=1
+                for x in ${tags//,/ }; do [[ $list == *",\"$x\","* ]] || ok=0; done
+                ((ok)) || continue
+              fi
+              matches+=("$dev")
+            done <<<"${body//\},\{/$'}\n{'}"
+            ((${#matches[@]} == 1)) || { why="expected one matching device, found ${#matches[@]}"; return 1; }
+            dev=${matches[0]}
+            [[ $dev == *'"authorized":true'* ]] || { why="the device is not authorized"; return 1; }
+            if [[ $dev != *'"keyExpiryDisabled":true'* ]]; then
+              printf -v now '%(%Y-%m-%dT%H:%M:%S)T' -1
+              [[ $dev =~ \"expires\":\"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?Z\" &&
+                ${BASH_REMATCH[1]} > $now ]] || { why="the device key has expired"; return 1; }
+            fi
+            [[ $dev =~ \"nodeId\":\"([A-Za-z0-9]{1,32})\" ]] || { why="the device has no usable node ID"; return 1; }
+            peer=${BASH_REMATCH[1]}
+            [[ $dev =~ \"addresses\":\[[^]]*\"($cgnat)\" ]] || { why="the device has no tailnet IPv4 address"; return 1; }
+            host=${BASH_REMATCH[1]}
+          }
+
+          grammar='^opi-packetstream: (preflight pass|preflight fail (arch|tools|systemd|docker|cgroup|firewall-(base|fib|sets|ipopt|bridge)|disk|image|version|network|rollback-failed|memory|installer|legacy-psclient|legacy-conflict|lock-outdated)'
+          grammar+='|preflight fail input (PACKETSTREAM_CID|PACKETSTREAM_DEVICE|IMAGE)'
+          grammar+='|change (none|install|takeover|replace|repair)|note credentials-not-compared'
+          grammar+='|version (deployed|target) ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)'
+          grammar+='|usage (none|memory-mib [0-9]{1,5} cpu-percent (unknown|[0-9]{1,3}\.[0-9]{2} over-seconds [0-9]{1,8})|peak-mib ([0-9]{1,5}|unknown))'
+          grammar+='|health (running|stopped|unknown) restarts ([0-9]{1,6}|unknown) oom (yes|no|unknown) lock (present|missing|unknown)'
+          grammar+='|state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?'
+          grammar+='|warn (settle-failed|lock-repaired|cleanup-incomplete|tailscale-pending|config-mismatch|watchtower-present))$'
+          errline='^dilu-ssh: error\[(usage|auth|hostkey|tunnel|ssh|status|lost|internal)\]: [A-Za-z0-9_ ,;-]{1,100}$'
+
+          # connect MODE [CHANGE_ID]: one connection to host. MODE probe only checks the sudo password.
+          # Sets rc and out, the lines it printed.
+          connect() {
+            local cmd="sudo -k -S -p '' true" in=$pw$'\n' line fd pid shown
+            if [[ $1 != probe ]]; then
+              cmd="sudo -k -S -p '' bash -c 'while IFS= read -r l; do case \$l in OPI_BEGIN) exec bash -s -- $*;; $pats) export \"\$l\";; esac; done; exit 90'"
+              # honeygain.sh runs its own main unless told the app, in every mode
+              in+=$'OPI_IN_APP=packetstream\n'
+              case $1 in
+              check) in+=$image_in ;;
+              apply) in+=$account_in$image_in ;;
+              esac
+              in+=$'OPI_BEGIN\n'$script
+            fi
+            exec {fd}< <(DILU_SSH_PASSWORD=$pw DILU_SSH_HOST_KEY=${OPI_SSH_HOST_KEY-} dilu-ssh --host "$host" --port "$port" --user "$user" --command "$cmd" < <(printf '%s' "$in") 2>&1)
+            pid=$!
+            out=$'\n' rc=0
+            local n=0
+            while IFS= read -r -u "$fd" line || [[ -n $line ]]; do
+              if [[ $line =~ $grammar || $line =~ $errline ]] && ((n++ < 40)); then
+                # the log is public, and a node must not learn the change ID from it
+                shown=$line
+                [[ $line != 'opi-packetstream: state '*' change '* ]] || shown=${line% change *}
+                echo "$shown"
+                out+=$line$'\n'
+              fi
+            done
+            wait "$pid" || rc=$?
+            exec {fd}<&-
+          }
+          # says LINE: the last connection printed it
+          says() { [[ $out == *$'\n'"opi-packetstream: $1"$'\n'* ]]; }
+
+          # locate: find_pi, tried three times, for the node that is already known, or fail
+          locate() {
+            local i
+            for i in 1 2 3; do
+              ! find_pi || break
+              ((i < 3)) || fail "$why"
+              read -r -t 5 <> <(:) || true
+            done
+            [[ -z $node || $peer == "$node" ]] || fail "the node ID changed"
+            node=$peer
+          }
+
+          # follow CHANGE_ID: waits until the Pi asks for confirmation, then confirms over a new connection
+          follow() {
+            local end=$((SECONDS + 480)) state cid
+            while ((SECONDS < end)); do
+              read -r -t 10 <> <(:) || true
+              why=
+              find_pi || continue
+              [[ $peer == "$node" ]] || fail "the node ID changed"
+              connect status
+              state= cid=
+              if [[ $out =~ $'\n'opi-packetstream:\ state\ ([a-z-]+)(\ change\ ([0-9a-f]{16}))?$'\n' ]]; then
+                state=${BASH_REMATCH[1]} cid=${BASH_REMATCH[3]}
+              fi
+              case $rc in
+              0) ;;
+              203 | 204 | 205 | 206) continue ;;
+              *) fail "status ended with exit $rc" ;;
+              esac
+              [[ -z $state || $cid == "$1" ]] || fail "the Pi does not report the change of this run"
+              case $state in
+              confirmed) return ;;
+              awaiting-confirm) ;;
+              *) continue ;;
+              esac
+              find_pi || continue
+              [[ $peer == "$node" ]] || fail "the node ID changed"
+              connect confirm "$1"
+              case $rc in
+              0)
+                says "state confirmed change $1" || fail "the change was not confirmed"
+                return
+                ;;
+              # the next status tells whether the confirmation arrived
+              203 | 204 | 205 | 206) ;;
+              *) fail "confirm ended with exit $rc" ;;
+              esac
+            done
+            fail "${why:-the change did not settle within 8 minutes}"
+          }
+
+          locate
+          connect probe
+          ((rc == 0)) || fail "the sudo check failed with exit $rc"
+          locate
+          connect "$mode"
+          [[ $mode == apply ]] || exit "$rc"
+          ((rc == 0)) || fail "apply ended with exit $rc"
+          if [[ $out =~ $'\n'opi-packetstream:\ state\ changing\ change\ ([0-9a-f]{16})$'\n' ]]; then
+            follow "${BASH_REMATCH[1]}"
+          else
+            says 'change none' || fail "apply did not report a change"
+          fi
+      - name: End a cancelled join
+        if: always()
+        shell: bash --noprofile --norc {0}
+        run: |
+          n=0
+          for f in /proc/[0-9]*/cmdline; do
+            mapfile -d '' a 2>/dev/null <"$f" || continue
+            if [[ " ${a[*]} " == *"/dilu-env --dilu-run "* ]]; then p=${f%/cmdline}; kill -TERM "${p#/proc/}" && n=1; fi
+          done
+          if ((n)); then read -r -t 15 <> <(:) || true; fi

@@ -12,7 +12,7 @@ Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.co
 `docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of
 `feiyi-versions.yml`, `tailscale-versions.yml`, `honeygain-versions.yml` and `packetstream-versions.yml`, and job `scope` of `ci.yml`, are
 the others (they need
-`git` and `gh`), and so is job `opi-apply` of `ci.yml` (it needs systemd and Docker). The image has static bash 5.3,
+`git` and `gh`), and so are jobs `opi-apply`, `honeygain-apply` and `packetstream-apply` of `ci.yml` (they need systemd and Docker). The image has static bash 5.3,
 the Bitwarden Secrets Manager CLI `bws`, `dilu-env`, `dilu-gcp-ssh`, `dilu-ssh` and the Tailscale binary
 that `dilu-env` runs to join a tailnet, and nothing else: no
 coreutils, no package manager, no `curl` or `git`. Scripts here use bash builtins. The `vm-setup`
@@ -285,7 +285,7 @@ before the merge; merge; dispatch `tailscale`, then `feiyi`, then all three.
 The owner sets these in the repository settings; the tests cannot read them:
 
 - Environment `vm`: deployment branches limited to exactly `main`, with `BWS_ACCESS_TOKEN` as its only secret.
-- One repository-level Actions secret, `BWS_ACCESS_TOKEN`, which `opi-health`, `opi-tailscale` and `opi-honeygain` read.
+- One repository-level Actions secret, `BWS_ACCESS_TOKEN`, which `opi-health`, `opi-tailscale`, `opi-honeygain` and `opi-packetstream` read.
 - Ruleset on `main`: pull request required, `test` check required, no bypass, no force push or deletion.
 - `GH_TOKEN` has Administration read and write on the `GH_RUNNER_REPO` repository. The service account has IAP SSH rights only.
 
@@ -548,6 +548,73 @@ branch can read `BWS_ACCESS_TOKEN`, which now also reaches your Honeygain passwo
 To change the workflow or a script, change the file and its golden copy (`tests/golden/opi-honeygain.yml`,
 `tests/golden/honeygain.sh`, `tests/golden/earn-net.sh`) in one pull request.
 
+### Orange Pi PacketStream deploy (feature `024-opi-packetstream`)
+
+The `opi-packetstream` workflow sends `scripts/opi/earn-net.sh`, `scripts/opi/honeygain.sh` and
+`scripts/opi/packetstream.sh` to the Pi. `honeygain.sh` holds the change, confirm and rollback code for both apps.
+The job resolves `docker.io/sudtanj/packetstream:current` to a version and digest once, before it contacts the Pi.
+PacketStream relays strangers' traffic from your home address, and nobody reviews a release before your next
+`apply` runs it. **Do not dispatch it, in any mode, until the owner says so.**
+
+Only the repository owner can start it, from `main`, with two inputs:
+
+- `mode`: `check` (default) changes nothing and sends no PacketStream value. It prints whether `apply` would pass,
+  what it would change, both versions, memory, peak memory and CPU use, and a `health` line. It does not compare
+  the CID or the device name with what runs. `apply` installs, replaces or repairs the container, or takes over
+  the `infrastructure-tools` one. Every change, repair included, starts a new container with a new random device
+  name suffix. A change nobody confirms within five minutes rolls back on the Pi. **After a confirmed takeover
+  there is no automatic way back.**
+- `digest`: empty for `current`, or `sha256:` and 64 hex characters to deploy an earlier image. Take it from the
+  summary of the run that published it, or from the version tag on Docker Hub. The `sha-<12>` tags move with each
+  daily rebuild.
+
+**Before the first run:**
+
+1. Bitwarden keys: `PACKETSTREAM_CID` and, if you want a name other than the Pi's host name,
+   `PACKETSTREAM_DEVICE` (up to 56 letters, digits, `.`, `_` or `-`). The keys for the Pi are the ones
+   `opi-tailscale` uses. Root on the Pi can read the CID with `docker inspect`.
+2. Stop using `init-packetstream.sh` of `infrastructure-tools`, and its PacketStream publish. It replaces the
+   container and drops the network lock.
+3. `apply` refuses a `packetstream/psclient` container. Remove it by its name, for example
+   `sudo docker rm -f psclient`.
+4. Have console or LAN access to the Pi ready.
+
+**After a run.** Actions shows only the exit status. Read the `opi-packetstream:` lines in Grafana Loki by run ID,
+and treat missing lines or exit 69 as an unknown result. Open the PacketStream dashboard within 30 minutes of the
+first `apply`: it is the only proof that the client connects. Run `check` after each `apply`, and on days 1 and 7
+after the first one: memory and peak memory should stay under 96 MiB with no OOM kill. Look at the date of the
+last `packetstream-versions` run then too. The first PacketStream change also updates the shared lock script, so a
+Honeygain `check` reports `repair` until you run its `apply` again.
+
+**Restore by console or LAN**, when a run ends with `state rollback-failed` or the Pi is off the tailnet:
+
+1. Try the rollback again: `sudo bash /var/lib/packetstream-deploy/change/run.sh rollback`.
+2. If it fails, stop the traffic with `sudo systemctl stop opi-packetstream` and `sudo docker stop packetstream`,
+   then follow steps 2 to 9 of the Honeygain restore below with `packetstream` in place of `honeygain`.
+3. To run the `infrastructure-tools` container by hand:
+   `sudo docker update --restart unless-stopped packetstream && sudo docker start packetstream`. It then runs with
+   no network lock.
+
+**Remove it**, by hand on the Pi:
+
+```bash
+sudo systemctl stop opi-packetstream-rollback.timer opi-packetstream-change
+sudo systemctl disable --now opi-packetstream opi-packetstream-boot
+sudo docker rm -f packetstream packetstream-previous packetstream-next
+sudo rm -f /etc/systemd/system/opi-packetstream{,-change,-rollback,-boot}.service \
+  /etc/systemd/system/opi-packetstream-rollback.timer /run/opi-packetstream.change
+sudo rm -rf /var/lib/packetstream-deploy
+sudo systemctl daemon-reload
+```
+
+Then remove the `sudtanj/packetstream` images with `docker rmi`, and the volume of PacketStream's installer if one
+is left. Remove the shared network and lock only when no `honeygain` container exists, as in step 3 of the
+Honeygain removal.
+
+To change the workflow or a script, change the file and its golden copy (`tests/golden/opi-packetstream.yml`,
+`tests/golden/packetstream.sh`, and for the shared code `tests/golden/honeygain.sh` and
+`tests/golden/earn-net.sh`) in one pull request.
+
 ## Layout
 
 - `.github/workflows/ci.yml`: syntax-checks every `*.sh`, runs `tests/*.sh` inside dilu-runner and,
@@ -560,9 +627,12 @@ To change the workflow or a script, change the file and its golden copy (`tests/
   `tests/golden/opi-tailscale.yml` must match it.
 - `.github/workflows/opi-honeygain.yml`: owner-only Honeygain deploy to the Orange Pi, `main` only. Its copy in
   `tests/golden/opi-honeygain.yml` must match it.
+- `.github/workflows/opi-packetstream.yml`: owner-only PacketStream deploy to the Orange Pi, `main` only. Its copy in
+  `tests/golden/opi-packetstream.yml` must match it.
 - `tests/repo.sh`: fails if a workflow job is not pinned to the same dilu-runner digest, if a
   workflow reads a secret the constitution does not name, if any other workflow, script or action names
-  the switch or token reserved for `opi-health.yml`, `opi-tailscale.yml` and `opi-honeygain.yml`, if a script under `scripts/opi/`
+  the switch or token reserved for `opi-health.yml`, `opi-tailscale.yml`, `opi-honeygain.yml` and
+  `opi-packetstream.yml`, if a script under `scripts/opi/`
   differs from its golden copy, or if `vm-setup` drops its guards (environment, `main` only, `needs: test`,
   read-only permissions, 20 minute limit). These rules catch mistakes in the merged file, not a pull
   request that edits the tests.
@@ -576,6 +646,8 @@ To change the workflow or a script, change the file and its golden copy (`tests/
   `tests/opi-health.sh` runs it, and the job block of `opi-health`, against stubs. A change to it needs the same change in `tests/golden/health.sh`.
 - `scripts/opi/honeygain.sh` and `scripts/opi/earn-net.sh`: the Honeygain apply script and the shared network and
   lock for bandwidth-sharing apps, with their golden copies in `tests/golden/`.
+- `scripts/opi/packetstream.sh`: the PacketStream variables and hooks, sent after those two, with its golden copy in
+  `tests/golden/packetstream.sh`.
 - `scripts/opi/tailscale.sh`: the Tailscale apply script for the Pi, with its golden copy in
   `tests/golden/tailscale.sh`.
 - `scripts/gcp-vm/setup.sh`: the idempotent presetup the `vm-setup` job streams to the VM over IAP SSH.
@@ -584,7 +656,7 @@ To change the workflow or a script, change the file and its golden copy (`tests/
   runner container, each step checking state first. `scripts/gcp-vm/boot.sh`: the owner pastes it into the
   VM's `startup-script` metadata; it restores firewall rules and swap at boot, then starts the container.
 - `scripts/ci/gh-runner-api.sh`: the CI helper (`token` and `online` modes, the version check).
-- `docker-images/<name>/`: one folder per image. `gh-runner/` is the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`). `feiyi/` is the feiyi image, `tailscale/` the Tailscale image, `honeygain/` the Honeygain image.
+- `docker-images/<name>/`: one folder per image. `gh-runner/` is the runner image (Dockerfile, entrypoint, probe, hooks, `clean.sh`, `smoke.sh`). `feiyi/` is the feiyi image, `tailscale/` the Tailscale image, `honeygain/` the Honeygain image, `packetstream/` the PacketStream image.
 - `.github/workflows/runner-image.yml`: builds and smoke-tests the image on pull requests, publishes
   from `main`. `.github/dependabot.yml` bumps the action SHA pins.
 - `tests/vm-runner.sh`, `tests/runner-api.sh`, `tests/image.sh`: check the scripts above against stubs.

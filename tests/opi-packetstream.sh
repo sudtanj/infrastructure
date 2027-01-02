@@ -654,11 +654,8 @@ while IFS=';' read -r what key value kind; do
 	confirm
 	is_state confirmed
 	[[ $(count_running) == 1 ]] || bad "$(count_running) running"
-	if [[ $kind == replace ]]; then
-		[[ $(get c.packetstream.id) != "$before" ]] || bad "the container was kept"
-	else
-		[[ $(get c.packetstream.id) == "$before" ]] || bad "the container was replaced"
-	fi
+	# a repair creates a fresh container too (#63)
+	[[ $(get c.packetstream.id) != "$before" ]] || bad "the container was kept"
 done <<EOF
 another CID;IN;PACKETSTREAM_CID=2other;replace
 another device name;IN;PACKETSTREAM_DEVICE=sentinel-new;replace

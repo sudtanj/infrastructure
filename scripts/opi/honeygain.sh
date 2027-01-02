@@ -926,6 +926,6 @@ main() {
 	esac
 }
 # a script sent after this one sets OPI_IN_APP and calls main itself
-if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]] && [[ ${OPI_IN_APP-honeygain} == honeygain ]]; then
+if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]] && [[ ${OPI_IN_APP:-honeygain} == honeygain ]]; then
 	main "$@" </dev/null
 fi

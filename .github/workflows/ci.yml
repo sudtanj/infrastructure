@@ -109,6 +109,21 @@ jobs:
       - name: Run the real apply and probe the network lock
         run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/honeygain-apply.sh
 
+  # The real apply of the PacketStream script beside a running Honeygain, with the same network lock
+  # (specs/024-opi-packetstream, P4). No secret, no account, no device.
+  packetstream-apply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the real apply and probe the network lock
+        run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/packetstream-apply.sh
+
   vm-setup:
     needs: test
     if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'

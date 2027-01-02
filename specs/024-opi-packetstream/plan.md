@@ -203,7 +203,7 @@ Rules for this root code:
 | entrypoint `psbootstrap` without our label | refuse `installer` | |
 | `packetstream` neither ours nor on `packetstream-net` | refuse `legacy-conflict` | |
 | ours, same image, CID, base name, limits, lock and units | `none` | |
-| ours, something differs | `replace` (container) or `repair` (lock or units only) | previous container |
+| ours, something differs | `replace` (the container differs) or `repair` (only the lock or units do). Both create a new container with a new device suffix | previous container |
 
 The image repository is read from `.Config.Image` with or without `docker.io/`, tag or digest. `docker ps` or `inspect` failing is `preflight fail docker`, never "absent". Confirm removes the old container, `packetstream-net`, the unit, the script and the chain. The installer's volume is left alone; the README says how to remove it. A `watchtower` container gets `warn watchtower-present` and is not touched.
 
@@ -218,7 +218,7 @@ On top of 023's list:
 - The refusals of the states table.
 - Disk: 200 MB on Docker's root and `/var/lib`, as 023.
 
-New output lines, each in the grammar and in the workflow filter: `preflight fail (memory|installer|legacy-psclient|legacy-conflict|lock-outdated)`, `preflight fail input (PACKETSTREAM_CID|PACKETSTREAM_DEVICE|IMAGE)`, `warn watchtower-present`, and from `check` and `status`: `usage peak-mib (<n>|unknown)`, read from the container cgroup's `memory.peak`. `check` also prints `note credentials-not-compared`, and it compares neither the CID nor the device suffix of the host name: `args_match` runs only for `apply`.
+New output lines, each in the grammar and in the workflow filter: `preflight fail (memory|installer|legacy-psclient|legacy-conflict|lock-outdated)`, `preflight fail input (PACKETSTREAM_CID|PACKETSTREAM_DEVICE|IMAGE)`, `warn watchtower-present`, and from `check`: `usage peak-mib (<n>|unknown)`, read from the container cgroup's `memory.peak`. `check` also prints `note credentials-not-compared`, and it compares neither the CID nor the device suffix of the host name: `args_match` runs only for `apply`.
 
 ### Workflow `opi-packetstream.yml`
 
