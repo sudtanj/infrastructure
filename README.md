@@ -10,7 +10,8 @@ defaults, names and limits chosen for one owner, and no promise of support or st
 Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.com/r/sudtanj/dilu-runner)
 ([source](https://github.com/sudtanj/dilu)), pinned by digest. The four jobs in
 `docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of
-`feiyi-versions.yml`, `tailscale-versions.yml` and `honeygain-versions.yml`, and job `scope` of `ci.yml`, are the others (they need
+`feiyi-versions.yml`, `tailscale-versions.yml`, `honeygain-versions.yml` and `packetstream-versions.yml`, and job `scope` of `ci.yml`, are
+the others (they need
 `git` and `gh`), and so is job `opi-apply` of `ci.yml` (it needs systemd and Docker). The image has static bash 5.3,
 the Bitwarden Secrets Manager CLI `bws`, `dilu-env`, `dilu-gcp-ssh`, `dilu-ssh` and the Tailscale binary
 that `dilu-env` runs to join a tailnet, and nothing else: no
@@ -181,6 +182,10 @@ holds no secret and uploads its own artifact. `build` skips `packetstream`. `pub
 compares the client and configuration of both images with its result without running them, and writes the
 `packetstream-digest` record. `current` stays where it is when it has a higher catalog `sequence`. Details in
 `docker-images/packetstream/README.md`.
+
+No version is committed. `packetstream-versions.yml` runs the resolver once a day and starts a build when its
+result differs from `current`. It also ends red, after starting the build, when the last completed PacketStream
+build failed.
 
 ### Run VM scripts by hand (features `008-vm-run` and `009-gcp-vm-init`)
 

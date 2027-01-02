@@ -150,3 +150,8 @@ io_gh_runs() {
 	io_gh api -X GET "repos/$REPO/actions/workflows/docker-images.yml/runs" -f branch=main -f per_page=100 -f "created=>=$since" \
 		--jq '.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "push") | "\(.event) \(.status) \(.created_at | fromdateiso8601) \(.head_sha)"'
 }
+# lines "<status> <conclusion or -> <display title>" of docker-images.yml runs on main, newest first
+io_gh_build_runs() {
+	io_gh api -X GET "repos/$REPO/actions/workflows/docker-images.yml/runs" -f branch=main -f per_page=100 \
+		--jq '.workflow_runs[] | "\(.status) \(.conclusion // "-") \(.display_title)"'
+}

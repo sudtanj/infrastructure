@@ -115,5 +115,94 @@ else
 	fi
 fi
 
+# finding 5 of the P1 reviews: what the closed client logs must not run as workflow commands. The real main runs
+# from a copy beside a fixture versions.env, with docker and every other program a function.
+work=tests/fixtures/packetstream/smoke
+[[ -d $work ]] || { bad P1-low5 "$work is missing"; exit 1; }
+printf '%s\n' "$smoke" >"$work/smoke.sh"
+hostile=$'::error::from the client\n::stop-commands::guess\n::guess::\n::add-mask::from the client'
+
+# smoke_run RUNNING: rc and out
+smoke_run() {
+	out=$(
+		# shellcheck source=/dev/null
+		source "$work/smoke.sh"
+		sum=$(printf '%064d' 1)
+		env=() label=""
+		while IFS== read -r k v; do label+="${label:+ }$k=$v"; done <"$work/versions.env"
+		docker() {
+			local f="" a
+			case "$1 ${2-}" in
+			"image inspect")
+				for ((a = 3; a < $#; a++)); do [[ ${!a} != --format ]] || { ((a++)); f=${!a}; }; done
+				f=${f//'{{.Config.User}}'/65532:65532}
+				f=${f//'{{json .Config.Entrypoint}}'/'["/usr/local/bin/psclient"]'}
+				f=${f//'{{json .Config.Cmd}}'/null}
+				f=${f//'{{json .Config.Healthcheck}}'/null}
+				f=${f//'{{json .Config.Volumes}}'/null}
+				f=${f//'{{.Config.WorkingDir}}'/\/home\/nonroot}
+				f=${f//'{{index .Config.Labels "org.opencontainers.image.version"}}'/2.5.2}
+				f=${f//'{{index .Config.Labels "io.github.sudtanj.upstream"}}'/$label}
+				f=${f//'{{range .Config.Env}}{{println .}}{{end}}'/$'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nSSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\nPS_IS_DOCKER=true\nHOME=/var/lib/packetstream\nGOMEMLIMIT=64MiB\n'}
+				printf '%s\n' "$f"
+				;;
+			create\ * | run\ *) echo cid-smoke ;;
+			logs\ *) printf '%s\n' "$hostile" ;;
+			"inspect --format") [[ $3 == *Running* ]] && echo "$running" || echo 123 ;;
+			esac
+		}
+		running=$1
+		mktemp() { printf '%s\n' "$PWD/$work"; }
+		sha256sum() { printf '%s  -\n' "$sum"; }
+		sudo() { printf '%s  x\n' "$sum"; }
+		wc() { while IFS= read -r _; do :; done; echo 1000; }
+		gzip() { while IFS= read -r _; do :; done; }
+		tar() { :; }
+		grep() { return 1; }
+		timeout() { shift; "$@"; }
+		sleep() { :; }
+		rm() { :; }
+		set -euo pipefail
+		main packetstream:smoke 2>&1
+	)
+	rc=$?
+}
+# wrapped WHAT: every client line sits between ::stop-commands::T and ::T::; tokens holds each T
+wrapped() {
+	local l open="" inside=0
+	tokens=()
+	while IFS= read -r l; do
+		if [[ -z $open && $l == ::stop-commands::* && $l != ::stop-commands::guess ]]; then
+			open=${l#::stop-commands::}
+			tokens+=("$open")
+		elif [[ -n $open && $l == "::$open::" ]]; then
+			open=""
+		elif [[ $l == *"from the client"* || $l == ::guess:: || $l == ::stop-commands::guess ]]; then
+			[[ -n $open ]] && ((++inside)) || bad P1-low5 "$1: a client line runs as a workflow command: $l"
+		elif [[ $l == smoke:* && -n $open ]]; then
+			bad P1-low5 "$1: the failure message is printed while commands are stopped: $l"
+		fi
+	done <<<"$out"
+	[[ -z $open ]] || bad P1-low5 "$1: workflow commands are never resumed"
+	((inside > 0)) || bad P1-low5 "$1: the client log is not printed: $out"
+	local t
+	for t in "${tokens[@]}"; do
+		[[ $t =~ ^[A-Za-z0-9_-]{16,}$ ]] || bad P1-low5 "$1: a token that can be guessed: '$t'"
+	done
+}
+
+smoke_run true
+((rc == 0)) || bad P1-low5 "the smoke run with good fakes failed ($rc): $out"
+wrapped "a good run"
+((${#tokens[@]} == 2)) || bad P1-low5 "both platforms' logs need the wrap, found ${#tokens[@]}"
+first=${tokens[0]-}
+smoke_run true
+wrapped "a second run"
+[[ -n $first && ${tokens[0]-} != "$first" ]] || bad P1-low5 "the token is the same in two runs"
+smoke_run false
+((rc != 0)) || bad P1-low5 "a client that stopped must fail the smoke test"
+wrapped "a stopped client"
+printf '' >"$work/smoke.sh"
+
 ((fail)) || echo "ok packetstream-image"
 exit "$fail"

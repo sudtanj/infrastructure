@@ -11,7 +11,7 @@ fetch_write() {
 	while IFS== read -r key value; do env[$key]=$value; done <"$folder/versions.env"
 	for arch in amd64 arm64; do
 		sha=${env[PS_SHA256_${arch^^}]-} size=${env[PS_SIZE_${arch^^}]-} file=$folder/client-$arch
-		[[ $sha =~ $ps_sha && $size =~ $ps_num ]] || { up_err "versions.env lacks the hash or size of" "$arch"; return 1; }
+		[[ $sha =~ $ps_sha && $size =~ $ps_num ]] && ((size > 0 && size <= ps_max_size)) || { up_err "versions.env lacks a usable hash or size of" "$arch"; return 1; }
 		ps_get "$file" "$size" "dist/linux-v1/blobs/sha256/$sha" || return 1
 		got=$(wc -c <"$file") && ((got == size)) || { up_err "wrong size of the client:" "$arch"; return 1; }
 		read -r got _ < <(sha256sum <"$file")

@@ -1,0 +1,38 @@
+name: packetstream versions
+
+# Daily: start the PacketStream image build from main when the signed catalog or the base changed, or there is no
+# current image (specs/024-opi-packetstream). It writes nothing to git.
+on:
+  schedule:
+    - cron: '11 5 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: packetstream-versions
+  cancel-in-progress: false
+
+jobs:
+  # check runs without a container: it needs docker, gh, jq, openssl and skopeo, which dilu-runner has not. It runs
+  # only from main and holds no secret.
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Dispatch a build when upstream changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          FAIL_ON_FAILED_BUILD: '1'
+        run: |
+          scripts/ci/image-update.sh packetstream

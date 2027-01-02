@@ -374,7 +374,7 @@ jobs:
         if: ${{ needs.build-packetstream.outputs.passed != '' && needs.build-packetstream.outputs.passed != '0' }}
         run: |
           rc=0
-          bash docker-images/packetstream/upstream.sh </dev/null || rc=$?
+          timeout 180 bash docker-images/packetstream/upstream.sh </dev/null || rc=$?
           if ((rc == 3)); then
             echo held >"$RUNNER_TEMP/ps-held"
             echo "packetstream skipped: the release is held" >>"$GITHUB_STEP_SUMMARY"
@@ -400,6 +400,9 @@ jobs:
           if [[ -n $HG_PASSED && $HG_PASSED != 0 && ! -s $RUNNER_TEMP/images-honeygain/ids.txt ]]; then
             echo "::error::honeygain was built but its artifact was not downloaded"
             echo honeygain >>"$RUNNER_TEMP/rejected.txt"
+          elif [[ -n $HG_PASSED && $HG_PASSED != 0 && $'\n'$(<"$RUNNER_TEMP/ids.txt") != *$'\nhoneygain='* ]]; then
+            echo "::error::the honeygain artifact does not name its image"
+            echo honeygain >>"$RUNNER_TEMP/rejected.txt"
           fi
           if [[ -n $PS_PASSED && $PS_PASSED != 0 && ! -s $RUNNER_TEMP/ps-held ]]; then
             if [[ ! -s $RUNNER_TEMP/ps-inputs.txt ]]; then
@@ -407,6 +410,9 @@ jobs:
               echo packetstream >>"$RUNNER_TEMP/rejected.txt"
             elif [[ ! -s $RUNNER_TEMP/images-packetstream/ids.txt ]]; then
               echo "::error::packetstream was built but its artifact was not downloaded"
+              echo packetstream >>"$RUNNER_TEMP/rejected.txt"
+            elif [[ $'\n'$(<"$RUNNER_TEMP/ids.txt") != *$'\npacketstream='* ]]; then
+              echo "::error::the packetstream artifact does not name its image"
               echo packetstream >>"$RUNNER_TEMP/rejected.txt"
             fi
           fi
@@ -422,12 +428,21 @@ jobs:
           # verify_ps ID ARCH: the image has the expected configuration and the released client, which is copied
           # out of a container that is never started.
           verify_ps() {
-            local id=$1 arch=$2 file=$RUNNER_TEMP/psclient-$2 format expected got cid
-            format=$'{{.Config.User}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{index .Config.Labels "org.opencontainers.image.version"}}|{{index .Config.Labels "io.github.sudtanj.upstream"}}\n{{range .Config.Env}}{{println .}}{{end}}'
+            local id=$1 arch=$2 file=$RUNNER_TEMP/psclient-$2 format expected got cid base layers added
+            format=$'{{.Config.User}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{index .Config.Labels "org.opencontainers.image.version"}}|{{index .Config.Labels "io.github.sudtanj.upstream"}}\n{{range .Config.Env}}{{println .}}{{end}}{{json .Config.Healthcheck}}|{{.Config.WorkingDir}}'
             expected="65532:65532|[\"/usr/local/bin/psclient\"]|null|${want[PS_VERSION]}|$label"
             expected+=$'\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nSSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt'
             expected+=$'\nPS_IS_DOCKER=true\nHOME=/var/lib/packetstream\nGOMEMLIMIT=64MiB'
+            expected+=$'\nnull|/home/nonroot'
             got=$(docker image inspect --format "$format" "$id") && [[ $got == "$expected" ]] || return 1
+            got=$(docker image inspect --format '{{json .Config.Volumes}}' "$id") && [[ $got == @(null|{}) ]] || return 1
+            # the base's layers plus the client's; read before the other platform is pulled under the same name
+            base=gcr.io/distroless/static-debian13:nonroot@sha256:${want[STATIC_SHA256]}
+            timeout 180 docker pull --quiet --platform "linux/$arch" "$base" >/dev/null &&
+              layers=$(docker image inspect --format '{{json .RootFS.Layers}}' "$base") &&
+              got=$(docker image inspect --format '{{json .RootFS.Layers}}' "$id") || return 1
+            added=${got#"${layers%]},"}
+            [[ $added != "$got" && $added =~ ^\"sha256:[0-9a-f]{64}\"\]$ ]] || return 1
             cid=$(docker create "$id") && docker cp "$cid:/usr/local/bin/psclient" "$file" && docker rm "$cid" >/dev/null || return 1
             # a symlink would make the hash read a file of this runner
             [[ -f $file && ! -L $file ]] && got=$(sha256sum "$file") && [[ ${got%% *} == "${want[PS_SHA256_${arch^^}]}" ]]

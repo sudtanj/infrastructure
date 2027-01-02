@@ -28,7 +28,11 @@ the version, `sequence`, `trust_generation`, the size and SHA-256 of both binari
 
 The resolve fails on a bad signature, a redirect, a changed `trust_generation`, a lower `sequence` or an older
 client than `current` has. A key rotation therefore stops builds until the new key is committed to
-`catalog-key`. To hold releases back, commit a file `hold` with the highest `sequence` to build.
+`catalog-key`. To hold releases back, commit a file `hold` with the highest `sequence` to build, or deploy an older
+image by its digest.
+
+`packetstream-versions.yml` runs the resolve once a day and starts a build when the result differs from `current`.
+A run that starts a build also ends red if the last completed PacketStream build failed.
 
 ## Checks
 

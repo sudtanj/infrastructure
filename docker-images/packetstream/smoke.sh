@@ -17,7 +17,7 @@ fail() {
 
 main() {
 	local img=${1:?usage: smoke.sh <image>} dir=${BASH_SOURCE[0]%/*}
-	local key value label="" max_unpacked ref arch format want got compressed unpacked listing found sum pid exe logs
+	local key value label="" max_unpacked ref arch format want got compressed unpacked listing found sum pid exe logs token
 	local -A env=()
 	while IFS== read -r key value; do
 		env[$key]=$value
@@ -28,7 +28,7 @@ main() {
 	cid=""
 	trap '[[ -z $cid ]] || docker rm -f "$cid" >/dev/null 2>&1; rm -rf "$tmp"' EXIT
 
-	# publish compares the same string before it pushes
+	# publish compares this string too, with more fields, before it pushes
 	format=$'{{.Config.User}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{index .Config.Labels "org.opencontainers.image.version"}}|{{index .Config.Labels "io.github.sudtanj.upstream"}}\n{{range .Config.Env}}{{println .}}{{end}}'
 	want="65532:65532|[\"/usr/local/bin/psclient\"]|null|${env[PS_VERSION]}|$label"
 	want+=$'\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nSSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt'
@@ -68,7 +68,9 @@ main() {
 			-e CID=1TestCid "$ref")
 		sleep 30
 		logs=$(docker logs "$cid" 2>&1)
-		printf '%s\n' "$logs"
+		# the client's output must not run as workflow commands
+		printf -v token '%08x%08x%08x' "$SRANDOM" "$SRANDOM" "$SRANDOM"
+		printf '::stop-commands::%s\n%s\n::%s::\n' "$token" "$logs" "$token"
 		[[ $(docker inspect --format '{{.State.Running}}' "$cid") == true ]] || fail "$ref: the client stopped"
 		[[ ${logs,,} != @(*permission\ denied*|*read-only\ file\ system*|*exec\ format\ error*) ]] ||
 			fail "$ref: the client hit an exec, permission or read-only error"

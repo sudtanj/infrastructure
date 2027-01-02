@@ -50,6 +50,7 @@ feiyi_workflow=.github/workflows/feiyi-versions.yml
 feiyi_dir=docker-images/feiyi
 tailscale_workflow=.github/workflows/tailscale-versions.yml
 honeygain_versions_workflow=.github/workflows/honeygain-versions.yml
+packetstream_versions_workflow=.github/workflows/packetstream-versions.yml
 login_script=scripts/ci/dockerhub-login.sh
 api_script=scripts/ci/gh-runner-api.sh
 re_dr='^[[:space:]]*DILU_RUNNER:[[:space:]]+(.*)$'
@@ -781,12 +782,13 @@ feiyi_wf_rules() {
 	((pos_b >= 0 && pos_r > pos_b && pos_p > pos_r)) || add "$name" fv-steps "the steps run feiyi-backstop.sh, then feiyi-resolve.sh, then feiyi-propose.sh, in that order"
 }
 
-# tv_wf_rules NAME TEXT: a daily update check, <image>-versions.yml (022 S3, 023 S2b). TEXT is the whole file.
+# tv_wf_rules NAME TEXT: a daily update check, <image>-versions.yml (022 S3, 023 S2b, 024 P2). TEXT is the whole file.
 tv_wf_rules() {
 	local name=$1 l code="" on="" in_on=0 in_perm=0 perms="" p n n_perm_key=0 n_top=0 n_jobs=0 in_jobs=0 jif="" jto=""
 	local img=${1##*/} at="43 4 * * *"
 	img=${img%-versions.yml}
 	[[ $img != honeygain ]] || at="29 5 * * *"
+	[[ $img != packetstream ]] || at="11 5 * * *"
 	while IFS= read -r l; do
 		l=${l%$'\r'}
 		[[ $l =~ ^[[:space:]]*(#.*)?$ ]] && continue
@@ -838,6 +840,13 @@ tv_wf_rules() {
 		[[ $code != *"$p"* ]] || add "$name" tv-git-write "the daily check writes nothing to git: $p"
 	done
 	[[ $code == *"scripts/ci/image-update.sh $img"$'\n'* ]] || add "$name" tv-script "the job must run scripts/ci/image-update.sh $img"
+	# 024 AC-046: only the PacketStream check turns red for a failed last build
+	if [[ $img == packetstream ]]; then
+		any_line "^          FAIL_ON_FAILED_BUILD: [\"']?1[\"']?\$" "$code" ||
+			add "$name" tv-opt-in "the script step needs FAIL_ON_FAILED_BUILD: '1'"
+	else
+		[[ $code != *FAIL_ON_FAILED_BUILD* ]] || add "$name" tv-opt-in "only packetstream-versions.yml opts into FAIL_ON_FAILED_BUILD"
+	fi
 	for p in 'pr merge' '--auto' '/merge' mergePullRequest enablePullRequestAutoMerge io_gh_pr_merge_auto 'git merge'; do
 		[[ $2 != *"$p"* ]] || add "$name" tv-merge "the bump workflow never merges: $p"
 	done
@@ -1184,7 +1193,7 @@ scan_workflow() {
 	local is_tv=0 is_fv=0 is_ci=0 pr_paths=0 push_paths=0 push_inputs=0 vline fulltext=""
 	[[ $name == "$image_workflow" ]] && is_img=1
 	[[ $name == "$feiyi_workflow" ]] && is_fv=1
-	[[ $name == "$tailscale_workflow" || $name == "$honeygain_versions_workflow" ]] && is_tv=1
+	[[ $name == @("$tailscale_workflow"|"$honeygain_versions_workflow"|"$packetstream_versions_workflow") ]] && is_tv=1
 	[[ $name == "$ci_workflow" ]] && is_ci=1
 	# ck_flush: closes the checkout step being read; one without persist-credentials: false is bad.
 	ck_flush() {
@@ -1783,6 +1792,11 @@ fi
 for f in docker-images/honeygain/versions.env docker-images/honeygain/tags; do
 	[[ ! -e $f ]] || msgs+=("FAIL $f: [honeygain-pins] resolved at build time, never committed (023 S2b)")
 done
+# --- 024 P2: the daily PacketStream check ------------------------------------------------------------------
+[[ -f $packetstream_versions_workflow ]] || msgs+=("FAIL $packetstream_versions_workflow: [pv-workflow] the daily PacketStream check does not exist yet (024 P2)")
+[[ $(<scripts/ci/image-update.sh) == *FAIL_ON_FAILED_BUILD* ]] ||
+	msgs+=("FAIL scripts/ci/image-update.sh: [pv-script] it does not know FAIL_ON_FAILED_BUILD (024 AC-046)")
+[[ $(<README.md) == *packetstream-versions.yml* ]] || msgs+=("FAIL README.md: [docs] must name the daily check packetstream-versions.yml (024 P2)")
 # FR-012 and spec 021 FR-013, FR-014, FR-017: the constitution and the docs carry the amendments
 constitution=.specify/memory/constitution.md
 [[ ! -f $constitution ]] || constitution_rules "$constitution" "$(<"$constitution")"
@@ -3540,6 +3554,45 @@ hvm "honeygain: checks tailscale" tv-script "image-update.sh honeygain" "image-u
 hvm "honeygain: an unpinned action" sha-pin "actions/checkout@$sha # v7.0.1" "actions/checkout@v7"
 hvm "honeygain: a git push" tv-git-write "          scripts/ci/image-update.sh honeygain" "          scripts/ci/image-update.sh honeygain
           git push"
+hvm "honeygain: opts into the failed-build exit" tv-opt-in "          REPO: \${{ github.repository }}" "          REPO: \${{ github.repository }}
+          FAIL_ON_FAILED_BUILD: '1'"
+
+# 024 P2: packetstream-versions.yml, with its own cron, group, script and the opt-in
+pv_base=${tv_base//tailscale/packetstream}
+pv_base=${pv_base/"43 4 * * *"/"11 5 * * *"}
+pv_repo="          REPO: \${{ github.repository }}"
+pv_opt="          FAIL_ON_FAILED_BUILD: '1'"
+pv_base=${pv_base/"$pv_repo"/"$pv_repo"$'\n'"$pv_opt"}
+pvm() { # name tag old new
+	local t=${pv_base/"$3"/"$4"}
+	clear_state
+	scan_workflow "$packetstream_versions_workflow" <<<"$t"
+	cross_check
+	if [[ -z $2 ]]; then
+		((${#msgs[@]} == 0)) || { echo "FAIL self-test: $1 should pass but got: ${msgs[*]}"; st_fail=1; }
+	elif [[ $t == "$pv_base" || "$(joined)" != *"[$2]"* ]]; then
+		echo "FAIL self-test: $1 should fail with [$2], got: ${msgs[*]:-nothing}"
+		st_fail=1
+	fi
+}
+pvm "good packetstream check" "" x x
+pvm "packetstream: the honeygain cron" tv-trigger "11 5 * * *" "29 5 * * *"
+pvm "packetstream: a pull_request trigger" tv-trigger "  workflow_dispatch:" "  workflow_dispatch:
+  pull_request:"
+pvm "packetstream: contents write" tv-perms "contents: read" "contents: write"
+pvm "packetstream: pull requests" tv-perms "      actions: write" "      actions: write
+      pull-requests: write"
+pvm "packetstream: a secret" tv-secrets "$pv_repo" "$pv_repo
+          T: \${{ secrets.BWS_ACCESS_TOKEN }}"
+pvm "packetstream: no main guard" tv-if "    if: github.ref == 'refs/heads/main'
+" ""
+pvm "packetstream: the honeygain group" tv-concurrency "group: packetstream-versions" "group: honeygain-versions"
+pvm "packetstream: checks honeygain" tv-script "image-update.sh packetstream" "image-update.sh honeygain"
+pvm "packetstream: a git push" tv-git-write "image-update.sh packetstream" "image-update.sh packetstream
+          git push"
+pvm "packetstream: no opt-in" tv-opt-in "$pv_opt
+" ""
+pvm "packetstream: the opt-in off" tv-opt-in "FAIL_ON_FAILED_BUILD: '1'" "FAIL_ON_FAILED_BUILD: '0'"
 
 # --- the checker workflow (FR-006, D1) -------------------------------------------------------------------------
 read -r -d '' fv_base <<EOF
