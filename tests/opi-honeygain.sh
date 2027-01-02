@@ -1,6 +1,7 @@
 #!/usr/bin/bash
 # Stub tests of scripts/opi/honeygain.sh on the shared network of scripts/opi/earn-net.sh (specs/023-opi-honeygain,
-# step S3; AC-007 to 021, 026, 031, 032, 039 to 042).
+# step S3; AC-007 to 021, 026, 031, 032, 039 to 042). The last part runs the run: blocks of the deploy workflow
+# (step S4; AC-011, 028, 030, 031, 034).
 # Bash builtins only: every device command is an io_* function, replaced here by a fake Pi kept in one file.
 # The real network lock (AC-022 to 027, 036) is tests/integration/honeygain-apply.sh.
 # Run: bash tests/opi-honeygain.sh
@@ -2145,6 +2146,1166 @@ printf '%s\n' "$rm_probe" >"$dir/$id.probe"
 	MODE=apply PATH='' "$BASH" -c 'source "$1"; source "$2"; source "$3"; main apply </dev/null' _ "$script" "$stubs" "$dir/$id.probe"
 ) >"$outf" 2>&1
 [[ ! -s $world.exported ]] || bad "a child would inherit: $(<"$world.exported")"
+
+
+# --- the job blocks of .github/workflows/opi-honeygain.yml (023 S4; AC-011, 028, 030, 031, 034) -----------
+# The golden copy's run: blocks run as the job runs them: an empty PATH, only the keys DILU_KEYS lists (the OAuth
+# secret only with DILU_TAILNET_PASS_KEY=1), dilu-ssh and dilu's private curl as functions, and a fake clock.
+#
+# INTERFACE the workflow must provide
+#   steps     1 the guard (run:, its env: holds the github.* values), checkout, the step that calls dilu-ssh, cleanup
+#   values    HONEYGAIN_EMAIL, HONEYGAIN_PASSWORD, HONEYGAIN_DEVICE move into unexported variables and the
+#             originals are unset before any program starts. Both modes need email and password. A device name is
+#             empty or [A-Za-z0-9._-]{1,56}. A refused value is named by its key, before any connection.
+#   http      only /usr/local/libexec/dilu/curl, called directly, with --max-time; no credential in its argv
+#   image     as opi-tailscale.yml does, for sudtanj/honeygain:current, any x.y.z: prints
+#             "opi-honeygain: image <x.y.z> sha256:<64 hex>" and sends OPI_IN_IMAGE
+#             docker.io/sudtanj/honeygain:<x.y.z>@sha256:<64 hex>
+#   ssh       first --command "sudo -k -S -p '' true" with only the password on stdin; then check, or apply,
+#             status and confirm ID as "bash -s -- MODE [ID]" with no client address
+#   stdin     password, OPI_IN_* lines (Honeygain values for apply only), OPI_BEGIN, earn-net.sh then honeygain.sh
+#   waits     sleep N or read -t N, 10 s between status connections, at most 8 minutes
+#   output    script grammar lines without the change ID, known dilu-ssh error lines, and "opi-honeygain: ..." lines
+golden=$root/tests/golden/opi-honeygain.yml
+jobf=$dir/$id.job
+guardf=$dir/$id.guard
+jstubs=$dir/$id.jstubs
+jlogf=$dir/$id.jlog
+jio=$dir/$id.io
+
+IFS= read -r -d '' jbody <<'EOF'
+jl() { printf '%s\n' "$*" >>"$JLOG"; }
+command_not_found_handle() { jl "NOTFOUND $*"; return 127; }
+# the clock: a wait costs no real time, moves SECONDS and is bounded so that an endless poll ends
+jwait() {
+	local n=${1%%.*} l w=0
+	jl "WAIT $n"
+	SECONDS=$((SECONDS + n))
+	while IFS= builtin read -r l; do [[ $l != WAIT* ]] || ((++w)); done <"$JLOG"
+	((w < 150)) || { jl RUNAWAY; exit 99; }
+}
+sleep() { jwait "$1"; }
+read() {
+	local a t= u= prev=
+	for a; do
+		[[ $prev != t ]] || t=$a
+		prev=
+		case $a in
+		-*u*) u=1 ;;
+		-*t) prev=t ;;
+		-*t[0-9]*) t=${a##*t} ;;
+		esac
+	done
+	if [[ -n $t && -z $u ]]; then
+		jwait "$t"
+		return 142
+	fi
+	builtin read "$@"
+}
+# leaks WHERE: no program may inherit a secret, and the Honeygain keys are gone once the first one starts
+leaks() {
+	local e v
+	e=$(export -p)
+	for v in "$J_S1$J_S2" mail-sentinel hgpw-sentinel device-sentinel; do
+		[[ $e != *"$v"* ]] || jl "SECRETENV $1 $v"
+	done
+	[[ ! -v HONEYGAIN_EMAIL && ! -v HONEYGAIN_PASSWORD && ! -v HONEYGAIN_DEVICE ]] || jl "HGKEYLEFT $1"
+}
+# argv WHERE TEXT
+argv() {
+	local v
+	for v in "$J_S1$J_S2" mail-sentinel hgpw-sentinel device-sentinel; do
+		[[ $2 != *"$v"* ]] || jl "SECRETARGV $1 $v"
+	done
+}
+/usr/local/libexec/dilu/curl() {
+	local args=("$@") i a url= bounded= l text
+	local headers= include= failing= status=200 hdrs=
+	leaks curl
+	argv curl "$*"
+	[[ "$*" != *tok-sentinel* ]] || jl "SECRETARGV curl token"
+	for ((i = 0; i < ${#args[@]}; i++)); do
+		a=${args[i]}
+		case $a in
+		https://* | http://*) url=$a ;;
+		--max-time* | -m | -m[0-9]*) bounded=1 ;;
+		-i | --include) include=1 ;;
+		-f | --fail | --fail-with-body) failing=1 ;;
+		-H | --header) headers+=${args[i + 1]}$'\n' ;;
+		-K | --config)
+			a=${args[i + 1]}
+			[[ $a != - ]] || a=/dev/stdin
+			text=$(<"$a")
+			headers+=$text$'\n'
+			;;
+		esac
+	done
+	[[ -n $bounded ]] || jl NOMAXTIME
+	[[ $1 == -q && " $* " == *" --noproxy * "* && " $* " == *" --proto =https "* && " $* " == *" --tlsv1.2 "* &&
+		" $* " == *" --max-redirs 0 "* ]] || jl BADCURL
+	[[ -z ${F_curlrc-} ]] || { echo "curl: (22) stderr-sentinel" >&2; jl "CURL fail"; return "$F_curlrc"; }
+	case ${url%%\?*} in
+	https://auth.docker.io/token | https://registry-1.docker.io/*)
+		[[ "$* $headers" != *tok-sentinel-1* && "$* $headers" != *"$J_S2"* ]] || jl SECRETREGISTRY
+		if [[ $url == https://auth.docker.io/* ]]; then
+			jl "CURL regtoken"
+			[[ "$url $*" == *service=registry.docker.io* && "$url $*" == *scope=repository:sudtanj/honeygain:pull* ]] || jl BADSCOPE
+			status=${F_REG_TSTATUS-200}
+			text=${F_REG_TOKEN-'{"token":"regpull-sentinel","access_token":"regpull-sentinel","expires_in":300}'}
+		else
+			jl "CURL manifest $url"
+			[[ "$headers" == *"Bearer regpull-sentinel"* ]] || jl NOREGTOKEN
+			status=${F_REG_STATUS-200}
+			# a client that does not accept an index gets a single-platform manifest, which has no annotation
+			if [[ "$headers" == *application/vnd.oci.image.index.v1+json* ]]; then
+				text=$F_REG_BODY
+				[[ -z $F_REG_DIGEST ]] || hdrs="docker-content-digest: $F_REG_DIGEST"$'\r\n'
+			else
+				text='{"schemaVersion":2,"config":{},"layers":[]}'
+				hdrs="docker-content-digest: sha256:$J_S2"$'\r\n'
+			fi
+		fi
+		;;
+	https://api.tailscale.com/api/v2/oauth/token)
+		jl "CURL token"
+		text=${F_token-'{"access_token": "tok-sentinel-1", "token_type": "Bearer", "expires_in": 3600}'}
+		;;
+	https://api.tailscale.com/api/v2/tailnet/-/devices)
+		jl "CURL devices"
+		text=${F_DEV-}
+		while IFS= builtin read -r l; do
+			[[ $l == 'SSH '* ]] || continue
+			l=${l#SSH }
+			a=F_DEV_after_${l%% *}
+			[[ ! -v $a ]] || text=${!a}
+		done <"$JLOG"
+		;;
+	*) jl CURLBAD; return 22 ;;
+	esac
+	if [[ $failing && $status != 2* ]]; then return 22; fi
+	[[ -z $include ]] || text="HTTP/2 $status "$'\r\n'"content-type: application/vnd.oci.image.index.v1+json"$'\r\n'"$hdrs"$'\r\n'$text
+	printf '%s\n' "$text"
+}
+dilu-ssh() {
+	local host= port= user= cmd= mode=unknown cid= n=1 seq=1 l in= v
+	leaks dilu-ssh
+	while (($#)); do
+		case $1 in
+		--host) host=$2; shift ;;
+		--port) port=$2; shift ;;
+		--user) user=$2; shift ;;
+		--command) cmd=$2; shift ;;
+		*) jl "BADARG" ;;
+		esac
+		shift
+	done
+	IFS= builtin read -r -d '' in || true
+	if [[ $cmd == "sudo -k -S -p '' true" ]]; then
+		mode=probe
+	elif [[ $cmd =~ bash\ -s\ --\ ([a-z]+)(\ ([0-9a-f]{16}))? ]]; then
+		mode=${BASH_REMATCH[1]} cid=${BASH_REMATCH[3]}
+	fi
+	while IFS= builtin read -r l; do
+		[[ $l != 'SSH '* ]] || ((++seq))
+		[[ $l != "SSH $mode "* ]] || ((++n))
+	done <"$JLOG"
+	jl "SSH $mode host=$host port=$port user=$user id=$cid key=${DILU_SSH_HOST_KEY-}"
+	printf '%s' "$in" >"$JIO.stdin.$seq"
+	printf '%s' "$cmd" >"$JIO.cmd.$seq"
+	argv dilu-ssh "$host $port $user $cmd"
+	[[ ! -v OPI_SSH_PASSWORD ]] || jl PASSWORDLEFT
+	[[ ${DILU_SSH_PASSWORD-} == "${J_PW-}" && ${DILU_SSH_PASSWORD@a} == *x* ]] || jl BADPW
+	v=F_out_${mode}_$n
+	[[ -v $v ]] || v=F_out_$mode
+	if [[ -v $v ]]; then
+		printf '%s\n' "${!v}"
+	else
+		case $mode in
+		check) printf 'opi-honeygain: %s\n' 'preflight pass' 'change replace' 'note credentials-not-compared' 'version deployed 0.8.0' 'version target 0.9.0' ;;
+		apply) printf 'opi-honeygain: %s\n' 'preflight pass' 'change replace' 'version target 0.9.0' "state changing change $J_ID" ;;
+		status) printf 'opi-honeygain: %s\n' 'health running restarts 0 oom no lock present' "state awaiting-confirm change $J_ID" ;;
+		confirm) printf 'opi-honeygain: state confirmed change %s\n' "$cid" ;;
+		esac
+	fi
+	v=F_err_${mode}_$n
+	[[ -v $v ]] || v=F_err_${mode}
+	[[ ! -v $v ]] || printf '%s\n' "${!v}" >&2
+	v=F_rc_${mode}_$n
+	[[ -v $v ]] || v=F_rc_$mode
+	return "${!v-0}"
+}
+EOF
+printf '%s\n' "$jbody" >"$jstubs"
+
+# steps of the golden file: SENV[n] holds "NAME: value" lines, SRUN[n] the dedented run: block
+declare -a G=() SENV=() SRUN=()
+if [[ -f $golden ]]; then
+	mapfile -t G <"$golden"
+	ns=0 part=
+	for l in "${G[@]}"; do
+		if [[ $l == '      - '* ]]; then
+			((++ns))
+			part=
+		elif [[ $l == '        env:' ]]; then
+			part=env
+		elif [[ $l == '        run: |' ]]; then
+			part=run
+		elif [[ $part == env && $l =~ ^\ {10}([A-Za-z_][A-Za-z0-9_]*):\ +(.*)$ ]]; then
+			SENV[ns]+="${BASH_REMATCH[1]}: ${BASH_REMATCH[2]}"$'\n'
+		elif [[ $part == run && (-z $l || $l == '          '*) ]]; then
+			SRUN[ns]+=${l:10}$'\n'
+		else
+			part=
+		fi
+	done
+fi
+mstep=0
+for i in "${!SRUN[@]}"; do [[ ${SRUN[i]} != *dilu-ssh* ]] || mstep=$i; done
+
+# GH: what GitHub puts into ${{ }}
+declare -A GH=() ME=() E=()
+greset() {
+	GH=([github.ref]=refs/heads/main [github.event_name]=workflow_dispatch [github.actor]=sentinelowner
+		[github.triggering_actor]=sentinelowner [github.repository_owner]=sentinelowner [inputs.mode]=check
+		[secrets.BWS_ACCESS_TOKEN]=bws-sentinel)
+}
+# step_env N: ME gets the env: of step N with every ${{ }} replaced
+step_env() {
+	local line k v
+	ME=()
+	while IFS= read -r line; do
+		[[ -n $line ]] || continue
+		k=${line%%:*} v=${line#*: }
+		if [[ $v =~ ^\$\{\{\ *([a-zA-Z0-9_.]+)\ *\}\}$ ]]; then
+			[[ -v GH[${BASH_REMATCH[1]}] ]] || bad "env $k uses an unexpected expression: $v"
+			v=${GH[${BASH_REMATCH[1]}]-}
+		else
+			v=${v#[\"\']} v=${v%[\"\']}
+		fi
+		ME[$k]=$v
+	done <<<"${SENV[$1]-}"
+}
+
+jsecret=tskey-client-kSENTINELCLIENT-sentinelsecretvalue
+jpw=password-sentinel
+# the sentinels a leak check looks for; the address is joined so that tests/public.sh sees none
+jmail=mail-sentinel
+jmail+=@example.invalid
+jhgpw='hgpw-sentinel $x "y" \z *;$(reboot)'
+jdevice=device-sentinel
+jhost=sentinelhost
+juser=sentineluser
+jtag=tag:sentineltag
+jkey='ssh-ed25519 AAAAsentinelkey'
+jnode=nSENTINELNODE1
+jnode2=nSENTINELNODE2
+jnet=100
+jip=$jnet.101.102.103
+jip2=$jnet.99.98.97
+jida=aaaaaaaaaaaaaaaa
+jidb=bbbbbbbbbbbbbbbb
+# what current resolves to; its digest is not one of the change IDs
+rdig=sha256:$(printf '0123456789abcdef%.0s' {1..4})
+pin_line=docker.io/sudtanj/honeygain:0.9.0@$rdig
+# index VERSION: the manifest index as the registry returns it
+index() {
+	printf '{\n  "schemaVersion": 2,\n  "mediaType": "application/vnd.oci.image.index.v1+json",\n  "manifests": [\n    {"digest": "sha256:%s", "platform": {"architecture": "arm64", "os": "linux"}}\n  ],\n  "annotations": {\n    "org.opencontainers.image.version": "%s"\n  }\n}' "$hex_a" "$1"
+}
+errline='^dilu-ssh: error\[(usage|auth|hostkey|tunnel|ssh|status|lost|internal)\]: [A-Za-z0-9_ ,;-]{1,100}$'
+own='^opi-honeygain: [A-Za-z0-9_ ,;:()?.=-]{1,120}$'
+
+# dev ID HOSTNAME TAGS IPV4 [AUTHORIZED] [EXPIRES] [KEY_EXPIRY_DISABLED] [CONNECTED]: one device of the API
+dev() {
+	local t= a=
+	[[ -z $3 ]] || t=$',\n      "tags": ["'"${3//,/\",\"}"'"]'
+	[[ ${5-true} == - ]] || a=$'\n      "authorized": '"${5-true},"
+	printf '    {\n      "addresses": ["fd7a:115c:a1e0::1","%s"],%s\n      "connectedToControl": %s,\n      "expires": "%s",\n      "hostname": "%s",\n      "keyExpiryDisabled": %s,\n      "name": "%s.sentinel-net.example.test",\n      "id": "100%s",\n      "nodeId": "%s"%s\n    }' \
+		"$4" "$a" "${8-true}" "${6-2099-01-01T00:00:00Z}" "$2" "${7-false}" "$2" "${#1}" "$1" "$t"
+}
+devs() {
+	local IFS=,
+	printf '{\n  "devices": [\n%s\n  ]\n}' "$*"
+}
+pi_dev() { dev "${1-$jnode}" "$jhost" "$jtag" "${2-$jip}" "${@:3}"; }
+other_dev() { dev nSENTINELOTHER sentinelother tag:sentinelother "$jnet.111.112.113"; }
+
+jreset() {
+	greset
+	E=([HONEYGAIN_EMAIL]=$jmail [HONEYGAIN_PASSWORD]=$jhgpw [HONEYGAIN_DEVICE]=$jdevice
+		[TAILSCALE_OAUTH_CLIENT_SECRET]=$jsecret [OPI_TS_TAGS]=$jtag [OPI_TS_HOSTNAME]=$jhost
+		[OPI_SSH_USER]=$juser [OPI_SSH_PASSWORD]=$jpw)
+	unset "${!F_@}"
+	F_DEV=$(devs "$(other_dev)" "$(pi_dev)")
+	F_REG_BODY=$(index 0.9.0)
+	F_REG_DIGEST=$rdig
+}
+
+# jrun [MODE]: the dilu-ssh step. Sets jrc, jout, jlog, seq (SSH modes without the password probes).
+jrun() {
+	local k v l
+	GH[inputs.mode]=${1-check}
+	step_env "$mstep"
+	: >"$jlogf"
+	(
+		unset ALL_PROXY all_proxy TZ "${!OPI_@}" "${!HONEYGAIN_@}" TAILSCALE_OAUTH_CLIENT_SECRET DILU_SSH_PASSWORD DILU_SSH_HOST_KEY
+		for k in "${!ME[@]}"; do export "$k=${ME[$k]}"; done
+		for k in ${ME[DILU_KEYS]-}; do
+			k=${k%\?}
+			[[ -v E[$k] ]] || continue
+			[[ $k != TAILSCALE_OAUTH_CLIENT_SECRET || ${ME[DILU_TAILNET_PASS_KEY]-} == 1 ]] || continue
+			export "$k=${E[$k]}"
+		done
+		for k in ALL_PROXY all_proxy; do [[ -z ${E[$k]-} ]] || export "$k=${E[$k]}"; done
+		for v in "${!F_@}"; do export "$v"; done
+		# the secret reaches the stubs in two halves, so that their own variables never look like a leak
+		export JLOG=$jlogf JIO=$jio BASH_ENV=$jstubs J_S1=tskey-client- J_S2=${jsecret#tskey-client-} \
+			J_PW=${E[OPI_SSH_PASSWORD]-} J_ID=$jida
+		PATH='' "$BASH" --noprofile --norc -euo pipefail "$jobf"
+	) >"$outf" 2>&1
+	jrc=$?
+	jout=$(<"$outf")
+	jlog=$(<"$jlogf")
+	seq=
+	local nssh=0 fresh=0
+	while IFS= read -r l; do
+		case $l in
+		'CURL devices') fresh=1 ;;
+		'SSH '*)
+			((fresh)) || bad "a connection without a device lookup since the last one: ${l%% host=*}"
+			fresh=0
+			((++nssh != 1)) || [[ $l == 'SSH probe '* ]] || bad "the first connection must be the sudo probe: ${l%% host=*}"
+			[[ $l == 'SSH probe '* ]] || { l=${l#SSH }; seq+=${seq:+ }${l%% *}; }
+			;;
+		NOTFOUND* | SECRET* | HGKEYLEFT* | NOMAXTIME | BADPW | PASSWORDLEFT | CURLBAD | BADCURL | BADARG | BADSCOPE | NOREGTOKEN | RUNAWAY) bad "$l" ;;
+		esac
+	done <<<"$jlog"
+	while IFS= read -r l; do
+		[[ -z $l ]] && continue
+		[[ $l =~ $grammar || $l =~ $errline || $l =~ $own ]] || bad "output line outside the allowed forms: ${l:0:160}"
+	done <<<"$jout"
+	v=${jout,,}
+	[[ $v != *sentinel* && $jout != *"$jnet.1"* && $jout != *"$jnet.9"* && $jout != *fd7a:* ]] ||
+		bad "a value reached the public log: ${jout//$'\n'/ | }"
+	# whoever reads a change ID in the log can pose as the node that runs that change
+	[[ $jout != *"$jida"* && $jout != *"$jidb"* ]] || bad "a change ID reached the public log: ${jout//$'\n'/ | }"
+}
+green() { [[ $jrc == 0 ]] || bad "exit $jrc, expected 0; calls: $seq; output: ${jout//$'\n'/ | }"; }
+red() { [[ $jrc != 0 && $jrc != 99 && $jrc != 127 ]] || bad "exit $jrc, expected a failure; calls: $seq; output: ${jout//$'\n'/ | }"; }
+modes() { [[ $seq == "$*" ]] || bad "connections should be '$*', were '$seq'; output: ${jout//$'\n'/ | }"; }
+nossh() { [[ $jlog != *'SSH '* ]] || bad "connected although it must not: $seq"; }
+nconn() {
+	local l n=0
+	while IFS= read -r l; do [[ $l != 'SSH '* ]] || ((++n)); done <<<"$jlog"
+	REPLY=$n
+}
+jsays() { [[ $'\n'$jout$'\n' == *$'\n'"opi-honeygain: $1"$'\n'* ]] || bad "no line '$1': ${jout//$'\n'/ | }"; }
+# lines PATTERN: REPLY counts the log lines that match the glob
+lines() {
+	local l n=0
+	while IFS= read -r l; do [[ $l != $1 ]] || ((++n)); done <<<"$jlog"
+	REPLY=$n
+}
+hosts_of() {
+	local l out=
+	while IFS= read -r l; do
+		[[ $l != "SSH $1 "* ]] || { l=${l#*host=}; out+=${out:+ }${l%% *}; }
+	done <<<"$jlog"
+	REPLY=$out
+}
+# stdin_of N: the Nth connection's stdin (1 is the first)
+stdin_of() {
+	REPLY=
+	IFS= read -r -d '' REPLY <"$jio.stdin.$1" || true
+}
+# conn MODE: the number of the first connection of that mode, 0 when none
+conn() {
+	local l n=0
+	while IFS= read -r l; do
+		[[ $l == 'SSH '* ]] || continue
+		((++n))
+		[[ $l != "SSH $1 "* ]] || { REPLY=$n; return; }
+	done <<<"$jlog"
+	REPLY=0
+}
+# each_conn: sets REPLY to "MODE N" lines, one per connection
+each_conn() {
+	local l n=0 out=
+	while IFS= read -r l; do
+		[[ $l == 'SSH '* ]] || continue
+		l=${l#SSH }
+		out+="${l%% *} $((++n))"$'\n'
+	done <<<"$jlog"
+	REPLY=${out%$'\n'}
+}
+
+# the guard and the step that reaches the Pi; run only when the golden file exists
+job_cases() {
+	local d56 sent want head got_script earn_text app_text all m n k v l w rc eats rest args cmd
+	printf '%s' "${SRUN[1]-}" >"$guardf"
+	jobsrc=${SRUN[mstep]-}
+	printf '%s' "$jobsrc" >"$jobf"
+
+	t "job: the golden file has a guard step and one dilu-ssh step"
+	((mstep > 1)) || bad "no run: block after the first step calls dilu-ssh"
+	[[ $jobsrc == *scripts/opi/earn-net.sh*scripts/opi/honeygain.sh* ]] ||
+		bad "the step must send scripts/opi/earn-net.sh and then scripts/opi/honeygain.sh"
+	[[ $jobsrc != *SSH_CONNECTION* ]] || bad "the script takes no client address"
+
+	# --- the guard step (AC-028) ---------------------------------------------------------------------------
+	guard() {
+		local k
+		step_env 1
+		: >"$jlogf"
+		(
+			unset "${!GITHUB_@}" "${!OPI_@}"
+			for k in "${!ME[@]}"; do export "$k=${ME[$k]}"; done
+			export JLOG=$jlogf BASH_ENV=$jstubs
+			PATH='' "$BASH" --noprofile --norc -euo pipefail "$guardf"
+		) >"$outf" 2>&1
+		jrc=$?
+		jout=$(<"$outf")
+		jlog=$(<"$jlogf")
+		seq=
+		[[ -z $jlog ]] || bad "the guard step ran something: $jlog"
+		[[ $jout != *sentinel* ]] || bad "the guard printed a value: $jout"
+	}
+	t "job guard: an owner dispatch on main passes"
+	greset
+	guard
+	green
+	while IFS='|' read -r what key value; do
+		t "job guard: $what fails"
+		greset
+		GH[$key]=$value
+		guard
+		red
+	done <<'EOF'
+another branch|github.ref|refs/heads/sentinel
+a tag named main|github.ref|refs/tags/main
+a push|github.event_name|push
+a schedule|github.event_name|schedule
+a bot actor|github.actor|github-actions[bot]
+another triggering actor|github.triggering_actor|sentinelintruder
+an empty actor|github.actor|
+EOF
+	t "job guard: an empty owner with empty actors fails"
+	greset
+	for k in github.actor github.triggering_actor github.repository_owner; do GH[$k]=; done
+	guard
+	red
+
+	# --- values from Bitwarden (AC-011, AC-012) ------------------------------------------------------------
+	# refused_key KEY: red in both modes before any connection, naming the key
+	refused_key() {
+		local m
+		for m in check apply; do
+			jrun "$m"
+			red
+			nossh
+			[[ $jout == *"$1"* ]] || bad "$m: the message must name $1: ${jout//$'\n'/ | }"
+		done
+	}
+	for k in HONEYGAIN_EMAIL HONEYGAIN_PASSWORD TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_SSH_USER OPI_SSH_PASSWORD; do
+		t "job: $k missing"
+		jreset
+		unset 'E[$k]'
+		refused_key "$k"
+		t "job: $k empty"
+		jreset
+		E[$k]=
+		refused_key "$k"
+	done
+	for k in HONEYGAIN_EMAIL HONEYGAIN_PASSWORD HONEYGAIN_DEVICE TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS \
+		OPI_TS_HOSTNAME OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY OPI_SSH_PORT; do
+		t "job: newline in $k"
+		jreset
+		E[$k]=${E[$k]-x}$'\nOPI_BEGIN'
+		refused_key "$k"
+	done
+	d56=$(printf 'd%.0s' {1..56})
+	for v in "${d56}d" 'device-sentinel two' 'device-sentinel;x' 'device-sentinel$(id)' 'device-sentinél' 'device-sentinel/x'; do
+		t "job: device name '${v:0:60}' is refused"
+		jreset
+		E[HONEYGAIN_DEVICE]=$v
+		refused_key HONEYGAIN_DEVICE
+	done
+	for v in d "$d56" 'Sentinel_1.a-b'; do
+		t "job: device name of ${#v} characters is accepted"
+		jreset
+		E[HONEYGAIN_DEVICE]=$v
+		jrun apply
+		green
+		conn apply
+		stdin_of "$REPLY"
+		[[ $REPLY == *$'\n'"OPI_IN_HONEYGAIN_DEVICE=$v"$'\n'* ]] || bad "the name was not sent"
+	done
+	for v in unset empty; do
+		t "job: an $v device name leaves the Pi's host name to the script"
+		jreset
+		if [[ $v == unset ]]; then unset 'E[HONEYGAIN_DEVICE]'; else E[HONEYGAIN_DEVICE]=; fi
+		jrun apply
+		green
+		conn apply
+		stdin_of "$REPLY"
+		[[ $REPLY != *OPI_IN_HONEYGAIN_DEVICE=?[A-Za-z0-9]* ]] || bad "a device name was sent"
+	done
+	while IFS='|' read -r k v; do
+		t "job: malformed $k '$v'"
+		jreset
+		E[$k]=$v
+		refused_key "$k"
+	done <<'EOF'
+TAILSCALE_OAUTH_CLIENT_SECRET|tskey-auth-sentinel
+OPI_TS_TAGS|sentineltag
+OPI_TS_TAGS|tag:sentineltag,
+OPI_SSH_USER|-sentinel
+OPI_SSH_USER|sentinel user
+OPI_SSH_PORT|0
+OPI_SSH_PORT|65536
+OPI_TS_HOSTNAME|-sentinel
+OPI_TS_HOSTNAME|sentinel.host
+EOF
+	for k in ALL_PROXY all_proxy; do
+		t "job: $k set is refused before any request"
+		jreset
+		E[$k]=socks5://sentinel:1055
+		jrun apply
+		red
+		nossh
+		[[ $jout == *ALL_PROXY* && $jlog != *CURL* ]] || bad "a request went out with a proxy set, or it is not named"
+	done
+	for v in "" confirm status rollback supervise change APPLY ' check' 'check apply' 'apply; true' '$(true)' $'check\napply'; do
+		t "job: mode '$v' is refused"
+		jreset
+		jrun "$v"
+		red
+		nossh
+	done
+
+	# --- the image: current, resolved once before the Pi (AC-034) ------------------------------------------
+	printed_image() {
+		local l n=0
+		while IFS= read -r l; do [[ $l != "opi-honeygain: image ${1-0.9.0} $rdig" ]] || ((++n)); done <<<"$jout"
+		((n == 1)) || bad "the image line must be printed once, was $n times: ${jout//$'\n'/ | }"
+	}
+	sent_image() { # every check or apply connection carries exactly this pin
+		local m n all
+		each_conn
+		all=$REPLY
+		while read -r m n; do
+			[[ $m == check || $m == apply ]] || continue
+			stdin_of "$n"
+			[[ $REPLY == *$'\n'"OPI_IN_IMAGE=docker.io/sudtanj/honeygain:${1-0.9.0}@$rdig"$'\n'* ]] ||
+				bad "$m: OPI_IN_IMAGE is not what current resolved to"
+		done <<<"$all"
+	}
+	for m in check apply; do
+		t "job: $m resolves current once and prints version and digest"
+		jreset
+		jrun "$m"
+		green
+		lines 'CURL regtoken'
+		((REPLY == 1)) || bad "token requests: $REPLY, want 1"
+		lines 'CURL manifest *'
+		((REPLY == 1)) || bad "manifest requests: $REPLY, want 1"
+		lines 'CURL manifest https://registry-1.docker.io/v2/sudtanj/honeygain/manifests/current'
+		((REPLY == 1)) || bad "the manifest read must be of current"
+		[[ ${jlog%%'SSH '*} == *'CURL manifest '* ]] || bad "current must be resolved before the first connection"
+		printed_image
+		sent_image
+	done
+	# upstream is below 1.0, so the Tailscale version pattern would refuse every Honeygain image
+	for v in 0.0.1 1.0.0 12.34.567 999.999.999; do
+		t "job: version $v is deployable"
+		jreset
+		F_REG_BODY=$(index "$v")
+		jrun check
+		green
+		printed_image "$v"
+		sent_image "$v"
+	done
+	t "job: a compact index on one line resolves the same"
+	jreset
+	F_REG_BODY=${F_REG_BODY//$'\n'/}
+	F_REG_BODY=${F_REG_BODY// /}
+	jrun check
+	green
+	printed_image
+	unresolved() {
+		jrun apply
+		red
+		nossh
+		[[ $jlog == *'CURL regtoken'* ]] || bad "the registry was not asked"
+		[[ $jout != *'opi-honeygain: image '* ]] || bad "an image line for an unresolved current: ${jout//$'\n'/ | }"
+		[[ $jout == *'opi-honeygain: '* ]] || bad "no message"
+	}
+	while IFS='|' read -r what var val; do
+		t "job: $what"
+		jreset
+		printf -v "$var" '%s' "$val"
+		unresolved
+	done <<EOF2
+the token request fails|F_REG_TSTATUS|503
+the token answer has no token|F_REG_TOKEN|{"details":"sentinel"}
+the token answer is empty|F_REG_TOKEN|
+there is no current tag (404)|F_REG_STATUS|404
+the registry errs (500)|F_REG_STATUS|500
+there is no digest header|F_REG_DIGEST|
+the digest is short|F_REG_DIGEST|${rdig%?}
+the digest is long|F_REG_DIGEST|${rdig}0
+the digest is upper case|F_REG_DIGEST|sha256:$(printf 'A%.0s' {1..64})
+the digest is another algorithm|F_REG_DIGEST|sha512:${rdig#sha256:}
+the digest has shell characters|F_REG_DIGEST|sha256:\$(id)
+the index has no annotation|F_REG_BODY|{"schemaVersion":2,"manifests":[]}
+the answer is not JSON|F_REG_BODY|<html>sentinel</html>
+the answer is empty|F_REG_BODY|
+EOF2
+	for v in '' latest current 0.9 0.9.0.1 1000.0.0 0.1000.0 0.9.1000 '0.9.0;id' '0.9.0 x' '0.9.0\n::add-mask::sentinel' v0.9.0; do
+		t "job: the version annotation is '$v'"
+		jreset
+		F_REG_BODY=$(index "$v")
+		unresolved
+	done
+
+	# --- find the Pi before any SSH (AC-030) ---------------------------------------------------------------
+	no_device() {
+		F_DEV=$1
+		jrun "${2-apply}"
+		red
+		nossh
+		[[ $jlog == *'CURL devices'* ]] || bad "the device list was not asked for"
+	}
+	for m in check apply; do
+		t "job: $m with zero devices"
+		jreset
+		no_device '{"devices": []}' "$m"
+		t "job: $m with no matching device"
+		jreset
+		no_device "$(devs "$(other_dev)")" "$m"
+		t "job: $m with two matching devices"
+		jreset
+		no_device "$(devs "$(pi_dev)" "$(pi_dev "$jnode2" "$jip2")")" "$m"
+		t "job: $m with an unauthorized device"
+		jreset
+		no_device "$(devs "$(pi_dev "$jnode" "$jip" false)")" "$m"
+		t "job: $m with an expired device"
+		jreset
+		no_device "$(devs "$(pi_dev "$jnode" "$jip" true 2001-01-01T00:00:00Z)")" "$m"
+	done
+	t "job: a device of that name without the tag is refused"
+	jreset
+	no_device "$(devs "$(dev "$jnode" "$jhost" "" "$jip")")"
+	t "job: a longer hostname does not match"
+	jreset
+	no_device "$(devs "$(dev "$jnode" "${jhost}2" "$jtag" "$jip")")"
+	t "job: a device without a tailnet IPv4 address"
+	jreset
+	no_device "$(devs "$(pi_dev "$jnode" 192.0.2.7)")"
+	for v in '' sentinel '{"message": "sentinel"}'; do
+		t "job: device list body '$v'"
+		jreset
+		no_device "$v"
+	done
+	t "job: tags select the device when no hostname is set, and the port and host key are passed"
+	jreset
+	unset 'E[OPI_TS_HOSTNAME]'
+	E[OPI_SSH_PORT]=2222 E[OPI_SSH_HOST_KEY]=$jkey
+	jrun check
+	green
+	[[ $jlog == *"host=$jip port=2222 user=$juser id= key=$jkey"* ]] || bad "host, port and host key: $jlog"
+
+	# --- what travels, and to whom (AC-007, AC-031, invariant 4) -------------------------------------------
+	no_values() { # N: connection N got no Honeygain value
+		stdin_of "$1"
+		# the scripts after OPI_BEGIN name the inputs, so only what precedes it counts
+		REPLY=${REPLY%%$'\nOPI_BEGIN\n'*}
+		[[ $REPLY != *mail-sentinel* && $REPLY != *hgpw-sentinel* && $REPLY != *device-sentinel* && $REPLY != *OPI_IN_HONEYGAIN_* ]] ||
+			bad "connection $1 got a Honeygain value"
+		[[ $REPLY != *"$jsecret"* ]] || bad "connection $1 got the OAuth secret"
+	}
+	t "job: check sends no Honeygain value and no secret"
+	jreset
+	jrun check
+	green
+	modes check
+	nconn
+	((REPLY == 2)) || bad "check makes two connections, made $REPLY"
+	stdin_of 1
+	[[ $REPLY == "$jpw" || $REPLY == "$jpw"$'\n' ]] || bad "the probe's stdin must be the password alone"
+	no_values 2
+	for v in 'preflight pass' 'change replace' 'note credentials-not-compared' 'version deployed 0.8.0' 'version target 0.9.0'; do jsays "$v"; done
+
+	t "job: apply sends the Honeygain values to apply alone"
+	jreset
+	jrun apply
+	green
+	modes apply status confirm
+	each_conn
+	all=$REPLY
+	while read -r m n; do
+		[[ $m == apply ]] || no_values "$n"
+	done <<<"$all"
+	conn apply
+	stdin_of "$REPLY"
+	sent=$REPLY
+	[[ $sent == "$jpw"$'\n'*$'\nOPI_BEGIN\n'* ]] || bad "stdin must be: password, inputs, OPI_BEGIN, scripts"
+	IFS= read -r -d '' earn_text <"$earn"
+	IFS= read -r -d '' app_text <"$root/scripts/opi/honeygain.sh"
+	got_script=${sent#*$'\nOPI_BEGIN\n'}
+	[[ $got_script == "$earn_text$app_text" ]] || bad "after OPI_BEGIN come earn-net.sh and honeygain.sh, byte for byte"
+	head=${sent%%$'\nOPI_BEGIN\n'*}
+	head=${head#*$'\n'}
+	local -A got=()
+	while IFS= read -r l; do
+		[[ $l =~ ^OPI_IN_([A-Z_]+)=(.*)$ ]] || { bad "a line that is no input: ${l%%=*}"; continue; }
+		[[ ! -v got[${BASH_REMATCH[1]}] ]] || bad "input ${BASH_REMATCH[1]} twice"
+		got[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+	done <<<"$head"
+	[[ ${got[HONEYGAIN_EMAIL]-} == "$jmail" && ${got[HONEYGAIN_PASSWORD]-} == "$jhgpw" && ${got[HONEYGAIN_DEVICE]-} == "$jdevice" &&
+		${got[IMAGE]-} == "$pin_line" ]] || bad "the inputs are not the Bitwarden values and the resolved image"
+	unset 'got[HONEYGAIN_EMAIL]' 'got[HONEYGAIN_PASSWORD]' 'got[HONEYGAIN_DEVICE]' 'got[IMAGE]'
+	((${#got[@]} == 0)) || bad "unexpected inputs: ${!got[*]}"
+
+	t "job: a wrong sudo password stops after one connection"
+	jreset
+	F_rc_probe=1 F_err_probe=$'Sorry, try again.\nsudo: stderr-sentinel no password was provided'
+	jrun apply
+	red
+	nconn
+	((REPLY == 1)) || bad "$REPLY connections"
+	stdin_of 1
+	[[ $REPLY != *OPI_* ]] || bad "values were sent with a password sudo had not accepted"
+
+	for rc in 10 13 203; do
+		t "job: check ending $rc is red"
+		jreset
+		F_rc_check=$rc F_out_check='opi-honeygain: preflight fail disk'
+		jrun check
+		red
+		modes check
+		jsays 'preflight fail disk'
+	done
+
+	# --- the log filter (AC-031, invariant 3) ---------------------------------------------------------------
+	# passes LINE...: check prints each one unchanged
+	passes() {
+		local l out=
+		for l; do out+="opi-honeygain: $l"$'\n'; done
+		jreset
+		F_out_check=${out%$'\n'}
+		jrun check
+		green
+		for l; do jsays "$l"; done
+	}
+	t "job: note, usage and health lines pass the filter"
+	passes 'note credentials-not-compared' 'usage none' 'usage memory-mib 21 cpu-percent 2.00 over-seconds 600' \
+		'usage memory-mib 40 cpu-percent unknown' 'health running restarts 0 oom no lock present' \
+		'health stopped restarts 3 oom yes lock missing' 'health unknown restarts unknown oom unknown lock unknown'
+	t "job: every preflight code passes the filter"
+	passes 'preflight fail arch' 'preflight fail tools' 'preflight fail systemd' 'preflight fail docker' 'preflight fail cgroup' \
+		'preflight fail firewall-base' 'preflight fail firewall-fib' 'preflight fail firewall-sets' 'preflight fail firewall-ipopt' \
+		'preflight fail firewall-bridge' 'preflight fail disk' 'preflight fail image' 'preflight fail version' \
+		'preflight fail network' 'preflight fail rollback-failed' 'preflight fail input HONEYGAIN_EMAIL' \
+		'preflight fail input HONEYGAIN_PASSWORD' 'preflight fail input HONEYGAIN_DEVICE' 'preflight fail input IMAGE'
+	t "job: every change, version, state and warn line passes the filter"
+	passes 'change none' 'change install' 'change takeover' 'change replace' 'change repair' 'version deployed unknown' \
+		'version target 0.9.0' 'state idle' 'state rolled-back' 'warn settle-failed' 'warn lock-repaired' \
+		'warn cleanup-incomplete' 'warn tailscale-pending' 'warn config-mismatch'
+	t "job: lines outside the grammar are dropped"
+	local junk big
+	junk=$'::add-mask::sentinel-hostile\n::error::sentinel-hostile\n##[error]sentinel-hostile\n\033[2Jsentinel-hostile\n'
+	junk+="$jip"$'\nsentinel-mail\nopi-honeygain: sentinel-hostile\nopi-honeygain: preflight pass sentinel-hostile\n'
+	junk+="opi-honeygain: usage memory-mib sentinel"$'\nopi-honeygain: health running restarts 0 oom no lock present sentinel-hostile\n'
+	junk+="opi-honeygain: node nSENTINELNODE1"$'\nopi-tailscale: preflight pass\n x opi-honeygain: state confirmed change '"$jida"
+	printf -v big 'x%.0s' {1..100000}
+	jreset
+	F_out_check=$junk$'\n'$big$'\nopi-honeygain: preflight pass'
+	F_err_check=$'stderr-sentinel\n::add-mask::sentinel\ndilu-ssh: error[tunnel]: sentinel.lan\ndilu-ssh: error[tunnel]: '"$jip"
+	jrun check
+	green
+	jsays 'preflight pass'
+	[[ $jout != *'error[tunnel]'* && $jout != *'opi-tailscale'* && $jout != *'node '* ]] || bad "a line outside the pattern got through"
+	t "job: a known dilu-ssh error line passes"
+	jreset
+	F_rc_probe=201 F_err_probe='dilu-ssh: error[auth]: password rejected'
+	jrun apply
+	red
+	[[ $jout == *'dilu-ssh: error[auth]: password rejected'* ]] || bad "the known error line is passed through"
+	t "job: the change ID is stripped from a state line"
+	jreset
+	F_out_check="opi-honeygain: state awaiting-confirm change $jidb"
+	jrun check
+	green
+	jsays 'state awaiting-confirm'
+	t "job: a flood of grammar lines is capped in the log"
+	jreset
+	printf -v v 'opi-honeygain: preflight pass\n%.0s' {1..200}
+	F_out_check=${v%$'\n'}
+	jrun check
+	green
+	n=0
+	while IFS= read -r l; do [[ $l == "opi-honeygain: image "* ]] || ((++n)); done <<<"$jout"
+	((n == 40)) || bad "$n lines printed"
+
+	# --- apply and confirm (AC-017) --------------------------------------------------------------------------
+	st() { printf 'opi-honeygain: state %s change %s' "$1" "${2-$jida}"; }
+	waits() { # REPLY: number of 10 s waits, w: all seconds waited
+		local l
+		REPLY=0 w=0
+		while IFS= read -r l; do
+			[[ $l != WAIT* ]] || ((w += ${l#WAIT }))
+			[[ $l != 'WAIT 10' ]] || ((++REPLY))
+		done <<<"$jlog"
+	}
+	t "job: apply is confirmed over a new connection, naming the change"
+	jreset
+	jrun apply
+	green
+	modes apply status confirm
+	[[ $jlog == *"SSH confirm "*" id=$jida "* ]] || bad "confirm must name the change"
+	jsays "state confirmed"
+	t "job: a converged Pi makes no second connection"
+	jreset
+	F_out_apply=$'opi-honeygain: preflight pass\nopi-honeygain: change none\nopi-honeygain: version target 0.9.0'
+	jrun apply
+	green
+	modes apply
+	t "job: an apply that reports neither a change nor none is red"
+	jreset
+	F_out_apply='opi-honeygain: preflight pass'
+	jrun apply
+	red
+	modes apply
+	t "job: status is polled every 10 s until awaiting-confirm"
+	jreset
+	F_out_status_1=$(st changing) F_out_status_2=$(st changing)
+	jrun apply
+	green
+	modes apply status status status confirm
+	waits
+	((REPLY >= 3)) || bad "$REPLY waits of 10 s"
+	t "job: a status connection that fails is tried again"
+	jreset
+	F_rc_status_1=203 F_out_status_1= F_rc_status_2=206 F_out_status_2=
+	jrun apply
+	green
+	modes apply status status status confirm
+	t "job: a confirm whose answer is lost is checked by the next status"
+	jreset
+	F_rc_confirm=206 F_out_confirm= F_out_status_2=$(st confirmed)
+	jrun apply
+	green
+	modes apply status confirm status
+	t "job: a change that never settles ends red within 8 minutes"
+	jreset
+	F_out_status=$(st changing)
+	jrun apply
+	red
+	n=0
+	for v in $seq; do [[ $v != status ]] || ((++n)); done
+	waits
+	((n >= 31 && n <= 49)) || bad "$n status connections (the Pi's timer is 300 s, the limit 8 minutes)"
+	((w <= 490)) || bad "waited $w s"
+	[[ $seq != *confirm* ]] || bad "went on: $seq"
+	for rc in 13 10 1; do
+		t "job: status ending $rc is red at once"
+		jreset
+		F_rc_status=$rc F_out_status=$(st awaiting-confirm)
+		jrun apply
+		red
+		modes apply status
+	done
+	for v in '11 rolled-back' '12 rollback-failed'; do
+		t "job: status reports ${v#* }"
+		jreset
+		F_rc_status=${v%% *} F_out_status=$(st "${v#* }")
+		jrun apply
+		red
+		modes apply status
+		jsays "state ${v#* }"
+	done
+	for v in "awaiting-confirm change $jidb" 'awaiting-confirm change $(true)' 'awaiting-confirm change aaaa' 'awaiting-confirm'; do
+		t "job: status '$v' is not confirmed"
+		jreset
+		F_out_status="opi-honeygain: state $v"
+		jrun apply
+		red
+		[[ $seq != *confirm* ]] || bad "confirmed: $seq"
+	done
+	for rc in 13 11 12; do
+		t "job: confirm ending $rc is red"
+		jreset
+		F_rc_confirm=$rc F_out_confirm=$(st rolled-back)
+		jrun apply
+		red
+		modes apply status confirm
+	done
+	t "job: confirm that does not read confirmed is red"
+	jreset
+	F_out_confirm=$(st awaiting-confirm)
+	jrun apply
+	red
+	for rc in 1 10 11 12 13 203 206; do
+		t "job: apply ending $rc is red and confirms nothing"
+		jreset
+		F_rc_apply=$rc
+		F_out_apply=$'opi-honeygain: warn tailscale-pending\n'"$(st awaiting-confirm "$jidb")"
+		jrun apply
+		red
+		modes apply
+		jsays 'warn tailscale-pending'
+	done
+
+	# --- the node ID -----------------------------------------------------------------------------------------
+	for m in probe apply status; do
+		t "job: a node that changes after $m is never contacted"
+		jreset
+		printf -v "F_DEV_after_$m" '%s' "$(devs "$(pi_dev "$jnode2" "$jip2")")"
+		jrun apply
+		red
+		[[ $jlog != *"host=$jip2 "* ]] || bad "contacted the new node"
+		[[ $seq != *confirm* ]] || bad "confirmed: $seq"
+	done
+	t "job: the same node with a new address is followed"
+	jreset
+	F_DEV_after_apply=$(devs "$(pi_dev "$jnode" "$jip2")")
+	jrun apply
+	green
+	hosts_of confirm
+	[[ $REPLY == "$jip2" ]] || bad "confirm went to '$REPLY'"
+
+	# --- the command on the Pi -------------------------------------------------------------------------------
+	local jsudo jprobe rout rrc
+	IFS= read -r -d '' jsudo <<'EOF'
+sudo() {
+	while [[ $1 == -* ]]; do
+		[[ $1 != -p ]] || shift
+		shift
+	done
+	# sudo -S takes the password line, unless its timestamp or NOPASSWD makes it read nothing
+	[[ -z ${SUDO_EATS-} ]] || IFS= builtin read -r _
+	command "$@"
+}
+EOF
+	IFS= read -r -d '' jprobe <<'EOF'
+printf 'ARGS %s\n' "$*"
+for v in "${!OPI_@}" "${!LD_@}"; do
+	[[ ${!v@a} != *x* ]] || printf 'IN %s\n' "$v"
+done
+[[ $(export -p) != *password-''sentinel* ]] || echo LEAK
+printf 'PATHIS %s\n' "$PATH"
+exit 7
+EOF
+	printf '%s' "$jsudo" >"$dir/$id.jsudo"
+	# reader N EATS STDIN: runs the remote command of connection N the way the Pi's login shell would
+	reader() {
+		local cmd=
+		IFS= read -r -d '' cmd <"$jio.cmd.$1" || true
+		rout=$(printf '%s' "$3" | SUDO_EATS=$2 SSH_CONNECTION="$jnet.90.80.70 1234 $jip 22" BASH_ENV=$dir/$id.jsudo \
+			PATH=${BASH%/*} "$BASH" -c "$cmd" 2>&1)
+		rrc=$?
+	}
+	jreset
+	jrun apply
+	for m in apply status confirm; do
+		conn "$m"
+		n=$REPLY
+		rest=
+		if ((n > 0)); then
+			stdin_of "$n"
+			rest=${REPLY%%$'\nOPI_BEGIN\n'*}
+			rest=${rest#"$jpw"}
+		fi
+		args=$m
+		[[ $m != confirm ]] || args="confirm $jida"
+		for eats in 1 ""; do
+			t "job: the reader for $m, password line ${eats:+read}${eats:-left unread} by sudo"
+			((n > 0)) || { bad "no $m connection"; continue; }
+			reader "$n" "$eats" "$jpw$rest"$'\nOPI_IN_EVIL=1\nLD_PRELOAD=\nPATH=/sentinel\nOPI_BEGIN\n'"$jprobe"
+			[[ $rrc == 7 ]] || bad "exit $rrc, the script's status is lost: ${rout//$'\n'/ | }"
+			[[ $rout == *"ARGS $args"$'\n'* ]] || bad "args, with no client address: ${rout%%$'\n'*}"
+			[[ $m != apply || ($rout == *"IN OPI_IN_HONEYGAIN_PASSWORD"* && $rout == *"IN OPI_IN_IMAGE"*) ]] ||
+				bad "inputs not exported: $rout"
+			[[ $rout != *LEAK* && $rout != *OPI_IN_EVIL* && $rout != *LD_PRELOAD* && $rout != *'PATHIS /sentinel'* ]] ||
+				bad "a line that is no input was exported: $rout"
+		done
+	done
+	t "job: a stream cut before OPI_BEGIN runs nothing"
+	conn apply
+	if ((REPLY > 0)); then
+		reader "$REPLY" 1 "$jpw"$'\nOPI_IN_IMAGE='"$pin_line"$'\nprintf ran\n'
+		[[ $rrc == 90 && $rout != *ran* ]] || bad "exit $rrc: $rout"
+	else
+		bad "no apply connection"
+	fi
+	# end to end: the command and stream of check, run with the two real scripts. The test machine is no aarch64,
+	# so preflight refuses first and writes nothing.
+	t "job: the real scripts take the stream of check and refuse a machine that is not aarch64"
+	jreset
+	jrun check
+	conn check
+	if ((REPLY > 0)); then
+		n=$REPLY
+		stdin_of "$n"
+		reader "$n" 1 "$REPLY"
+		[[ $rrc == 10 && $rout == 'opi-honeygain: preflight fail arch' ]] || bad "exit $rrc: ${rout//$'\n'/ | }"
+	else
+		bad "no check connection"
+	fi
+
+	# --- the cleanup step ------------------------------------------------------------------------------------
+	# a fake /proc; kill is a function that only records
+	local proc=$dir/$id.proc. cleanf=$dir/$id.clean src
+	src=${SRUN[mstep + 1]-}
+	src=${src//'/proc/[0-9]*/cmdline'/"$proc[0-9]*"}
+	printf '%s' "${src//\/proc\//$proc}" >"$cleanf"
+	printf '%s\n' "$jbody" 'kill() { jl "KILL $*"; }' >"$dir/$id.cstubs"
+	cleanup() {
+		printf '%s\0' $1 >"${proc}101"
+		printf '%s\0' bash sentinel >"${proc}102"
+		: >"$jlogf"
+		(
+			export JLOG=$jlogf BASH_ENV=$dir/$id.cstubs
+			PATH='' "$BASH" --noprofile --norc "$cleanf"
+		) >"$outf" 2>&1
+		jrc=$?
+		jlog=$(<"$jlogf")
+	}
+	t "job: the cleanup ends a join that is left over, and nothing else"
+	cleanup 'bash /usr/local/bin/dilu-env --dilu-run bash'
+	[[ $jrc == 0 && $jlog == $'KILL -TERM 101\nWAIT 15' ]] || bad "exit $jrc: ${jlog//$'\n'/ | }"
+	t "job: the cleanup does nothing without a join"
+	cleanup 'bash /usr/local/bin/dilu-env bash'
+	[[ $jrc == 0 && -z $jlog ]] || bad "exit $jrc: ${jlog//$'\n'/ | }"
+}
+# --- the job against the real scripts on the fake Pi (AC-007, 017, 031, 034) ----------------------------------
+# The cases above answer each connection with canned lines. Here the bytes the job sends run on the fake Pi, so
+# the job and the script have to agree on input names, output lines and exit codes.
+#   F_PI_LOST=MODE   MODE runs on the Pi and its answer is lost (exit 206)
+#   F_PI_DEAD=MODE   the connection for MODE never reaches the Pi (exit 203)
+pi_cases() {
+	local pimg got l
+	local -x PI_WORLD=$world PI_LOG=$log PI_STUBS=$stubs
+	IFS= read -r -d '' got <<'EOF'
+eval "canned_$(declare -f dilu-ssh)"
+dilu-ssh() {
+	local cmd= a prev= in= l n=0 head mode cid= rc=0 out
+	for a; do
+		[[ $prev != --command ]] || cmd=$a
+		prev=$a
+	done
+	IFS= builtin read -r -d '' in || true
+	printf '%s' "$in" | canned_dilu-ssh "$@" >/dev/null
+	[[ $cmd =~ bash\ -s\ --\ ([a-z]+)(\ ([0-9a-f]{16}))? ]] || return 0
+	mode=${BASH_REMATCH[1]} cid=${BASH_REMATCH[3]}
+	[[ ${F_PI_DEAD-} != "$mode" ]] || return 203
+	head=${in%%$'\nOPI_BEGIN\n'*}
+	printf '%s' "${in#*$'\nOPI_BEGIN\n'}" >"$JIO.sent"
+	# systemd runs the change unit between the apply connection and the first status one
+	[[ $mode != status ]] || pi change >/dev/null
+	out=$(
+		while IFS= builtin read -r l; do
+			[[ $l != OPI_IN_*=* ]] || export "$l"
+		done <<<"$head"
+		pi "$mode" ${cid:+"$cid"}
+	) || rc=$?
+	[[ ${F_PI_LOST-} != "$mode" ]] || return 206
+	printf '%s\n' "$out"
+	return "$rc"
+}
+pi() {
+	BASH_ENV= PASSWORD_SENTINEL=hgpw-''sentinel EMAIL_SENTINEL=mail-''sentinel WORLD=$PI_WORLD LOG=$PI_LOG SCRIPT=$JIO.sent STUBS=$PI_STUBS MODE=$1 PATH='' \
+		"$BASH" -c 'source "$1"; source "$2"; shift 2; main "$@" </dev/null' _ "$JIO.sent" "$PI_STUBS" "$@" 2>/dev/null
+}
+EOF
+	printf '%s\n%s' "$jbody" "$got" >"$jstubs"
+	pimg=docker.io/sudtanj/honeygain:0.9.0@$rdig
+	# pi_job SETUP MODE [VAR=VALUE]
+	pi_job() {
+		jreset
+		"$1"
+		[[ -z ${3-} ]] || printf -v "${3%%=*}" '%s' "${3#*=}"
+		: >"$log"
+		jrun "$2"
+		load
+		calls=$(<"$log")
+		check_invariants job ""
+		[[ -z $(cid) || $jout != *"$(cid)"* ]] || bad "the Pi's change ID reached the log"
+	}
+	# on_pi STATE IMAGE: the change record and the image of the container named honeygain
+	on_pi() {
+		[[ $(state) == "$1" ]] || bad "the Pi's state is '$(state)', expected '$1'"
+		[[ $(get c.honeygain.image) == "$2" ]] || bad "honeygain runs '$(get c.honeygain.image)', expected '$2'"
+	}
+
+	t "job on the fake Pi: check of an old deployment changes nothing"
+	pi_job old_pi check
+	green
+	jsays 'preflight pass'
+	jsays 'change takeover'
+	jsays 'version deployed 0.8.0'
+	jsays 'version target 0.9.0'
+	on_pi '' "$img_legacy"
+	while IFS= read -r l; do [[ ! $l =~ $mutating ]] || bad "check wrote: $l"; done <<<"$calls"
+
+	t "job on the fake Pi: apply takes over and confirms"
+	pi_job old_pi apply
+	green
+	modes apply status confirm
+	jsays 'change takeover'
+	jsays 'state confirmed'
+	on_pi confirmed "$pimg"
+
+	t "job on the fake Pi: a second apply changes nothing"
+	jreset
+	jrun apply
+	green
+	modes apply
+	jsays 'change none'
+
+	t "job on the fake Pi: a first install is confirmed"
+	pi_job empty_pi apply
+	green
+	jsays 'change install'
+	on_pi confirmed "$pimg"
+
+	t "job on the fake Pi: a confirm that arrived but whose answer was lost ends green"
+	pi_job old_pi apply F_PI_LOST=confirm
+	green
+	modes apply status confirm status
+	on_pi confirmed "$pimg"
+
+	t "job on the fake Pi: a confirm that never arrives ends red and the Pi rolls back"
+	pi_job old_pi apply F_PI_DEAD=confirm
+	red
+	on_pi awaiting-confirm "$pimg"
+	tick 301
+	on_pi rolled-back "$img_legacy"
+
+	t "job on the fake Pi: an apply whose answer is lost ends red and the Pi rolls back"
+	pi_job old_pi apply F_PI_LOST=apply
+	red
+	modes apply
+	tick 301
+	on_pi rolled-back "$img_legacy"
+
+	t "job on the fake Pi: a status that never connects ends red and the Pi rolls back"
+	pi_job old_pi apply F_PI_DEAD=status
+	red
+	[[ $seq != *confirm* ]] || bad "confirmed: $seq"
+	tick 301
+	on_pi rolled-back "$img_legacy"
+
+	printf '%s\n' "$jbody" >"$jstubs"
+}
+
+if [[ -f $golden ]]; then
+	job_cases
+	pi_cases
+else
+	t "job"
+	bad "tests/golden/opi-honeygain.yml does not exist yet (023 S4): no job case ran"
+fi
 
 ((fail)) || echo "ok opi-honeygain: fake Pi scenarios passed"
 exit "$fail"
