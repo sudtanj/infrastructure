@@ -541,10 +541,9 @@ unarm() {
 	esac
 	! write_state rolled-back || disarm
 }
-prepare_next() { # KIND
+prepare_next() {
 	local hex
 	earn_load && earn_net_create || return 1
-	[[ $1 != repair ]] || return 0
 	hex=$(io_random_hex)
 	[[ $hex =~ ^[0-9a-f]{16}$ ]] && create_container "$CTR_NEXT" "$device-${hex:0:6}"
 }
@@ -558,7 +557,7 @@ start_change() { # KIND
 		say "state rolled-back change $id"
 		return 11
 	fi
-	if prepare_next "$1" && io_systemctl start "$UNIT-change.service"; then
+	if prepare_next && io_systemctl start "$UNIT-change.service"; then
 		say "state changing change $id"
 		return 0
 	fi
@@ -574,16 +573,14 @@ wait_running() {
 	done
 	return 1
 }
-switch_over() { # KIND
+switch_over() {
 	local id
 	# fails on a first install, where there is no unit yet
 	io_systemctl stop "$UNIT.service"
-	if [[ $1 != repair ]]; then
-		if [[ -n $(io_ctr_state "$CTR") ]]; then
-			io_ctr_stop "$CTR" && io_ctr_restart_set "$CTR" no && io_ctr_rename "$CTR" "$CTR_PREV" || return 1
-		fi
-		io_ctr_rename "$CTR_NEXT" "$CTR" || return 1
+	if [[ -n $(io_ctr_state "$CTR") ]]; then
+		io_ctr_stop "$CTR" && io_ctr_restart_set "$CTR" no && io_ctr_rename "$CTR" "$CTR_PREV" || return 1
 	fi
+	io_ctr_rename "$CTR_NEXT" "$CTR" || return 1
 	id=$(io_ctr_id "$CTR")
 	[[ -n $id ]] && put_file "$STATE_DIR/container.id" 600 "$id" && put_file "$STATE_DIR/mode" 600 own &&
 		put_file "$STATE_DIR/health" 600 '0 no' && put_file "$CHANGE_MARK" 600 "$(current_id)" &&
@@ -600,11 +597,9 @@ settle() {
 		$(io_read "$STATE_DIR/health") == '0 no' && $(io_systemctl show -p NRestarts --value "$UNIT.service") == 0 ]]
 }
 change() {
-	local kind
 	io_lock || return 13
 	[[ $(current_state) == changing ]] || { say_state; return; }
-	kind=$(record kind)
-	if switch_over "$kind"; then
+	if switch_over; then
 		if ! settle; then
 			warn settle-failed
 		elif write_state awaiting-confirm; then

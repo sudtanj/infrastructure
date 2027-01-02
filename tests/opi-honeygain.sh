@@ -1333,7 +1333,7 @@ while read -r what; do
 	empty_pi
 	deploy "$img"
 	load
-	before=${W[c.honeygain.id]}
+	before=${W[c.honeygain.id]} name=$(arg_after -device)
 	case $what in
 	unit) unset "W[f:$u.service]" ;;
 	lockunit) unset "W[f:/etc/systemd/system/opi-earn-lock.service]" ;;
@@ -1345,11 +1345,11 @@ while read -r what; do
 	apply
 	exits 0
 	says 'change repair'
-	[[ $calls != *io_docker_create* ]] || bad "repair created a container"
 	change
 	exits 0
 	is_state awaiting-confirm
-	[[ $(get c.honeygain.id) == "$before" ]] || bad "the container changed"
+	[[ $(get c.honeygain.id) != "$before" && $(get c.honeygain-previous.id) == "$before" ]] || bad "no new container"
+	[[ $(arg_after -device) =~ ^"$device"-[0-9a-f]{6}$ && $(arg_after -device) != "$name" ]] || bad "suffix reused"
 	confirm
 	exits 0
 	apply
@@ -1361,6 +1361,35 @@ lockfile
 lockscript
 disabled
 EOF
+
+t "a rolled back repair restores the previous container"
+empty_pi
+deploy "$img"
+before=$(get c.honeygain.id) name=$(arg_after -device)
+put "f:$sd/run.sh" previous-run-sh
+apply
+says 'change repair'
+change
+rollback
+is_state rolled-back
+[[ $(get c.honeygain.id) == "$before" && $(arg_after -device) == "$name" ]] || bad "not the previous container"
+[[ $(count_running) == 1 && -z $(get c.honeygain-previous.state)$(get c.honeygain-next.state) ]] ||
+	bad "$(count_running) running, or a second container is left"
+t "two repairs in a row use different suffixes"
+empty_pi
+deploy "$img"
+names=$(arg_after -device)
+for n in 1 2; do
+	put "f:$sd/run.sh" previous-run-sh
+	apply
+	says 'change repair'
+	change
+	confirm
+	exits 0
+	v=$(arg_after -device)
+	[[ $v =~ ^"$device"-[0-9a-f]{6}$ && $'\n'$names$'\n' != *$'\n'"$v"$'\n'* ]] || bad "repair $n reused a suffix"
+	names+=$'\n'$v
+done
 
 # --- the settle window (AC-016) ---------------------------------------------------------------------
 for how in exit oom restart; do
@@ -2373,7 +2402,7 @@ for v in lock.sh lock.nft; do
 	[[ -v W[f:$earn_dir/$v] ]] || bad "$v was deleted"
 done
 
-# --- the live Honeygain deployment takes the new scripts without a new container ---------------------
+# --- the live Honeygain deployment takes the new scripts as a repair -------------------------------
 t "a deployment with the lock and run.sh of the previous script is a repair"
 empty_pi
 deploy "$img"
@@ -2391,7 +2420,7 @@ says 'change repair'
 change
 confirm
 exits 0
-[[ $(get c.honeygain.id) == "$before" && $calls != *io_docker_create* ]] || bad "the container was replaced"
+[[ $(get c.honeygain.id) != "$before" && -z $(get c.honeygain-previous.state) ]] || bad "no new container"
 [[ $(file "$earn_dir/lock.nft") == *br-pstream* ]] || bad "the new lock was not installed"
 
 # --- one change at a time, across both apps (AC-029) --------------------------------------------------
