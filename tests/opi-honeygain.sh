@@ -219,7 +219,7 @@ io_net_list() {
 	[[ -z ${W[net.$1.subnet]-} ]] || out "$1"
 }
 ctr_field() { has_ctr "$1" && out "${W[c.$1.$2]-}"; }
-io_ctr_id() { rec io_ctr_id "$@"; ctr_field "$1" id; }
+io_ctr_id() { rec io_ctr_id "$@"; [[ -z ${W[idfail]-} ]] || return 1; ctr_field "$1" id; }
 io_ctr_image() { rec io_ctr_image "$@"; ctr_field "$1" image; }
 io_ctr_label() {
 	rec io_ctr_label "$@"
@@ -231,7 +231,7 @@ io_ctr_label() {
 	esac
 }
 io_ctr_args() { rec io_ctr_args "$@"; has_ctr "$1" && printf '%s' "${W[c.$1.args]-}"; }
-io_ctr_dns() { rec io_ctr_dns "$@"; ctr_field "$1" dns; }
+io_ctr_dns() { rec io_ctr_dns "$@"; [[ -z ${W[dnsfail]-} ]] || return 1; ctr_field "$1" dns; }
 io_ctr_netmode() { rec io_ctr_netmode "$@"; ctr_field "$1" net; }
 io_ctr_networks() { rec io_ctr_networks "$@"; has_ctr "$1" && printf '%s\n' ${W[c.$1.nets]-}; }
 io_ctr_restart() { rec io_ctr_restart "$@"; ctr_field "$1" restart; }
@@ -349,6 +349,7 @@ io_net_inspect() {
 }
 io_net_members() {
 	rec io_net_members "$@"
+	[[ ${W[memfail]-} != "$1" ]] || return 1
 	[[ -n ${W[net.$1.subnet]-} ]] || return 1
 	local k n
 	for k in "${!W[@]}"; do
@@ -1029,6 +1030,7 @@ disk free_lib 199
 disk free_docker garbage
 image noimage 1
 network route tailscale0
+network netlsfail 1
 EOF
 while IFS=' ' read -r key value; do
 	t "preflight network (old network, $key=$value)"
@@ -1056,6 +1058,31 @@ ipv6 true
 icc true
 extra sentinel-intruder
 EOF
+t "preflight network: the old network's members cannot be listed"
+all=""
+old_pi
+put memfail "$old_name"
+refused network
+t "preflight network: the members of $net_name cannot be listed"
+all=""
+empty_pi
+deploy "$img"
+put memfail "$net_name"
+refused network
+for knob in idfail dnsfail; do
+	t "apply with $knob cannot save what runs, and leaves it alone"
+	all=""
+	old_pi
+	put "$knob" 1
+	apply
+	exits 11
+	is_state rolled-back
+	[[ $(get c.honeygain.id) == old-container-id && $(get c.honeygain.state) == running &&
+		$(get c.honeygain.restart) == unless-stopped ]] || bad "the old container changed"
+	[[ $(file "$old_script") == old-lock-script ]] || bad "the old lock script changed"
+	[[ $calls != *io_docker_create* && $calls != *'io_ctr_stop|'* ]] || bad "a change went ahead"
+	no_leak
+done
 t "check asks about br_netfilter without loading it"
 old_pi
 check

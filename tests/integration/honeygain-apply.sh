@@ -195,6 +195,9 @@ shape='{{(index .IPAM.Config 0).Subnet}} {{index .Options "com.docker.network.br
 shape+=' {{index .Options "com.docker.network.bridge.enable_icc"}} {{.EnableIPv6}}'
 [[ $(docker network inspect -f "$shape" "$net_name") == "$net_cidr $net_bridge false false" ]] ||
 	fail "$net_name was not created as planned"
+# the stand-in declares 65532 alone, so the group shows that the flag of create_container reached the process
+[[ $(inspect honeygain '{{.Config.User}}') == 65532:65532 ]] || fail "the container runs as '$(inspect honeygain '{{.Config.User}}')'"
+grep -Eq '^Gid:[[:space:]]+65532[[:space:]]' "/proc/$(inspect honeygain '{{.State.Pid}}')/status" || fail "the client does not run in group 65532"
 
 # the removal steps of the plan, so that the next cases start as a Pi with the old deployment
 systemctl disable --now opi-honeygain opi-earn-lock >/dev/null 2>&1
