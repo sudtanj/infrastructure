@@ -21,6 +21,15 @@
 #   - the digest record is $RUNNER_TEMP/packetstream-digest, "<version> sha256:<manifest> <commit sha>", uploaded
 #     as the artifact packetstream-digest.
 #   - publish uses builtins, no jq; it reads "current" with "docker buildx imagetools inspect" or "skopeo inspect".
+#   Findings of the P1 reviews
+#   - publish runs "timeout 180 bash docker-images/packetstream/upstream.sh"; exit 124 takes the same path as any
+#     other failed resolve.
+#   - verify_ps also requires {{json .Config.Healthcheck}} null, {{json .Config.Volumes}} null or {},
+#     {{.Config.WorkingDir}} /home/nonroot, and {{json .RootFS.Layers}} equal to the layers of the base plus
+#     exactly one. The base is read per platform: "docker pull --platform linux/<arch>
+#     gcr.io/distroless/static-debian13:nonroot@sha256:<STATIC_SHA256 of publish own resolve>", then "docker image
+#     inspect --format" of that reference, before the other platform is pulled.
+#   - a non-empty ids.txt of a closed artifact without its image line adds that image to rejected.txt.
 
 ps=docker.io/sudtanj/packetstream
 psver=2.5.2
@@ -32,6 +41,14 @@ h64 5; h_static=$REPLY
 hex 6; id_ps_amd=$REPLY
 hex 8; id_ps_arm=$REPLY
 hex 9; d_ps=$REPLY
+# the layers of the base per platform (the real one has 13), and the one the build adds
+h64 d; l_amd1=$REPLY
+h64 e; l_amd2=$REPLY
+h64 f; l_arm1=$REPLY
+h64 7; l_arm2=$REPLY
+h64 8; l_add=$REPLY
+h64 0; l_evil=$REPLY
+ps_base=gcr.io/distroless/static-debian13
 ps_env=(PS_VERSION=$psver PS_SEQUENCE=3 PS_TRUST_GENERATION=1 "PS_SHA256_AMD64=$h_amd" PS_SIZE_AMD64=16623492
 	"PS_SHA256_ARM64=$h_arm" PS_SIZE_ARM64=15329673 "STATIC_SHA256=$h_static")
 ps_label="${ps_env[*]}"
@@ -49,6 +66,47 @@ eval "ps_base_$(declare -f copy_images)"
 eval "ps_base_$(declare -f reset)"
 eval "ps_base_$(declare -f steps_of)"
 eval "ps_base_$(declare -f expr_true)"
+eval "ps_base_$(declare -f timeout)"
+
+# ps_layers base|image ARCH: REPLY is the JSON of .RootFS.Layers
+ps_layers() {
+	local one=$l_amd1 two=$l_amd2 fault="" l sep=""
+	[[ $2 == amd64 ]] || one=$l_arm1 two=$l_arm2
+	local -a all=("$one" "$two")
+	if [[ $1 == image ]]; then
+		[[ $SIM_PS_CFG != "$2":* ]] || fault=${SIM_PS_CFG#*:}
+		case $fault in
+		layer-extra) all+=("$l_add" "$l_evil") ;;
+		layer-replaced) all=("$one" "$l_evil" "$l_add") ;;
+		layer-none) ;;
+		*) all+=("$l_add") ;;
+		esac
+	fi
+	REPLY="["
+	for l in "${all[@]}"; do REPLY+="$sep\"sha256:$l\""; sep=,; done
+	REPLY+="]"
+}
+# the fields of .RootFS.Layers in a format
+ps_layer_fields() { # format kind arch: REPLY
+	local out=$1 json lines n
+	ps_layers "$2" "$3"
+	json=$REPLY
+	lines=${json//[\[\]\"]/}
+	n=${lines//[!,]/}
+	n=$((${#n} + 1))
+	printf -v lines "%s\n" ${lines//,/ }
+	out=${out//"{{json .RootFS.Layers}}"/$json}
+	out=${out//"{{len .RootFS.Layers}}"/$n}
+	out=${out//"{{range .RootFS.Layers}}{{println .}}{{end}}"/$lines}
+	REPLY=$out
+}
+timeout() {
+	if [[ $* == *docker-images/packetstream/upstream.sh ]]; then
+		log "ps-timeout $SIM_PHASE $*"
+		[[ $SIM_PHASE != publish ]] || ((!SIM_PS_HANG)) || return 124
+	fi
+	ps_base_timeout "$@"
+}
 
 copy_images() {
 	ps_base_copy_images
@@ -63,6 +121,8 @@ reset() {
 	ps_base_reset
 	SIM_PS_TEST_FAIL=0 SIM_PS_FETCH_FAIL=0 SIM_PS_BUILD_RC=0 SIM_PS_PUB_RC=0 SIM_PS_MOVED=0 SIM_PS_BIN="" SIM_PS_CP_FAIL=""
 	SIM_PS_CFG="" SIM_PS_BYTES=1000000 SIM_PS_CUR="" SIM_PS_CUR_VER=$psver SIM_PS_CUR_FAIL=0 SIM_PS_CUR_LABEL=""
+	SIM_PS_HANG=0 SIM_PS_PULL_FAIL=""
+	: >"$W/ps-pulled"
 	NP_PS=""
 }
 fake_upstream() { # name
@@ -145,6 +205,22 @@ ps_config() { # arch format: REPLY
 	version-label) vlabel=2.5.1 ;;
 	upstream-label) ulabel=${ulabel/PS_SEQUENCE=3/PS_SEQUENCE=2} ;;
 	esac
+	local health=null volumes=null nvol=0 workdir=/home/nonroot
+	case $fault in
+	healthcheck) health="{\"Test\":[\"CMD\",\"/usr/local/bin/psclient\"]}" ;;
+	healthcheck-none) health="{\"Test\":[\"NONE\"]}" ;;
+	volumes) volumes="{\"/var/lib/packetstream\":{}}" nvol=1 ;;
+	volumes-empty) volumes="{}" ;;
+	workdir) workdir=/var/lib/packetstream ;;
+	workdir-empty) workdir="" ;;
+	esac
+	out=${out//"{{json .Config.Healthcheck}}"/$health}
+	out=${out//"{{json .Config.Volumes}}"/$volumes}
+	out=${out//"{{len .Config.Volumes}}"/$nvol}
+	out=${out//"{{json .Config.WorkingDir}}"/\"$workdir\"}
+	out=${out//"{{.Config.WorkingDir}}"/$workdir}
+	ps_layer_fields "$out" image "$1"
+	out=$REPLY
 	j="" sep=""
 	for e in "${env[@]}"; do j+="$sep\"$e\""; sep=,; done
 	out=${out//'{{.Config.User}}'/$user}
@@ -164,7 +240,7 @@ ps_config() { # arch format: REPLY
 	out=${out//'{{range .Config.Env}}{{println .}}{{end}}'/$e}
 	out=${out//'{{index .Config.Labels "org.opencontainers.image.version"}}'/$vlabel}
 	out=${out//'{{index .Config.Labels "io.github.sudtanj.upstream"}}'/$ulabel}
-	[[ $out != *'{{json .Config'* && $out != *'{{.Config'* && $out != *'{{index .Config'* && $out != *'{{range'* ]] ||
+	[[ $out != *'{{json .Config'* && $out != *'{{.Config'* && $out != *'{{index .Config'* && $out != *'{{range'* && $out != *.RootFS* ]] ||
 		log "unfaked-format $2"
 	REPLY=$out
 }
@@ -195,13 +271,39 @@ ps_current() {
 docker() {
 	local a ref="" format="" kind="" arch
 	case "$1 ${2-}" in
+	pull\ *)
+		for ((a = 2; a <= $#; a++)); do
+			case ${!a} in
+			--platform) ((a++)); kind=${!a} ;;
+			--platform=*) kind=${!a#*=} ;;
+			-*) ;;
+			*) ref=${!a} ;;
+			esac
+		done
+		if [[ $ref == "$ps_base"*"@sha256:$h_static" ]]; then
+			log "docker $*"
+			arch=${kind#linux/}
+			[[ $arch == @(amd64|arm64) && $SIM_PS_PULL_FAIL != "$arch" ]] || return 1
+			echo "$arch" >"$W/ps-pulled"
+			return 0
+		fi
+		;;
 	"image inspect")
 		for ((a = 3; a <= $#; a++)); do
 			case ${!a} in
 			--format | -f) ((a++)); format=${!a} ;;
+			--platform) ((a++)); kind=${!a#linux/} ;;
 			*) ref=${!a} ;;
 			esac
 		done
+		if [[ $ref == "$ps_base"* ]]; then
+			log "docker $*"
+			arch=$(<"$W/ps-pulled")
+			[[ $ref == *"@sha256:$h_static" && -n $arch ]] || return 1
+			ps_layer_fields "$format" base "${kind:-$arch}"
+			printf "%s\n" "$REPLY"
+			return
+		fi
 		if ps_ref_arch "$ref"; then
 			arch=$REPLY
 			log "docker $*"
@@ -423,6 +525,85 @@ ps_held_back() {
 	[[ -z $REC_PS ]] || bad "$1: a packetstream digest record was written: $REC_PS"
 	published "$repo" "$ver" "$d_list"
 	moved_current "$repo" "$d_list"
+}
+
+# the five Low findings of the P1 reviews that live in publish (1, 2 and 4)
+packetstream_review_cases() {
+local row set art
+reset
+case_name="024-P1-low1 publish gives its own resolve 180 seconds"
+ps_build
+run_publish
+ps_publish_ran 0
+want_count 1 "^ps-timeout publish (-[^ ]+ )*180 bash docker-images/packetstream/upstream.sh\$" "the time limit"
+
+reset
+case_name="024-P1-low1 the resolve in publish hangs: packetstream rejected, tailscale published"
+ps_build "packetstream tailscale"
+SIM_PS_HANG=1
+run_publish
+ps_publish_ran 1
+ps_held_back "hung resolve"
+[[ $(<"$W/log") == *"could not be resolved again"* ]] || bad "not the failed-resolve path: $(<"$W/log")"
+
+reset
+case_name="024-P1-low2 the base is read per platform at the digest publish resolved"
+ps_build
+run_publish
+ps_publish_ran 0
+published "$ps" "$psver" "$d_ps"
+for row in amd64 arm64; do
+	want_count 1 "^docker pull .*linux/$row .*$ps_base(:nonroot)?@sha256:$h_static\$" "the $row base"
+done
+
+reset
+case_name="024-P1-low2 an empty Volumes object is none"
+ps_build
+SIM_PS_CFG=arm64:volumes-empty
+run_publish
+ps_publish_ran 0
+published "$ps" "$psver" "$d_ps"
+
+while IFS="|" read -r row set; do
+	reset
+	case_name="024-P1-low2 $row: nothing of packetstream is published, tailscale is, publish is red"
+	ps_build "packetstream tailscale"
+	eval "$set"
+	run_publish
+	ps_publish_ran 1
+	ps_held_back "$row"
+done <<"EOF2"
+the amd64 image has a healthcheck|SIM_PS_CFG=amd64:healthcheck
+the arm64 image has a healthcheck|SIM_PS_CFG=arm64:healthcheck
+the arm64 image disables a healthcheck|SIM_PS_CFG=arm64:healthcheck-none
+the amd64 image declares a volume|SIM_PS_CFG=amd64:volumes
+the arm64 image declares a volume|SIM_PS_CFG=arm64:volumes
+the amd64 working directory differs|SIM_PS_CFG=amd64:workdir
+the arm64 working directory is empty|SIM_PS_CFG=arm64:workdir-empty
+the amd64 image has a layer too many|SIM_PS_CFG=amd64:layer-extra
+the arm64 image has a layer too many|SIM_PS_CFG=arm64:layer-extra
+the amd64 image replaces a base layer|SIM_PS_CFG=amd64:layer-replaced
+the arm64 image replaces a base layer|SIM_PS_CFG=arm64:layer-replaced
+the arm64 image adds no layer|SIM_PS_CFG=arm64:layer-none
+the amd64 base cannot be pulled|SIM_PS_PULL_FAIL=amd64
+the arm64 base cannot be pulled|SIM_PS_PULL_FAIL=arm64
+EOF2
+
+# name of the image | its artifact | what its ids.txt holds instead of its own line
+for art in packetstream honeygain; do
+	for row in "$art""x=$id_ps_amd" "tailscale=$id_other" "junk"; do
+		reset
+		case_name="024-P1-low4 images-$art/ids.txt holds only '${row%%=*}': $art rejected, publish red"
+		ps_build "$art tailscale"
+		printf "%s\n" "$row" >"$W/art/images-$art/ids.txt"
+		run_publish
+		ps_publish_ran 1
+		untouched "docker.io/sudtanj/$art" "no line of its own"
+		[[ $'\n'$(<"$RUNNER_TEMP/rejected.txt")$'\n' == *$'\n'"$art"$'\n'* ]] || bad "rejected.txt lacks $art"
+		published "$repo" "$ver" "$d_list"
+		moved_current "$repo" "$d_list"
+	done
+done
 }
 
 packetstream_cases() {
@@ -687,4 +868,5 @@ for row in "cannot be read:SIM_PS_CUR=1 SIM_PS_CUR_FAIL=1" "has no label:SIM_PS_
 	want_count 0 "imagetools create .*-t $ps:current " "current"
 	want_count 0 '^pwned' "the label was executed"
 done
+packetstream_review_cases
 }

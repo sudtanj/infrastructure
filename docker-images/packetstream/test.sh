@@ -305,6 +305,22 @@ new_case "sequence 999999999 is inside the form"
 edit '.sequence = 999999999'
 resolves 999999999
 
+# --- the size bounds: curl takes --max-filesize 0 for no limit ---------------------------------------------
+for a in amd64 arm64; do
+	for n in 0 67108865; do
+		new_case "$a: a size of $n in the catalog"
+		edit --argjson n "$n" ".releases.current.client.artifacts.linux_$a.size = \$n"
+		refuses
+	done
+	for n in 1 67108864; do
+		new_case "$a: a size of $n is inside the bounds"
+		edit --argjson n "$n" ".releases.current.client.artifacts.linux_$a.size = \$n"
+		run upstream.sh
+		((rc == 0)) || bad "exit $rc, want 0: $(<"$T/out")"
+		grep -qx "PS_SIZE_${a^^}=$n" "$dir/versions.env" || bad "versions.env lacks the size $n"
+	done
+done
+
 # --- against current -----------------------------------------------------------------------------------------
 for row in "3 1 2.5.2" "2 1 2.5.0" "0 1 0.0.0" "3 1 2.4.999"; do
 	new_case "current '$row' does not hold the release back"
@@ -405,6 +421,16 @@ for a in amd64 arm64; do
 		fetch_case "$a: the blob answers $status"
 		printf '%s\n' "$status" >"$cat_dir/blobs/sha256/${!s}.status"
 		fetch_fails
+	done
+done
+for a in amd64 arm64; do
+	for n in 0 67108865; do
+		fetch_case "$a: a size of $n in versions.env is refused before the download"
+		s=sum_$a m=size_$a
+		t=$(<"$dir/versions.env")
+		printf '%s\n' "${t/PS_SIZE_${a^^}=${!m}/PS_SIZE_${a^^}=$n}" >"$dir/versions.env"
+		fetch_fails
+		[[ $(<"$SRV/curl.log") != *"blobs/sha256/${!s}"* ]] || bad "the blob was requested with that size as the cap"
 	done
 done
 
