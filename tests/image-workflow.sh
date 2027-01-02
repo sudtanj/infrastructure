@@ -1319,6 +1319,8 @@ done <"$W/calls"
 for a in "${hg_env[@]}"; do
 	want_count 2 "^docker buildx build .*--build-arg $a " "builds with $a"
 done
+count "^docker buildx build .*--label io\.github\.sudtanj\.upstream=${hg_env[*]} "
+((REPLY == 2)) || bad "023-AC-033: both honeygain builds need the label io.github.sudtanj.upstream=${hg_env[*]}"
 [[ " ${HG_OUT[*]-} " == *"$hgver"* ]] || bad "no job output of build-honeygain holds the version $hgver: ${HG_OUT[*]-none}"
 
 reset
