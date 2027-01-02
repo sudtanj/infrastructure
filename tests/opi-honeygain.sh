@@ -33,7 +33,7 @@
 #     io_ctr_dns NAME              .HostConfig.Dns, space separated
 #     io_ctr_netmode NAME, io_ctr_networks NAME (attached networks, one per line)
 #     io_ctr_restart NAME          restart policy name; io_ctr_restart_set NAME POLICY
-#     io_ctr_started NAME (StartedAt), io_ctr_oom NAME (true|false), io_ctr_pid NAME
+#     io_ctr_started NAME (StartedAt), io_ctr_oom NAME (true|false), io_ctr_exit NAME, io_ctr_pid NAME
 #     io_ctr_start NAME, io_ctr_stop NAME, io_ctr_rm NAME, io_ctr_rename OLD NEW
 #     io_ctr_wait NAME SECONDS     0 as soon as NAME is not running, 1 if it still runs after SECONDS. The
 #                                  supervisor's only clock: it counts these waits, not SECONDS or date.
@@ -239,7 +239,8 @@ io_ctr_netmode() { rec io_ctr_netmode "$@"; ctr_field "$1" net; }
 io_ctr_networks() { rec io_ctr_networks "$@"; has_ctr "$1" && printf '%s\n' ${W[c.$1.nets]-}; }
 io_ctr_restart() { rec io_ctr_restart "$@"; ctr_field "$1" restart; }
 io_ctr_started() { rec io_ctr_started "$@"; ctr_field "$1" started; }
-io_ctr_oom() { rec io_ctr_oom "$@"; has_ctr "$1" && out "${W[c.$1.oom]:-false}"; }
+io_ctr_oom() { rec io_ctr_oom "$@"; has_ctr "$1" && out "${W[oomout]-${W[c.$1.oom]:-false}}"; }
+io_ctr_exit() { rec io_ctr_exit "$@"; has_ctr "$1" && out "${W[exitout]-${W[c.$1.exit]:-0}}"; }
 io_ctr_pid() { rec io_ctr_pid "$@"; [[ ${W[c.$1.state]-} == running ]] && out 4242; }
 io_ctr_restart_set() {
 	step io_ctr_restart_set "$@" || return 1
@@ -250,6 +251,15 @@ io_ctr_restart_set() {
 io_ctr_start() {
 	step io_ctr_start "$@" || return 1
 	has_ctr "$1" && [[ -z ${W[nostart]-} ]] || return 1
+	# startfail:ID: how many starts of that container still fail
+	local fails=startfail:${W[c.$1.id]}
+	if ((${W[$fails]:-0} > 0)); then
+		W[$fails]=$((${W[$fails]} - 1))
+		# Docker keeps the code of a start that failed
+		W[c.$1.exit]=128
+		save
+		return 1
+	fi
 	local k n=0 app=${1%-previous}
 	app=${app%-next}
 	for k in "$app" "$app-previous" "$app-next"; do
@@ -258,7 +268,7 @@ io_ctr_start() {
 	((n == 0)) || W[twice]=1
 	[[ -n ${W[table]-} ]] || W[naked]=1
 	[[ $MODE == supervise ]] || W[unsupervised]=1
-	W[c.$1.state]=running W[c.$1.oom]=false
+	W[c.$1.state]=running W[c.$1.oom]=false W[c.$1.exit]=0
 	seq_next
 	W[c.$1.started]=t${W[seq]}
 	# an image that does not stay up: exit, oom or restart, seen after the next sleep
@@ -299,8 +309,8 @@ happen() {
 		name=${name% *}
 		unset 'W[pending]'
 		case $how in
-		exit) W[c.$name.state]=exited ;;
-		oom) W[c.$name.state]=exited W[c.$name.oom]=true ;;
+		exit) W[c.$name.state]=exited W[c.$name.exit]=1 ;;
+		oom) W[c.$name.state]=exited W[c.$name.oom]=true W[c.$name.exit]=137 ;;
 		restart) seq_next; W[c.$name.started]=t${W[seq]} ;;
 		esac
 	fi
@@ -527,6 +537,7 @@ io_systemctl() {
 		;;
 	esac
 	step io_systemctl "$@" || return 1
+	[[ -z ${W[noblockfail]-} || $all != *--no-block* ]] || { save; return 1; }
 	[[ $verb != daemon-reload ]] || { done_step; return; }
 	for u in "${units[@]}"; do
 		[[ -z ${W[nounit:$u]-} ]] || { save; return 1; }
@@ -646,6 +657,7 @@ grammar+="|change (none|install|takeover|replace|repair)|note credentials-not-co
 grammar+="|version (deployed|target) ($num|unknown)"
 grammar+="|usage (none|memory-mib [0-9]{1,5} cpu-percent (unknown|[0-9]{1,3}\.[0-9]{2} over-seconds [0-9]{1,8}))"
 grammar+="|health (running|stopped|unknown) restarts ([0-9]{1,6}|unknown) oom (yes|no|unknown) lock (present|missing|unknown)"
+grammar+="|(settle|start) exit ([0-9]{1,3}|unknown) oom (yes|no|unknown)"
 grammar+="|state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?"
 grammar+="|warn (settle-failed|lock-repaired|cleanup-incomplete|tailscale-pending|config-mismatch))\$"
 
@@ -1449,6 +1461,144 @@ for how in exit oom restart; do
 	[[ $(arg_after -device) == "$name" ]] || bad "not the previous device name"
 	no_leak
 done
+# --- the supervisor start inside a rollback is tried twice --------------------------------------------
+# bad_release FAILS: a replace whose new container exits, then FAILS failed starts of the previous one
+bad_release() {
+	all=""
+	empty_pi
+	deploy "$img"
+	old_id=$(get c.honeygain.id)
+	put "badimg:$img_new" exit
+	IN[IMAGE]=$img_new
+	apply
+	put "startfail:$old_id" "$1"
+	change
+}
+t "a settle failure records the exit code and the OOM flag"
+empty_pi
+put "badimg:$img" oom
+apply
+change
+status
+says 'settle exit 137 oom yes'
+silent_on 'start exit'
+t "the supervisor start fails once in a rollback and then succeeds"
+bad_release 1
+exits 11
+is_state rolled-back
+own_is_back "$old_id" "$img"
+[[ $(count_running) == 1 && $calls == *'io_sleep|90'* ]] || bad "running $(count_running): $(grep_calls io_sleep)"
+status
+says 'settle exit 1 oom no'
+says 'start exit 128 oom no'
+no_leak
+t "the supervisor start fails twice in a rollback"
+bad_release 2
+exits 12
+is_state rollback-failed
+[[ $(count_running) == 0 ]] || bad "a container still runs"
+says 'start exit 128 oom no'
+no_leak
+t "the boot rollback does not wait to start the supervisor again"
+empty_pi
+deploy "$img"
+IN[IMAGE]=$img_new
+apply
+change
+put noblockfail 1
+run rollback boot
+exits 12
+is_state rollback-failed
+[[ $calls != *'io_sleep|90'* ]] || bad "waited at boot"
+
+lines_of() { # TEXT PATTERN: lines of TEXT that match the glob
+	local l n=0
+	while IFS= read -r l; do [[ $l != $2 ]] || ((++n)); done <<<"$1"
+	echo "$n"
+}
+sup_start='io_systemctl|start|opi-honeygain.service'
+t "the retry in a rollback: the lock first, then two starts with one 90 s wait between"
+bad_release 1
+back=${calls#*"io_ctr_rename|honeygain-previous|honeygain"$'\n'}
+[[ $back != "$calls" && ${back%%"$sup_start"*} == *io_nft_load* ]] || bad "no lock load before the supervisor start"
+[[ $(lines_of "$back" "$sup_start") == 2 && $(lines_of "$back" 'io_sleep|90') == 1 ]] ||
+	bad "starts $(lines_of "$back" "$sup_start"), waits $(lines_of "$back" 'io_sleep|90')"
+[[ $(lines_of "$out" '*start exit*') == 1 ]] || bad "one start failed: ${out//$'\n'/ | }"
+apply
+status
+silent_on ' exit '
+t "two failed starts print two lines"
+bad_release 2
+[[ $(lines_of "$out" 'opi-honeygain: start exit 128 oom no') == 2 ]] || bad "output: ${out//$'\n'/ | }"
+[[ $(lines_of "$calls" 'io_sleep|90') == 1 ]] || bad "waits: $(grep_calls 'io_sleep|90')"
+t "a failed start at boot prints one line and tries once"
+empty_pi
+deploy "$img"
+IN[IMAGE]=$img_new
+apply
+change
+put noblockfail 1
+run rollback boot
+[[ $(lines_of "$out" '*start exit*') == 1 && $(lines_of "$calls" '*|--no-block|*') == 1 ]] ||
+	bad "output: ${out//$'\n'/ | }"
+# what Docker may answer instead of a code and a flag; none of it may reach the log
+for v in '' abc -1 1234 '1 sentinel-hostile' $'1\nsentinel-hostile'; do
+	t "an unusable exit code or OOM flag prints unknown: ${v//$'\n'/\\n}"
+	all=""
+	empty_pi
+	put "badimg:$img" exit
+	put exitout "$v"
+	put oomout "$v"
+	apply
+	change
+	says 'settle exit unknown oom unknown'
+	status
+	says 'settle exit unknown oom unknown'
+	no_leak
+done
+
+# a dropped SSH session: stdout is a pipe nobody reads. A runner may start us with SIGPIPE ignored, which bash
+# cannot undo, so env restores the default where it can.
+unpipe=()
+! env --default-signal=PIPE "$BASH" -c : 2>/dev/null || unpipe=("$(command -v env)" --default-signal=PIPE)
+exec {gone}> >(:)
+wait $!
+sig=0
+"${unpipe[@]}" "$BASH" -c 'echo x' >&"$gone" 2>/dev/null || sig=$?
+((sig == 141)) || echo "NOTE opi-honeygain: SIGPIPE stays ignored here, the closed-stdout cases cannot show a kill"
+rollback_unread() { # the rollback of a change awaiting confirmation, with no reader
+	: >"$log"
+	(
+		export WORLD=$world LOG=$log SCRIPT=$script STUBS=$stubs PASSWORD_SENTINEL=$password EMAIL_SENTINEL=$email MODE=rollback
+		PATH='' exec "${unpipe[@]}" "$BASH" -c 'source "$1"; source "$2"; main rollback </dev/null' _ "$script" "$stubs"
+	) >&"$gone" 2>/dev/null
+	rc=$?
+	calls=$(<"$log")
+	load
+}
+for fails in 1 2; do
+	t "a rollback whose output nobody reads still ends, with $fails failed start(s)"
+	empty_pi
+	deploy "$img"
+	old_id=$(get c.honeygain.id)
+	IN[IMAGE]=$img_new
+	apply
+	change
+	put "startfail:$old_id" "$fails"
+	rollback_unread
+	[[ $(lines_of "$calls" 'io_sleep|90') == 1 ]] || bad "exit $rc, never reached the second start"
+	if ((fails == 1)); then
+		exits 11
+		is_state rolled-back
+		own_is_back "$old_id" "$img"
+	else
+		exits 12
+		is_state rollback-failed
+		[[ $(count_running) == 0 ]] || bad "a container still runs"
+	fi
+done
+exec {gone}>&-
+
 t "the supervisor restarting on its own fails the settle"
 empty_pi
 put nrestarts 1
@@ -2025,7 +2175,7 @@ has $su Restart=always
 has $su RestartSec=60
 has $su StartLimitIntervalSec=0
 has $su 'ExecStopPost=-/bin/bash -c "docker stop -t 1 honeygain"'
-has opi-honeygain-change.service RuntimeMaxSec=200
+has opi-honeygain-change.service RuntimeMaxSec=360
 [[ $(file "$u-change.service") == *"$sd/change/run.sh change"* || $(file "$u-change.service") == *"$sd/run.sh change"* ]] ||
 	bad "change unit runs no run.sh"
 has $timer OnActiveSec=300
@@ -3293,7 +3443,7 @@ EOF
 	rollback_job() {
 		jreset
 		F_rc_rollback=$1 F_out_rollback=$2 F_rc_status=$4
-		F_out_status='opi-honeygain: health running restarts 0 oom no lock present'$'\n'"opi-honeygain: state $3"
+		F_out_status='opi-honeygain: settle exit 137 oom yes'$'\n''opi-honeygain: health running restarts 0 oom no lock present'$'\n'"opi-honeygain: state $3"
 		jrun rollback
 	}
 	t "job: rollback that rolls back ends green and shows the health, with no input sent"
@@ -3301,6 +3451,7 @@ EOF
 	green
 	modes rollback status
 	jsays 'state rolled-back'
+	jsays 'settle exit 137 oom yes'
 	jsays 'health running restarts 0 oom no lock present'
 	conn rollback
 	stdin_of "$REPLY"
@@ -3574,13 +3725,18 @@ EOF2
 	t "job: every change, version, state and warn line passes the filter"
 	passes 'change none' 'change install' 'change takeover' 'change replace' 'change repair' 'version deployed unknown' \
 		'version target 0.9.0' 'state idle' 'state rolled-back' 'warn settle-failed' 'warn lock-repaired' \
-		'warn cleanup-incomplete' 'warn tailscale-pending' 'warn config-mismatch'
+		'warn cleanup-incomplete' 'warn tailscale-pending' 'warn config-mismatch' \
+		'settle exit 0 oom no' 'settle exit 137 oom yes' 'start exit 128 oom no' 'start exit unknown oom unknown'
 	t "job: lines outside the grammar are dropped"
 	local junk big
 	junk=$'::add-mask::sentinel-hostile\n::error::sentinel-hostile\n##[error]sentinel-hostile\n\033[2Jsentinel-hostile\n'
 	junk+="$jip"$'\nsentinel-mail\nopi-honeygain: sentinel-hostile\nopi-honeygain: preflight pass sentinel-hostile\n'
 	junk+="opi-honeygain: usage memory-mib sentinel"$'\nopi-honeygain: health running restarts 0 oom no lock present sentinel-hostile\n'
 	junk+="opi-honeygain: node nSENTINELNODE1"$'\nopi-tailscale: preflight pass\n x opi-honeygain: state confirmed change '"$jida"
+	for v in 'start exit 1234 oom no' 'start exit -1 oom no' 'start exit 1 oom maybe' 'stop exit 1 oom no' \
+		'start exit abc oom no' 'start exit 1 oom no sentinel-hostile' "start exit 1 oom no $jip" 'settle exit nSENTINEL oom no'; do
+		junk+=$'\n'"opi-honeygain: $v"
+	done
 	printf -v big 'x%.0s' {1..100000}
 	jreset
 	F_out_check=$junk$'\n'$big$'\nopi-honeygain: preflight pass'
@@ -3588,7 +3744,8 @@ EOF2
 	jrun check
 	green
 	jsays 'preflight pass'
-	[[ $jout != *'error[tunnel]'* && $jout != *'opi-tailscale'* && $jout != *'node '* ]] || bad "a line outside the pattern got through"
+	[[ $jout != *'error[tunnel]'* && $jout != *'opi-tailscale'* && $jout != *'node '* && $jout != *' exit '* ]] ||
+		bad "a line outside the pattern got through"
 	t "job: a known dilu-ssh error line passes"
 	jreset
 	F_rc_probe=201 F_err_probe='dilu-ssh: error[auth]: password rejected'

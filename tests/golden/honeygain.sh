@@ -87,6 +87,7 @@ io_ctr_restart() { timeout 30 docker inspect -f '{{.HostConfig.RestartPolicy.Nam
 io_ctr_restart_set() { timeout 30 docker update --restart "$2" "$1" >/dev/null 2>&1; }
 io_ctr_started() { timeout 30 docker inspect -f '{{.State.StartedAt}}' "$1" 2>/dev/null; }
 io_ctr_oom() { timeout 30 docker inspect -f '{{.State.OOMKilled}}' "$1" 2>/dev/null; }
+io_ctr_exit() { timeout 30 docker inspect -f '{{.State.ExitCode}}' "$1" 2>/dev/null; }
 io_ctr_pid() { timeout 30 docker inspect -f '{{.State.Pid}}' "$1" 2>/dev/null; }
 io_ctr_start() { timeout 60 docker start "$1" >/dev/null 2>&1; }
 # io_ctr_stop NAME [GRACE_SECONDS]
@@ -166,6 +167,18 @@ warn() {
 	say "warn $1"
 	[[ $mode != @(change|rollback|confirm|supervise) ]] || [[ $'\n'$(record warn)$'\n' == *$'\n'"$1"$'\n'* ]] ||
 		record_put warn "$(record warn)"$'\n'"$1"
+}
+# say_exit settle|start: kept with the change, as warn does
+say_exit() {
+	local code oom=unknown
+	code=$(io_ctr_exit "$CTR")
+	[[ $code =~ ^[0-9]{1,3}$ ]] || code=unknown
+	case $(io_ctr_oom "$CTR") in
+	true) oom=yes ;;
+	false) oom=no ;;
+	esac
+	record_put "$1-exit" "$1 exit $code oom $oom"
+	say "$1 exit $code oom $oom"
 }
 refuse() {
 	say "preflight fail $1"
@@ -410,7 +423,7 @@ After=docker.service
 
 [Service]
 Type=exec
-RuntimeMaxSec=200
+RuntimeMaxSec=360
 ExecStart=$run change" &&
 		put_file "$u-rollback.service" 644 "[Unit]
 Description=Roll back an unconfirmed ${APP^} change
@@ -602,6 +615,7 @@ change() {
 	if switch_over; then
 		if ! settle; then
 			warn settle-failed
+			say_exit settle
 		elif write_state awaiting-confirm; then
 			say_state
 			return
@@ -678,6 +692,8 @@ start_supervisor() { # [boot]
 # restore [boot]: it never needs the new image, and running it twice is safe
 restore() {
 	local result=rolled-back n v had= old_id= old_dns= enabled=0
+	# a dropped SSH session must not stop a restore halfway
+	trap '' PIPE
 	load_record prev
 	if io_exists "$UNIT_DIR/$UNIT.service"; then
 		io_systemctl stop "$UNIT.service" || result=rollback-failed
@@ -693,8 +709,13 @@ restore() {
 		return 12
 	fi
 	if [[ $result == rolled-back && $had != none ]] && ! start_supervisor "${1-}"; then
-		result=rollback-failed
-		write_state "$result"
+		say_exit start
+		# a later start has worked where this one failed; the boot unit must not wait
+		if [[ ${1-} == boot ]] || ! { io_sleep 90 && start_supervisor; }; then
+			[[ ${1-} == boot ]] || say_exit start
+			result=rollback-failed
+			write_state "$result"
+		fi
 	fi
 	if [[ $result == rolled-back ]]; then
 		disarm
@@ -876,6 +897,10 @@ status() {
 	while IFS= read -r w; do
 		[[ $w != @(settle-failed|lock-repaired|cleanup-incomplete|tailscale-pending|config-mismatch) ]] || say "warn $w"
 	done <<<"$(record warn)"
+	for w in settle start; do
+		w=$(record "$w-exit")
+		[[ -z $w ]] || say "$w"
+	done
 	say_health
 	say_state
 }
