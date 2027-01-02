@@ -127,6 +127,9 @@ has_dockerfile "" && bad "has_dockerfile of an empty name must fail"
 real_all=$(all_images)
 [[ $'\n'$real_all$'\n' == *$'\ngh-runner\n'* ]] || bad "all_images must list gh-runner as a bare name, got: $real_all"
 [[ $real_all != */* ]] || bad "all_images must print names, not paths, got: $real_all"
+t 024-AC-009 "the packetstream folder is an image the job can select"
+has_dockerfile packetstream || bad "has_dockerfile packetstream must succeed (docker-images/packetstream/Dockerfile)"
+[[ $'\n'$real_all$'\n' == *$'\npacketstream\n'* ]] || bad "all_images must list packetstream"
 
 # --- stubs and the case table --------------------------------------------------------------------------
 declare -a DF=() ALL=() PATHS=()

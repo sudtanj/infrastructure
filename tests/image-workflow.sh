@@ -968,6 +968,7 @@ records() { # tailscale-record honeygain-record
 }
 ts_rec="$ver $d_list $sha"
 hg_rec="$hgver $d_hg $sha"
+source tests/fixtures/packetstream/workflow-cases.sh
 
 reset
 case_name="023-AC-005 the closed image is built only in build-honeygain, with its pins, for both platforms"
@@ -1446,6 +1447,8 @@ while IFS= read -r l; do
 done <<<"$text"
 [[ -n $ids && $text == *"id: $ids"$'\n'* ]] ||
 	bad "the extra-tags step needs: if: \${{ !cancelled() && steps.<push step id>.outcome != 'skipped' }}"
+
+packetstream_cases
 
 ((fail)) || echo "ok image-workflow"
 exit "$fail"
