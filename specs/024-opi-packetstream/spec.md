@@ -4,7 +4,7 @@
 
 **Created**: 2027-01-01
 
-**Status**: Draft. One question is open for the owner (NC-1). It matters only if gate G1 fails.
+**Status**: Draft. NC-1 is answered (2027-01-01). The plan and assessments are folded in; see plan.md for the departures.
 
 **Input**: Owner goal: move PacketStream here from `infrastructure-tools`, on the official supervisor route (`psbootstrap`, installed by `packetstream.io/install.sh`), publish `sudtanj/packetstream`, and deploy it to the Orange Pi Zero 3 on `earn-net` with confirm and rollback, mirroring spec 023. Work runs in parallel with 023.
 
@@ -15,7 +15,7 @@ The reader is the repository owner, who sells spare home bandwidth from an Orang
 Evidence:
 
 - PacketStream's Linux install is now `curl https://packetstream.io/install.sh`. It downloads a pinned bootstrap archive from `client-dl.packetstream.io` and runs `/usr/local/bin/psbootstrap` as uid 65532, read-only, with a named volume at `/var/lib/packetstream`. It treats the `packetstream/psclient` container as legacy.
-- The [catalog](https://client-dl.packetstream.io/dist/linux-v1/catalog.json) lists the client and the supervisor (`psbootstrap`) separately, each with a SHA-256 and size per platform, for a current and a previous release. On 2027-01-01 it named client v2.5.2 and supervisor v1.0.2. The installer pins bootstrap v1.0.1. The catalog body has no signature, and no signature file was found next to it.
+- The [catalog](https://client-dl.packetstream.io/dist/linux-v1/catalog.json) lists the client and the supervisor (`psbootstrap`) separately, each with a SHA-256 and size per platform, for a current and a previous release. On 2027-01-01 it named client v2.5.2 and supervisor v1.0.2. The installer pins bootstrap v1.0.1. A detached ed25519 signature (`catalog.signatures.json`) and the key that names it (`trust.json`) sit beside the catalog.
 - The installer has no flag or variable that turns updates off. It sets `PS_IS_DOCKER=true`, which stopped the old client from replacing itself. Nobody has observed what `psbootstrap` downloads after it starts.
 - The installer sets no memory limit. The old image capped memory at 64 MB, and the arm64 client has grown from 7.06 to 8.29 MB compressed.
 - The `infrastructure-tools` image is built from `packetstream/psclient:latest`, and its deploy script defaults to `sudtanj/packetstream:latest`. It removes the old container before it starts the new one, prints masked client logs, and accepts a CID of any 1 to 64 letters, digits, `_` or `-`.
@@ -28,16 +28,13 @@ This is a hypothesis: the official supervisor can run inside a pinned, read-only
 
 `psbootstrap` is built to fetch and replace binaries. This repository ships pinned, verified, read-only images. This spec resolves the conflict as follows:
 
-- **Runtime self-update is not allowed.** Every executable that runs in the container comes from the image. No writable location in the container is executable.
+- **Runtime self-update is not allowed.** Every executable that runs in the container comes from the image. No file on a writable mount in the container can be executed. `noexec` does not stop code the binary writes into its own memory (Accepted risks).
 - Updates arrive only as a new image, built by the daily job and deployed by the owner's `apply`.
 - If PacketStream releases a newer client before the owner's next `apply`, a download or launch of it must fail harmlessly while the pinned client keeps running.
 
 **Gate G1 (first task of the plan).** On both platforms, CI must show that `psbootstrap` starts the client taken from the image, with a read-only root and a non-executable state area, and with `client-dl.packetstream.io` unreachable. The plan also records what `psbootstrap` does when the catalog names a newer version. It records whether it needs files from the official bootstrap archive (the archive's image config carries a `runtime-trust-input-sha256` label) and whether its state must survive a restart. If G1 fails, nothing is published or deployed until the owner answers NC-1.
 
-**NC-1** [NEEDS CLARIFICATION: if `psbootstrap` cannot run without downloading and executing code, which do you want?
-(a) Recommended: drop `psbootstrap` and run the catalog's client binary directly, pinned by hash, as the old image does with `PS_IS_DOCKER=true`. This keeps the repository's model and departs from decision 1. PacketStream may stop supporting a client run this way.
-(b) Keep `psbootstrap` and allow it to download into an executable state volume. Code nobody here has checked would run on the Pi, contained only by the container limits and the network lock, on the word of an unsigned catalog fetched over TLS. This needs a constitution entry.
-(c) Stop the feature and leave the current container as it is.]
+**NC-1** (answered 2027-01-01: option a). If `psbootstrap` cannot run without downloading and executing code, drop it and run the catalog's client binary directly, pinned by hash, as the old image does with `PS_IS_DOCKER=true`. PacketStream may stop supporting a client run this way.
 
 ## Hard rules
 
@@ -107,13 +104,13 @@ A new PacketStream release is built and published within a day, with nothing wri
 | ID | Criterion | Test |
 |---|---|---|
 | AC-001 | WHEN a platform is built, THE SYSTEM SHALL take the client and supervisor binaries of the catalog's current release, and fail the build if any downloaded file's size or SHA-256 differs from the catalog's, or the platform has no entry | CI with an altered fixture: one byte changed, one size off by one |
-| AC-002 | WHEN the build uses any part of the official bootstrap archive, THE SYSTEM SHALL fail it unless the archive matches the size and SHA-256 in an installer that itself matches the SHA-256 in its URL | CI with altered fixtures |
+| AC-002 | WHEN the image is built, THE SYSTEM SHALL download no bootstrap archive and no installer | CI: no build file names either |
 | AC-003 | WHEN a build succeeds, THE SYSTEM SHALL label the image with the client and supervisor versions and SHA-256s, the catalog `sequence` and the base digest, and the binaries inside SHALL hash to the labelled values | CI |
 | AC-004 | WHEN the image is inspected, THE SYSTEM SHALL hold no shell, package manager or setuid or setgid file, SHALL run as uid 65532 and SHALL set `PS_IS_DOCKER=true` | CI |
 | AC-005 | WHEN either platform's compressed image exceeds 25,000,000 bytes, THE SYSTEM SHALL fail the build; exactly that size passes | CI: limit boundary fixture |
 | AC-006 | WHEN the container runs in CI with a read-only root, the state area and `/tmp` non-executable and no network, THE SYSTEM SHALL start the client from a read-only path whose SHA-256 equals the label (gate G1); otherwise the build fails and publishes nothing | CI, both platforms |
 | AC-007 | WHEN a file is written to the state area or `/tmp` and executed, THE SYSTEM SHALL refuse the execution | CI |
-| AC-008 | WHEN the state area receives its limit of 64 MiB plus one byte, THE SYSTEM SHALL fail that write and leave the host filesystem no fuller than the limit; a write that reaches exactly the limit succeeds | CI |
+| AC-008 | WHEN the state area receives its limit of 16 MiB plus one byte, THE SYSTEM SHALL fail that write and leave the host filesystem no fuller than the limit; a write that reaches exactly the limit succeeds | CI |
 | AC-009 | WHEN a build from `main` succeeds, THE SYSTEM SHALL publish one manifest with exactly `linux/arm64` and `linux/amd64`, tagged `<client version>`, `sha-<12>` and, after both platforms are verified, `current`, record its digest and push no `latest` | CI |
 | AC-010 | WHEN one platform fails to build, verify or push, THE SYSTEM SHALL publish no manifest and leave `current` unmoved | CI |
 
@@ -122,26 +119,26 @@ A new PacketStream release is built and published within a day, with nothing wri
 | ID | Criterion | Test |
 |---|---|---|
 | AC-011 | WHEN `check` runs, THE SYSTEM SHALL write no file, change no container, network or firewall rule, and send no `PACKETSTREAM_*` value to the Pi | Stub |
-| AC-012 | WHEN `check` runs, THE SYSTEM SHALL report preflight pass or fail, the change `apply` would make (none, take over, install, replace, repair lock), deployed and target versions, the running container's memory and CPU, and whether `psbootstrap` status is settled | Stub; live |
+| AC-012 | WHEN `check` runs, THE SYSTEM SHALL report preflight pass or fail, the change `apply` would make (none, take over, install, replace, repair lock), deployed and target versions, the running container's memory, peak memory (or `unknown`) and CPU, and whether `psbootstrap` status is settled | Stub; live |
 | AC-013 | WHEN `PACKETSTREAM_CID` matches `^[1-9A-Za-z][0-9A-Za-z]{0,10}$`, THE SYSTEM SHALL accept it | Stub: 1 and 11 characters, a letter first |
 | AC-014 | WHEN `PACKETSTREAM_CID` is missing, empty, 12 characters, starts with `0`, or holds any other character, including `_`, `-`, space or newline, THE SYSTEM SHALL end before connecting to the Pi and name the key only | Stub: each case |
 | AC-015 | WHEN `PACKETSTREAM_DEVICE` is 1 to 56 characters of letters, digits, `.`, `_` or `-`, THE SYSTEM SHALL accept it; at 57 characters or with another character, refuse it; when empty, use the Pi's host name | Stub |
-| AC-016 | WHEN the Pi is not `aarch64`; a required tool, systemd or Docker 24 or newer is missing; memory cannot be limited; the lock cannot be enforced; `client-dl.packetstream.io` does not resolve through AdGuard Family; the image cannot be pulled or its version label differs from the resolved one; the Pi reaches the internet through its tailnet interface; or an earlier change ended `rollback-failed`, THE SYSTEM SHALL change nothing, exit non-zero and name the condition | Stub: each condition |
-| AC-017 | WHEN Docker's data root or `/var/lib` has less than 200 MB free, or available memory is under 128 MiB on a Pi with no PacketStream container, THE SYSTEM SHALL refuse; at exactly those values it SHALL pass | Stub: both boundaries |
+| AC-016 | WHEN the Pi is not `aarch64`; a required tool, systemd or Docker 24 or newer is missing; memory cannot be limited; the lock cannot be enforced; `client-dl.packetstream.io` does not resolve through AdGuard Family; the image cannot be pulled or its version label differs from the resolved one; the Pi reaches the internet through its tailnet interface; the installed lock is newer than the script's, or differs while Honeygain is active or `rollback-failed`; or an earlier change ended `rollback-failed`, THE SYSTEM SHALL change nothing, exit non-zero and name the condition | Stub: each condition |
+| AC-017 | WHEN Docker's data root or `/var/lib` has less than 200 MB free, or available memory is under 192 MiB on a Pi with no PacketStream container, THE SYSTEM SHALL refuse; at exactly those values it SHALL pass | Stub: both boundaries |
 | AC-018 | WHEN the Pi holds a container installed by PacketStream's current installer (`psbootstrap`, not made by this script), or both kinds of legacy container, THE SYSTEM SHALL change nothing and report which | Stub |
 
 ### Script: apply, confirm, rollback and migration
 
 | ID | Criterion | Test |
 |---|---|---|
-| AC-019 | WHEN `apply` creates a container, THE SYSTEM SHALL name it `packetstream`, set its host name to `<base>-<6 random hex digits>`, use a read-only root, non-executable `/tmp` of 16 MiB and state area of 64 MiB, all capabilities dropped, no new privileges, no published port, 0.25 CPU, 128 MiB of memory without swap, 64 processes, an OOM score that makes it die first, capped logs, and an opt-out label for Watchtower | Stub |
+| AC-019 | WHEN `apply` creates a container, THE SYSTEM SHALL name it `packetstream`, set its host name to `<base>-<6 random hex digits>`, use a read-only root, non-executable `/tmp` of 8 MiB and state area of 16 MiB, all capabilities dropped, no new privileges, no published port, 0.25 CPU, 128 MiB of memory without swap, 64 processes, an OOM score that makes it die first, capped logs, and an opt-out label for Watchtower | Stub |
 | AC-020 | WHEN the running container already matches the image, CID, base name and limits, and the lock is intact, THE SYSTEM SHALL restart nothing and report no change | Stub |
 | AC-021 | WHEN the CID or any setting differs, THE SYSTEM SHALL replace the container and run one PacketStream container at a time | Stub |
 | AC-022 | WHEN the new container exits, restarts, is killed for memory, or `psbootstrap status --json --require-settled` has not succeeded within 120 s, THE SYSTEM SHALL restore the previous setup and end red, printing none of the status output | Stub; 119 s passes, 121 s fails |
 | AC-023 | WHEN no confirmation arrives within 5 minutes of the change, THE SYSTEM SHALL roll back; WHEN one arrives over a new tailnet connection before the deadline, keep the change | Stub with a fake clock at both sides |
 | AC-024 | WHEN the SSH session drops, the run is cancelled or the Pi reboots during a change, THE SYSTEM SHALL end in `confirmed` or `rolled-back` with at most one PacketStream container running | Stub |
 | AC-025 | WHEN `apply` finds the `infrastructure-tools` container (`packetstream` on `packetstream-net`) or a `packetstream/psclient` container, THE SYSTEM SHALL keep it, stopped, renamed and with restart off, until the change is confirmed, then remove it, and for the former also its network, firewall rules and `packetstream-dns-lock` unit | Stub; CI |
-| AC-026 | WHEN a takeover is rolled back, THE SYSTEM SHALL restore the old container with its name, restart policy, network and recorded DNS pair; a container from `packetstream-net` runs under the shared lock as well as its old rules, and one from Docker's default network returns as it was | Stub; CI |
+| AC-026 | WHEN a takeover is rolled back, THE SYSTEM SHALL restore the old container with its name, network and recorded DNS pair and restart `no`; a container from `packetstream-net` then runs under the supervisor, the shared lock and its old rules, and a `packetstream/psclient` container from elsewhere stays stopped, with `warn legacy-left-stopped` (the owner restarts it by hand) | Stub; CI |
 | AC-027 | WHEN a rollback has no previous deployment, THE SYSTEM SHALL leave no PacketStream container | Stub |
 | AC-028 | WHEN a rollback fails, THE SYSTEM SHALL keep the saved data, leave no new PacketStream container running without a lock and report `rollback-failed` | Stub |
 | AC-029 | WHEN a second run starts during a change, or a Tailscale or Honeygain change is unconfirmed, THE SYSTEM SHALL change nothing and exit busy | Stub |
@@ -166,11 +163,19 @@ The network, the lock and FR-021 to FR-023 of spec 023 apply as they stand.
 | AC-036 | WHEN any event other than a dispatch from `main` by the repository owner occurs, or actor or triggering actor differs from the owner, THE SYSTEM SHALL start no step that contacts the Pi | CI fixtures |
 | AC-037 | WHEN the workflow or a script differs from its golden copy, adds a trigger, or another file joins the tailnet, THE SYSTEM SHALL fail `tests/repo.sh` | CI fixtures |
 | AC-038 | WHEN secrets, device names, addresses, client logs or status output reach the script or a command's output, in success or failure, THE SYSTEM SHALL print none of them | Stub with sentinel values |
-| AC-039 | WHEN `check` or `apply` runs, THE SYSTEM SHALL resolve `current` to a version and digest once, before contacting the Pi, and deploy that digest; WHEN it cannot, end red | Stub |
+| AC-039 | WHEN `check` or `apply` runs, THE SYSTEM SHALL resolve `current`, or the `digest` input when given, to a version and digest of `sudtanj/packetstream` once, before contacting the Pi, and deploy that digest; WHEN it cannot, or the input is not `sha256:` and 64 hex characters, end red | Stub |
 | AC-040 | WHEN the catalog's current client or supervisor version is newer than the published labels, a hash for the same version changed, `sequence` rose, the base digest changed or there is no `current`, THE SYSTEM SHALL start the build from `main`; otherwise do nothing. It SHALL never commit, push to git or open a pull request | Stub: each trigger and the no-change case |
 | AC-041 | WHEN `version.json` or `catalog.json` is unreachable or unreadable, `schema` is not 1, `trust_generation` differs from the published one, `sequence` is lower than the published one, the two files name different client versions, or arm64 or amd64 is missing, THE SYSTEM SHALL start no build and end red | Stub: each case |
 | AC-042 | WHEN the catalog names an older client version than `current` with a higher `sequence`, THE SYSTEM SHALL start no build and end red, so the owner decides on a withdrawn release | Stub |
 | AC-043 | WHEN `apply` runs in CI against a stand-in image with real Docker, systemd and firewall, THE SYSTEM SHALL pass install, both takeovers, confirmation, missed confirmation and a failing container | CI |
+
+### Trust, updates and the shared lock
+
+| ID | Criterion | Test |
+|---|---|---|
+| AC-046 | WHEN the newest PacketStream image build failed, or `current` has been behind upstream for more than 48 h, THE SYSTEM SHALL end the daily check red | Stub: a failed run, 47 h and 49 h |
+| AC-047 | WHEN PacketStream is published, THE SYSTEM SHALL take tags, version and hashes from a resolve the publish job runs itself, and publish only if the binary read from both images (never run) and their entrypoint, user and environment match | CI fixtures |
+| AC-048 | WHEN a rollback restores files, THE SYSTEM SHALL NOT replace the installed lock with an older one | Stub: a newer lock installed between arm and rollback |
 
 ### Live
 
@@ -186,12 +191,12 @@ The network, the lock and FR-021 to FR-023 of spec 023 apply as they stand.
 **Image** (`docker-images/packetstream/`)
 
 - **FR-001**: The image MUST hold the catalog's current `psbootstrap` and client binaries, unaltered, the CA certificates and any other file G1 shows they need, on a distroless base used by digest. Each build resolves the versions and hashes and records them in labels; no hash or version is bumped in git. It MUST NOT be built from `packetstream/psclient`.
-- **FR-002**: Every download MUST be checked before use, over HTTPS from `client-dl.packetstream.io` only (AC-001, AC-002). These checks prove the file is the one the server listed, not who wrote it.
+- **FR-002**: Every download MUST be checked before use, over HTTPS from `client-dl.packetstream.io` only, with no redirect followed (AC-001, AC-002). The catalog's signature MUST verify against a key committed here, and every upstream value MUST match a fixed format before use. If the signature cannot be verified, work stops for the owner; TLS alone is not enough.
 - **FR-003**: The build and publish job that runs the closed binaries MUST hold no secret and no network at run time, as 023 does for Honeygain.
 
 **Runtime**
 
-- **FR-004**: No runtime self-update (see "Runtime updates"). The state area at `/var/lib/packetstream` MUST be non-executable and at most 64 MiB, enforced by the filesystem. It starts empty with each new container unless G1 shows that state must persist. The plan chooses the mechanism; if it is memory-backed, it counts against the 128 MiB cap.
+- **FR-004**: No runtime self-update (see "Runtime updates"). The state area at `/var/lib/packetstream` MUST be non-executable and 16 MiB, enforced by the filesystem. It starts empty with each new container unless G1 shows that state must persist. The plan chooses the mechanism; if it is memory-backed, it counts against the 128 MiB cap.
 - **FR-005**: Limits are those of AC-019. Nothing overrides the image, DNS or limits at run time. The plan MAY tighten the memory cap after measuring, to no less than 1.5 times the observed peak. The CID reaches the container as `CID` in its environment.
 
 **Egress**
@@ -202,7 +207,7 @@ The network, the lock and FR-021 to FR-023 of spec 023 apply as they stand.
 
 - **FR-007**: `scripts/opi/packetstream.sh` MUST follow 023's FR-005 to FR-011: `check` and `apply`, fixed messages, a change that survives the session and reboot, confirmation over a new connection, one change at a time across all Pi scripts, rollback without the new image.
 - **FR-008**: It MUST reuse `scripts/opi/earn-net.sh` without copying its lock, add `packetstream` to the known apps, and add `br-pstream` to the bridges the lock covers for takeover rollback. Both edits change the golden copy in the same pull request, and AC-034 holds.
-- **FR-009**: `.github/workflows/opi-packetstream.yml` MUST follow 023's FR-016 to FR-018: dispatch from `main` by the owner only, input `mode` of `check` (default) or `apply`, golden copies, digest-pinned runner, `dilu-ssh`, the `opi-health` concurrency group.
+- **FR-009**: `.github/workflows/opi-packetstream.yml` MUST follow 023's FR-016 to FR-018: dispatch from `main` by the owner only, input `mode` of `check` (default) or `apply`, golden copies, digest-pinned runner, `dilu-ssh`, the `opi-health` concurrency group.  It adds one optional input, `digest`, to deploy an earlier image without writing to the registry.
 - **FR-010**: Values come from Bitwarden as `PACKETSTREAM_CID` and the optional `PACKETSTREAM_DEVICE`, plus the Pi access keys of spec 022. No new key. Values travel on stdin.
 
 **Updates and governance**
@@ -228,6 +233,7 @@ The network, the lock and FR-021 to FR-023 of spec 023 apply as they stand.
 | AdGuard Family blocks a PacketStream domain | Preflight refuses for `client-dl` (AC-016). Another blocked domain shows as unsettled status. No other resolver is used. |
 | Same public address as Honeygain | Accepted. Both run, each under its own caps. |
 | Old `sudtanj/packetstream` tags on Docker Hub | Left alone. Only `current` is read. |
+| A rolled-back takeover of a `psclient` container | It is left stopped. Starting it by hand runs it with no network lock. |
 | `earn-net` does not exist because Honeygain was never applied | `apply` creates it and the lock. |
 
 `feiyi-edge-cases`: **Inputs** apply (AC-013 to AC-015, AC-041). **State** applies (AC-020 to AC-028). **Time and concurrency** apply (AC-022, AC-023, AC-029; deadlines use monotonic time). **Resources** apply (AC-005, AC-008, AC-017, AC-019). **Permissions** apply (AC-036, AC-038, Accepted risks). **UI** is the run form's one input.
@@ -246,11 +252,12 @@ Memory and CPU figures are targets. Nobody has measured the new supervisor and c
 ## Accepted risks
 
 - **Terms of service (owner decision).** PacketStream's terms, section 10, say you "may not copy, modify" the software. Publishing `sudtanj/packetstream` publicly republishes its binaries. The account can be suspended and the repository taken down. The owner accepts this.
-- **No authenticity proof.** The catalog is unsigned as far as observed. Anyone who controls `client-dl.packetstream.io` controls both the file and its hash, and the next daily build publishes it.
+- **Signing key and registry.** The catalog signature shows the holder of PacketStream's catalog key listed the file. Whoever holds that key, or the Docker Hub token, reaches the Pi at the next `apply`.
 - **No review between upstream and the Pi.** What `current` names is what the next `apply` runs. Anyone who can push to the Docker Hub repository reaches the Pi.
 - **Closed binary, relayed traffic** from the owner's home address. The container and the lock limit what it reaches; they cannot vouch for the traffic.
 - **Unsupported setup.** PacketStream supports its installer. A rebuilt image with updates off may stop working with no notice.
 - **CID readable on the Pi** by root through `docker inspect`.
+- **In-memory code.** `noexec` does not block `memfd_create` or anonymous executable mappings.
 - **A DoH list is incomplete**, as in 023.
 - **Root on the Pi** (accepted in spec 022). This workflow is one more reader of `BWS_ACCESS_TOKEN`.
 
@@ -283,8 +290,9 @@ Memory and CPU figures are targets. Nobody has measured the new supervisor and c
 
 ## Owner actions
 
-1. Before the first publish from here, disable the PacketStream publish in `infrastructure-tools` (including any scheduled dispatch and Dependabot entry). Before the first `apply`, stop running its `init-packetstream.sh` on the Pi.
+1. Before the first publish from here, disable the PacketStream publish in `infrastructure-tools` (including any scheduled dispatch and Dependabot entry) and revoke any separate Docker Hub token it holds for `sudtanj/packetstream`. This gates the first publish. Before the first `apply`, stop running its `init-packetstream.sh` on the Pi.
 2. Confirm Bitwarden holds `PACKETSTREAM_CID` (and `PACKETSTREAM_DEVICE` if wanted), that the CI machine account can read them, and that the Docker Hub token can push `sudtanj/packetstream`.
-3. Answer NC-1 if gate G1 fails.
+3. Add required status checks to the `main` ruleset, which has none today (the list is in plan.md).
 4. Have console or LAN access ready for the first `apply`, then say when the Pi may be touched.
 5. After the first confirmed `apply`, remove any Watchtower container you no longer need.
+6. Run `check` on days 1 and 7, and look at the date of the last daily update run.
