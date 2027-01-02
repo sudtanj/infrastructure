@@ -28,7 +28,8 @@
 #     {{.Config.WorkingDir}} /home/nonroot, and {{json .RootFS.Layers}} equal to the layers of the base plus
 #     exactly one. The base is read per platform: "docker pull --platform linux/<arch>
 #     gcr.io/distroless/static-debian13:nonroot@sha256:<STATIC_SHA256 of publish own resolve>", then "docker image
-#     inspect --format" of that reference, before the other platform is pulled.
+#     inspect --format" of that reference, then "docker rmi" of it before the other platform is pulled: the
+#     classic image store refuses a second pull under the same digest ("cannot overwrite digest").
 #   - a non-empty ids.txt of a closed artifact without its image line adds that image to rejected.txt.
 
 ps=docker.io/sudtanj/packetstream
@@ -284,7 +285,16 @@ docker() {
 			log "docker $*"
 			arch=${kind#linux/}
 			[[ $arch == @(amd64|arm64) && $SIM_PS_PULL_FAIL != "$arch" ]] || return 1
+			# the classic image store keeps one image per digest reference
+			[[ ! -s $W/ps-pulled ]] || { echo "cannot overwrite digest sha256:$h_static" >&2; return 1; }
 			echo "$arch" >"$W/ps-pulled"
+			return 0
+		fi
+		;;
+	rmi\ *)
+		if [[ $2 == "$ps_base"*"@sha256:$h_static" && -s $W/ps-pulled ]]; then
+			log "docker $*"
+			: >"$W/ps-pulled"
 			return 0
 		fi
 		;;
