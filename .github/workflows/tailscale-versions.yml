@@ -1,8 +1,7 @@
 name: tailscale versions
 
-# Daily: propose a newer Tailscale release, Go patch or base digest, and the pin of the published image, each in
-# its own pull request (specs/022-opi-tailscale). Nothing is merged. A merge or push by the workflow token starts
-# no workflow, so the checks of the pull requests are dispatched on their branches.
+# Daily: start the Tailscale image build from main when upstream, the builder or the base changed, or there is no
+# current image (specs/023-opi-honeygain). It writes nothing to git.
 on:
   schedule:
     - cron: '43 4 * * *'
@@ -15,15 +14,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # check runs without a container: it needs docker, gh, git and jq, which dilu-runner has not. It runs only from
+  # check runs without a container: it needs docker, gh and jq, which dilu-runner has not. It runs only from
   # main and holds no secret.
   check:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,16 +29,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
-      - name: Let git push with the workflow token
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh auth setup-git
-
-      - name: Propose the bumps
+      - name: Dispatch a build when upstream changed
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          WORK: ${{ runner.temp }}/bump
         run: |
-          mkdir -p "$WORK"
-          scripts/ci/tailscale-bump.sh
+          scripts/ci/image-update.sh tailscale

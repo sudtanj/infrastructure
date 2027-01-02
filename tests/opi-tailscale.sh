@@ -2223,18 +2223,22 @@ done <<<"$src"
 # INTERFACE the workflow must provide
 #   steps     1 the guard (run:, its env: holds the github.* values), checkout, the step that calls dilu-ssh, cleanup
 #   http      only /usr/local/libexec/dilu/curl, called directly, with --max-time; no credential in its argv
+#   image     023 S2a (AC-034): before anything reaches the Pi, once per run, with the same private curl: an anonymous
+#             pull token from auth.docker.io for repository:sudtanj/tailscale:pull, then a GET of
+#             registry-1.docker.io/v2/sudtanj/tailscale/manifests/current accepting an OCI index. The digest is the
+#             Docker-Content-Digest header, the version the index annotation org.opencontainers.image.version. It
+#             prints "opi-tailscale: image <x.y.z> sha256:<64 hex>" and sends
+#             docker.io/sudtanj/tailscale:<x.y.z>@sha256:<64 hex> as OPI_IN_IMAGE.
 #   ssh       the first connection is --command "sudo -k -S -p '' true" with only the password on stdin
 #   waits     sleep N or read -t N, 10 s between status connections
 #   node ID   scripts/opi/tailscale.sh status prints "opi-tailscale: node <ID>"; the job never prints it
 #   output    script grammar lines, known dilu-ssh error lines, and its own "opi-tailscale: ..." lines
-#   pin       read from scripts/opi/tailscale.image (rewritten here to a scratch file)
 golden=$root/tests/golden/opi-tailscale.yml
 jobf=$dir/$id.job
 guardf=$dir/$id.guard
 jstubs=$dir/$id.jstubs
 jlogf=$dir/$id.jlog
 jio=$dir/$id.io
-pinf=$dir/$id.image
 
 IFS= read -r -d '' jbody <<'EOF'
 jl() { printf '%s\n' "$*" >>"$JLOG"; }
@@ -2270,6 +2274,7 @@ read() {
 exported() { [[ $(export -p) == *"$1"* ]]; }
 /usr/local/libexec/dilu/curl() {
 	local args=("$@") i a url= outfile= bounded= l text
+	local headers= dump= include= wfmt= failing= status=200 head= hdrs=
 	local secret=$J_S1$J_S2
 	! exported "$secret" || jl SECRETENV-curl
 	[[ "$*" != *"$secret"* && "$*" != *tok-sentinel* && "$*" != *"$J_S2"* ]] || jl SECRETARGV
@@ -2279,12 +2284,24 @@ exported() { [[ $(export -p) == *"$1"* ]]; }
 		https://* | http://*) url=$a ;;
 		--max-time* | -m | -m[0-9]*) bounded=1 ;;
 		-o | --output) outfile=${args[i + 1]} ;;
+		-D | --dump-header) dump=${args[i + 1]} ;;
+		-w | --write-out) wfmt=${args[i + 1]} ;;
+		-i | --include) include=1 ;;
+		-f | --fail | --fail-with-body) failing=1 ;;
+		-I | --head) head=1 include=1 ;;
+		-H | --header)
+			a=${args[i + 1]}
+			[[ $a != @- ]] || a=$(</dev/stdin)
+			[[ $a != @?* ]] || a=$(<"${a#@}")
+			headers+=$a$'\n'
+			;;
 		-K | --config)
 			a=${args[i + 1]}
 			[[ $a != - ]] || a=/dev/stdin
 			text=$(<"$a")
 			[[ ! $text =~ url[[:space:]]*=[[:space:]]*\"?([^\"$'\n']+) ]] || url=${BASH_REMATCH[1]}
 			[[ ! $text =~ (^|$'\n')(-m|max-time) ]] || bounded=1
+			headers+=$text$'\n'
 			;;
 		esac
 	done
@@ -2293,6 +2310,27 @@ exported() { [[ $(export -p) == *"$1"* ]]; }
 		" $* " == *" --max-redirs 0 "* ]] || jl BADCURL
 	[[ -z ${F_curlrc-} ]] || { echo "curl: (22) stderr-sentinel" >&2; jl "CURL fail"; return "$F_curlrc"; }
 	case ${url%%\?*} in
+	https://auth.docker.io/token | https://registry-1.docker.io/*)
+		[[ "$* $headers" != *tok-sentinel-1* && "$* $headers" != *"$J_S2"* ]] || jl SECRETREGISTRY
+		if [[ $url == https://auth.docker.io/* ]]; then
+			jl "CURL regtoken"
+			[[ "$url $*" == *service=registry.docker.io* && "$url $*" == *scope=repository:sudtanj/tailscale:pull* ]] || jl BADSCOPE
+			status=${F_REG_TSTATUS-200}
+			text=${F_REG_TOKEN-'{"token":"regpull-sentinel","access_token":"regpull-sentinel","expires_in":300}'}
+		else
+			jl "CURL manifest $url"
+			[[ "$headers" == *"Bearer regpull-sentinel"* ]] || jl NOREGTOKEN
+			status=${F_REG_STATUS-200}
+			# a client that does not accept an index gets a single-platform manifest, which has no annotation
+			if [[ "$headers" == *application/vnd.oci.image.index.v1+json* ]]; then
+				text=$F_REG_BODY
+				[[ -z $F_REG_DIGEST ]] || hdrs="docker-content-digest: $F_REG_DIGEST"$'\r\n'
+			else
+				text='{"schemaVersion":2,"config":{},"layers":[]}'
+				hdrs="docker-content-digest: sha256:$J_S2"$'\r\n'
+			fi
+		fi
+		;;
 	https://api.tailscale.com/api/v2/oauth/token)
 		jl "CURL token"
 		text=${F_token-'{"access_token": "tok-sentinel-1", "token_type": "Bearer", "expires_in": 3600}'}
@@ -2319,7 +2357,23 @@ exported() { [[ $(export -p) == *"$1"* ]]; }
 		;;
 	*) jl CURLBAD; return 22 ;;
 	esac
-	if [[ -n $outfile ]]; then printf '%s\n' "$text" >"$outfile"; else printf '%s\n' "$text"; fi
+	local block="HTTP/2 $status "$'\r\n'"content-type: application/vnd.oci.image.index.v1+json"$'\r\n'"$hdrs"$'\r\n'
+	local rc=0
+	if [[ $failing && $status != 2* ]]; then rc=22 text=; fi
+	[[ -z $head ]] || text=
+	[[ -z $include ]] || text=$block$text
+	if [[ -n $dump ]]; then
+		if [[ $dump == - ]]; then printf '%s' "$block"; else printf '%s' "$block" >"$dump"; fi
+	fi
+	if [[ -n $outfile ]]; then printf '%s\n' "$text" >"$outfile"; elif [[ -n $text ]]; then printf '%s\n' "$text"; fi
+	if [[ -n $wfmt ]]; then
+		local digest=${hdrs#docker-content-digest: }
+		digest=${digest%$'\r\n'}
+		wfmt=${wfmt//'%{http_code}'/$status}
+		wfmt=${wfmt//'%header{docker-content-digest}'/$digest}
+		printf '%b' "$wfmt"
+	fi
+	return "$rc"
 }
 dilu-ssh() {
 	local host= port= user= cmd= mode=unknown cid= n=1 seq=1 l in= v last= lastid= secret=$J_S1$J_S2
@@ -2435,7 +2489,13 @@ jip3=$net.88.87.86
 jida=aaaaaaaaaaaaaaaa
 jids=bbbbbbbbbbbbbbbb
 jidi=cccccccccccccccc
-pin_line=docker.io/sudtanj/tailscale:1.106.7@sha256:$hex_a
+# what current resolves to; its digest is not one of the change IDs
+rdig=sha256:$(printf '0123456789abcdef%.0s' {1..4})
+pin_line=docker.io/sudtanj/tailscale:1.106.7@$rdig
+# index VERSION: the manifest index as the registry returns it
+index() {
+	printf '{\n  "schemaVersion": 2,\n  "mediaType": "application/vnd.oci.image.index.v1+json",\n  "manifests": [\n    {"digest": "sha256:%s", "platform": {"architecture": "amd64", "os": "linux"}}\n  ],\n  "annotations": {\n    "org.opencontainers.image.version": "%s"\n  }\n}' "$hex_a" "$1"
+}
 jgrammar=${grammar/'|node [A-Za-z0-9]{1,32}'/}
 errline='^dilu-ssh: error\[(usage|auth|hostkey|tunnel|ssh|status|lost|internal)\]: [A-Za-z0-9_ ,;-]{1,100}$'
 own='^opi-tailscale: [A-Za-z0-9_ ,;:()?.=-]{1,120}$'
@@ -2462,7 +2522,8 @@ jreset() {
 	unset "${!F_@}"
 	F_DEV=$(devs "$(other_dev)" "$(pi_dev)")
 	F_pinode=$jnode
-	printf '%s\n' "$pin_line" >"$pinf"
+	F_REG_BODY=$(index 1.106.7)
+	F_REG_DIGEST=$rdig
 }
 
 # jrun [MODE]: the dilu-ssh step. Sets jrc, jout, jlog, seq (SSH modes without the password probes).
@@ -2502,7 +2563,7 @@ jrun() {
 			((++nssh != 1)) || [[ $l == 'SSH probe '* ]] || bad "the first connection must be the sudo probe: ${l%% host=*}"
 			[[ $l == 'SSH probe '* ]] || { l=${l#SSH }; seq+=${seq:+ }${l%% *}; }
 			;;
-		NOTFOUND* | SECRET* | NOMAXTIME | BADPW | PASSWORDLEFT | CURLBAD | BADCURL | BADARG | RUNAWAY) bad "$l" ;;
+		NOTFOUND* | SECRET* | NOMAXTIME | BADPW | PASSWORDLEFT | CURLBAD | BADCURL | BADARG | BADSCOPE | NOREGTOKEN | RUNAWAY) bad "$l" ;;
 		esac
 	done <<<"$jlog"
 	while IFS= read -r l; do
@@ -2556,12 +2617,12 @@ if [[ ! -f $golden ]]; then
 else
 	printf '%s' "${SRUN[1]-}" >"$guardf"
 	jobsrc=${SRUN[mstep]-}
-	printf '%s' "${jobsrc//scripts\/opi\/tailscale.image/$pinf}" >"$jobf"
+	printf '%s' "$jobsrc" >"$jobf"
 
 	t "job: the golden file has a guard step and one dilu-ssh step"
 	((mstep > 1)) || bad "no run: block after the first step calls dilu-ssh"
-	[[ $jobsrc == *scripts/opi/tailscale.image* && $jobsrc == *scripts/opi/tailscale.sh* ]] ||
-		bad "the step must read scripts/opi/tailscale.image and send scripts/opi/tailscale.sh"
+	[[ $jobsrc != *scripts/opi/tailscale.image* && $jobsrc == *scripts/opi/tailscale.sh* ]] ||
+		bad "the step must send scripts/opi/tailscale.sh and read no pin file (023 AC-034)"
 
 	# --- the guard step (AC-023, AC-030, invariant 10) ---------------------------------------------------
 	guard() {
@@ -2665,15 +2726,80 @@ EOF
 		refused_key "$k"
 	done
 
-	# --- the pin ------------------------------------------------------------------------------------------
-	for v in "" "${pin_line%@*}" "${pin_line/sudtanj/sentinelevil}" "${pin_line/:1./:2.}" "${pin_line%a}" "$pin_line " \
-		" $pin_line" "$pin_line"$'\n'"$pin_line" "$pin_line"$'\r' "${pin_line/1.106.7/latest}"; do
-		t "job: malformed pin '$v'"
+	# --- the image: current, resolved once before the Pi (023 AC-034, invariant 10) ------------------------
+	# lines PATTERN: REPLY counts the log lines that match the glob
+	lines() {
+		local l n=0
+		while IFS= read -r l; do [[ $l != $1 ]] || ((++n)); done <<<"$jlog"
+		REPLY=$n
+	}
+	printed_image() {
+		local l n=0
+		while IFS= read -r l; do [[ $l != "opi-tailscale: image 1.106.7 $rdig" ]] || ((++n)); done <<<"$jout"
+		((n == 1)) || bad "the image line must be printed once, was $n times: ${jout//$'\n'/ | }"
+	}
+	resolved_once() {
+		lines 'CURL regtoken'
+		((REPLY == 1)) || bad "token requests: $REPLY, want 1"
+		lines 'CURL manifest *'
+		((REPLY == 1)) || bad "manifest requests: $REPLY, want 1"
+		lines 'CURL manifest https://registry-1.docker.io/v2/sudtanj/tailscale/manifests/current'
+		((REPLY == 1)) || bad "the manifest read must be of current"
+		[[ $jlog == *'CURL manifest '*'SSH '* && ${jlog%%'SSH '*} == *'CURL manifest '* ]] || bad "current must be resolved before the first connection"
+		printed_image
+	}
+	for m in check apply; do
+		t "job: $m resolves current once and prints version and digest"
 		jreset
-		printf '%s\n' "$v" >"$pinf"
+		[[ $m == check ]] || E[OPI_TS_IP]=$jip2
+		jrun "$m"
+		green
+		resolved_once
+	done
+
+	t "job: a compact index on one line resolves the same"
+	jreset
+	F_REG_BODY=${F_REG_BODY//$'\n'/}
+	F_REG_BODY=${F_REG_BODY// /}
+	jrun check
+	green
+	printed_image
+
+	# unresolved: red, nothing contacted, no image line
+	unresolved() {
 		jrun apply
 		red
 		nossh
+		[[ $jlog == *'CURL regtoken'* ]] || bad "the registry was not asked"
+		[[ $jout != *'opi-tailscale: image '* ]] || bad "an image line for an unresolved current: ${jout//$'\n'/ | }"
+		[[ $jout == *'opi-tailscale: '* ]] || bad "no message"
+	}
+	while IFS='|' read -r what var val; do
+		t "job: $what"
+		jreset
+		printf -v "$var" '%s' "$val"
+		unresolved
+	done <<EOF2
+the token request fails|F_REG_TSTATUS|503
+the token answer has no token|F_REG_TOKEN|{"details":"sentinel"}
+the token answer is empty|F_REG_TOKEN|
+there is no current tag (404)|F_REG_STATUS|404
+the registry errs (500)|F_REG_STATUS|500
+there is no digest header|F_REG_DIGEST|
+the digest is short|F_REG_DIGEST|${rdig%?}
+the digest is long|F_REG_DIGEST|${rdig}0
+the digest is upper case|F_REG_DIGEST|${rdig^^}
+the digest is another algorithm|F_REG_DIGEST|sha512:${rdig#sha256:}
+the digest has shell characters|F_REG_DIGEST|sha256:\$(id)
+the index has no annotation|F_REG_BODY|{"schemaVersion":2,"manifests":[]}
+the answer is not JSON|F_REG_BODY|<html>sentinel</html>
+the answer is empty|F_REG_BODY|
+EOF2
+	for v in '' latest 1.106 1.106.7.1 2.0.0 1.1000.0 '1.106.7;id' '1.106.7 x' '1.106.7\n::add-mask::sentinel' v1.106.7; do
+		t "job: the version annotation is '$v'"
+		jreset
+		F_REG_BODY=$(index "$v")
+		unresolved
 	done
 
 	# --- the mode -----------------------------------------------------------------------------------------
@@ -2852,7 +2978,7 @@ EOF
 		[[ ${got[$k]-} == "${E[$k]}" ]] || bad "OPI_IN_$k is not the Bitwarden value"
 		unset 'got[$k]'
 	done
-	[[ ${got[IMAGE]-} == "$pin_line" && ${got[VERSION]-} == 1.106.7 ]] || bad "IMAGE and VERSION come from the pin"
+	[[ ${got[IMAGE]-} == "$pin_line" && ${got[VERSION]-} == 1.106.7 ]] || bad "IMAGE and VERSION come from current"
 	unset 'got[IMAGE]' 'got[VERSION]'
 	((${#got[@]} == 0)) || bad "unexpected inputs: ${!got[*]}"
 
@@ -2915,7 +3041,8 @@ EOF
 	jrun check
 	green
 	n=0
-	while IFS= read -r l; do ((++n)); done <<<"$jout"
+	# 40 lines of the device, and the job's own image line
+	while IFS= read -r l; do [[ $l == "opi-tailscale: image "* ]] || ((++n)); done <<<"$jout"
 	((n == 40)) || bad "$n lines printed"
 
 	# --- the reader on the Pi --------------------------------------------------------------------------

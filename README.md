@@ -125,7 +125,9 @@ and a run in progress on `main` is never cancelled.
 `docker-images/tailscale/` builds `sudtanj/tailscale` from Tailscale source for `linux/amd64` and
 `linux/arm64`. A `platforms` file in an image folder adds arm64: `docker-images.yml` cross-compiles it on the
 amd64 runner, pushes `sha-<commit>-amd64` and `sha-<commit>-arm64`, and joins the two by digest into
-`sha-<commit>` and the version tag. A version tag never points at one platform. Each publish writes the
+`sha-<commit>`, the version tag and `current`. A version tag never points at one platform, and `current`
+moves only while the built commit is the head of `main`. The index carries the version as an annotation, so
+`publish` rewrites the two pushed manifests as OCI with the runner's `skopeo`. Each publish writes the
 manifest digest to the run artifact `tailscale-digest`. Details in `docker-images/tailscale/README.md`.
 
 `scripts/opi/tailscale.sh` deploys that image on the Orange Pi and rolls itself back unless confirmed within five
@@ -137,11 +139,11 @@ to the container or the host service, the Pi tries the rollback again on every b
 Pi by hand, remove the directory `/var/lib/tailscale-docker/change` on it. That clears the record and stops the
 retries. The directory holds the saved node state, so remove it only once the Pi is back on your tailnet.
 
+No version is committed. Before each build `docker-images/tailscale/upstream.sh` resolves the latest stable
+release (even minor, never below the one of `current`), the newest Go patch and the two base image digests.
 `tailscale-versions.yml` runs once a day and by hand, from `main`, with `GITHUB_TOKEN` only
-(`scripts/ci/tailscale-bump.sh`). A newer stable release (even minor), Go patch or base digest goes to one pull
-request from `bot/tailscale-version`. Once `scripts/opi/tailscale.image` exists, a published image that differs
-from that pin goes to another from `bot/tailscale-image`. It never merges. It needs the repository setting that
-lets Actions create pull requests; without it the run ends red with a compare URL in its summary.
+(`scripts/ci/image-update.sh tailscale`). It runs the same resolver and starts `docker-images.yml` when the
+result differs from the label on `current`, or there is no `current`. It writes nothing to git.
 
 ### The Honeygain image (feature `023-opi-honeygain`)
 
@@ -360,8 +362,9 @@ reads it only on its next fresh login.
 
 ### Orange Pi Tailscale deploy (feature `022-opi-tailscale`)
 
-The `opi-tailscale` workflow runs `scripts/opi/tailscale.sh` on the Pi. It moves the Pi to the image pinned in
-`scripts/opi/tailscale.image`. **Do not dispatch it, in either mode, until the owner says so.**
+The `opi-tailscale` workflow runs `scripts/opi/tailscale.sh` on the Pi. It moves the Pi to the image that
+`docker.io/sudtanj/tailscale:current` names: the job resolves it to a version and digest once, before it
+contacts the Pi, and prints both. **Do not dispatch it, in either mode, until the owner says so.**
 
 Only the repository owner can start it, from `main`, with one input:
 
@@ -417,10 +420,15 @@ The `main` and owner guards stop mistakes and bot tokens. They do not stop that 
 6. After a failed tag, route or address change, set the old values in the Tailscale admin console.
 7. Once the Pi is back on your tailnet, remove `/var/lib/tailscale-docker/change`.
 
-**Roll back a bad release.** First disable the `tailscale-versions` workflow or revert the version bump, so
-that no new pin pull request undoes your work. Then restore the older line in `scripts/opi/tailscale.image`
-through a pull request and run `apply`. The script accepts an older version only when it is the digest
-confirmed before the current one.
+**Roll back a bad release.** First disable the `tailscale-versions` workflow, and do not merge changes under
+`docker-images/tailscale/` until upstream is fixed, because a publish moves `current` again. Then move the tag
+back with your own Docker Hub login, with the old digest from an earlier run log, and run `apply`:
+
+```bash
+docker buildx imagetools create -t docker.io/sudtanj/tailscale:current docker.io/sudtanj/tailscale@<old digest>
+```
+
+The script accepts an older version only when it is the digest confirmed before the current one.
 
 To change the workflow or the script, change the file and its golden copy (`tests/golden/opi-tailscale.yml`,
 `tests/golden/tailscale.sh`) in one pull request.
@@ -452,7 +460,7 @@ To change the workflow or the script, change the file and its golden copy (`test
 - `scripts/opi/honeygain.sh` and `scripts/opi/earn-net.sh`: the Honeygain apply script and the shared network and
   lock for bandwidth-sharing apps, with their golden copies in `tests/golden/`.
 - `scripts/opi/tailscale.sh`: the Tailscale apply script for the Pi, with its golden copy in
-  `tests/golden/tailscale.sh`. `scripts/opi/tailscale.image` is the image it deploys.
+  `tests/golden/tailscale.sh`.
 - `scripts/gcp-vm/setup.sh`: the idempotent presetup the `vm-setup` job streams to the VM over IAP SSH.
 - `scripts/gcp-vm/tailscale.sh` and `scripts/gcp-vm/feiyi.sh`: run by `gcp-vm-run` only. The first joins the VM to the tailnet, the second runs the feiyi daemon in Docker.
 - `scripts/gcp-vm/runner.sh`: the second stream. Swap, firewall rules, image pull, registration and the

@@ -45,7 +45,9 @@ promise of support or stable interfaces.
   smoke code runs in a job that holds a secret. `main` is protected by a ruleset (pull request required, no
   bypass, no force push, no deletion). Images carry only content that is already public. `tests/repo.sh`
   enforces each rule. `build-honeygain` alone builds and runs the closed Honeygain binary. It holds no secret,
-  uploads its own artifact, and `publish` takes from that artifact only the image named `honeygain`. Only this job
+  uploads its own artifact, and `publish` takes from that artifact only the image named `honeygain`. The
+  `tailscale` and `honeygain` images resolve their inputs at build time, `publish` moves the tag `current` after
+  both platforms verify, and the Pi deploys the digest it names; CI job containers stay pinned. Only this job
   sets up QEMU, with `docker/setup-qemu-action` pinned by commit SHA and its binfmt image pinned by digest, for
   `arm64` only and with its image cache off.
 - Exception: job `check` of `.github/workflows/feiyi-versions.yml` runs without a job container, because
@@ -60,9 +62,9 @@ promise of support or stable interfaces.
   hosted runner, holds no secret, has `permissions: contents: read`, joins no real tailnet and reaches no
   device. `tests/repo.sh` enforces each point and allows this job name only.
 - Exception: job `check` of `.github/workflows/tailscale-versions.yml` runs without a job container, because
-  it needs `docker`, `gh`, `git` and `jq`. It holds no secret but `github.token` with `contents`,
-  `pull-requests` and `actions` write, runs only from `main` on a schedule or a manual start, and has no
-  pull request trigger. It never merges: its pull requests wait for a person.
+  it needs `docker`, `gh` and `jq`. It holds no secret but `github.token` with `contents: read` and `actions: write`,
+  runs only from `main` on a schedule or a manual start, and has no pull request trigger. It opens no pull
+  request and writes nothing to git; it only starts the image build from `main`.
 - Exception: job `check` of `.github/workflows/honeygain-versions.yml` runs without a job container, because
   it needs `docker` and `gh`. It holds no secret but `github.token` with `contents: read` and `actions: write`,
   runs only from `main` on a schedule or a manual start, and has no pull request trigger. It opens no pull

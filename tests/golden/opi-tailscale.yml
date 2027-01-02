@@ -1,6 +1,6 @@
 name: opi-tailscale
 
-# Deploys the pinned Tailscale image on the Orange Pi (specs/022-opi-tailscale, step S6). The log is public:
+# Deploys the current Tailscale image on the Orange Pi (specs/022-opi-tailscale, step S6). The log is public:
 # the job prints only its own lines, the script's output grammar and known dilu-ssh error lines.
 on:
   workflow_dispatch:
@@ -84,12 +84,29 @@ jobs:
           [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail "OPI_SSH_USER is missing or not a plain user name"
           [[ -n $pw ]] || fail "OPI_SSH_PASSWORD is missing"
           [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || fail "OPI_SSH_PORT is not a port number"
-          IFS= read -r -d '' pin <scripts/opi/tailscale.image || true
-          pin=${pin%$'\n'}
-          [[ $pin =~ ^docker\.io/sudtanj/tailscale:(1\.[0-9]+\.[0-9]+)@sha256:[0-9a-f]{64}$ ]] ||
-            fail "the image pin is malformed"
-          version=${BASH_REMATCH[1]}
           IFS= read -r -d '' script <scripts/opi/tailscale.sh || true
+
+          # api CURL_ARGS...: credentials reach curl on stdin only
+          api() {
+            local opts=(--silent --fail --globoff --noproxy '*' --proto =https --tlsv1.2 --max-redirs 0)
+            /usr/local/libexec/dilu/curl -q "${opts[@]}" --connect-timeout 10 --max-time 30 "$@" 2>/dev/null
+          }
+
+          # the image: what current names now, resolved once before anything reaches the Pi
+          repo=sudtanj/tailscale
+          body=$(api "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull") ||
+            fail "the registry token request failed"
+          [[ $body =~ \"token\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9._=-]+)\" ]] || fail "the registry gave no token"
+          body=$(api -i -H "Accept: application/vnd.oci.image.index.v1+json" -K - "https://registry-1.docker.io/v2/$repo/manifests/current" <<<"header = \"Authorization: Bearer ${BASH_REMATCH[1]}\"") ||
+            fail "the current image cannot be read"
+          [[ $body =~ $'\n'[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*(sha256:[0-9a-f]{64})$'\r'?$'\n' ]] ||
+            fail "the registry gave no digest for the current image"
+          digest=${BASH_REMATCH[1]}
+          [[ $body =~ \"org\.opencontainers\.image\.version\"[[:space:]]*:[[:space:]]*\"(1\.[0-9]{1,3}\.[0-9]{1,3})\" ]] ||
+            fail "the current image names no usable version"
+          version=${BASH_REMATCH[1]}
+          image=docker.io/$repo:$version@$digest
+          echo "opi-tailscale: image $version $digest"
 
           # what goes to the script's stdin after the password, and the names its reader accepts
           inputs= pats=OPI_IN_TAILSCALE_OAUTH_CLIENT_SECRET=*
@@ -99,13 +116,8 @@ jobs:
             [[ -z ${!k-} ]] || inputs+="OPI_IN_$k=${!k}"$'\n'
           done
           pats+='|OPI_IN_IMAGE=*|OPI_IN_VERSION=*'
-          inputs+="OPI_IN_IMAGE=$pin"$'\n'"OPI_IN_VERSION=$version"$'\n'
+          inputs+="OPI_IN_IMAGE=$image"$'\n'"OPI_IN_VERSION=$version"$'\n'
 
-          # api CURL_ARGS...: credentials reach curl on stdin only
-          api() {
-            local opts=(--silent --fail --globoff --noproxy '*' --proto =https --tlsv1.2 --max-redirs 0)
-            /usr/local/libexec/dilu/curl -q "${opts[@]}" --connect-timeout 10 --max-time 30 "$@" 2>/dev/null
-          }
           base=https://api.tailscale.com/api/v2
           id=${secret#tskey-client-}
           id=${id%%-*}

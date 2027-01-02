@@ -71,31 +71,10 @@ jobs:
         env:
           HEAD_REF: ${{ github.head_ref || github.ref_name }}
         run: |
-          case $HEAD_REF in
-          bot/feiyi-versions | bot/tailscale-version | bot/tailscale-image) ;;
-          *) exit 0 ;;
-          esac
+          [[ $HEAD_REF == bot/feiyi-versions ]] || exit 0
           changed=$(git diff --name-only --no-renames origin/main...HEAD) || exit 1
-          case $HEAD_REF in
-          bot/feiyi-versions)
-            [[ $changed == $'docker-images/feiyi/tags\ndocker-images/feiyi/versions.env' ]] && exit 0
-            want='exactly docker-images/feiyi/tags and docker-images/feiyi/versions.env' ;;
-          bot/tailscale-image)
-            [[ $changed == scripts/opi/tailscale.image ]] && exit 0
-            want='exactly scripts/opi/tailscale.image' ;;
-          bot/tailscale-version)
-            ok=${changed:+1}
-            while IFS= read -r f; do
-              case $f in
-              docker-images/tailscale/versions.env | docker-images/tailscale/go.mod) ;;
-              docker-images/tailscale/go.sum | docker-images/tailscale/tags) ;;
-              *) ok= ;;
-              esac
-            done <<<"$changed"
-            [[ -n $ok ]] && exit 0
-            want='only versions.env, go.mod, go.sum and tags of docker-images/tailscale' ;;
-          esac
-          echo "::error::the branch $HEAD_REF must change $want"
+          [[ $changed == $'docker-images/feiyi/tags\ndocker-images/feiyi/versions.env' ]] && exit 0
+          echo "::error::the branch $HEAD_REF must change exactly docker-images/feiyi/tags and docker-images/feiyi/versions.env"
           printf 'changed: %q\n' "$changed"
           exit 1
 
