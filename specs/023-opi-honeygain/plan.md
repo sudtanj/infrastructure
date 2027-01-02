@@ -178,6 +178,7 @@ Every printed line matches one of these:
 ^opi-honeygain: version (deployed|target) ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)$
 ^opi-honeygain: usage (none|memory-mib [0-9]{1,5} cpu-percent (unknown|[0-9]{1,3}\.[0-9]{2} over-seconds [0-9]{1,8}))$
 ^opi-honeygain: health (running|stopped|unknown) restarts ([0-9]{1,6}|unknown) oom (yes|no|unknown) lock (present|missing|unknown)$
+^opi-honeygain: (settle|start) exit ([0-9]{1,3}|unknown) oom (yes|no|unknown)$
 ^opi-honeygain: state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?$
 ^opi-honeygain: warn (settle-failed|lock-repaired|cleanup-incomplete|tailscale-pending|config-mismatch)$
 ```
@@ -251,7 +252,7 @@ A drop in any nftables base chain is final and an accept is not, so the table ca
 |---|---|
 | `opi-earn-lock.service` | the network's, not Honeygain's: oneshot, `RemainAfterExit`, `Wants` and `After=network-online.target`, `Before=docker.service`, `WantedBy=multi-user.target`, `PartOf` and `ReloadPropagatedFrom=nftables.service`, `ExecStart=/bin/bash /var/lib/opi-earn/lock.sh load`. No `Requires` or `RequiredBy`, so a load error never stops Docker. Enabled when a change is armed; stays after a takeover rollback |
 | `opi-honeygain.service` | supervisor. `After=docker.service opi-earn-lock.service opi-honeygain-boot.service`, `Requires=docker.service`, `PartOf=docker.service nftables.service`, `ReloadPropagatedFrom=nftables.service`, `WantedBy=multi-user.target docker.service`, enabled with `systemctl enable`. `ExecStartPre=/bin/bash /var/lib/opi-earn/lock.sh load`, `ExecStart=run.sh supervise`, `ExecReload=/bin/bash /var/lib/opi-earn/lock.sh load`, `ExecStopPost=` `docker stop honeygain`, `Restart=always`, `RestartSec=60`, `StartLimitIntervalSec=0` |
-| `opi-honeygain-change.service` | the change, `RuntimeMaxSec=200` |
+| `opi-honeygain-change.service` | the change, `RuntimeMaxSec=360` |
 | `opi-honeygain-rollback.{timer,service}` | `OnActiveSec=300`, monotonic |
 | `opi-honeygain-boot.service` | enabled while a change is pending; rolls back at boot |
 
@@ -283,7 +284,7 @@ Rollback: stop the change unit, take the lock, re-read the state, stop the super
 - previous was `infrastructure-tools`': the old container keeps restart `no`, so only the supervisor can start it. The old container is still on `honeygain-net`, which the shared lock covers. Keep the new `run.sh`, `lock.sh`, `lock.nft`, lock unit and supervisor (enabled); remove `earn-net` if nothing is attached to it; write `container.id` with the old ID and `mode` `restored 94.140.14.15 94.140.14.16` (the pair recorded from the container); run the old lock script too. Our table drops DNS to `.14.16`, so the restored client resolves through `.14.15` alone;
 - there was none: `disable --now` and delete the supervisor, remove the containers, then apply "Removal" to `earn-net` and the lock.
 
-For the first two, in this order: load the lock inline, write the terminal state, start the supervisor, check `is-active` (not from the boot unit). A load or start failure writes `rollback-failed`. A later `apply` from `restored` is a takeover again, and its rollback returns to `restored`.
+For the first two, in this order: load the lock inline, write the terminal state, start the supervisor, check `is-active` (not from the boot unit). A load failure writes `rollback-failed`. A failed start is tried once more after 90 s (not from the boot unit) and then writes `rollback-failed`. A failed settle and a failed start each record the container's exit code and OOM flag, and `status` prints them. A later `apply` from `restored` is a takeover again, and its rollback returns to `restored`.
 
 On `rollback-failed`, every Honeygain container is stopped with restart `no`. Every step is safe to run twice.
 

@@ -33,7 +33,7 @@
 #     io_ctr_dns NAME              .HostConfig.Dns, space separated
 #     io_ctr_netmode NAME, io_ctr_networks NAME (attached networks, one per line)
 #     io_ctr_restart NAME          restart policy name; io_ctr_restart_set NAME POLICY
-#     io_ctr_started NAME (StartedAt), io_ctr_oom NAME (true|false), io_ctr_pid NAME
+#     io_ctr_started NAME (StartedAt), io_ctr_oom NAME (true|false), io_ctr_exit NAME, io_ctr_pid NAME
 #     io_ctr_start NAME, io_ctr_stop NAME, io_ctr_rm NAME, io_ctr_rename OLD NEW
 #     io_ctr_wait NAME SECONDS     0 as soon as NAME is not running, 1 if it still runs after SECONDS. The
 #                                  supervisor's only clock: it counts these waits, not SECONDS or date.
@@ -240,6 +240,7 @@ io_ctr_networks() { rec io_ctr_networks "$@"; has_ctr "$1" && printf '%s\n' ${W[
 io_ctr_restart() { rec io_ctr_restart "$@"; ctr_field "$1" restart; }
 io_ctr_started() { rec io_ctr_started "$@"; ctr_field "$1" started; }
 io_ctr_oom() { rec io_ctr_oom "$@"; has_ctr "$1" && out "${W[c.$1.oom]:-false}"; }
+io_ctr_exit() { rec io_ctr_exit "$@"; has_ctr "$1" && out "${W[c.$1.exit]:-0}"; }
 io_ctr_pid() { rec io_ctr_pid "$@"; [[ ${W[c.$1.state]-} == running ]] && out 4242; }
 io_ctr_restart_set() {
 	step io_ctr_restart_set "$@" || return 1
@@ -250,6 +251,13 @@ io_ctr_restart_set() {
 io_ctr_start() {
 	step io_ctr_start "$@" || return 1
 	has_ctr "$1" && [[ -z ${W[nostart]-} ]] || return 1
+	# startfail:ID: how many starts of that container still fail
+	local fails=startfail:${W[c.$1.id]}
+	if ((${W[$fails]:-0} > 0)); then
+		W[$fails]=$((${W[$fails]} - 1))
+		save
+		return 1
+	fi
 	local k n=0 app=${1%-previous}
 	app=${app%-next}
 	for k in "$app" "$app-previous" "$app-next"; do
@@ -299,8 +307,8 @@ happen() {
 		name=${name% *}
 		unset 'W[pending]'
 		case $how in
-		exit) W[c.$name.state]=exited ;;
-		oom) W[c.$name.state]=exited W[c.$name.oom]=true ;;
+		exit) W[c.$name.state]=exited W[c.$name.exit]=1 ;;
+		oom) W[c.$name.state]=exited W[c.$name.oom]=true W[c.$name.exit]=137 ;;
 		restart) seq_next; W[c.$name.started]=t${W[seq]} ;;
 		esac
 	fi
@@ -527,6 +535,7 @@ io_systemctl() {
 		;;
 	esac
 	step io_systemctl "$@" || return 1
+	[[ -z ${W[noblockfail]-} || $all != *--no-block* ]] || { save; return 1; }
 	[[ $verb != daemon-reload ]] || { done_step; return; }
 	for u in "${units[@]}"; do
 		[[ -z ${W[nounit:$u]-} ]] || { save; return 1; }
@@ -646,6 +655,7 @@ grammar+="|change (none|install|takeover|replace|repair)|note credentials-not-co
 grammar+="|version (deployed|target) ($num|unknown)"
 grammar+="|usage (none|memory-mib [0-9]{1,5} cpu-percent (unknown|[0-9]{1,3}\.[0-9]{2} over-seconds [0-9]{1,8}))"
 grammar+="|health (running|stopped|unknown) restarts ([0-9]{1,6}|unknown) oom (yes|no|unknown) lock (present|missing|unknown)"
+grammar+="|(settle|start) exit ([0-9]{1,3}|unknown) oom (yes|no|unknown)"
 grammar+="|state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?"
 grammar+="|warn (settle-failed|lock-repaired|cleanup-incomplete|tailscale-pending|config-mismatch))\$"
 
@@ -1449,6 +1459,56 @@ for how in exit oom restart; do
 	[[ $(arg_after -device) == "$name" ]] || bad "not the previous device name"
 	no_leak
 done
+# --- the supervisor start inside a rollback is tried twice --------------------------------------------
+# bad_release FAILS: a replace whose new container exits, then FAILS failed starts of the previous one
+bad_release() {
+	all=""
+	empty_pi
+	deploy "$img"
+	old_id=$(get c.honeygain.id)
+	put "badimg:$img_new" exit
+	IN[IMAGE]=$img_new
+	apply
+	put "startfail:$old_id" "$1"
+	change
+}
+t "a settle failure records the exit code and the OOM flag"
+empty_pi
+put "badimg:$img" oom
+apply
+change
+status
+says 'settle exit 137 oom yes'
+silent_on 'start exit'
+t "the supervisor start fails once in a rollback and then succeeds"
+bad_release 1
+exits 11
+is_state rolled-back
+own_is_back "$old_id" "$img"
+[[ $(count_running) == 1 && $calls == *'io_sleep|90'* ]] || bad "running $(count_running): $(grep_calls io_sleep)"
+status
+says 'settle exit 1 oom no'
+says 'start exit 0 oom no'
+no_leak
+t "the supervisor start fails twice in a rollback"
+bad_release 2
+exits 12
+is_state rollback-failed
+[[ $(count_running) == 0 ]] || bad "a container still runs"
+says 'start exit 0 oom no'
+no_leak
+t "the boot rollback does not wait to start the supervisor again"
+empty_pi
+deploy "$img"
+IN[IMAGE]=$img_new
+apply
+change
+put noblockfail 1
+run rollback boot
+exits 12
+is_state rollback-failed
+[[ $calls != *'io_sleep|90'* ]] || bad "waited at boot"
+
 t "the supervisor restarting on its own fails the settle"
 empty_pi
 put nrestarts 1
@@ -2025,7 +2085,7 @@ has $su Restart=always
 has $su RestartSec=60
 has $su StartLimitIntervalSec=0
 has $su 'ExecStopPost=-/bin/bash -c "docker stop -t 1 honeygain"'
-has opi-honeygain-change.service RuntimeMaxSec=200
+has opi-honeygain-change.service RuntimeMaxSec=360
 [[ $(file "$u-change.service") == *"$sd/change/run.sh change"* || $(file "$u-change.service") == *"$sd/run.sh change"* ]] ||
 	bad "change unit runs no run.sh"
 has $timer OnActiveSec=300
@@ -3293,7 +3353,7 @@ EOF
 	rollback_job() {
 		jreset
 		F_rc_rollback=$1 F_out_rollback=$2 F_rc_status=$4
-		F_out_status='opi-honeygain: health running restarts 0 oom no lock present'$'\n'"opi-honeygain: state $3"
+		F_out_status='opi-honeygain: settle exit 137 oom yes'$'\n''opi-honeygain: health running restarts 0 oom no lock present'$'\n'"opi-honeygain: state $3"
 		jrun rollback
 	}
 	t "job: rollback that rolls back ends green and shows the health, with no input sent"
@@ -3301,6 +3361,7 @@ EOF
 	green
 	modes rollback status
 	jsays 'state rolled-back'
+	jsays 'settle exit 137 oom yes'
 	jsays 'health running restarts 0 oom no lock present'
 	conn rollback
 	stdin_of "$REPLY"
