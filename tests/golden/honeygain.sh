@@ -177,8 +177,8 @@ say_exit() {
 	true) oom=yes ;;
 	false) oom=no ;;
 	esac
-	say "$1 exit $code oom $oom"
 	record_put "$1-exit" "$1 exit $code oom $oom"
+	say "$1 exit $code oom $oom"
 }
 refuse() {
 	say "preflight fail $1"
@@ -692,6 +692,8 @@ start_supervisor() { # [boot]
 # restore [boot]: it never needs the new image, and running it twice is safe
 restore() {
 	local result=rolled-back n v had= old_id= old_dns= enabled=0
+	# a dropped SSH session must not stop a restore halfway
+	trap '' PIPE
 	load_record prev
 	if io_exists "$UNIT_DIR/$UNIT.service"; then
 		io_systemctl stop "$UNIT.service" || result=rollback-failed
