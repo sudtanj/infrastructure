@@ -487,14 +487,17 @@ connects. No scheduled job contacts the Pi.
 4. Otherwise, if `honeygain-previous` exists, run `sudo docker rm honeygain` and
    `sudo docker rename honeygain-previous honeygain`.
 5. Load the network lock: `sudo bash /var/lib/opi-earn/lock.sh load`. If it fails, leave the container stopped.
-6. For `own` and `restored`, copy the saved files in `/var/lib/honeygain-deploy/change` back: `run.sh.prev` and
-   `mode.prev` to `/var/lib/honeygain-deploy`, `lock.sh.prev` and `lock.nft.prev` to `/var/lib/opi-earn`, and
-   `unit.prev` to `/etc/systemd/system/opi-honeygain.service`, each without `.prev`. Write the `old_id` value to
-   `/var/lib/honeygain-deploy/container.id`, load the lock again, then run `sudo systemctl daemon-reload` and
-   `sudo systemctl enable --now opi-honeygain`.
-7. For `old`, run `sudo /usr/local/sbin/honeygain-dns-lock` if that file exists, then
-   `sudo docker start honeygain`.
-8. Remove `/var/lib/honeygain-deploy/change`.
+6. Note the `old_id`, `old_dns` and `enabled` values in `prev`. For `own` and `restored`, copy the saved files in
+   `/var/lib/honeygain-deploy/change` back: `run.sh.prev` and `mode.prev` to `/var/lib/honeygain-deploy`,
+   `lock.sh.prev` and `lock.nft.prev` to `/var/lib/opi-earn`, and `unit.prev` to
+   `/etc/systemd/system/opi-honeygain.service`, each without `.prev`. For `old`, write `restored <old_dns>` to
+   `/var/lib/honeygain-deploy/mode`. In every case, write the `old_id` value to
+   `/var/lib/honeygain-deploy/container.id`.
+7. For `restored` and `old`, run `sudo /usr/local/sbin/honeygain-dns-lock` if that file exists.
+8. Remove `/var/lib/honeygain-deploy/change`. The supervisor refuses to start while it says `rollback-failed`.
+9. Load the lock again, run `sudo systemctl daemon-reload`, then `sudo systemctl enable --now opi-honeygain`.
+   For `own` and `restored` with `enabled=0`, skip the enable: the old setup was not running either. The
+   supervisor starts the container; do not start it by hand, since its restart policy stays `no`.
 
 **Remove it**, by hand on the Pi:
 
