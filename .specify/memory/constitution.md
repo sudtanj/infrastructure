@@ -24,7 +24,9 @@ promise of support or stable interfaces.
   They MUST equal `tests/golden/opi-health.yml`, `tests/golden/opi-tailscale.yml` and
   `tests/golden/opi-honeygain.yml`. The scripts they send to the device, `scripts/opi/health.sh`,
   `scripts/opi/tailscale.sh` and `scripts/opi/honeygain.sh`, MUST equal `tests/golden/health.sh`,
-  `tests/golden/tailscale.sh` and `tests/golden/honeygain.sh`. Changing a file means changing it and its golden
+  `tests/golden/tailscale.sh` and `tests/golden/honeygain.sh`. `scripts/opi/earn-net.sh`, the shared network and
+  lock of the bandwidth-sharing apps, is sent to the device with the Honeygain script and MUST equal
+  `tests/golden/earn-net.sh`. Changing a file means changing it and its golden
   copy in one reviewed pull request. `tests/repo.sh` checks that each pair matches and that no file under
   `.github`, `scripts` or `actions` literally names the tailnet switch, except the joined workflows; the change
   that adds a pair also adds its rules. Review judges the content of the golden files. A text check cannot stop
@@ -175,4 +177,4 @@ every push.
   Complexity Tracking entry blocks merge.
 - Reviewers MUST check pull request text and commit messages against Principle VI.
 
-**Version**: 2.6.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2027-01-01
+**Version**: 2.7.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2027-01-01
