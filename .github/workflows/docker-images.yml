@@ -148,6 +148,7 @@ jobs:
       passed: ${{ steps.loop.outputs.passed }}
       failed: ${{ steps.loop.outputs.failed }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
+      version: ${{ steps.loop.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,13 +179,20 @@ jobs:
           # the last value wins, so these stand when a command below fails
           echo "passed=0" >>"$GITHUB_OUTPUT"
           echo "failed=1" >>"$GITHUB_OUTPUT"
+          # writes versions.env and tags, which are not committed
+          bash docker-images/honeygain/upstream.sh </dev/null || exit 1
           inputs=$(bash scripts/ci/image-inputs.sh honeygain) || exit 1
           args=()
           max=22000000
+          version=""
+          upstream=""
           while IFS= read -r l; do
-            if [[ $l == "arg "* ]]; then args+=(--build-arg "${l#arg }"); fi
+            if [[ $l == "arg "* ]]; then args+=(--build-arg "${l#arg }"); upstream+="${upstream:+ }${l#arg }"; fi
+            if [[ $l == "arg HONEYGAIN_VERSION="* ]]; then version=${l#*=}; fi
             if [[ $l == "maxsize "* ]]; then max=${l#maxsize }; fi
           done <<<"$inputs"
+          # image-update.sh compares this label of the published image with what upstream.sh resolves
+          args+=(--label "io.github.sudtanj.upstream=$upstream")
           docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t honeygain:smoke docker-images/honeygain || exit 1
           docker buildx build --load --provenance=false --platform linux/arm64 --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t honeygain:smoke-arm64 docker-images/honeygain || exit 1
           cid=$(docker create honeygain:smoke-arm64) || exit 1
@@ -193,6 +201,7 @@ jobs:
           echo "size: honeygain linux/arm64 unpacked $size bytes"
           ((size <= max)) || { echo "::error::honeygain linux/arm64 is over $max bytes unpacked"; exit 1; }
           bash docker-images/honeygain/smoke.sh honeygain:smoke || exit 1
+          echo "version=$version" >>"$GITHUB_OUTPUT"
           echo "passed=1" >>"$GITHUB_OUTPUT"
           echo "failed=0" >>"$GITHUB_OUTPUT"
       - name: Save the image
@@ -242,6 +251,8 @@ jobs:
           path: ${{ runner.temp }}/images-honeygain
       # Each artifact speaks only for its own images, so the closed client can poison no other image.
       - name: Merge the artifact lists by image name
+        env:
+          HG_VERSION: ${{ needs.build-honeygain.outputs.version }}
         run: |
           for f in ids.txt arm64.txt tags.txt; do
             : >"$RUNNER_TEMP/$f"
@@ -256,15 +267,15 @@ jobs:
               done <"$RUNNER_TEMP/images-honeygain/$f"
             fi
           done
-          # Honeygain's tags come from the checkout, never from its artifact
-          inputs=$(bash scripts/ci/image-inputs.sh honeygain)
-          while IFS= read -r l; do
-            if [[ $l == "tag "* ]]; then echo "honeygain=${l#tag }" >>"$RUNNER_TEMP/tags.txt"; fi
-          done <<<"$inputs"
+          # Honeygain's tags come from the job that resolved the version, never from its artifact
+          if [[ $HG_VERSION =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+            printf 'honeygain=%s\n' "$HG_VERSION" current >>"$RUNNER_TEMP/tags.txt"
+          fi
       - name: Load the images and check their IDs
         env:
           BUILD_PASSED: ${{ needs.build.outputs.passed }}
           HG_PASSED: ${{ needs.build-honeygain.outputs.passed }}
+          HG_VERSION: ${{ needs.build-honeygain.outputs.version }}
         run: |
           : >"$RUNNER_TEMP/ok.txt"
           : >"$RUNNER_TEMP/rejected.txt"
@@ -286,6 +297,11 @@ jobs:
             [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || { echo "::error::rejected an artifact entry with an invalid image name"; echo "?" >>"$RUNNER_TEMP/rejected.txt"; continue; }
             dir=$RUNNER_TEMP/images
             [[ $name != honeygain ]] || dir=$RUNNER_TEMP/images-honeygain
+            if [[ $name == honeygain && ! $HG_VERSION =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+              echo "::error::build-honeygain handed over no x.y.z version"
+              echo honeygain >>"$RUNNER_TEMP/rejected.txt"
+              continue
+            fi
             if ! { [[ $id =~ $id_re ]] && docker load -i "$dir/$name.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke") == "$id" ]]; }; then
               echo "::error::image $name did not load with the recorded ID"
               echo "$name" >>"$RUNNER_TEMP/rejected.txt"
@@ -396,6 +412,10 @@ jobs:
           declare -A manifests
           while IFS== read -r name digest _; do manifests[$name]=$digest; done <"$RUNNER_TEMP/pushed.txt"
           failed=0
+          declare -A versions
+          while IFS== read -r name tag; do
+            if [[ -n $name && $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then versions[$name]=$tag; fi
+          done <"$RUNNER_TEMP/tags.txt"
           while IFS== read -r name tag; do
             [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || continue
             [[ $tag =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || continue
@@ -406,6 +426,28 @@ jobs:
               head=$(timeout 60 git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main) || head=""
               if [[ ${head%%[[:space:]]*} != "$GITHUB_SHA" ]]; then
                 echo "$name:current skipped: GITHUB_SHA is not the head of main" >>"$GITHUB_STEP_SUMMARY"
+                continue
+              fi
+              # two runs of one head can publish in either order: a newer version keeps current
+              if raw=$(timeout 60 docker buildx imagetools inspect --raw "$ref" 2>&1); then
+                if [[ $raw =~ \"org\.opencontainers\.image\.version\"[[:space:]]*:[[:space:]]*\"([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})\" ]]; then
+                  have=("${BASH_REMATCH[@]:1}")
+                  IFS=. read -r -a mine <<<"${versions[$name]:-}"
+                  newer=0
+                  for i in 0 1 2; do
+                    ((10#${have[i]} != 10#${mine[i]:-0})) || continue
+                    ((10#${have[i]} < 10#${mine[i]:-0})) || newer=1
+                    break
+                  done
+                  if ((newer)); then
+                    echo "$name:current skipped: it holds a newer version" >>"$GITHUB_STEP_SUMMARY"
+                    continue
+                  fi
+                fi
+              elif [[ $raw != *"not found"* ]]; then
+                echo "$raw"
+                echo "::error::$name:current could not be read and was not moved"
+                failed=1
                 continue
               fi
             fi

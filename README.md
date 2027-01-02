@@ -10,7 +10,7 @@ defaults, names and limits chosen for one owner, and no promise of support or st
 Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.com/r/sudtanj/dilu-runner)
 ([source](https://github.com/sudtanj/dilu)), pinned by digest. The three jobs in
 `docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of
-`feiyi-versions.yml` and of `tailscale-versions.yml`, and job `scope` of `ci.yml`, are the others (they need
+`feiyi-versions.yml`, `tailscale-versions.yml` and `honeygain-versions.yml`, and job `scope` of `ci.yml`, are the others (they need
 `git` and `gh`), and so is job `opi-apply` of `ci.yml` (it needs systemd and Docker). The image has static bash 5.3,
 the Bitwarden Secrets Manager CLI `bws`, `dilu-env`, `dilu-gcp-ssh`, `dilu-ssh` and the Tailscale binary
 that `dilu-env` runs to join a tailnet, and nothing else: no
@@ -148,7 +148,7 @@ result differs from the label on `current`, or there is no `current`. It writes 
 ### The Honeygain image (feature `023-opi-honeygain`)
 
 `docker-images/honeygain/` repackages the official Honeygain client on distroless as `sudtanj/honeygain`, for
-`linux/amd64` and `linux/arm64`, tagged with the client version and `sha-<commit>`, with no `latest`.
+`linux/amd64` and `linux/arm64`, tagged with the client version, `current` and `sha-<commit>`, with no `latest`.
 `docker-images.yml` handles it in three jobs:
 
 - `build` builds and tests the other images and skips `honeygain`.
@@ -158,7 +158,12 @@ result differs from the label on `current`, or there is no `current`. It writes 
   `tailscale-digest` records.
 
 An image folder sets its unpacked size cap in `max-unpacked`; without the file the cap is 22,000,000 bytes.
-If one push fails, no image in that run gets its version tag. Details in `docker-images/honeygain/README.md`.
+If one push fails, no image in that run gets its version tag.
+
+No version is committed. `docker-images/honeygain/upstream.sh` resolves the highest upstream version and the base
+image digests before each build, and `honeygain-versions.yml` runs it once a day, like the Tailscale check. A new
+version is built without review. For both images `publish` leaves `current` alone when it already names a newer
+version. Details in `docker-images/honeygain/README.md`.
 
 ### Run VM scripts by hand (features `008-vm-run` and `009-gcp-vm-init`)
 

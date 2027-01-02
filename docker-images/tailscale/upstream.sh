@@ -17,12 +17,20 @@ io_go_versions() (
 	io_fetch 30 8388608 'https://go.dev/dl/?mode=json' | jq -r '.[] | select(.stable) | .version | ltrimstr("go")'
 )
 # io_go_get GOVER GOHEX vX.Y.Z DIR: resolves the two packages into DIR/go.mod and DIR/go.sum. No upstream code runs.
-io_go_get() {
+# The container sees a scratch folder with those two files only, and a symlink left there is not followed.
+io_go_get() (
+	dir=$(mktemp -d) || exit 1
+	trap 'rm -rf "$dir"' EXIT
+	cp "$4/go.mod" "$4/go.sum" "$dir/" || exit 1
 	timeout 600 docker run --rm --cap-drop ALL --security-opt no-new-privileges --user "$UID:${GROUPS[0]}" \
-		-v "$4:/src" -w /src -e HOME=/tmp -e CGO_ENABLED=0 -e GOTOOLCHAIN=local \
+		-v "$dir:/src" -w /src -e HOME=/tmp -e CGO_ENABLED=0 -e GOTOOLCHAIN=local \
 		-e GOPROXY=https://proxy.golang.org -e GOSUMDB=sum.golang.org \
-		"golang:$1-alpine@sha256:$2" go get -tool "tailscale.com/cmd/tailscaled@$3" "tailscale.com/cmd/featuretags@$3"
-}
+		"golang:$1-alpine@sha256:$2" go get -tool "tailscale.com/cmd/tailscaled@$3" "tailscale.com/cmd/featuretags@$3" || exit 1
+	for f in go.mod go.sum; do
+		[[ -f $dir/$f && ! -L $dir/$f ]] || { up_err "go get did not leave a regular file:" "$f"; exit 1; }
+	done
+	cp "$dir/go.mod" "$dir/go.sum" "$4/"
+)
 
 # upstream_write FOLDER: FOLDER is an absolute path.
 upstream_write() {
