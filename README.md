@@ -466,7 +466,8 @@ Only the repository owner can start it, from `main`, with one input:
 - `check` (default) changes nothing and sends no Honeygain value. It prints whether `apply` would pass, what it
   would change, both versions, memory and CPU use, and a `health` line. It does not compare the account or device
   name with what runs.
-- `apply` installs, replaces or repairs the container, or takes over the one from `infrastructure-tools`. The job
+- `apply` installs, replaces or repairs the container, or takes over the one from `infrastructure-tools`. Every
+  change, repair included, starts a new container with a new random device name suffix. The job
   confirms over a new SSH connection. A change nobody confirms within five minutes rolls back on the Pi. **After a
   confirmed takeover there is no automatic way back to the `infrastructure-tools` deployment.**
 

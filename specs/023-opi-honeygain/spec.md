@@ -135,7 +135,7 @@ A new Honeygain release is built and published the same day. The owner's next `a
 |---|---|---|
 | AC-013 | WHEN `apply` creates a container, THE SYSTEM SHALL name the device `<base>-<6 random hex digits>` and use it as the host name | Stub |
 | AC-014 | WHEN the running container already matches the image, credentials, base name and limits, and the lock is intact, THE SYSTEM SHALL restart nothing, keep the device name and report no change | Stub; live |
-| AC-015 | WHEN the password or any other setting differs, THE SYSTEM SHALL replace the container, keep the state volume and run one Honeygain container at a time | Stub |
+| AC-015 | WHEN the password or any other setting differs, or the lock or a unit needs repair, THE SYSTEM SHALL replace the container, keep the state volume and run one Honeygain container at a time | Stub |
 | AC-016 | WHEN the new container exits, restarts or is killed for memory within the settle window of at least 20 s, THE SYSTEM SHALL restore the previous setup and end red | Stub: install, takeover, replace |
 | AC-017 | WHEN no confirmation arrives within 5 minutes of the change, THE SYSTEM SHALL roll back; WHEN one arrives over a new tailnet connection before the deadline, keep the change | Stub with a fake clock at both sides |
 | AC-018 | WHEN the SSH session drops, the run is cancelled or the Pi reboots during a change, THE SYSTEM SHALL end in `confirmed` or `rolled-back` with at most one Honeygain container running | Stub |

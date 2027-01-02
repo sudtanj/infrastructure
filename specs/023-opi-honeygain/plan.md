@@ -268,12 +268,12 @@ Before each start, and every 60 s after, it verifies its own container: the ID e
 1. record `prev` and save `run.sh.prev`, `lock.sh.prev`, `lock.nft.prev`, `mode.prev` and `unit.prev`;
 2. install `run.sh`, `change/run.sh` and the network's `lock.sh` and `lock.nft`, each by rename, then write the units;
 3. enable the lock and boot units, start the rollback timer, write `changing`. A failure in steps 2 or 3 puts the saved copies back;
-4. load the lock, create `earn-net` if missing, and for `install`, `takeover`, `replace`: `docker create` as `honeygain-next` with `--restart no` and the device name `<base>-<6 hex>`;
+4. load the lock, create `earn-net` if missing, then `docker create` as `honeygain-next` with `--restart no` and the device name `<base>-<6 hex>`;
 5. start the change unit and print `state changing change <id>`.
 
 Change unit: stop the supervisor and the old container, set the old one's restart policy to `no`, rename it to `honeygain-previous`, rename `next` to `honeygain`, write `container.id` and `mode` `own`, `enable` the supervisor, start it. Settle 20 s: running, same `StartedAt`, not `OOMKilled`, no restart recorded, supervisor `NRestarts` 0. Then `awaiting-confirm`; else restore now.
 
-`repair` (same container settings, lock or unit missing or different) takes the same path without `next` and keeps the container and device name.
+`repair` (same container settings, lock or unit missing or different) takes the same path: a new container with a new device suffix replaces the running one.
 
 Confirm: lock, match the ID and `awaiting-confirm`, write `confirmed`, disarm, then remove `honeygain-previous`, images other than the last two confirmed, and after a takeover the `honeygain-net` network, then the old `honeygain-dns-lock` unit, script and `HONEYGAIN-DNS` chain. After this there is no automatic way back to the `infrastructure-tools` deployment.
 

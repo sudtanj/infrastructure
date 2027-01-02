@@ -263,6 +263,8 @@ io_ctr_start() {
 	W[c.$1.started]=t${W[seq]}
 	# an image that does not stay up: exit, oom or restart, seen after the next sleep
 	[[ -z ${W[badimg:${W[c.$1.image]}]-} ]] || W[pending]="$1 ${W[badimg:${W[c.$1.image]}]}"
+	# one container only, when both run the same image (a repair)
+	[[ -z ${W[badid:${W[c.$1.id]}]-} ]] || W[pending]="$1 ${W[badid:${W[c.$1.id]}]}"
 	done_step
 }
 io_ctr_stop() {
@@ -1263,6 +1265,7 @@ for pi in empty_pi old_pi; do
 	[[ -z ${W[c.honeygain-previous.state]-}${W[c.honeygain-next.state]-} ]] || bad "previous container left"
 	[[ $(file "$sd/confirmed") == *"$hex_a"* ]] || bad "confirmed lacks the digest"
 	[[ $(get c.honeygain.net) == "$net_name" && -n $(get "net.$net_name.subnet") ]] || bad "not on $net_name"
+	[[ $(arg_after -device) =~ ^"$device"-[0-9a-f]{6}$ && $(arg_after -device) != "$device-abcdef" ]] || bad "suffix reused"
 	if [[ $pi == old_pi ]]; then
 		[[ ! -v W[f:$old_script] && ! -v W[f:$old_unit] && -z ${W[enabled:honeygain-dns-lock.service]-} ]] ||
 			bad "the old lock unit or script is left"
@@ -1333,7 +1336,7 @@ while read -r what; do
 	empty_pi
 	deploy "$img"
 	load
-	before=${W[c.honeygain.id]}
+	before=${W[c.honeygain.id]} name=$(arg_after -device)
 	case $what in
 	unit) unset "W[f:$u.service]" ;;
 	lockunit) unset "W[f:/etc/systemd/system/opi-earn-lock.service]" ;;
@@ -1345,15 +1348,17 @@ while read -r what; do
 	apply
 	exits 0
 	says 'change repair'
-	[[ $calls != *io_docker_create* ]] || bad "repair created a container"
 	change
 	exits 0
 	is_state awaiting-confirm
-	[[ $(get c.honeygain.id) == "$before" ]] || bad "the container changed"
+	[[ $(get c.honeygain.id) != "$before" && $(get c.honeygain-previous.id) == "$before" ]] || bad "no new container"
+	[[ $(arg_after -device) =~ ^"$device"-[0-9a-f]{6}$ && $(arg_after -device) != "$name" ]] || bad "suffix reused"
 	confirm
 	exits 0
+	[[ -z $(get c.honeygain-previous.state) ]] || bad "the previous container is left after confirm"
 	apply
 	says 'change none'
+	no_leak
 done <<'EOF'
 unit
 lockunit
@@ -1361,6 +1366,39 @@ lockfile
 lockscript
 disabled
 EOF
+
+t "a rolled back repair restores the previous container"
+all=""
+empty_pi
+deploy "$img"
+before=$(get c.honeygain.id) name=$(arg_after -device)
+put "f:$sd/run.sh" previous-run-sh
+apply
+says 'change repair'
+change
+is_state awaiting-confirm
+[[ $(get c.honeygain.id) != "$before" ]] || bad "no new container"
+rollback
+is_state rolled-back
+[[ $(get c.honeygain.id) == "$before" && $(arg_after -device) == "$name" ]] || bad "not the previous container"
+[[ $(count_running) == 1 && -z $(get c.honeygain-previous.state)$(get c.honeygain-next.state) ]] ||
+	bad "$(count_running) running, or a second container is left"
+no_leak
+t "two repairs in a row use different suffixes"
+empty_pi
+deploy "$img"
+names=$(arg_after -device)
+for n in 1 2; do
+	put "f:$sd/run.sh" previous-run-sh
+	apply
+	says 'change repair'
+	change
+	confirm
+	exits 0
+	v=$(arg_after -device)
+	[[ $v =~ ^"$device"-[0-9a-f]{6}$ && $'\n'$names$'\n' != *$'\n'"$v"$'\n'* ]] || bad "repair $n reused a suffix"
+	names+=$'\n'$v
+done
 
 # --- the settle window (AC-016) ---------------------------------------------------------------------
 for how in exit oom restart; do
@@ -1393,6 +1431,22 @@ for how in exit oom restart; do
 	change
 	exits 11
 	own_is_back "$old_id" "$img"
+	no_leak
+	t "repair: the new container does $how in the settle window"
+	all=""
+	empty_pi
+	deploy "$img"
+	old_id=$(get c.honeygain.id) name=$(arg_after -device)
+	put "f:$sd/run.sh" previous-run-sh
+	apply
+	says 'change repair'
+	put "badid:$(get c.honeygain-next.id)" "$how"
+	change
+	exits 11
+	[[ $all == *'opi-honeygain: warn settle-failed'* ]] || bad "no warn settle-failed"
+	is_state rolled-back
+	own_is_back "$old_id" "$img"
+	[[ $(arg_after -device) == "$name" ]] || bad "not the previous device name"
 	no_leak
 done
 t "the supervisor restarting on its own fails the settle"
@@ -1562,7 +1616,7 @@ settled() { # PI OLD_ID
 	rolled-back)
 		case $1 in
 		old_pi) old_is_back ;;
-		own) own_is_back "$2" "$img" ;;
+		own | repair) own_is_back "$2" "$img" ;;
 		empty_pi) nothing_left ;;
 		esac
 		;;
@@ -1570,7 +1624,7 @@ settled() { # PI OLD_ID
 	'' | confirmed)
 		# nothing new was armed (confirmed is the earlier deployment's record): what ran before still runs
 		[[ $1 != old_pi || $(get c.honeygain.id) == old-container-id ]] || bad "no state, and the setup changed"
-		[[ $1 != own || $(get c.honeygain.id) == "$2" ]] || bad "no state, and the setup changed"
+		[[ $1 != @(own|repair) || $(get c.honeygain.id) == "$2" ]] || bad "no state, and the setup changed"
 		;;
 	*) bad "ended in state '$(state)'" ;;
 	esac
@@ -1582,6 +1636,8 @@ prepare_pi() { # PI: sets before_id
 	old_pi) old_pi ;;
 	empty_pi) empty_pi ;;
 	own) empty_pi; deploy "$img"; before_id=$(get c.honeygain.id); IN[IMAGE]=$img_new ;;
+	# an outdated run.sh and nothing else: apply classifies it as a repair
+	repair) empty_pi; deploy "$img"; before_id=$(get c.honeygain.id); put "f:$sd/run.sh" previous-run-sh ;;
 	esac
 }
 sweep() { # PI HOW PHASE
@@ -1627,9 +1683,10 @@ done
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 
 t "reboot while awaiting confirmation rolls back, on every kind of Pi"
-for pi in empty_pi old_pi own; do
+for pi in empty_pi old_pi own repair; do
 	prepare_pi "$pi"
 	apply
+	[[ $pi != repair ]] || says 'change repair'
 	change
 	boot
 	is_state rolled-back
@@ -2373,7 +2430,7 @@ for v in lock.sh lock.nft; do
 	[[ -v W[f:$earn_dir/$v] ]] || bad "$v was deleted"
 done
 
-# --- the live Honeygain deployment takes the new scripts without a new container ---------------------
+# --- the live Honeygain deployment takes the new scripts as a repair -------------------------------
 t "a deployment with the lock and run.sh of the previous script is a repair"
 empty_pi
 deploy "$img"
@@ -2391,7 +2448,7 @@ says 'change repair'
 change
 confirm
 exits 0
-[[ $(get c.honeygain.id) == "$before" && $calls != *io_docker_create* ]] || bad "the container was replaced"
+[[ $(get c.honeygain.id) != "$before" && -z $(get c.honeygain-previous.state) ]] || bad "no new container"
 [[ $(file "$earn_dir/lock.nft") == *br-pstream* ]] || bad "the new lock was not installed"
 
 # --- one change at a time, across both apps (AC-029) --------------------------------------------------
