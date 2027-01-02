@@ -1,0 +1,4 @@
+*
+!.gitignore
+!versions.env
+!max-unpacked

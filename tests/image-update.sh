@@ -880,6 +880,342 @@ text=${text//$'\n'/ }
 [[ ${text,,} == *daily*terms* || ${text,,} == *terms*daily* ]] || bad "README does not tie the daily job to Honeygain's terms"
 [[ $text != *'Set `HONEYGAIN_VERSION` in `versions.env`'* ]] || bad "README still tells to edit the deleted versions.env"
 
+# --- 024 P2: the PacketStream daily check (ACs 040, 041, 042, 046; invariant 8) ----------------------------------
+# INTERFACE the engineer must provide
+#   scripts/ci/image-update.sh with FAIL_ON_FAILED_BUILD=1: when the inputs differ from current it reads the run
+#     history with io_gh_build_runs BEFORE it dispatches, dispatches, and exits 1 only when the newest completed run
+#     titled exactly "docker images NAME" failed. An unreadable history is an error. Without the variable, or with
+#     equal inputs, nothing changes and no history is read.
+#   scripts/ci/feiyi-io.sh (or upstream-lib.sh)
+#     io_gh_build_runs   through io_gh: the runs of docker-images.yml on main, newest first, one line each:
+#                        "<status> <conclusion or -> <display title>"
+#   docker-images/packetstream/upstream.sh is run for real; ps_get, ps_verify, ps_val and mktemp are stubbed, as
+#   dilu-runner has no jq or openssl (docker-images/packetstream/test.sh holds the real-tool cases).
+psup=docker-images/packetstream/upstream.sh
+folder=$work/packetstream
+files=(versions.env tags)
+PSA=$(hx 1) PSA2=$(hx 2) PSR=$(hx 4) PSS=$(hx 9) PSS2=$(hx c)
+
+ps_env_text() { # version sequence trust amd64-hash arm64-hash base
+	printf 'PS_VERSION=%s\nPS_SEQUENCE=%s\nPS_TRUST_GENERATION=%s\nPS_SHA256_AMD64=%s\nPS_SIZE_AMD64=16000000\nPS_SHA256_ARM64=%s\nPS_SIZE_ARM64=15000000\nSTATIC_SHA256=%s\n' "$@"
+}
+ps_label_of() { local s; s=$(ps_env_text "$@"); printf '%s' "${s//$'\n'/ }"; }
+ps_reset() {
+	reset
+	W_schema=1 W_seq=3 W_trust=1 W_ver=v2.5.2 W_vjson=v2.5.2 W_amd=$PSA W_arm=$PSR W_size_amd=16000000 W_size_arm=15000000
+	W_base="sha256:$PSS"$'\n'"$both"
+	W_label=$(ps_label_of 2.5.2 3 1 "$PSA" "$PSR" "$PSS")
+	W_rc_get="" W_rc_sig=0 W_rc_base=0 W_rc_hist=0
+	W_runs='completed success docker images packetstream'
+}
+ps_stubs() {
+	stubs
+	mktemp() { printf '%s\n' "$work/packetstream/tmp"; }
+	ps_get() {
+		rec "psget $3"
+		[[ -z $W_rc_get || $3 != *"$W_rc_get" ]] || { up_err "could not download" "$3"; return 1; }
+	}
+	ps_verify() { rec verify; ((W_rc_sig == 0)) || { up_err "the catalog signature does not verify"; return 1; }; }
+	ps_val() { # file jq-path type regex
+		local v=""
+		case $2 in
+		.schema) v=$W_schema ;;
+		.sequence) v=$W_seq ;;
+		.trust_generation) v=$W_trust ;;
+		.releases.current.client.version) v=$W_ver ;;
+		.version) v=$W_vjson ;;
+		*linux_amd64.sha256) v=$W_amd ;;
+		*linux_arm64.sha256) v=$W_arm ;;
+		*linux_amd64.path) v=${W_amd:+dist/linux-v1/blobs/sha256/$W_amd} ;;
+		*linux_arm64.path) v=${W_arm:+dist/linux-v1/blobs/sha256/$W_arm} ;;
+		*linux_amd64.size) v=$W_size_amd ;;
+		*linux_arm64.size) v=$W_size_arm ;;
+		*) rec "unexpected-value $2" ;;
+		esac
+		REPLY=$v
+		[[ -n $v && $v =~ $4 ]] || { up_err "missing or malformed value:" "$2"; return 1; }
+	}
+	io_index() {
+		rec "index $1"
+		[[ $1 == gcr.io/distroless/static-debian13:nonroot ]] || { rec unexpected-index; return 1; }
+		((W_rc_base == 0)) || return "$W_rc_base"
+		printf '%s\n' "$W_base"
+	}
+	io_gh_build_runs() {
+		rec history
+		((W_rc_hist == 0)) || return "$W_rc_hist"
+		[[ -z $W_runs ]] || printf '%s\n' "$W_runs"
+	}
+}
+# ps_update [FAIL_ON_FAILED_BUILD] [IMAGES_DIR]: the real update_main packetstream with the real resolver behind
+# io_upstream. rc, out, log.
+ps_update() {
+	local opt=${1-} images=${2:-$work}
+	folder=$images/packetstream
+	clear_files
+	(
+		cd "$root" || exit 99
+		export IMAGES_DIR=$images REPO=sudtanj/infrastructure GH_TOKEN=tok-sim
+		unset FAIL_ON_FAILED_BUILD
+		[[ -z $opt ]] || export FAIL_ON_FAILED_BUILD=$opt
+		# shellcheck source=/dev/null
+		source "$script" || exit 98
+		ps_stubs
+		io_upstream() (
+			[[ $1 == packetstream ]] || exit 1
+			# shellcheck source=/dev/null
+			source "$psup"
+			ps_stubs
+			upstream_main
+		)
+		update_main packetstream
+	) >"$outf" 2>&1
+	rc=$?
+	slurp "$outf"
+	out=$REPLY
+	slurp "$calls"
+	log=$REPLY
+}
+ps_dispatched() { # the exit status wanted
+	((rc == $1)) || bad "exit $rc, want $1: $out"
+	local l got="" n=0
+	while IFS= read -r l; do [[ $l != 'gh '* ]] || { got=$l n=$((n + 1)); }; done <<<"$log"
+	((n == 1)) && [[ $got == 'gh workflow run docker-images.yml '* && " $got " == *' --ref main '* && " $got " == *' -f image=packetstream '* ]] ||
+		bad "$n dispatches, want one of packetstream from main: $log"
+	no_writes_elsewhere
+}
+ps_red() {
+	((rc == 1)) || bad "exit $rc, want 1: $out"
+	quiet
+	no_writes_elsewhere
+}
+
+t "024-040 same inputs as current: a notice and no dispatch"
+ps_reset
+ps_update
+((rc == 0)) || bad "exit $rc: $out"
+[[ $out == *::notice::* ]] || bad "no notice: $out"
+[[ $log == *verify* && $log != *unexpected* ]] || bad "the stubbed resolver did not run as expected: $log"
+quiet
+no_writes_elsewhere
+
+while IFS='|' read -r what set; do
+	ps_reset
+	eval "$set"
+	t "024-040 $what: one dispatch of packetstream from main"
+	ps_update
+	ps_dispatched 0
+done <<'EOF3'
+a newer client|W_ver=v2.5.3 W_vjson=v2.5.3 W_seq=4 W_amd=$PSA2
+a newer client, numerically|W_ver=v2.10.0 W_vjson=v2.10.0
+a hash for the same version changed|W_amd=$PSA2
+the arm64 hash changed|W_arm=$PSA2
+the sequence rose|W_seq=4
+the base digest changed|W_base="sha256:$PSS2"$'\n'"$both"
+there is no current|W_rc_label=4
+EOF3
+
+# name | what the world answers
+while IFS='|' read -r what set; do
+	ps_reset
+	eval "$set"
+	t "024-041 $what: red, no dispatch"
+	ps_update 1
+	ps_red
+	[[ $log != *unexpected* ]] || bad "unexpected stub call: $log"
+done <<'EOF3'
+version.json is unreachable|W_rc_get=version.json
+the catalog is unreachable|W_rc_get=linux-v1/catalog.json
+the signature file is unreachable|W_rc_get=catalog.signatures.json
+the signature does not verify|W_rc_sig=1
+schema is 2|W_schema=2
+the sequence is off its form|W_seq='3;id'
+the version is off its form|W_ver=v2.5 W_vjson=v2.5
+the amd64 hash is off its form|W_amd=abc
+the two files name different versions|W_vjson=v2.5.3
+amd64 is missing|W_amd=
+arm64 is missing|W_arm=
+the trust generation differs|W_trust=2
+the sequence is lower than current|W_seq=2
+current has no label|W_label=
+current has a label without a sequence|W_label='PS_VERSION=2.5.2'
+current cannot be read|W_rc_label=1
+the base cannot be read|W_rc_base=1
+EOF3
+
+# finding 3 of the P1 reviews: 0 < size <= 67108864, as curl takes --max-filesize 0 for no limit
+for arch in amd arm; do
+	for size in 0 67108865 999999999; do
+		ps_reset
+		printf -v "W_size_$arch" %s "$size"
+		t "024-P1-low3 $arch size $size: red, no dispatch"
+		ps_update
+		ps_red
+	done
+	for size in 1 67108864; do
+		ps_reset
+		printf -v "W_size_$arch" %s "$size"
+		t "024-P1-low3 $arch size $size is inside the bounds"
+		ps_update
+		ps_dispatched 0
+	done
+done
+
+t "024-042 an older client with a higher sequence (a withdrawn release): red"
+ps_reset
+W_ver=v2.5.0 W_vjson=v2.5.0 W_seq=4
+ps_update 1
+ps_red
+
+# invariant 8: a dispatch never comes from a release with a lower sequence or client version than current
+seqs=(2 3 4)
+vers=(2.5.1 2.5.2 2.10.0)
+for s in "${seqs[@]}"; do
+	for v in "${vers[@]}"; do
+		ps_reset
+		W_seq=$s W_ver=v$v W_vjson=v$v
+		t "024-INV-8 upstream sequence $s version $v over current 3, 2.5.2"
+		ps_update
+		if ((s < 3)) || [[ $v == 2.5.1 ]]; then
+			ps_red
+		elif ((s == 3)) && [[ $v == 2.5.2 ]]; then
+			((rc == 0)) || bad "exit $rc: $out"
+			quiet
+		else
+			ps_dispatched 0
+		fi
+	done
+done
+
+t "024-040 a held release: green, nothing built, even with a failed last build"
+ps_reset
+W_seq=4 W_ver=v2.5.3 W_vjson=v2.5.3 W_runs='completed failure docker images packetstream'
+ps_update 1 "$root/tests/fixtures/image-update/hold"
+((rc == 0)) || bad "exit $rc: $out"
+[[ $out == *::notice::* ]] || bad "no notice: $out"
+quiet
+t "024-040 a sequence at the held number still builds"
+ps_reset
+W_amd=$PSA2
+ps_update "" "$root/tests/fixtures/image-update/hold"
+ps_dispatched 0
+folder=$work/packetstream
+
+# AC-046: name | exit | history, newest first (\n separated)
+while IFS='|' read -r what want runs; do
+	ps_reset
+	W_amd=$PSA2
+	printf -v W_runs '%b' "$runs"
+	t "024-046 $what: dispatch, then exit $want"
+	ps_update 1
+	ps_dispatched "$want"
+	[[ $log == *$'history\n'*$'\ngh workflow run '* || $log == 'history'$'\n'*'gh workflow run '* ]] ||
+		bad "the history must be read before the dispatch: $log"
+done <<'EOF3'
+the newest completed run failed|1|completed failure docker images packetstream\ncompleted success docker images packetstream
+the newest completed run succeeded after a failure|0|completed success docker images packetstream\ncompleted failure docker images packetstream
+an in-progress run above a failed one|1|in_progress - docker images packetstream\ncompleted failure docker images packetstream
+a queued run above a failed one|1|queued - docker images packetstream\ncompleted failure docker images packetstream
+an in-progress run above a success|0|in_progress - docker images packetstream\ncompleted success docker images packetstream\ncompleted failure docker images packetstream
+only an unfinished run|0|in_progress - docker images packetstream
+no run at all|0|
+newer failures of other images are not ours|0|completed failure docker images honeygain\ncompleted failure docker images all\ncompleted failure docker images packetstream-old\ncompleted failure packetstream: image build and publish\ncompleted success docker images packetstream
+a newer success of another image does not hide ours|1|completed success docker images all\ncompleted success docker images honeygain\ncompleted failure docker images packetstream
+EOF3
+
+t "024-046 an unreadable run history is not green"
+ps_reset
+W_amd=$PSA2 W_rc_hist=1
+ps_update 1
+((rc == 1)) || bad "exit $rc, want 1: $out"
+
+t "024-046 a dispatch that fails is red"
+ps_reset
+W_amd=$PSA2 W_rc_dispatch=1
+ps_update 1
+((rc == 1)) || bad "exit $rc, want 1: $out"
+
+t "024-046 inputs equal to current are green whatever the last run did"
+ps_reset
+W_runs='completed failure docker images packetstream'
+ps_update 1
+((rc == 0)) || bad "exit $rc: $out"
+quiet
+
+t "024-046 without FAIL_ON_FAILED_BUILD a failed last build changes nothing and no history is read"
+ps_reset
+W_amd=$PSA2 W_runs='completed failure docker images packetstream'
+ps_update
+ps_dispatched 0
+[[ $log != *history* ]] || bad "the history was read without the opt-in: $log"
+
+t "024-046 io_gh_build_runs asks for the runs of docker-images.yml on main, with their titles"
+got=$(
+	: >"$calls"
+	export REPO=sudtanj/infrastructure
+	# shellcheck source=/dev/null
+	source "$script" >/dev/null 2>&1
+	gh() { printf '%s\n' "$*"; }
+	io_gh() { gh "$@"; }
+	io_gh_build_runs 2>&1
+) || bad "io_gh_build_runs failed or does not exist: $got"
+for w in docker-images.yml main status conclusion; do
+	[[ $got == *"$w"* ]] || bad "the history read lacks $w: $got"
+done
+[[ $got == *display_title* || $got == *displayTitle* ]] || bad "the history read lacks the run title: $got"
+
+t "024-040 packetstream-versions runs the check with the opt-in, the token and the repository"
+wf=.github/workflows/packetstream-versions.yml
+if [[ ! -f $wf ]]; then
+	bad "$wf does not exist yet"
+else
+	text=$(<"$wf")
+	for w in 'scripts/ci/image-update.sh packetstream' 'FAIL_ON_FAILED_BUILD: ' 'GH_TOKEN: ${{ github.token }}' \
+		'REPO: ${{ github.repository }}' "cron: '11 5 * * *'" 'workflow_dispatch:' "if: github.ref == 'refs/heads/main'" \
+		'contents: read' 'actions: write'; do
+		[[ $text == *"$w"* ]] || bad "$wf lacks: $w"
+	done
+	for w in 'contents: write' 'pull-requests' 'git push' 'pr create' 'auth setup-git' 'secrets.'; do
+		[[ $text != *"$w"* ]] || bad "$wf holds: $w"
+	done
+
+	# the job as production runs it: its env and run block, with the script's own main and stubbed programs
+	t "024-046 the workflow's run block gets what it gives the script"
+	declare -a wf_env=()
+	run_line="" in_run=0
+	while IFS= read -r l; do
+		if ((in_run)); then
+			[[ $l == '          '* ]] && run_line+=${l#'          '}$'\n' || in_run=0
+		elif [[ $l == *'run: |' ]]; then
+			in_run=1
+		elif [[ $l =~ ^\ {10}([A-Z_]+):\ (.*)$ ]]; then
+			v=${BASH_REMATCH[2]}
+			v=${v#[\'\"]} v=${v%[\'\"]}
+			v=${v//'${{ github.token }}'/tok-sim}
+			v=${v//'${{ github.repository }}'/sudtanj/infrastructure}
+			wf_env+=("${BASH_REMATCH[1]}=$v")
+		fi
+	done <<<"$text"
+	got=$(
+		for kv in "${wf_env[@]}"; do export "${kv?}"; done
+		[[ ${GH_TOKEN-} == tok-sim && ${REPO-} == sudtanj/infrastructure && ${FAIL_ON_FAILED_BUILD-} == 1 ]] || echo "env: ${wf_env[*]}"
+		[[ $run_line == $'scripts/ci/image-update.sh packetstream\n' ]] || echo "run: $run_line"
+	)
+	[[ -z $got ]] || bad "the step does not give the script production's values: $got"
+fi
+
+t "024-040 no committed versions.env or tags for packetstream"
+for f in versions.env tags; do
+	[[ ! -e docker-images/packetstream/$f ]] || bad "docker-images/packetstream/$f exists"
+done
+
+t "024-040 the image README says how to hold a release back"
+text=$(<docker-images/packetstream/README.md)
+[[ $text == *'`hold`'* && $text == *digest* ]] || bad "README does not name the hold file and deploying an older digest"
+
+folder=$work/packetstream
+clear_files
+
 clear_files
 ((fail)) || echo "ok image-update"
 exit "$fail"
