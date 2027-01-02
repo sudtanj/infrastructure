@@ -9,6 +9,8 @@ source "${BASH_SOURCE[0]%/*}/../../scripts/ci/upstream-lib.sh"
 ps_num='^(0|[1-9][0-9]{0,8})$'
 ps_ver='^v?(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){2}$'
 ps_sha='^[0-9a-f]{64}$'
+# the largest client accepted; curl takes --max-filesize 0 for no limit, so 0 is refused too
+ps_max_size=67108864
 
 # ps_get FILE MAXSIZE PATH: one download from PacketStream. Anything but 200 fails, a redirect too.
 ps_get() {
@@ -84,6 +86,7 @@ upstream_write() {
 		sha=$REPLY
 		ps_val "$cat" "$f.path" string "^dist/linux-v1/blobs/sha256/$sha\$" || return 1
 		ps_val "$cat" "$f.size" number "$ps_num" || return 1
+		((REPLY > 0 && REPLY <= ps_max_size)) || { up_err "size out of bounds:" "$arch"; return 1; }
 		out+=("PS_SHA256_${arch^^}=$sha" "PS_SIZE_${arch^^}=$REPLY")
 	done
 	ps_against_current "$ver" "$seq" "$trust" || return 1
