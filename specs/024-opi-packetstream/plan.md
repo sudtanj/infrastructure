@@ -527,7 +527,33 @@ From the security review, 2027-01-02, on the plan before the critic review; disp
 
 ## G1 results
 
-Pending (T003).
+Run 2027-01-02 on `ubuntu-24.04` (amd64) and `ubuntu-24.04-arm` (arm64, native), temporary workflow on draft pull request #53, [run 53229436702](https://github.com/sudtanj/infrastructure/actions/runs/53229436702). Every PacketStream binary ran with no network and `CID=1TestCid`. **G3 and G5 pass, and `psbootstrap` starts no client from the image. Nothing to escalate.**
+
+| Check | amd64 | arm64 |
+|---|---|---|
+| G1, installer's `psbootstrap` v1.0.1 | only `psbootstrap` ran; exit 1 after 61 s | only `psbootstrap` ran; exit 1 after 62 s |
+| G3, `psclient` v2.5.2 | pass: running at 180 s | pass: running at 180 s |
+| G3 `memory.peak` (limit 96 MiB) | 4,374,528 bytes (4.2 MiB) | 3,809,280 bytes (3.6 MiB) |
+| G3 state written (limit 8 MiB) | 28 bytes, no ELF file | 28 bytes, no ELF file |
+| G4, client equals `packetstream/psclient` | equal | equal |
+| G5, catalog signature | verifies | verifies |
+
+**G5.** `openssl pkeyutl -verify -rawin` verifies the signature over the raw bytes of `catalog.json`, with no canonical form or prefix, and fails after one appended byte. Catalog: `schema` 1, `sequence` 3, `trust_generation` 1, SHA-256 `f9f7efaf99a5dc15e06fc6b1b05bfa85a0391ddbc715d68c29bb9bdc776d7b08`. Key ID `aa22312048406610d872904ed037781d6c6c98b6f9c18e806b1304dce353f3b6`, public key `gy3pvP6GBwjjNtNenItbki+cqhHnafN7cyzGAioOOu4=`.
+
+**G3.** `psclient` is the entrypoint and was the only process seen. No exec, permission, read-only or missing-file error and no OOM event. It logs `Checking for updates...`, `Starting tunnel`, then `Unable to connect to validation server` every 15 s. A control run with a writable root and executable tmpfs behaved the same. It wrote `$HOME/.packetstream/` with `data` and `init` (empty) and `login_code` (28 bytes). It needed no download to start and stay up offline.
+
+**G1.** The installer runs its own bootstrap archive, not the catalog's `supervisor`: user 65532, `HOME=/var/lib/packetstream/home`, a named volume at `/var/lib/packetstream`, `--read-only`, `/tmp` tmpfs 16 MiB. The probe loaded that archive (hash from the pinned `install.sh`), added `psclient` to `/usr/local/bin` and ran it that way. `psbootstrap` created `bootstrap/`, `supervisor/slots/{a,b}` and `metadata/` in the volume, tried to fetch `trust.json`, and exited with `role has no verified executable`. It never started the `psclient` in the image: it needs runtime downloads, as the static reading said.
+
+The run the brief describes (catalog `supervisor` v1.0.2, the two tmpfs) exited at once on both platforms with `load accepted metadata for initial client architecture: open durable directory: no such file or directory`. It did not get far enough to say anything, so the G1 verdict rests on the installer-like run.
+
+**G4.** The legacy image (index `sha256:d606cb554996f6d08952bf102f46f48c13776d5fc70f05e5292b5d9bf1e1a522`) holds `usr/local/bin/linux_<arch>/psclient` for four architectures, each equal to the catalog hash, and its entrypoint is `pslauncher`.
+
+| Platform | `psclient` SHA-256 | bytes |
+|---|---|---|
+| amd64 | `c1d62405116de2f1a2c4c852e7a92a72c6671ecbb96ca978708f5f354f90392b` | 16,623,492 |
+| arm64 | `0991624be2717cad9d1944516cc4e26af8fe690ca0833b4ef25b50b4204ecf6f` | 15,329,673 |
+
+**Limits.** Processes and files were sampled (every 0.2 s for 10 s, then every 2 s), so a child that lived between two samples would be missed. The memory figures are an idle, offline floor. Nothing here shows that the client earns, what it does after `Checking for updates...` when it has a network, or that PacketStream accepts it (AC-044, AC-045).
 
 ## Complexity Tracking
 

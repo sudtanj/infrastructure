@@ -11,7 +11,7 @@ Rules for every task: no contact with the Orange Pi, no dispatch of an `opi-*` w
 - [x] T001 Write NC-1 answered (a), the signed catalog and AC-046 to AC-048 into `specs/024-opi-packetstream/spec.md`
 - [x] T002 Fold the devops and security assessments into `specs/024-opi-packetstream/plan.md` and this file
 - [x] T004 Rewrite `specs/024-opi-packetstream/spec.md` for the directly run client and apply the critic review to all three files
-- [ ] T003 Run checks G1, G3, G4 and G5 from a temporary `.github/workflows/g1-packetstream.yml` on a draft "do not merge" pull request, under the workflow and sampling rules of the G1 brief; read the output, write the evidence under "G1 results" in `specs/024-opi-packetstream/plan.md`, close the pull request. Stop and escalate if G3 or G5 fails, or if `psbootstrap` starts the client from the image
+- [x] T003 Run checks G1, G3, G4 and G5 from a temporary `.github/workflows/g1-packetstream.yml` on a draft "do not merge" pull request, under the workflow and sampling rules of the G1 brief; read the output, write the evidence under "G1 results" in `specs/024-opi-packetstream/plan.md`, close the pull request. Stop and escalate if G3 or G5 fails, or if `psbootstrap` starts the client from the image
 
 ## Phase 2: Foundational
 
