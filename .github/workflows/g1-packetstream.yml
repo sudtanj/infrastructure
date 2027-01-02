@@ -84,6 +84,24 @@ jobs:
           ENTRYPOINT ["/usr/local/bin/psclient"]
           DOCKERFILE
           timeout 300 docker build -q -t g1:probe ctx
+          # The installer's own bootstrap image (psbootstrap v1.0.1), hashes from the pinned install.sh
+          if [[ $PLATFORM == linux_amd64 ]]; then
+            boot=6573ca2b14caeba2f73e23967f25d7fb5debcf26981ab845fe6debe56c97d28e
+          else
+            boot=$(curl -sS --proto '=https' --max-redirs 0 --connect-timeout 15 --max-time 120 \
+              https://client-dl.packetstream.io/dist/linux-v1/installers/sha256/5eca92e4bebe9b61ea9dc9818debe3a13694fd06f0e0f6f1b54a3ee77142e0f0/install.sh |
+              sed -n '/^ *linux\/arm64)/,/PS_ARCHIVE_SHA256/s/^ *PS_ARCHIVE_SHA256=.\([0-9a-f]\{64\}\).*/\1/p')
+          fi
+          [[ $boot =~ ^[0-9a-f]{64}$ ]]
+          code=$(curl -sS --proto '=https' --max-redirs 0 --connect-timeout 15 --max-time 300 --max-filesize 20000000 \
+            -o boot.tar -w '%{http_code}' "https://client-dl.packetstream.io/dist/linux-v1/bootstrap/sha256/$boot.tar")
+          [[ $code == 200 ]]
+          echo "$boot  boot.tar" | sha256sum -c
+          id=$(timeout 120 docker load -q -i boot.tar | grep -oE 'sha256:[0-9a-f]{64}')
+          docker tag "$id" g1:boot
+          docker image inspect -f 'bootstrap user={{.Config.User}} env={{json .Config.Env}}' g1:boot
+          printf 'FROM g1:boot\nCOPY --chmod=0555 psclient /usr/local/bin/\n' > ctx/Dockerfile.official
+          timeout 300 docker build -q -t g1:official -f ctx/Dockerfile.official ctx
 
       - name: G1 and G3 runs with no network
         run: |
@@ -123,7 +141,7 @@ jobs:
             start=$SECONDS
             if ! timeout 60 docker run -d --name "$name" --network none "${flags[@]}" --cap-drop ALL \
               --security-opt no-new-privileges --memory 128m --memory-swap 128m --pids-limit 64 \
-              -e CID=1TestCid "$@" --entrypoint "/usr/local/bin/$entry" g1:probe; then
+              -e CID=1TestCid "$@" --entrypoint "/usr/local/bin/$entry" "${image:-g1:probe}"; then
               echo "$name did not start"; echo "::endgroup::"; return
             fi
             pid=$(docker inspect -f '{{.State.Pid}}' "$name")
@@ -151,6 +169,9 @@ jobs:
           probe g1-psbootstrap psbootstrap locked
           probe g3-psclient psclient locked -e GOMEMLIMIT=64MiB
           probe g3-control-writable psclient writable -e GOMEMLIMIT=64MiB
+          installer=(--read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m
+            --mount type=volume,src=g1state,dst=/var/lib/packetstream)
+          image=g1:official probe g1-official-install psbootstrap installer
 
       - name: G4 compare with the legacy image
         run: |
@@ -164,6 +185,7 @@ jobs:
           docker export "$cid" | tar -x -C legacy usr/local/bin
           docker rm "$cid" >/dev/null
           ours=$(sha256sum ctx/psclient | cut -c1-64)
-          sha256sum legacy/usr/local/bin/*
+          hashes=$(find legacy -type f -exec sha256sum {} +)
+          echo "$hashes"
           echo "catalog psclient $ours"
-          if sha256sum legacy/usr/local/bin/* | grep -q "^$ours "; then echo "G4 equal"; else echo "G4 unequal"; fi
+          if grep -q "^$ours " <<<"$hashes"; then echo "G4 equal"; else echo "G4 unequal"; fi
