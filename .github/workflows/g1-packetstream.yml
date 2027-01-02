@@ -87,7 +87,7 @@ jobs:
 
       - name: G1 and G3 runs with no network
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           cd "$RUNNER_TEMP/g1"
           locked=(--read-only
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=8m
