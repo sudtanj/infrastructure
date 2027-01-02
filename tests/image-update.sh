@@ -1109,7 +1109,7 @@ while IFS='|' read -r what want runs; do
 	t "024-046 $what: dispatch, then exit $want"
 	ps_update 1
 	ps_dispatched "$want"
-	[[ $log == *$'history\n'*$'\ngh workflow run '* || $log == 'history'$'\n'*'gh workflow run '* ]] ||
+	[[ $log == *$'history\n'*'gh workflow run '* ]] ||
 		bad "the history must be read before the dispatch: $log"
 done <<'EOF3'
 the newest completed run failed|1|completed failure docker images packetstream\ncompleted success docker images packetstream
