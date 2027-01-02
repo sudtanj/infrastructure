@@ -2164,7 +2164,7 @@ printf '%s\n' "$rm_probe" >"$dir/$id.probe"
 
 # --- 024 P3: one change machinery for two apps (specs/024-opi-packetstream, plan.md "Parameterised") --
 # A stand-in for packetstream.sh (P4): it sets the variables and redefines the hooks, nothing else.
-cat >"$dir/$id.app" <<'EOF'
+IFS= read -r -d '' standin <<'EOF' || true
 APP=packetstream
 STATE_DIR=/var/lib/packetstream-deploy
 CHANGE_MARK=/run/opi-packetstream.change
@@ -2201,6 +2201,7 @@ if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]] && [[ ${OPI_IN_APP-
 	main "$@" </dev/null
 fi
 EOF
+printf '%s' "$standin" >"$dir/$id.app"
 hg_script=$script
 ps_script=$dir/$id.ps
 printf '%s\n' "$(<"$hg_script")" "$(<"$dir/$id.app")" >"$ps_script"
