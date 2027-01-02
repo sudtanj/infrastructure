@@ -28,7 +28,8 @@
 #     {{.Config.WorkingDir}} /home/nonroot, and {{json .RootFS.Layers}} equal to the layers of the base plus
 #     exactly one. The base is read per platform: "docker pull --platform linux/<arch>
 #     gcr.io/distroless/static-debian13:nonroot@sha256:<STATIC_SHA256 of publish own resolve>", then "docker image
-#     inspect --format" of that reference, before the other platform is pulled.
+#     inspect --format" of that reference, then "docker rmi" of it before the other platform is pulled: the
+#     classic image store refuses a second pull under the same digest ("cannot overwrite digest").
 #   - a non-empty ids.txt of a closed artifact without its image line adds that image to rejected.txt.
 
 ps=docker.io/sudtanj/packetstream
@@ -121,7 +122,7 @@ reset() {
 	ps_base_reset
 	SIM_PS_TEST_FAIL=0 SIM_PS_FETCH_FAIL=0 SIM_PS_BUILD_RC=0 SIM_PS_PUB_RC=0 SIM_PS_MOVED=0 SIM_PS_BIN="" SIM_PS_CP_FAIL=""
 	SIM_PS_CFG="" SIM_PS_BYTES=1000000 SIM_PS_CUR="" SIM_PS_CUR_VER=$psver SIM_PS_CUR_FAIL=0 SIM_PS_CUR_LABEL=""
-	SIM_PS_HANG=0 SIM_PS_PULL_FAIL=""
+	SIM_PS_HANG=0 SIM_PS_PULL_FAIL="" SIM_PS_RMI_FAIL=""
 	: >"$W/ps-pulled"
 	NP_PS=""
 }
@@ -284,7 +285,17 @@ docker() {
 			log "docker $*"
 			arch=${kind#linux/}
 			[[ $arch == @(amd64|arm64) && $SIM_PS_PULL_FAIL != "$arch" ]] || return 1
+			# the classic image store keeps one image per digest reference
+			[[ ! -s $W/ps-pulled ]] || { echo "cannot overwrite digest sha256:$h_static" >&2; return 1; }
 			echo "$arch" >"$W/ps-pulled"
+			return 0
+		fi
+		;;
+	rmi\ *)
+		if [[ $2 == "$ps_base"*"@sha256:$h_static" && -s $W/ps-pulled ]]; then
+			log "docker $*"
+			[[ $SIM_PS_RMI_FAIL != "$(<"$W/ps-pulled")" ]] || return 1
+			: >"$W/ps-pulled"
 			return 0
 		fi
 		;;
@@ -587,6 +598,8 @@ the arm64 image replaces a base layer|SIM_PS_CFG=arm64:layer-replaced
 the arm64 image adds no layer|SIM_PS_CFG=arm64:layer-none
 the amd64 base cannot be pulled|SIM_PS_PULL_FAIL=amd64
 the arm64 base cannot be pulled|SIM_PS_PULL_FAIL=arm64
+the amd64 base cannot be removed|SIM_PS_RMI_FAIL=amd64
+the arm64 base cannot be removed|SIM_PS_RMI_FAIL=arm64
 EOF2
 
 # name of the image | its artifact | what its ids.txt holds instead of its own line
