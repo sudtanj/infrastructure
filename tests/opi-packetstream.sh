@@ -108,6 +108,8 @@ io_docker_create() {
 }
 eval "base_$(declare -f io_ctr_image)"
 io_ctr_image() { rec io_ctr_image.fail "$@"; [[ ${W[imgfail]-} != "$1" ]] || return 1; base_io_ctr_image "$@"; }
+# sync(1) without arguments cannot fail, so no sweep may make it: write_state would report a state that is on disk as unwritten
+io_sync() { rec io_sync; }
 io_mem_available() { rec io_mem_available; out "${W[memavail]-500000}"; }
 io_cgroup_peak() { rec io_cgroup_peak "$@"; [[ -z ${W[nopeak]-} ]] && out "${W[peak]:-5242880}"; }
 io_ctr_names() {
