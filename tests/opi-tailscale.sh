@@ -1701,6 +1701,30 @@ for v in confirmed rolled-back rollback-failed; do
 	exits 0
 done
 
+# --- a pending PacketStream change makes this script busy too (024 AC-029) ---------------------------
+for v in changing awaiting-confirm; do
+	for mode in apply settings ipmode; do
+		t "$mode is busy while a PacketStream change is $v"
+		all=""
+		ctr_pi
+		IN[OPI_TS_IP]=$ip2
+		put "f:/var/lib/packetstream-deploy/change/state" "$v"
+		"$mode"
+		exits 13
+		untouched
+		[[ $calls != *io_api_* && $calls != *opi-tailscale-change* && $calls != *"io_write|$sd/change/"* ]] ||
+			bad "a change was started next to PacketStream's"
+		no_leak
+	done
+done
+for v in confirmed rolled-back rollback-failed; do
+	t "a finished PacketStream change ($v) does not block apply"
+	ctr_pi
+	put "f:/var/lib/packetstream-deploy/change/state" "$v"
+	apply
+	exits 0
+done
+
 # --- the secret on disk -------------------------------------------------------------------------------
 t "the secret is written only after the rollback is armed"
 ctr_pi

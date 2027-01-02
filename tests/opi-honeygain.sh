@@ -40,7 +40,8 @@
 #     io_net_inspect NAME          lines "subnet X", "bridge Y", "ipv6 true|false", "icc true|false"; 1 if absent
 #     io_net_members NAME          every attached container, stopped ones too, one per line
 #     io_ctr_ports NAME, io_ctr_caps NAME (added capabilities; empty when none), io_ctr_privileged NAME
-#     io_br_netfilter check|load   check changes nothing
+#     io_br_netfilter check|load|live   check and live change nothing; live is 0 only while both
+#                                  net.bridge.bridge-nf-call-{iptables,ip6tables} read 1 (no modprobe -n)
 #     io_earn_lock load|members    runs the installed $EARN_DIR/lock.sh
 #     io_net_create ARGS..., io_net_rm NAME
 #     io_nft_check (ruleset on stdin, nft -c), io_nft_load (ruleset on stdin, nft -f), io_nft_delete
@@ -181,7 +182,8 @@ io_image_version() {
 io_images() {
 	rec io_images
 	local k
-	for k in "${!W[@]}"; do [[ $k != img:* ]] || printf '%s\n' "${k#img:}"; done
+	# as the real one: the images of the app's own repository only
+	for k in "${!W[@]}"; do [[ $k != img:*sudtanj/"${APP:-honeygain}"[:@]* ]] || printf '%s\n' "${k#img:}"; done
 }
 io_rmi() {
 	step io_rmi "$@" || return 1
@@ -199,8 +201,8 @@ io_docker_create() {
 		--restart) restart=$2; shift ;;
 		--network) net=$2; shift ;;
 		--dns) dns+=${dns:+ }$2; shift ;;
-		--label) [[ $2 != opi-honeygain.spec=* ]] || spec=${2#*=}; shift ;;
-		docker.io/sudtanj/honeygain:*) image=$1 after=1 ;;
+		--label) [[ $2 != opi-honeygain.spec=* && $2 != opi-packetstream.spec=* ]] || spec=${2#*=}; shift ;;
+		docker.io/sudtanj/honeygain:* | docker.io/sudtanj/packetstream:*) image=$1 after=1 ;;
 		esac
 		shift
 	done
@@ -226,7 +228,7 @@ io_ctr_label() {
 	rec io_ctr_label "$@"
 	has_ctr "$1" || return 1
 	case $2 in
-	opi-honeygain.spec) out "${W[c.$1.spec]-}" ;;
+	opi-honeygain.spec | opi-packetstream.spec) out "${W[c.$1.spec]-}" ;;
 	honeygain.config) out "${W[c.$1.cfg]-}" ;;
 	*) return 1 ;;
 	esac
@@ -248,8 +250,9 @@ io_ctr_restart_set() {
 io_ctr_start() {
 	step io_ctr_start "$@" || return 1
 	has_ctr "$1" && [[ -z ${W[nostart]-} ]] || return 1
-	local k n=0
-	for k in honeygain honeygain-previous honeygain-next; do
+	local k n=0 app=${1%-previous}
+	app=${app%-next}
+	for k in "$app" "$app-previous" "$app-next"; do
 		[[ $k != "$1" && ${W[c.$k.state]-} == running ]] && n=1
 	done
 	((n == 0)) || W[twice]=1
@@ -305,6 +308,7 @@ happen() {
 		unset "W[ev:${W[ticks]}]"
 		case $ev in
 		droptable) unset 'W[table]' ;;
+		brnf) W[brnf_off]=1 ;;
 		network) W[c.honeygain.nets]="$net_name bridge" ;;
 		netmode) W[c.honeygain.net]=bridge W[c.honeygain.nets]=bridge ;;
 		dns) W[c.honeygain.dns]=192.0.2.53 ;;
@@ -387,6 +391,11 @@ io_ctr_ports() { rec io_ctr_ports "$@"; ctr_field "$1" ports; }
 io_ctr_caps() { rec io_ctr_caps "$@"; ctr_field "$1" caps; }
 io_ctr_privileged() { rec io_ctr_privileged "$@"; has_ctr "$1" && out "${W[c.$1.priv]:-false}"; }
 io_br_netfilter() {
+	if [[ $1 == live ]]; then
+		rec io_br_netfilter "$@"
+		[[ -z ${W[nobr]-}${W[brnf_off]-} ]]
+		return
+	fi
 	if [[ $1 == check ]]; then
 		rec io_br_netfilter "$@"
 		[[ -z ${W[nobr]-} ]]
@@ -422,7 +431,7 @@ io_nft_load() {
 	local r
 	r=$(</dev/stdin)
 	step io_nft_load || return 1
-	[[ -z ${W[nftfail]-} && -n $r ]] || { echo "stderr-sentinel nft" >&2; return 1; }
+	[[ -z ${W[nftfail]-} && -n $r && $r != *sentinel-broken* ]] || { echo "stderr-sentinel nft" >&2; return 1; }
 	W[table]=$r
 	done_step
 }
@@ -461,7 +470,7 @@ run_unit() {
 }
 start_unit() {
 	case $1 in
-	opi-honeygain.service)
+	opi-honeygain.service | opi-packetstream.service)
 		[[ -n ${W[f:$(unit_path "$1")]-} ]] || return 1
 		MODE=lock run_lock load || return 1
 		local rc=0
@@ -474,12 +483,12 @@ start_unit() {
 		[[ -n ${W[f:$(unit_path "$1")]-} ]] || return 1
 		MODE=lock run_lock load || return 1
 		;;
-	opi-honeygain-rollback.timer)
+	opi-honeygain-rollback.timer | opi-packetstream-rollback.timer)
 		local u=${W[f:$(unit_path "$1")]-}
 		[[ $u =~ OnActiveSec=([0-9]+) ]] || return 1
 		W[deadline]=$((W[now] + BASH_REMATCH[1]))
 		;;
-	opi-honeygain-*) ;;
+	opi-honeygain-* | opi-packetstream-*) ;;
 	*) return 0 ;;
 	esac
 	W[active:$1]=1
@@ -488,7 +497,8 @@ stop_unit() {
 	unset "W[active:$1]"
 	case $1 in
 	opi-honeygain.service) ! has_ctr honeygain || W[c.honeygain.state]=exited ;;
-	opi-honeygain-rollback.timer) unset 'W[deadline]' ;;
+	opi-packetstream.service) ! has_ctr packetstream || W[c.packetstream.state]=exited ;;
+	opi-honeygain-rollback.timer | opi-packetstream-rollback.timer) unset 'W[deadline]' ;;
 	esac
 }
 io_systemctl() {
@@ -711,9 +721,13 @@ run() {
 }
 # what must hold after every run, whatever the case is about
 check_invariants() {
-	local mode=$1 l v
+	local mode=$1 l v g=$grammar
+	if [[ ${app:-honeygain} == packetstream ]]; then
+		g=${g/opi-honeygain:/opi-packetstream:}
+		g=${g/"(preflight pass"/"(usage peak-mib unknown|preflight fail memory|preflight pass"}
+	fi
 	while IFS= read -r l; do
-		[[ -z $l || $l =~ $grammar ]] || bad "[$mode] line outside the output grammar: ${l:0:200}"
+		[[ -z $l || $l =~ $g ]] || bad "[$mode] line outside the output grammar: ${l:0:200}"
 	done <<<"$2"
 	[[ $calls != *NOTFOUND* ]] || bad "[$mode] a command outside io_*: $(grep_calls NOTFOUND)"
 	while IFS= read -r l; do
@@ -805,7 +819,7 @@ no_writes() {
 		[[ ! $l =~ $mutating ]] || { bad "changed the device: ${l:0:120}"; return; }
 	done <<<"$calls"
 }
-says() { [[ $'\n'$out$'\n' == *$'\n'"opi-honeygain: $1"$'\n'* ]] || bad "no line '$1'; exit $rc, output: ${out//$'\n'/ | }"; }
+says() { [[ $'\n'$out$'\n' == *$'\n'"opi-${app:-honeygain}: $1"$'\n'* ]] || bad "no line '$1'; exit $rc, output: ${out//$'\n'/ | }"; }
 says_like() {
 	local l
 	while IFS= read -r l; do [[ $l =~ ^opi-honeygain:\ $1$ ]] && return; done <<<"$out"
@@ -2147,6 +2161,540 @@ printf '%s\n' "$rm_probe" >"$dir/$id.probe"
 ) >"$outf" 2>&1
 [[ ! -s $world.exported ]] || bad "a child would inherit: $(<"$world.exported")"
 
+
+# --- 024 P3: one change machinery for two apps (specs/024-opi-packetstream, plan.md "Parameterised") --
+# A stand-in for packetstream.sh (P4): it sets the variables and redefines the hooks, nothing else.
+cat >"$dir/$id.app" <<'EOF'
+APP=packetstream
+STATE_DIR=/var/lib/packetstream-deploy
+CHANGE_MARK=/run/opi-packetstream.change
+CTR=packetstream
+CTR_PREV=packetstream-previous
+CTR_NEXT=packetstream-next
+UNIT=opi-packetstream
+OLD_SCRIPT=/usr/local/sbin/packetstream-dns-lock
+OLD_UNIT=packetstream-dns-lock.service
+OLD_CHAIN=PACKETSTREAM-DNS
+OLD_NET=${PS_OLD_NET-}
+OLD_BRIDGE=${PS_OLD_BRIDGE-}
+OLD_SUBNET=${PS_OLD_SUBNET-}
+PEER_STATE=/var/lib/honeygain-deploy/change/state
+settle_secs=60
+image_re='^docker\.io/sudtanj/packetstream:[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}@sha256:[0-9a-f]{64}$'
+LIMITS=1
+app_env() { cid=${OPI_IN_PACKETSTREAM_CID-} device=${OPI_IN_PACKETSTREAM_DEVICE-}; }
+read_inputs() {
+	[[ $image =~ $image_re ]] || { refuse 'input IMAGE'; return; }
+	version=${image%@*}
+	version=${version##*:}
+	[[ $mode != apply || -n $device ]] || device=$(io_hostname)
+}
+create_container() {
+	CID=$cid io_docker_create --name "$1" --label "opi-$APP.spec=$(spec_of)" --restart no --hostname "$2" \
+		--network "$EARN_NET" --dns "${EARN_DNS% *}" --dns "${EARN_DNS#* }" -e CID "$image"
+}
+args_match() { :; }
+is_old() { [[ $(io_ctr_netmode "$CTR") == "$OLD_NET" ]]; }
+app_preflight() { io_have ps-extra || refuse memory; }
+app_usage() { say 'usage peak-mib unknown'; }
+if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]] && [[ ${OPI_IN_APP-} == packetstream ]]; then
+	main "$@" </dev/null
+fi
+EOF
+hg_script=$script
+ps_script=$dir/$id.ps
+printf '%s\n' "$(<"$hg_script")" "$(<"$dir/$id.app")" >"$ps_script"
+hg_sd=$sd
+ps_sd=/var/lib/packetstream-deploy
+ps_img=docker.io/sudtanj/packetstream:2.5.2@sha256:${hex_a//a/5}
+ps_img_new=docker.io/sudtanj/packetstream:2.5.3@sha256:${hex_a//a/6}
+ps_cid=SentinelCid
+ps_old_name=packetstream-net ps_old_bridge=br-pstream ps_old_subnet="10"".213.53.40/29"
+ps_old_script=/usr/local/sbin/packetstream-dns-lock
+ps_old_unit=/etc/systemd/system/packetstream-dns-lock.service
+as_ps() {
+	script=$ps_script app=packetstream sd=$ps_sd
+	IN=([PACKETSTREAM_CID]=$ps_cid [PACKETSTREAM_DEVICE]=sentinel-base [IMAGE]=$ps_img)
+}
+as_hg() {
+	script=$hg_script app=honeygain sd=$hg_sd
+	inputs
+}
+ps_empty() { base_world; save; as_ps; }
+# what init-packetstream.sh of infrastructure-tools leaves behind
+ps_old() {
+	base_world
+	W+=([c.packetstream.state]=running [c.packetstream.id]=ps-old-id [c.packetstream.image]=packetstream/psclient:latest
+		[c.packetstream.restart]=unless-stopped [c.packetstream.net]=$ps_old_name [c.packetstream.nets]=$ps_old_name
+		[c.packetstream.dns]="$dns1 $dns_old" [c.packetstream.started]=t0
+		["net.$ps_old_name.subnet"]=$ps_old_subnet ["net.$ps_old_name.bridge"]=$ps_old_bridge
+		["net.$ps_old_name.ipv6"]=false ["net.$ps_old_name.icc"]=true
+		["f:$ps_old_script"]=old-lock-script ["f:$ps_old_unit"]=old-lock-unit
+		[enabled:packetstream-dns-lock.service]=1)
+	save
+	as_ps
+}
+hg_snapshot() { printf '%s|%s|%s' "$(get c.honeygain.id)" "$(get c.honeygain.state)" "$(get c.honeygain.image)"; }
+# no call that changes the device names the other app
+never_touches() { # APP
+	local l
+	while IFS= read -r l; do
+		[[ ! $l =~ $mutating || $l != *"$1"* ]] ||
+			{ bad "touched $1: ${l:0:140}"; return; }
+	done <<<"$calls"
+}
+
+t "the three scripts on one stdin run exactly one main"
+while IFS=' ' read -r sel want; do
+	t "OPI_IN_APP=$sel on bash -s with all three scripts"
+	if [[ $sel == unset ]]; then
+		got=$(PATH='' "$BASH" -s -- status <"$ps_script" 2>&1)
+	else
+		got=$(OPI_IN_APP=$sel PATH='' "$BASH" -s -- status <"$ps_script" 2>&1)
+	fi
+	lines=
+	while IFS= read -r l; do [[ $l != *': state '* ]] || lines+="${l%%:*} "; done <<<"$got"
+	[[ $lines == "${want:+$want }" ]] || bad "state lines from '$lines', want '$want'"
+done <<'EOF'
+unset opi-honeygain
+honeygain opi-honeygain
+packetstream opi-packetstream
+other
+EOF
+
+for v in evil '' '../honeygain' 'honeygain packetstream' Honeygain; do
+	for m in status apply rollback supervise; do
+		t "main refuses APP='$v' in $m"
+		empty_pi
+		: >"$log"
+		got=$( (
+			export WORLD=$world LOG=$log SCRIPT=$script STUBS=$stubs PASSWORD_SENTINEL=$password EMAIL_SENTINEL=$email
+			export OPI_IN_HONEYGAIN_EMAIL=$email OPI_IN_HONEYGAIN_PASSWORD=$password OPI_IN_IMAGE=$img
+			MODE=$m PATH='' "$BASH" -c 'source "$1"; source "$2"; APP=$3; main "$4" </dev/null' _ "$script" "$stubs" "$v" "$m"
+		) 2>&1)
+		rc=$?
+		calls=$(<"$log")
+		[[ $rc != 0 && $rc != 99 && -z $got ]] || bad "exit $rc, output: ${got//$'\n'/ | }"
+		[[ -z $calls ]] || bad "called the device: ${calls:0:140}"
+	done
+done
+
+for probe in 'main apply' 'had=none; restore_setup' 'had=none old_id= enabled=0; kept=1; unarm'; do
+	t "an empty STATE_DIR removes nothing ($probe)"
+	empty_pi
+	: >"$log"
+	(
+		export WORLD=$world LOG=$log SCRIPT=$script STUBS=$stubs PASSWORD_SENTINEL=$password EMAIL_SENTINEL=$email
+		export OPI_IN_HONEYGAIN_EMAIL=$email OPI_IN_HONEYGAIN_PASSWORD=$password OPI_IN_IMAGE=$img
+		MODE=apply PATH='' "$BASH" -c 'source "$1"; source "$2"; STATE_DIR=; mode=apply; eval "$3" </dev/null' _ "$script" "$stubs" "$probe"
+	) >/dev/null 2>&1
+	calls=$(<"$log")
+	for l in '|/change' '|/run.sh' '|/mode' '|/container.id' '|/health'; do
+		[[ $(grep_calls 'io_rm|') != *"$l"* ]] || bad "io_rm of a path built from an empty STATE_DIR: $(grep_calls 'io_rm|')"
+	done
+done
+
+# --- the shared network knows both apps ---------------------------------------------------------------
+t "earn-net.sh names both apps and both old networks, and lists its variables"
+got=$(PATH='' "$BASH" -c 'source "$1"; printf "%s\n" "${EARN_APPS[*]}" \
+	"${HG_OLD_NET-}|${HG_OLD_BRIDGE-}|${HG_OLD_SUBNET-}" "${PS_OLD_NET-}|${PS_OLD_BRIDGE-}|${PS_OLD_SUBNET-}" \
+	" ${EARN_VARS[*]-} "' _ "$earn" 2>&1)
+mapfile -t e <<<"$got"
+[[ " ${e[0]-} " == *' honeygain '* && " ${e[0]-} " == *' packetstream '* ]] || bad "EARN_APPS: ${e[0]-}"
+[[ ${e[1]-} == "$old_name|$old_bridge|$old_subnet" ]] || bad "HG_OLD_* differ"
+[[ ${e[2]-} == "$ps_old_name|$ps_old_bridge|$ps_old_subnet" ]] || bad "PS_OLD_* differ"
+while IFS= read -r l; do
+	[[ ! $l =~ ^([A-Z][A-Z0-9_]*)= || ${BASH_REMATCH[1]} == EARN_VARS ]] ||
+		[[ ${e[3]-} == *" ${BASH_REMATCH[1]} "* ]] || bad "EARN_VARS lacks ${BASH_REMATCH[1]}"
+done <"$earn"
+t "both apps write the same ruleset, with the extra bridge"
+a=$(PATH='' "$BASH" -c 'source "$1"; earn_ruleset' _ "$hg_script" 2>&1)
+b=$(PATH='' "$BASH" -c 'source "$1"; earn_ruleset' _ "$ps_script" 2>&1)
+[[ $a == "$b" ]] || bad "the ruleset depends on the app"
+[[ $a == *"elements = { "*"\"br-pstream\""*" }"* ]] || bad "br-pstream is not in the bridge set"
+for v in br-earn br-honeygain br-pstream; do
+	[[ $a =~ iifname\ \"$v\"\ oifname\ \"$v\"\ drop ]] || bad "no drop between containers on $v"
+done
+for v in packetstream packetstream-next packetstream-previous; do
+	t "a well shaped $v on $net_name does not stop Honeygain"
+	deployed
+	load
+	W[c.$v.state]=exited W[c.$v.nets]=$net_name W[c.$v.net]=$net_name W[c.$v.dns]="$dns1 $dns2" W[c.$v.restart]=no
+	save
+	supervise
+	[[ $rc == 99 && $(count_running) == 1 ]] || bad "exit $rc: the other app tripped the member check"
+done
+t "a Honeygain rollback keeps the lock while a PacketStream container exists off $net_name"
+ps_old
+as_hg
+apply
+change
+rollback
+is_state rolled-back
+lock_kept
+
+# --- the lock rule of restore_files (AC-048) --------------------------------------------------------
+t "a rollback keeps an installed lock that loads, not the saved one"
+empty_pi
+deploy "$img"
+IN[IMAGE]=$img_new
+apply
+change
+put "f:$earn_dir/lock.nft" "$(file "$earn_dir/lock.nft")"$'\n# newer-nft'
+put "f:$earn_dir/lock.sh" "$(file "$earn_dir/lock.sh")"$'\n# newer-sh'
+tick 301
+is_state rolled-back
+[[ $(file "$earn_dir/lock.nft") == *'# newer-nft'* ]] || bad "the saved lock.nft was put over a loading one"
+[[ $(file "$earn_dir/lock.sh") == *'# newer-sh'* ]] || bad "the saved lock.sh was put over a loading one"
+[[ $(count_running) == 1 ]] || bad "$(count_running) running"
+for v in nft sh; do
+	t "a rollback restores the saved lock over a lock.$v that does not load"
+	empty_pi
+	deploy "$img"
+	before=$(file "$earn_dir/lock.$v")
+	IN[IMAGE]=$img_new
+	apply
+	change
+	if [[ $v == nft ]]; then put "f:$earn_dir/lock.nft" sentinel-broken; else put "f:$earn_dir/lock.sh" 'exit 1'; fi
+	tick 301
+	is_state rolled-back
+	[[ $(file "$earn_dir/lock.$v") == "$before" ]] || bad "lock.$v was not restored"
+done
+for v in lock.sh lock.nft; do
+	t "a rollback never deletes $v, although none was saved"
+	empty_pi
+	deploy "$img"
+	drop "f:$earn_dir/$v"
+	apply
+	change
+	rollback
+	is_state rolled-back
+	[[ -v W[f:$earn_dir/$v] ]] || bad "$v was deleted"
+done
+
+# --- the live Honeygain deployment takes the new scripts without a new container ---------------------
+t "a deployment with the lock and run.sh of the previous script is a repair"
+empty_pi
+deploy "$img"
+before=$(get c.honeygain.id)
+[[ $(get c.honeygain.spec) == "$img|1" ]] || bad "the spec label changed: $(get c.honeygain.spec)"
+r=$(file "$earn_dir/lock.nft")
+r=${r//', "br-pstream"'/}
+put "f:$earn_dir/lock.nft" "$r"
+put "f:$sd/run.sh" previous-run-sh
+check
+says 'change repair'
+no_writes
+apply
+says 'change repair'
+change
+confirm
+exits 0
+[[ $(get c.honeygain.id) == "$before" && $calls != *io_docker_create* ]] || bad "the container was replaced"
+[[ $(file "$earn_dir/lock.nft") == *br-pstream* ]] || bad "the new lock was not installed"
+
+# --- one change at a time, across both apps (AC-029) --------------------------------------------------
+for v in changing awaiting-confirm; do
+	t "a pending PacketStream change ($v) makes Honeygain busy"
+	all=""
+	old_pi
+	put "f:$ps_sd/change/state" "$v"
+	apply
+	exits 13
+	no_writes
+	no_leak
+done
+for v in confirmed rolled-back rollback-failed; do
+	t "a finished PacketStream change ($v) does not block"
+	old_pi
+	put "f:$ps_sd/change/state" "$v"
+	apply
+	exits 0
+done
+t "a pending PacketStream change does not stop a Honeygain confirm"
+old_pi
+apply
+change
+put "f:$ps_sd/change/state" changing
+confirm
+exits 0
+for v in changing awaiting-confirm; do
+	t "a pending Honeygain change ($v) makes PacketStream busy"
+	as_hg
+	empty_pi
+	apply
+	[[ $v == changing ]] || change
+	as_ps
+	apply
+	exits 13
+	no_writes
+	t "a pending Tailscale change ($v) makes PacketStream busy"
+	ps_empty
+	put "f:$ts_state" "$v"
+	apply
+	exits 13
+	no_writes
+done
+as_hg
+
+# --- PacketStream through the same machinery, beside Honeygain (AC-034) ------------------------------
+t "PacketStream install and confirm leave a running Honeygain alone"
+empty_pi
+deploy "$img"
+snap=$(hg_snapshot)
+as_ps
+apply
+exits 0
+says 'change install'
+never_touches honeygain
+change
+exits 0
+is_state awaiting-confirm
+never_touches honeygain
+((${W[slept]:-0} >= 60)) || bad "settle window ${W[slept]:-0} s"
+[[ $calls == *'io_sleep|60'* ]] || bad "PacketStream settles for settle_secs: $(grep_calls io_sleep)"
+confirm
+exits 0
+is_state confirmed
+never_touches honeygain
+[[ $(get c.packetstream.spec) == "$ps_img|1" && $(get c.packetstream.state) == running ]] || bad "no PacketStream container"
+apply
+says 'change none'
+check
+says 'change none'
+says 'usage peak-mib unknown'
+for k in "${!W[@]}"; do
+	[[ $k != f:*packetstream* ]] || { v=$(fdata "${k#f:}"); [[ ${v,,} != *honeygain-deploy/change/run* && $v != *"$ps_cid"* ]] || bad "${k#f:} holds the CID or a Honeygain path"; }
+	[[ $k != f:/etc/systemd/system/opi-packetstream* ]] || { v=$(fdata "${k#f:}"); [[ ${v,,} != *honeygain* ]] || bad "${k#f:} names Honeygain"; }
+done
+[[ $(hg_snapshot) == "$snap" ]] || bad "Honeygain changed: $(hg_snapshot)"
+as_hg
+check
+says 'change none'
+says 'health running restarts 0 oom no lock present'
+t "app_preflight refuses at the end of preflight"
+ps_empty
+put missing:ps-extra 1
+check
+exits 10
+says 'preflight fail memory'
+apply
+exits 10
+no_writes
+as_hg
+t "Honeygain still settles for 20 s"
+empty_pi
+apply
+change
+[[ $calls == *'io_sleep|20'* ]] || bad "got: $(grep_calls io_sleep)"
+for end in failing missed; do
+	t "a PacketStream first install that ends $end leaves Honeygain, its network and the lock"
+	empty_pi
+	deploy "$img"
+	snap=$(hg_snapshot)
+	as_ps
+	[[ $end == missed ]] || put "badimg:$ps_img" exit
+	apply
+	change
+	never_touches honeygain
+	[[ $end == failing ]] || tick 301
+	is_state rolled-back
+	never_touches honeygain
+	[[ -z $(get c.packetstream.state)$(get c.packetstream-next.state) ]] || bad "a PacketStream container is left"
+	[[ $(hg_snapshot) == "$snap" && -n $(get "net.$net_name.subnet") ]] || bad "Honeygain or its network changed"
+	lock_kept
+	as_hg
+done
+t "a PacketStream takeover rollback returns to packetstream-net"
+ps_old
+apply
+says 'change takeover'
+change
+tick 301
+is_state rolled-back
+[[ $(get c.packetstream.id) == ps-old-id && $(get c.packetstream.state) == running &&
+	$(get c.packetstream.restart) == no && $(get c.packetstream.net) == "$ps_old_name" ]] ||
+	bad "the old PacketStream container is not back"
+[[ $(file "$ps_sd/mode") == "restored $dns1 $dns_old"* ]] || bad "mode is '$(file "$ps_sd/mode")'"
+[[ -n $(get active:opi-packetstream.service) ]] || bad "not supervised"
+t "a PacketStream takeover retires its own old network, unit and chain only"
+ps_old
+put "f:$old_script" honeygain-old-script
+apply
+change
+confirm
+exits 0
+is_state confirmed
+load
+[[ ! -v W[f:$ps_old_script] && ! -v W[f:$ps_old_unit] && -z ${W[net.$ps_old_name.subnet]-} ]] ||
+	bad "the old PacketStream deployment is left"
+[[ -v W[f:$old_script] ]] || bad "Honeygain's old lock script was removed"
+[[ $calls == *"|-s|$ps_old_subnet|-j|PACKETSTREAM-DNS"* && $calls != *HONEYGAIN-DNS* ]] ||
+	bad "chain: $(grep_calls io_iptables)"
+as_hg
+t "a Honeygain change beside PacketStream leaves it alone"
+ps_empty
+apply
+change
+confirm
+snap=$(get c.packetstream.id)
+as_hg
+apply
+never_touches packetstream
+change
+never_touches packetstream
+confirm
+never_touches packetstream
+IN[IMAGE]=$img_new
+apply
+change
+tick 301
+never_touches packetstream
+[[ $(get c.packetstream.id) == "$snap" && $(get c.packetstream.state) == running ]] || bad "PacketStream changed"
+
+# --- image pruning is by repository, with the real io_images -----------------------------------------
+for pair in "$hg_script honeygain" "$ps_script packetstream"; do
+	read -r s want <<<"$pair"
+	t "io_images of $want lists sudtanj/$want only"
+	got=$(PATH='' "$BASH" -c 'source "$1"; timeout() { printf "%s\n" "sudtanj/honeygain 0.9.0 sha256:aa" \
+		"sudtanj/packetstream 2.5.2 sha256:bb" "packetstream/psclient latest sha256:cc" "sudtanj/tailscale 1.0.0 sha256:dd"; }
+		io_images' _ "$s" 2>&1)
+	d=aa
+	[[ $want == honeygain ]] || d=bb
+	[[ $got == "docker.io/sudtanj/$want@sha256:$d" ]] || bad "got: ${got//$'\n'/ | }"
+done
+
+# --- run.sh as a unit starts it: empty environment, nounset ------------------------------------------
+# unit_by_runsh ARGS...: the installed run.sh without its call of main, the fake device, then main ARGS
+unit_by_runsh() {
+	local r
+	r=$(file "$sd/change/run.sh")
+	printf '%s\n' "${r%main \"\$@\"*}" >"$dir/$id.runsh"
+	: >"$log"
+	: >"$world.units"
+	(
+		exec -c "$BASH" --noprofile --norc -c 'PATH=; WORLD=$3 LOG=$4 SCRIPT=$5 STUBS=$2 PASSWORD_SENTINEL=$6 EMAIL_SENTINEL=$7 MODE=$8
+			export WORLD LOG SCRIPT STUBS PASSWORD_SENTINEL EMAIL_SENTINEL MODE
+			source "$1"; source "$2"; shift 7; set -u; main "$@" </dev/null' \
+			_ "$dir/$id.runsh" "$stubs" "$world" "$log" "$script" "$password" "$email" "$@"
+	) >"$outf" 2>&1
+	rc=$?
+	out=$(<"$outf")
+	calls=$(<"$log")
+	load
+	check_invariants "$1" "$out"
+}
+for who in hg ps; do
+	for m in change rollback 'rollback boot' supervise; do
+		t "$who: run.sh $m with an empty environment and set -u"
+		if [[ $who == hg ]]; then old_pi; else ps_old; fi
+		apply
+		exits 0
+		case $m in
+		change)
+			unit_by_runsh change
+			exits 0
+			is_state awaiting-confirm
+			;;
+		supervise)
+			change
+			confirm
+			put ticks 0
+			put max_ticks 1
+			unit_by_runsh supervise
+			exits 99
+			drop max_ticks
+			;;
+		*)
+			change
+			unit_by_runsh $m
+			exits 11
+			is_state rolled-back
+			;;
+		esac
+	done
+done
+as_hg
+
+# --- 023 follow-up L1: arming that fails during a takeover puts everything back ----------------------
+for knob in opi-honeygain-rollback.timer opi-honeygain-boot.service opi-earn-lock.service; do
+	t "takeover: arming fails at $knob and nothing new stays"
+	all=""
+	old_pi
+	put "nounit:$knob" 1
+	apply
+	exits 11
+	is_state rolled-back
+	load
+	[[ ! -v W[f:$u.service] && ! -v W[f:$sd/run.sh] ]] || bad "the new unit or run.sh stays"
+	[[ -z ${W[enabled:opi-earn-lock.service]-} ]] || bad "opi-earn-lock.service stays enabled"
+	[[ -z ${W[enabled:opi-honeygain.service]-}${W[enabled:opi-honeygain-boot.service]-} ]] || bad "a unit stays enabled"
+	[[ $(get c.honeygain.id) == old-container-id && $(get c.honeygain.state) == running &&
+		$(get c.honeygain.restart) == unless-stopped ]] || bad "the old container changed"
+	[[ $(file "$old_script") == old-lock-script && -n ${W[enabled:honeygain-dns-lock.service]-} ]] ||
+		bad "the old lock changed"
+	no_leak
+done
+t "takeover: arming fails and the files saved before it go back"
+old_pi
+put "f:$sd/run.sh" earlier-run-sh
+put "f:$u.service" earlier-unit
+put nounit:opi-honeygain-rollback.timer 1
+apply
+exits 11
+[[ $(file "$sd/run.sh") == earlier-run-sh && $(file "$u.service") == earlier-unit ]] || bad "the saved copies did not go back"
+t "takeover: failed arming keeps the lock unit that PacketStream uses"
+old_pi
+load
+W[c.packetstream.state]=running W[c.packetstream.nets]=$net_name W[c.packetstream.net]=$net_name
+W[c.packetstream.dns]="$dns1 $dns2" W[c.packetstream.restart]=no
+W["net.$net_name.subnet"]=$net_cidr W["net.$net_name.bridge"]=$net_bridge W["net.$net_name.ipv6"]=false
+W["net.$net_name.icc"]=false W[enabled:opi-earn-lock.service]=1
+save
+put nounit:opi-honeygain-rollback.timer 1
+apply
+exits 11
+load
+[[ -n ${W[enabled:opi-earn-lock.service]-} && -v W[f:$earn_dir/lock.sh] ]] || bad "PacketStream lost its lock at boot"
+
+# --- 023 follow-up L2: an uplink that changes between the lock load and the supervisor --------------
+for up in 'end0 wwan0' wwan0; do
+	t "uplinks become '$up' after the lock loaded, before supervise"
+	deployed
+	lock_unit
+	put uplinks "$up"
+	supervise
+	[[ $(get table) == *'uplinks { "wwan0" }'* ]] || bad "the new uplink is not in the table"
+	[[ $up == *end0* || $(get table) != *'uplinks { "end0" }'* ]] || bad "the old uplink stays in the table"
+	[[ $rc == 99 && $(count_running) == 1 ]] || bad "exit $rc, $(count_running) running"
+done
+
+# --- 023 follow-up L4: the bridge-nf sysctls are part of the lock ------------------------------------
+t "supervise stops the container when the bridge-nf sysctls go off"
+all=""
+deployed
+put ev:3 brnf
+supervise
+[[ $(count_running) == 0 && $rc != 0 && $rc != 99 ]] || bad "exit $rc, $(count_running) running"
+[[ $calls == *'io_ctr_stop|honeygain|1'* ]] || bad "without the lock there is no wind down: $(grep_calls io_ctr_stop)"
+no_leak
+t "supervise does not start a container while the bridge-nf sysctls are off"
+deployed
+put c.honeygain.state exited
+put brnf_off 1
+supervise
+[[ $(count_running) == 0 && $calls != *'io_ctr_start|'* ]] || bad "started without bridge filtering"
+t "the real io_br_netfilter live reads both sysctls and loads nothing"
+want=0
+for v in iptables ip6tables; do
+	x=
+	{ read -r x <"/proc/sys/net/bridge/bridge-nf-call-$v"; } 2>/dev/null
+	[[ $x == 1 ]] || want=1
+done
+got=$(PATH='' "$BASH" -c 'source "$1"; timeout() { echo ran; }; io_br_netfilter live; echo $?' _ "$hg_script" 2>&1)
+[[ $got == "$want" ]] || bad "got '${got//$'\n'/ | }', want '$want'"
+f=$(PATH='' "$BASH" -c 'source "$1"; declare -f io_br_netfilter' _ "$hg_script" 2>&1)
+[[ $f == *live* && $f == *ip6tables* ]] || bad "io_br_netfilter has no live check of both sysctls"
 
 # --- the job blocks of .github/workflows/opi-honeygain.yml (023 S4; AC-011, 028, 030, 031, 034) -----------
 # The golden copy's run: blocks run as the job runs them: an empty PATH, only the keys DILU_KEYS lists (the OAuth
