@@ -85,6 +85,11 @@ rec() {
 	base_rec "$@"
 	# the CID is in one command's environment and in no other
 	[[ $1 == io_docker_create || ! -v CID ]] || [[ ${CID@a} != *x* ]] || printf 'CIDENV|%s\n' "$1" >>"$LOG"
+	# nor may it be inherited under the name it arrived with, or as the script's own variable
+	local v
+	for v in OPI_IN_PACKETSTREAM_CID cid; do
+		[[ ! -v $v || ${!v@a} != *x* ]] || printf 'CIDENV|%s|%s\n' "$1" "$v" >>"$LOG"
+	done
 }
 eval "base_$(declare -f io_docker_create)"
 io_docker_create() {
@@ -146,6 +151,7 @@ grammar+="|change (none|install|takeover|replace|repair)|note credentials-not-co
 grammar+="|version (deployed|target) ($num|unknown)"
 grammar+="|usage (none|memory-mib [0-9]{1,5} cpu-percent (unknown|[0-9]{1,3}\.[0-9]{2} over-seconds [0-9]{1,8})|peak-mib ([0-9]{1,5}|unknown))"
 grammar+="|health (running|stopped|unknown) restarts ([0-9]{1,6}|unknown) oom (yes|no|unknown) lock (present|missing|unknown)"
+grammar+="|(settle|start) exit ([0-9]{1,3}|unknown) oom (yes|no|unknown)"
 grammar+="|state (idle|changing|awaiting-confirm|confirmed|rolled-back|rollback-failed)( change [0-9a-f]{16})?"
 grammar+="|warn (settle-failed|lock-repaired|cleanup-incomplete|tailscale-pending|config-mismatch|watchtower-present))\$"
 mutating='^(io_(write|br_netfilter\|load|earn_lock\|load|mkdir|rm|mv|cp|pull|rmi|docker_create|ctr_(stop|start|rm|rename|restart_set)|net_(create|rm)|nft_(load|delete)|iptables|old_lock)(\||$)|io_systemctl\|([^|]*\|)*(enable|disable|start|stop|restart|reload|daemon-reload)(\||$))'
@@ -575,8 +581,10 @@ ps_empty
 other sentinel-other sentinel/app:1
 put imgfail sentinel-other
 refused docker
-for v in watchtower=containrrr/watchtower:1.7.1; do
-	t "Watchtower gets a warning and is left alone"
+# by its name, by its image under another name, and from another registry with a digest
+for v in watchtower=containrrr/watchtower:1.7.1 watchtower=sentinel/updater:1 \
+	sentinel-other=ghcr.io/containrrr/watchtower sentinel-other="docker.io/containrrr/watchtower:latest@sha256:$hex_a"; do
+	t "Watchtower (${v%%=*}, ${v#*=}) gets a warning and is left alone"
 	all=""
 	ps_empty
 	other "${v%=*}" "${v#*=}"
@@ -585,8 +593,8 @@ for v in watchtower=containrrr/watchtower:1.7.1; do
 	says 'warn watchtower-present'
 	says 'preflight pass'
 	deploy "$img"
-	[[ $(get c.watchtower.state) == running ]] || bad "watchtower was touched"
-	[[ $(grep_calls 'io_ctr_stop') != *watchtower* ]] || bad "watchtower was stopped"
+	[[ $(get "c.${v%%=*}.state") == running ]] || bad "watchtower was touched"
+	[[ $(grep_calls 'io_ctr_stop') != *"|${v%%=*}"* ]] || bad "watchtower was stopped"
 	no_leak
 done
 
@@ -805,6 +813,10 @@ for v in apply change; do
 done
 tick 301
 is_state rolled-back
+while IFS= read -r l; do
+	[[ ! $l =~ $mutating || $l != *honeygain* ]] || bad "the rollback touched Honeygain: ${l:0:140}"
+done <<<"$calls"
+[[ $calls == *io_ctr_* ]] || bad "the rollback made no container call, so the check saw nothing"
 [[ $(hg_snapshot) == "$snap" && -n $(get "net.$net_name.subnet") && -n $(get table) ]] || bad "Honeygain changed"
 script=$hg_script
 IN=([IMAGE]=$hg_image)
@@ -847,6 +859,66 @@ while ((n < 60)); do
 done
 t "takeover: the sweep has a sane number of steps"
 ((n > 2 && n < 60)) || bad "$n"
+
+# --- a step of apply or of the rollback fails, or the power goes (AC-024, AC-028) ---------------------
+# Each ends rolled-back with the previous container, or rollback-failed with none running. An apply that
+# stopped before it wrote a record leaves the previous container as it was.
+sweep() { # PI HOW PHASE
+	local n=0 before
+	world=$dir/$id.world.$1.$2.$3 log=$dir/$id.log.$1.$2.$3 outf=$dir/$id.out.$1.$2.$3
+	WORLD=$world LOG=$log
+	: >"$log"
+	while ((n < 80)); do
+		((n++))
+		t "$1: step $n of $3, $2"
+		if [[ $1 == ps_old ]]; then
+			ps_old
+		else
+			ps_empty
+			deploy "$img"
+			IN[IMAGE]=$img_new
+		fi
+		before=$(get c.packetstream.id)
+		if [[ $3 == apply ]]; then
+			FAIL_MODE=apply FAIL_AT=$n FAIL_HOW=$2
+			put steps 0
+			apply
+		else
+			apply
+			change
+			FAIL_MODE=rollback FAIL_AT=$n FAIL_HOW=$2
+			rollback
+		fi
+		unset FAIL_AT FAIL_HOW FAIL_MODE
+		((${W[steps]:-0} >= n)) || break
+		[[ $2 != die ]] || boot
+		tick 301
+		case $(state) in
+		rollback-failed) [[ $(count_running) == 0 ]] || bad "rollback-failed with $(count_running) running" ;;
+		'' | confirmed | rolled-back)
+			[[ $1 == ps_old || $(get c.packetstream.image) == "$img" ]] || bad "runs $(get c.packetstream.image)"
+			[[ $(get c.packetstream.id) == "$before" && $(count_running) == 1 ]] ||
+				bad "state '$(state)': the previous container does not run alone ($(count_running) running)"
+			[[ -z $(get c.packetstream-next.state)$(get c.packetstream-previous.state) ]] || bad "a second container is left"
+			;;
+		*) bad "halfway: state '$(state)', $(count_running) running" ;;
+		esac
+		no_cid_on_disk
+	done
+	t "$1: $3 has a sane number of steps ($2)"
+	((n > 2 && n < 80)) || bad "$n"
+	exit "$fail"
+}
+pids=()
+for combo in apply:die rollback:die rollback:skip; do
+	for pi in ps_old ps_replace; do
+		sweep "$pi" "${combo#*:}" "${combo%:*}" &
+		pids+=($!)
+	done
+done
+for p in "${pids[@]}"; do wait "$p" || fail=1; done
+world=$dir/$id.world log=$dir/$id.log outf=$dir/$id.out
+WORLD=$world LOG=$log
 
 # --- run.sh as a unit starts it: empty environment, nounset ------------------------------------------
 # unit_by_runsh ARGS...: the installed run.sh without its call of main, the fake device, then main ARGS
@@ -1147,7 +1219,7 @@ t "job: the PacketStream lines pass the log filter, and others do not"
 jreset
 want=('preflight fail memory' 'preflight fail installer' 'preflight fail legacy-psclient' 'preflight fail legacy-conflict'
 	'preflight fail lock-outdated' 'preflight fail input PACKETSTREAM_CID' 'preflight fail input PACKETSTREAM_DEVICE'
-	'warn watchtower-present' 'usage peak-mib 5' 'usage peak-mib unknown')
+	'warn watchtower-present' 'usage peak-mib 5' 'usage peak-mib unknown' 'settle exit 1 oom no' 'start exit unknown oom unknown')
 F_out_check=
 for v in "${want[@]}"; do F_out_check+="opi-packetstream: $v"$'\n'; done
 F_out_check+="opi-packetstream: usage peak-mib sentinel"$'\nopi-packetstream: sentinel-junk\n'"$jip"$'\nopi-honeygain: preflight pass\n::add-mask::sentinel'

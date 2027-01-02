@@ -267,6 +267,8 @@ ip netns exec wan dnsmasq "${dns_args[@]}" --pid-file="$work/dns.pid"
 
 sysctl -qw "net.ipv6.conf.$net_bridge.disable_ipv6=0"
 systemctl stop opi-packetstream
+# its supervisor stops Honeygain when it sees the table gone, as the probe below deletes it
+systemctl stop opi-honeygain
 docker rename packetstream ps-held
 docker run -d --name packetstream --network "$net_name" --dns "$dns1" --dns "$dns2" \
 	--sysctl net.ipv6.conf.all.disable_ipv6=0 "$busybox" sleep 600 >/dev/null
@@ -304,6 +306,10 @@ for row in "${allowed[@]}"; do
 done
 docker rm -f packetstream >/dev/null
 docker rename ps-held packetstream
+systemctl start opi-honeygain
+retry 20 eval '[[ $(inspect honeygain "{{.State.Running}}") == true ]]' || fail "Honeygain did not start again"
+# from here on a new id or start time means that a PacketStream change touched it
+hg_before=$(inspect honeygain '{{.Id}} {{.State.StartedAt}}')
 
 echo "== two supervisors reload the lock at once"
 flock /run/opi-earn.load.lock sleep 8 &
