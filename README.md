@@ -482,6 +482,9 @@ shares its concurrency group with the other Pi workflows.
 4. Turn off router WAN administration and NAT hairpin, and review your port forwards.
 5. Have console or LAN access to the Pi ready.
 
+**After a change to `scripts/opi/`.** Run `apply` once after merging the shared earn-app code (specs/024). `check`
+reports `repair` or `replace` until you do, because the lock and the `run.sh` on the Pi are older than the scripts.
+
 **After a run.** Run `check` 10 minutes, one day and seven days after the first `apply`, and again after each later
 `apply`. Read the `health` line and open the Honeygain dashboard: the first `apply` should show one new active
 device within 30 minutes. No job logs in to Honeygain, so the dashboard is your only proof that a new version

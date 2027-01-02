@@ -1,5 +1,7 @@
 #!/usr/bin/bash
 # Deploys Honeygain on the Orange Pi and reverts itself unless confirmed (specs/023-opi-honeygain, step S3).
+# packetstream.sh is sent after this file and runs the same machinery: it sets the variables below and redefines the
+# hooks (specs/024-opi-packetstream, "Parameterised").
 # The CI job sends earn-net.sh, which holds the shared network and its lock, and then this file over SSH on
 # stdin of bash -s.
 #   bash -s -- check|apply|status
@@ -7,6 +9,7 @@
 # Values arrive as OPI_IN_* variables. The CI log is public: only say() prints. Every device command is an io_*
 # function, which the tests replace. The units run a generated run.sh with "change", "rollback" or "supervise".
 
+APP=honeygain
 STATE_DIR=/var/lib/honeygain-deploy
 # shared with tailscale.sh: one change on the device at a time
 LOCK_FILE=/run/opi-tailscale.lock
@@ -18,10 +21,18 @@ CTR_NEXT=honeygain-next
 UNIT=opi-honeygain
 OLD_SCRIPT=/usr/local/sbin/honeygain-dns-lock
 OLD_UNIT=honeygain-dns-lock.service
+OLD_CHAIN=HONEYGAIN-DNS
+OLD_NET=$HG_OLD_NET
+OLD_BRIDGE=$HG_OLD_BRIDGE
+OLD_SUBNET=$HG_OLD_SUBNET
+# the other app's change record: one change at a time
+PEER_STATE=/var/lib/packetstream-deploy/change/state
 image_re='^docker\.io/sudtanj/honeygain:[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}@sha256:[0-9a-f]{64}$'
 # raise when the fixed flags of create_container change, so that apply replaces the container
 LIMITS=1
 confirm_secs=300
+# how long a new container must stay up before it can be confirmed
+settle_secs=20
 
 # --- device commands ----------------------------------------------------------------------------------------
 io_arch() { uname -m; }
@@ -57,11 +68,11 @@ io_image_version() {
 io_images() {
 	local repo tag digest
 	while read -r repo tag digest; do
-		[[ $repo == *sudtanj/honeygain ]] || continue
+		[[ $repo == *sudtanj/"$APP" ]] || continue
 		if [[ $digest == sha256:* ]]; then
-			printf 'docker.io/sudtanj/honeygain@%s\n' "$digest"
+			printf 'docker.io/sudtanj/%s@%s\n' "$APP" "$digest"
 		else
-			printf 'docker.io/sudtanj/honeygain:%s\n' "$tag"
+			printf 'docker.io/sudtanj/%s:%s\n' "$APP" "$tag"
 		fi
 	done < <(timeout 30 docker images --digests --format '{{.Repository}} {{.Tag}} {{.Digest}}' 2>/dev/null)
 }
@@ -149,7 +160,7 @@ io_cp() { cp -p -- "$1" "$2" 2>/dev/null; }
 io_sync() { sync; }
 
 # --- output and the change record ------------------------------------------------------------------------------
-say() { printf 'opi-honeygain: %s\n' "$1" >&3; }
+say() { printf 'opi-%s: %s\n' "$APP" "$1" >&3; }
 # warn CODE: also kept with the change, because nothing reads the journal of the unit that runs it
 warn() {
 	say "warn $1"
@@ -198,6 +209,12 @@ load_record() { eval "$(record "$1")"; }
 
 # --- inputs, preflight and what apply would do -----------------------------------------------------------------
 device_ok() { [[ $1 =~ ^[A-Za-z0-9._-]{1,56}$ ]]; }
+app_env() {
+	email=${OPI_IN_HONEYGAIN_EMAIL-} password=${OPI_IN_HONEYGAIN_PASSWORD-} device=${OPI_IN_HONEYGAIN_DEVICE-}
+}
+# what another app adds at the end of preflight and of the usage lines
+app_preflight() { :; }
+app_usage() { :; }
 # check gets no account values
 read_inputs() {
 	if [[ $mode == apply ]]; then
@@ -248,7 +265,8 @@ preflight() {
 	[[ $(current_state) != rollback-failed ]] || { refuse rollback-failed; return; }
 	networks_ok || { refuse network; return; }
 	# apply pulls instead
-	[[ $mode != check ]] || io_manifest "$image" || refuse image
+	[[ $mode != check ]] || io_manifest "$image" || { refuse image; return; }
+	app_preflight
 }
 
 spec_of() { printf '%s|%s' "$image" "$LIMITS"; }
@@ -274,7 +292,7 @@ classify() {
 		echo install
 	elif is_old; then
 		echo takeover
-	elif [[ $(io_ctr_label "$CTR" opi-honeygain.spec) != "$(spec_of)" || $(io_ctr_restart "$CTR") != no ]] ||
+	elif [[ $(io_ctr_label "$CTR" "opi-$APP.spec") != "$(spec_of)" || $(io_ctr_restart "$CTR") != no ]] ||
 		! earn_member_ok "$CTR" || { [[ $mode == apply ]] && ! args_match; }; then
 		echo replace
 	elif installed; then
@@ -305,6 +323,7 @@ say_usage() {
 	else
 		say "usage memory-mib $((mem / 1048576)) cpu-percent unknown"
 	fi
+	app_usage
 }
 # health record: "RESTARTS yes|no", written by the supervisor and reset at each change
 say_health() {
@@ -338,7 +357,7 @@ say_health() {
 # create_container NAME DEVICE: none of these flags is configurable; raise LIMITS when one changes
 create_container() {
 	io_docker_create --name "$1" \
-		--label "opi-honeygain.spec=$(spec_of)" \
+		--label "opi-$APP.spec=$(spec_of)" \
 		--restart no \
 		--hostname "$2" \
 		--network "$EARN_NET" \
@@ -356,14 +375,13 @@ create_container() {
 run_script() {
 	printf '#!/bin/bash\n'
 	declare -p STATE_DIR LOCK_FILE CHANGE_MARK CTR CTR_PREV CTR_NEXT UNIT OLD_SCRIPT OLD_UNIT confirm_secs \
-		EARN_DIR EARN_LIST UNIT_DIR EARN_NET EARN_BRIDGE EARN_SUBNET OLD_NET OLD_BRIDGE OLD_SUBNET EARN_DNS EARN_APPS \
-		EARN_PRIVATE EARN_DOH saved
+		APP OLD_CHAIN OLD_NET OLD_BRIDGE OLD_SUBNET PEER_STATE settle_secs EARN_VARS "${EARN_VARS[@]}" saved
 	declare -f
 	printf 'main "$@" </dev/null\n'
 }
 unit_text() {
 	printf '%s\n' "[Unit]
-Description=Run and watch Honeygain
+Description=Run and watch ${APP^}
 After=docker.service opi-earn-lock.service $UNIT-boot.service nftables.service
 Requires=docker.service
 PartOf=docker.service
@@ -387,7 +405,7 @@ write_units() {
 	local run="/bin/bash $STATE_DIR/change/run.sh" u=$UNIT_DIR/$UNIT
 	put_file "$u.service" 644 "$(unit_text)" &&
 		put_file "$u-change.service" 644 "[Unit]
-Description=Apply the pending Honeygain change
+Description=Apply the pending ${APP^} change
 After=docker.service
 
 [Service]
@@ -395,20 +413,20 @@ Type=exec
 RuntimeMaxSec=200
 ExecStart=$run change" &&
 		put_file "$u-rollback.service" 644 "[Unit]
-Description=Roll back an unconfirmed Honeygain change
+Description=Roll back an unconfirmed ${APP^} change
 
 [Service]
 Type=oneshot
 TimeoutStartSec=600
 ExecStart=$run rollback" &&
 		put_file "$u-rollback.timer" 644 "[Unit]
-Description=Deadline for confirming a Honeygain change
+Description=Deadline for confirming a ${APP^} change
 
 [Timer]
 OnActiveSec=$confirm_secs
 AccuracySec=1s" &&
 		put_file "$u-boot.service" 644 "[Unit]
-Description=Roll back a Honeygain change that was pending at shutdown
+Description=Roll back a ${APP^} change that was pending at shutdown
 After=docker.service
 Wants=docker.service
 
@@ -432,7 +450,7 @@ path_of() {
 	case $1 in
 	lock.*) echo "$EARN_DIR/$1" ;;
 	unit) echo "$UNIT_DIR/$UNIT.service" ;;
-	*) echo "$STATE_DIR/$1" ;;
+	*) echo "${STATE_DIR:?}/$1" ;;
 	esac
 }
 save_files() {
@@ -442,10 +460,14 @@ save_files() {
 		! io_exists "$p" || io_cp "$p" "$STATE_DIR/change/$n.prev" || return 1
 	done
 }
+# The lock is shared with the other app: one that loads stays, and no lock file is ever deleted.
 restore_files() {
 	local n p rc=0
 	for n in "${saved[@]}"; do
-		p=$(path_of "$n")
+		p=$(path_of "$n") || return 1
+		if [[ $n == lock.* ]] && { ! io_exists "$STATE_DIR/change/$n.prev" || io_earn_lock load; }; then
+			continue
+		fi
 		if io_exists "$STATE_DIR/change/$n.prev"; then
 			io_cp "$STATE_DIR/change/$n.prev" "$p.tmp" && io_mv "$p.tmp" "$p" || rc=1
 		else
@@ -472,7 +494,7 @@ prev_setup() {
 }
 arm() { # KIND ID
 	local n run v
-	io_mkdir "$STATE_DIR" 700 && io_rm "$STATE_DIR/change" && io_mkdir "$STATE_DIR/change" 700 || return 1
+	io_mkdir "$STATE_DIR" 700 && io_rm "${STATE_DIR:?}/change" && io_mkdir "$STATE_DIR/change" 700 || return 1
 	# leftovers of an earlier change must not pass for the containers of this one
 	for n in "$CTR_NEXT" "$CTR_PREV"; do
 		v=$(io_ctr_state "$n") || return 1
@@ -488,6 +510,17 @@ arm() { # KIND ID
 		write_units && io_systemctl daemon-reload && io_systemctl enable opi-earn-lock.service &&
 		io_systemctl enable "$UNIT-boot.service" && io_systemctl restart "$UNIT-rollback.timer" && write_state changing
 }
+# peer_containers: 0 while another app has a container, or when Docker cannot tell
+peer_containers() {
+	local app n v
+	for app in "${EARN_APPS[@]}"; do
+		[[ $app != "$APP" ]] || continue
+		for n in "$app" "$app-next" "$app-previous"; do
+			v=$(io_ctr_state "$n") && [[ -z $v ]] || return 0
+		done
+	done
+	return 1
+}
 # The running setup has not changed yet: put the saved files back.
 unarm() {
 	((kept == 0)) || case $had in
@@ -496,8 +529,14 @@ unarm() {
 		io_systemctl daemon-reload
 		;;
 	none)
-		io_rm "$UNIT_DIR/$UNIT.service" "$STATE_DIR/run.sh"
+		io_rm "$UNIT_DIR/$UNIT.service" "${STATE_DIR:?}/run.sh"
 		earn_remove
+		;;
+	old)
+		restore_files
+		io_systemctl daemon-reload
+		# the lock unit stays for a supervisor that was already enabled and for the other app
+		((enabled)) || peer_containers || io_systemctl disable opi-earn-lock.service
 		;;
 	esac
 	! write_state rolled-back || disarm
@@ -551,12 +590,12 @@ switch_over() { # KIND
 		io_systemctl enable "$UNIT.service" && io_systemctl reset-failed "$UNIT.service" &&
 		io_systemctl start "$UNIT.service"
 }
-# the new container stays up for 20 s, with no restart of any kind
+# the new container stays up for settle_secs, with no restart of any kind
 settle() {
 	local started
 	wait_running || return 1
 	started=$(io_ctr_started "$CTR")
-	io_sleep 20
+	io_sleep "$settle_secs"
 	[[ $(io_ctr_state "$CTR") == running && $(io_ctr_started "$CTR") == "$started" && $(io_ctr_oom "$CTR") != true &&
 		$(io_read "$STATE_DIR/health") == '0 no' && $(io_systemctl show -p NRestarts --value "$UNIT.service") == 0 ]]
 }
@@ -599,8 +638,8 @@ restore_setup() {
 		if io_exists "$UNIT_DIR/$UNIT.service"; then
 			io_systemctl disable --now "$UNIT.service" || rc=1
 		fi
-		io_rm "$UNIT_DIR/$UNIT.service" "$STATE_DIR/run.sh" "$STATE_DIR/mode" "$STATE_DIR/container.id" \
-			"$STATE_DIR/health" || rc=1
+		io_rm "$UNIT_DIR/$UNIT.service" "${STATE_DIR:?}/run.sh" "${STATE_DIR:?}/mode" "${STATE_DIR:?}/container.id" \
+			"${STATE_DIR:?}/health" || rc=1
 		io_systemctl daemon-reload || rc=1
 		earn_remove || rc=1
 		;;
@@ -718,9 +757,9 @@ retire() {
 			io_systemctl disable --now "$OLD_UNIT" || left=1
 		fi
 		io_rm "$UNIT_DIR/$OLD_UNIT" "$OLD_SCRIPT" && io_systemctl daemon-reload || left=1
-		if io_iptables -w 10 -n -L HONEYGAIN-DNS; then
-			io_iptables -w 10 -D DOCKER-USER -s "$OLD_SUBNET" -j HONEYGAIN-DNS
-			io_iptables -w 10 -F HONEYGAIN-DNS && io_iptables -w 10 -X HONEYGAIN-DNS || left=1
+		if io_iptables -w 10 -n -L "$OLD_CHAIN"; then
+			io_iptables -w 10 -D DOCKER-USER -s "$OLD_SUBNET" -j "$OLD_CHAIN"
+			io_iptables -w 10 -F "$OLD_CHAIN" && io_iptables -w 10 -X "$OLD_CHAIN" || left=1
 		fi
 	fi
 	((left == 0)) || warn cleanup-incomplete
@@ -760,10 +799,10 @@ verify() {
 		[[ $(io_net_members "$OLD_NET") == "$CTR" ]]
 	fi
 }
-# the table in the kernel is the one the last load saved
+# the table in the kernel is the one the last load saved, and bridged traffic still passes through it
 table_ok() {
 	local now
-	now=$(io_nft_list) && [[ $now == "$(io_read "$EARN_LIST")" ]]
+	io_br_netfilter live && now=$(io_nft_list) && [[ $now == "$(io_read "$EARN_LIST")" ]]
 }
 mismatch() {
 	warn config-mismatch
@@ -778,8 +817,10 @@ supervise() {
 	esac
 	verify || { mismatch; return 1; }
 	table_ok || { io_ctr_stop "$CTR" 1; return 1; }
-	[[ $(io_ctr_state "$CTR") == running ]] || io_ctr_start "$CTR" || return 1
+	# an uplink may have changed since the unit loaded the lock, so load it again after reading them
 	up=$(io_uplinks)
+	io_earn_lock load || { io_ctr_stop "$CTR" 1; return 1; }
+	[[ $(io_ctr_state "$CTR") == running ]] || io_ctr_start "$CTR" || return 1
 	while ! io_ctr_wait "$CTR" 5; do
 		now=$(io_uplinks)
 		if [[ $now != "$up" ]]; then
@@ -823,6 +864,7 @@ apply() {
 		say 'warn tailscale-pending'
 		return 13
 	fi
+	[[ $(io_read "$PEER_STATE") != @(changing|awaiting-confirm) ]] || { say_state; return 13; }
 	preflight || return
 	kind=$(classify)
 	if [[ $kind != none ]]; then
@@ -846,9 +888,10 @@ main() {
 	mode=${1-}
 	set -uo pipefail
 	LC_ALL=C
+	[[ $APP == @(honeygain|packetstream) ]] || return 10
 	# nothing but say() may print: command output can hold names, addresses and the account
 	exec 3>&1 >/dev/null 2>&1
-	email=${OPI_IN_HONEYGAIN_EMAIL-} password=${OPI_IN_HONEYGAIN_PASSWORD-} device=${OPI_IN_HONEYGAIN_DEVICE-}
+	app_env
 	image=${OPI_IN_IMAGE-} version=
 	export -n email password device image "${!OPI_IN_@}"
 	case $mode in
@@ -862,6 +905,7 @@ main() {
 	*) return 10 ;;
 	esac
 }
-if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then
+# a script sent after this one sets OPI_IN_APP and calls main itself
+if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]] && [[ ${OPI_IN_APP-honeygain} == honeygain ]]; then
 	main "$@" </dev/null
 fi
