@@ -23,8 +23,9 @@ concurrency:
 
 jobs:
   # build and publish need a Docker daemon, which dilu-runner has not: the constitution's image-job exception.
-  # build and build-honeygain run repository code (Dockerfile, smoke.sh) and hold no secret; publish holds the
-  # token and runs none. The closed Honeygain binary runs only in build-honeygain, which has its own artifact.
+  # The build jobs run repository code (Dockerfile, smoke.sh) and hold no secret. publish holds the token in its
+  # login step only; before it, it runs the PacketStream resolver from its own checkout. Each closed binary runs only
+  # in its own job (build-honeygain, build-packetstream), which has its own artifact.
   # The image-ID check in publish detects a corrupt or truncated artifact. It does not stop poisoning:
   # the trust anchor is that only main-branch code produces the artifact.
   build:
@@ -54,7 +55,7 @@ jobs:
         run: |
           : >"$RUNNER_TEMP/unresolved.txt"
           while IFS= read -r name; do
-            [[ $name != honeygain && -f docker-images/$name/upstream.sh ]] || continue
+            [[ $name != honeygain && $name != packetstream && -f docker-images/$name/upstream.sh ]] || continue
             bash "docker-images/$name/upstream.sh" </dev/null || echo "$name" >>"$RUNNER_TEMP/unresolved.txt"
           done < <(bash scripts/ci/detect-images.sh)
       - name: Build and test the selected images
@@ -68,7 +69,7 @@ jobs:
           passed=()
           unresolved=$(<"$RUNNER_TEMP/unresolved.txt")
           while IFS= read -r name; do
-            [[ $name == honeygain ]] && continue
+            [[ $name == honeygain || $name == packetstream ]] && continue
             [[ $'\n'$unresolved$'\n' != *$'\n'"$name"$'\n'* ]] || { failed+=("$name"); continue; }
             inputs=$(bash scripts/ci/image-inputs.sh "$name" </dev/null) || { failed+=("$name"); continue; }
             args=()
@@ -223,9 +224,94 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  build-packetstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      passed: ${{ steps.loop.outputs.passed }}
+      failed: ${{ steps.loop.outputs.failed }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      # runs the arm64 client in smoke.sh
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+          cache-image: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Build and test PacketStream when it is selected
+        id: loop
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.before }}
+          INPUT_IMAGE: ${{ inputs.image }}
+        run: |
+          selected=$(bash scripts/ci/detect-images.sh) || exit 1
+          if [[ $'\n'$selected$'\n' != *$'\npacketstream\n'* ]]; then
+            echo "passed=0" >>"$GITHUB_OUTPUT"
+            echo "failed=0" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # the last value wins, so these stand when a command below fails
+          echo "passed=0" >>"$GITHUB_OUTPUT"
+          echo "failed=1" >>"$GITHUB_OUTPUT"
+          # the signature, hash and catalog cases need openssl and jq, which the test job lacks
+          bash docker-images/packetstream/test.sh </dev/null || exit 1
+          # writes versions.env and tags, which are not committed; 3: the release is held
+          rc=0
+          bash docker-images/packetstream/upstream.sh </dev/null || rc=$?
+          ((rc != 3)) || { echo "failed=0" >>"$GITHUB_OUTPUT"; exit 0; }
+          ((rc == 0)) || exit 1
+          bash docker-images/packetstream/fetch.sh </dev/null || exit 1
+          inputs=$(bash scripts/ci/image-inputs.sh packetstream) || exit 1
+          args=()
+          max=22000000
+          upstream=""
+          while IFS= read -r l; do
+            if [[ $l == "arg "* ]]; then args+=(--build-arg "${l#arg }"); upstream+="${upstream:+ }${l#arg }"; fi
+            if [[ $l == "maxsize "* ]]; then max=${l#maxsize }; fi
+          done <<<"$inputs"
+          args+=(--label "io.github.sudtanj.upstream=$upstream")
+          docker buildx build --load --provenance=false --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t packetstream:smoke docker-images/packetstream || exit 1
+          docker buildx build --load --provenance=false --platform linux/arm64 --build-arg "GIT_REVISION=$GITHUB_SHA" "${args[@]}" -t packetstream:smoke-arm64 docker-images/packetstream || exit 1
+          cid=$(docker create packetstream:smoke-arm64) || exit 1
+          size=$(set -o pipefail; docker export "$cid" | wc -c) || exit 1
+          docker rm "$cid" >/dev/null || exit 1
+          echo "size: packetstream linux/arm64 unpacked $size bytes"
+          ((size <= max)) || { echo "::error::packetstream linux/arm64 is over $max bytes unpacked"; exit 1; }
+          bash docker-images/packetstream/smoke.sh packetstream:smoke || exit 1
+          echo "passed=1" >>"$GITHUB_OUTPUT"
+          echo "failed=0" >>"$GITHUB_OUTPUT"
+      - name: Save the image
+        if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
+        run: |
+          dir=$RUNNER_TEMP/images-packetstream
+          mkdir -p "$dir"
+          docker save -o "$dir/packetstream.tar" packetstream:smoke
+          docker save -o "$dir/packetstream.arm64.tar" packetstream:smoke-arm64
+          echo "packetstream=$(docker image inspect --format '{{.Id}}' packetstream:smoke)" >"$dir/ids.txt"
+          echo "packetstream=$(docker image inspect --format '{{.Id}}' packetstream:smoke-arm64)" >"$dir/arm64.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        if: ${{ github.ref == 'refs/heads/main' && steps.loop.outputs.passed != '0' }}
+        with:
+          name: images-packetstream
+          path: ${{ runner.temp }}/images-packetstream
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
   publish:
-    needs: [build, build-honeygain]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0')) }}
+    needs: [build, build-honeygain, build-packetstream]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0') || (needs.build-packetstream.outputs.passed != '' && needs.build-packetstream.outputs.passed != '0')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: docker-hub
@@ -249,7 +335,13 @@ jobs:
         with:
           artifact-ids: ${{ needs.build-honeygain.outputs.artifact }}
           path: ${{ runner.temp }}/images-honeygain
-      # Each artifact speaks only for its own images, so the closed client can poison no other image.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.build-packetstream.outputs.passed != '' && needs.build-packetstream.outputs.passed != '0' && needs.build-packetstream.outputs.artifact != '' }}
+        continue-on-error: true
+        with:
+          artifact-ids: ${{ needs.build-packetstream.outputs.artifact }}
+          path: ${{ runner.temp }}/images-packetstream
+      # Each artifact speaks only for its own images, so a closed client can poison no other image.
       - name: Merge the artifact lists by image name
         env:
           HG_VERSION: ${{ needs.build-honeygain.outputs.version }}
@@ -258,7 +350,7 @@ jobs:
             : >"$RUNNER_TEMP/$f"
             if [[ -f $RUNNER_TEMP/images/$f ]]; then
               while IFS= read -r l; do
-                [[ ${l%%=*} == honeygain ]] || printf '%s\n' "$l" >>"$RUNNER_TEMP/$f"
+                [[ ${l%%=*} == honeygain || ${l%%=*} == packetstream ]] || printf '%s\n' "$l" >>"$RUNNER_TEMP/$f"
               done <"$RUNNER_TEMP/images/$f"
             fi
             if [[ $f != tags.txt && -f $RUNNER_TEMP/images-honeygain/$f ]]; then
@@ -266,16 +358,38 @@ jobs:
                 [[ ${l%%=*} != honeygain ]] || printf '%s\n' "$l" >>"$RUNNER_TEMP/$f"
               done <"$RUNNER_TEMP/images-honeygain/$f"
             fi
+            if [[ $f != tags.txt && -f $RUNNER_TEMP/images-packetstream/$f ]]; then
+              while IFS= read -r l; do
+                [[ ${l%%=*} != packetstream ]] || printf '%s\n' "$l" >>"$RUNNER_TEMP/$f"
+              done <"$RUNNER_TEMP/images-packetstream/$f"
+            fi
           done
           # Honeygain's tags come from the job that resolved the version, never from its artifact
           if [[ $HG_VERSION =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
             printf 'honeygain=%s\n' "$HG_VERSION" current >>"$RUNNER_TEMP/tags.txt"
+          fi
+      # Version, tags and hashes of PacketStream come from this run of the resolver, never from the artifact of the
+      # job that ran the closed binary. A failure keeps back PacketStream alone.
+      - name: Resolve PacketStream again
+        if: ${{ needs.build-packetstream.outputs.passed != '' && needs.build-packetstream.outputs.passed != '0' }}
+        run: |
+          rc=0
+          bash docker-images/packetstream/upstream.sh </dev/null || rc=$?
+          if ((rc == 3)); then
+            echo held >"$RUNNER_TEMP/ps-held"
+            echo "packetstream skipped: the release is held" >>"$GITHUB_STEP_SUMMARY"
+          elif ((rc == 0)) && inputs=$(bash scripts/ci/image-inputs.sh packetstream); then
+            printf '%s\n' "$inputs" >"$RUNNER_TEMP/ps-inputs.txt"
+            while read -r kind value; do
+              [[ $kind != tag ]] || echo "packetstream=$value" >>"$RUNNER_TEMP/tags.txt"
+            done <<<"$inputs"
           fi
       - name: Load the images and check their IDs
         env:
           BUILD_PASSED: ${{ needs.build.outputs.passed }}
           HG_PASSED: ${{ needs.build-honeygain.outputs.passed }}
           HG_VERSION: ${{ needs.build-honeygain.outputs.version }}
+          PS_PASSED: ${{ needs.build-packetstream.outputs.passed }}
         run: |
           : >"$RUNNER_TEMP/ok.txt"
           : >"$RUNNER_TEMP/rejected.txt"
@@ -287,6 +401,37 @@ jobs:
             echo "::error::honeygain was built but its artifact was not downloaded"
             echo honeygain >>"$RUNNER_TEMP/rejected.txt"
           fi
+          if [[ -n $PS_PASSED && $PS_PASSED != 0 && ! -s $RUNNER_TEMP/ps-held ]]; then
+            if [[ ! -s $RUNNER_TEMP/ps-inputs.txt ]]; then
+              echo "::error::packetstream was built but could not be resolved again"
+              echo packetstream >>"$RUNNER_TEMP/rejected.txt"
+            elif [[ ! -s $RUNNER_TEMP/images-packetstream/ids.txt ]]; then
+              echo "::error::packetstream was built but its artifact was not downloaded"
+              echo packetstream >>"$RUNNER_TEMP/rejected.txt"
+            fi
+          fi
+          declare -A want
+          label=""
+          if [[ -s $RUNNER_TEMP/ps-inputs.txt ]]; then
+            while read -r kind value; do
+              [[ $kind == arg ]] || continue
+              label+="${label:+ }$value"
+              want[${value%%=*}]=${value#*=}
+            done <"$RUNNER_TEMP/ps-inputs.txt"
+          fi
+          # verify_ps ID ARCH: the image has the expected configuration and the released client, which is copied
+          # out of a container that is never started.
+          verify_ps() {
+            local id=$1 arch=$2 file=$RUNNER_TEMP/psclient-$2 format expected got cid
+            format=$'{{.Config.User}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{index .Config.Labels "org.opencontainers.image.version"}}|{{index .Config.Labels "io.github.sudtanj.upstream"}}\n{{range .Config.Env}}{{println .}}{{end}}'
+            expected="65532:65532|[\"/usr/local/bin/psclient\"]|null|${want[PS_VERSION]}|$label"
+            expected+=$'\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nSSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt'
+            expected+=$'\nPS_IS_DOCKER=true\nHOME=/var/lib/packetstream\nGOMEMLIMIT=64MiB'
+            got=$(docker image inspect --format "$format" "$id") && [[ $got == "$expected" ]] || return 1
+            cid=$(docker create "$id") && docker cp "$cid:/usr/local/bin/psclient" "$file" && docker rm "$cid" >/dev/null || return 1
+            # a symlink would make the hash read a file of this runner
+            [[ -f $file && ! -L $file ]] && got=$(sha256sum "$file") && [[ ${got%% *} == "${want[PS_SHA256_${arch^^}]}" ]]
+          }
           # an ID goes to docker tag, so it must be an ID and not a name
           id_re='^sha256:[0-9a-f]{64}$'
           declare -A arm
@@ -297,6 +442,11 @@ jobs:
             [[ $name =~ ^[a-z0-9]+([_-][a-z0-9]+)*$ ]] || { echo "::error::rejected an artifact entry with an invalid image name"; echo "?" >>"$RUNNER_TEMP/rejected.txt"; continue; }
             dir=$RUNNER_TEMP/images
             [[ $name != honeygain ]] || dir=$RUNNER_TEMP/images-honeygain
+            if [[ $name == packetstream ]]; then
+              # held or unresolved: already reported above
+              [[ ! -s $RUNNER_TEMP/ps-held && -s $RUNNER_TEMP/ps-inputs.txt ]] || continue
+              dir=$RUNNER_TEMP/images-packetstream
+            fi
             if [[ $name == honeygain && ! $HG_VERSION =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
               echo "::error::build-honeygain handed over no x.y.z version"
               echo honeygain >>"$RUNNER_TEMP/rejected.txt"
@@ -311,6 +461,11 @@ jobs:
             if [[ -s docker-images/$name/platforms ]] &&
               ! { [[ ${arm[$name]:-} =~ $id_re ]] && docker load -i "$dir/$name.arm64.tar" && [[ $(docker image inspect --format '{{.Id}}' "$name:smoke-arm64") == "${arm[$name]:-}" ]]; }; then
               echo "::error::the arm64 image of $name did not load with the recorded ID"
+              echo "$name" >>"$RUNNER_TEMP/rejected.txt"
+              continue
+            fi
+            if [[ $name == packetstream ]] && ! { verify_ps "$id" amd64 && verify_ps "${arm[$name]}" arm64; }; then
+              echo "::error::packetstream does not hold the released client and the expected configuration"
               echo "$name" >>"$RUNNER_TEMP/rejected.txt"
               continue
             fi
@@ -444,6 +599,24 @@ jobs:
                     continue
                   fi
                 fi
+                # PacketStream orders its releases by the sequence of the signed catalog, not by version
+                if [[ $name == packetstream ]]; then
+                  json=$(timeout 60 docker buildx imagetools inspect "$ref" --format '{{json .Image}}') || json=""
+                  seq_re='"io\.github\.sudtanj\.upstream"[[:space:]]*:[[:space:]]*"[^"]*PS_SEQUENCE=(0|[1-9][0-9]{0,8})[ "]'
+                  mine=""
+                  while read -r _ value; do
+                    [[ $value != PS_SEQUENCE=* ]] || mine=${value#*=}
+                  done <"$RUNNER_TEMP/ps-inputs.txt"
+                  if ! [[ $mine && $json =~ $seq_re ]]; then
+                    echo "::error::the sequence of $name:current could not be read and it was not moved"
+                    failed=1
+                    continue
+                  fi
+                  if ((BASH_REMATCH[1] > mine)); then
+                    echo "$name:current skipped: it holds a higher sequence" >>"$GITHUB_STEP_SUMMARY"
+                    continue
+                  fi
+                fi
               elif [[ $raw != *"not found"* ]]; then
                 echo "$raw"
                 echo "::error::$name:current could not be read and was not moved"
@@ -489,6 +662,7 @@ jobs:
               case $name in
               tailscale) record=$RUNNER_TEMP/tailscale-digest ;;
               honeygain) record=$RUNNER_TEMP/honeygain-digest ;;
+              packetstream) record=$RUNNER_TEMP/packetstream-digest ;;
               *) record="" ;;
               esac
               if [[ -n $record ]]; then
@@ -526,6 +700,14 @@ jobs:
         with:
           name: honeygain-digest
           path: ${{ runner.temp }}/honeygain-digest
+          retention-days: 30
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: packetstream-digest
+          path: ${{ runner.temp }}/packetstream-digest
           retention-days: 30
           if-no-files-found: ignore
           overwrite: true

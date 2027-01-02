@@ -62,7 +62,7 @@ re_on_dispatch='(^|[^A-Za-z0-9_])workflow_dispatch([^A-Za-z0-9_]|$)'
 re_cron='cron:[[:space:]]*["'\'']?([^"'\''#]*[^"'\''#[:space:]])'
 re_cron_dow='^([0-7]|sun|mon|tue|wed|thu|fri|sat)$'
 want_vm_if="(github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'"
-want_publish_if="!cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0'))"
+want_publish_if="!cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0') || (needs.build-packetstream.outputs.passed != '' && needs.build-packetstream.outputs.passed != '0'))"
 want_cancel="github.event_name == 'pull_request'"
 
 add() { msgs+=("FAIL $1: [$2] $3"); }
@@ -303,13 +303,71 @@ job_text() {
 	done <<<"$1"
 }
 
+# --- 024 P1: the PacketStream image job ---------------------------------------------------------------------
+# image_packetstream_rules NAME TEXT: the second closed-binary job and what publish does with it.
+# docker-images/packetstream/test.sh holds the only signature, hash and catalog cases (ACs 001, 041), so the job must
+# run it before it resolves. tests/image-workflow.sh runs the same steps.
+image_packetstream_rules() {
+	local name=$1 code b h p s l n_qemu=0 t r f record=0
+	ma_code "$2"
+	code=$REPLY
+	job_text "$code" build
+	b=$REPLY
+	job_text "$code" build-packetstream
+	h=$REPLY
+	job_text "$code" publish
+	p=$REPLY
+	[[ -n $h ]] || { add "$name" ps-job "the image workflow needs job build-packetstream"; return; }
+
+	t=-1 r=-1 f=-1
+	pos_of 'bash docker-images/packetstream/test.sh' "$h" && t=$REPLY
+	pos_of 'bash docker-images/packetstream/upstream.sh' "$h" && r=$REPLY
+	pos_of 'bash docker-images/packetstream/fetch.sh' "$h" && f=$REPLY
+	((t >= 0 && r > t)) || add "$name" ps-test "build-packetstream runs docker-images/packetstream/test.sh before upstream.sh"
+	pos_of 'buildx build' "$h" || REPLY=-1
+	((r >= 0 && f > r && REPLY > f)) || add "$name" ps-fetch "build-packetstream resolves, then fetches, then builds"
+
+	build_loop "$b"
+	[[ $LOOP =~ (==|!=)[[:space:]]*\"?packetstream|(^|[[:space:]\|\(])packetstream\) ]] || add "$name" ps-skip "the build loop must skip the image named packetstream"
+	[[ $b == *'docker-images/packetstream'* || $b == *'packetstream:'* ]] && add "$name" ps-skip "job build never builds or runs packetstream"
+
+	[[ $h == *secrets.* ]] && add "$name" ps-secrets "build-packetstream reads no secrets. context"
+	for s in 'docker login' 'docker push' 'login-action' 'dockerhub-login' 'BWS_ACCESS_TOKEN'; do
+		[[ $h == *"$s"* ]] && add "$name" ps-publish "build-packetstream must not log in or push ($s)"
+	done
+	step_blocks "$h"
+	for s in "${STEPS[@]}"; do
+		[[ $s == *setup-qemu-action* ]] || continue
+		((n_qemu++))
+		any_line 'uses:[[:space:]]+docker/setup-qemu-action@[0-9a-f]{40}([[:space:]]|$)' "$s" &&
+			any_line "^[[:space:]]+image:[[:space:]]+[^[:space:]]+@sha256:$hex64([[:space:]]+#.*)?[[:space:]]*\$" "$s" &&
+			any_line '^[[:space:]]+platforms:[[:space:]]+arm64[[:space:]]*$' "$s" &&
+			any_line '^[[:space:]]+cache-image:[[:space:]]+false[[:space:]]*$' "$s" ||
+			add "$name" ps-qemu "QEMU is pinned by SHA and image digest, arm64 only, no image cache"
+	done
+	((n_qemu == 1)) || add "$name" ps-qemu "build-packetstream needs exactly one setup-qemu-action step"
+
+	[[ $p == *'needs: [build, build-honeygain, build-packetstream]'* ]] || add "$name" ps-needs "publish needs the three build jobs"
+	[[ $p =~ artifact-ids:[[:space:]]+\$\{\{\ needs\.build-packetstream\.outputs\. && $p == *'runner.temp }}/images-packetstream'* ]] ||
+		add "$name" ps-download "publish downloads the packetstream artifact by artifact-ids into its own folder"
+	r=-1 t=-1
+	pos_of 'docker-images/packetstream/upstream.sh' "$p" && r=$REPLY
+	pos_of 'dockerhub-login.sh' "$p" && t=$REPLY
+	((r >= 0 && t > r)) || add "$name" ps-resolve "publish resolves PacketStream itself, before the login"
+	step_blocks "$p"
+	for s in "${STEPS[@]}"; do
+		[[ $s == *'upload-artifact@'* && $s == *'name: packetstream-digest'* && $s == *'retention-days: 30'* ]] && record=1
+	done
+	((record)) || add "$name" ps-record "publish uploads the artifact packetstream-digest, kept 30 days"
+}
+
 # --- 023 S1: the Honeygain image jobs ----------------------------------------------------------------------------
 # The closed binary is built and run only in build-honeygain, which holds no secret and has its own artifact; QEMU
 # is pinned four ways and lives only there; publish downloads only what a job produced and checks the names.
 # tests/image-workflow.sh runs the same steps.
 re_hg_name='(==|!=)[[:space:]]*"?honeygain|(^|[[:space:]|(])honeygain\)'
 image_honeygain_rules() {
-	local name=$1 code b h p w s l job cond want n_qemu=0 qemu_at=-1 buildx_at=-1 i=0 d_own=0 d_hg=0 record=0
+	local name=$1 code b h p k w s l job cond want n_qemu=0 qemu_at=-1 buildx_at=-1 i=0 d_own=0 d_hg=0 record=0
 	local all rest
 	ma_code "$2"
 	code=$REPLY
@@ -317,6 +375,8 @@ image_honeygain_rules() {
 	b=$REPLY
 	job_text "$code" build-honeygain
 	h=$REPLY
+	job_text "$code" build-packetstream
+	k=$REPLY
 	job_text "$code" publish
 	p=$REPLY
 	[[ -n $h ]] || add "$name" hg-job "the image workflow needs job build-honeygain"
@@ -376,9 +436,12 @@ image_honeygain_rules() {
 	done
 	((n_qemu == 1)) || add "$name" qemu-job "build-honeygain needs exactly one setup-qemu-action step"
 	((qemu_at >= 0 && buildx_at > qemu_at)) || add "$name" qemu-order "QEMU must be set up before buildx"
+	# image_packetstream_rules holds the QEMU step of build-packetstream to the same pins
 	all=${code//setup-qemu-action/}
 	rest=${h//setup-qemu-action/}
-	((${#code} - ${#all} == ${#h} - ${#rest})) || add "$name" qemu-job "only job build-honeygain may set up QEMU"
+	local ps_rest=${k//setup-qemu-action/}
+	((${#code} - ${#all} == ${#h} - ${#rest} + ${#k} - ${#ps_rest})) ||
+		add "$name" qemu-job "only jobs build-honeygain and build-packetstream may set up QEMU"
 
 	[[ $p =~ $re_hg_name ]] || add "$name" hg-names "publish must keep the name honeygain from images-honeygain only, and drop it from images"
 	local key id js push_id="" tag_step=""
@@ -392,17 +455,19 @@ image_honeygain_rules() {
 		fi
 		[[ $s == *'download-artifact@'* ]] || continue
 		job="" want="" key=""
-		if [[ $s =~ artifact-ids:[[:space:]]+\$\{\{\ needs\.(build|build-honeygain)\.outputs\.([A-Za-z0-9_-]+)\ \}\} ]]; then
+		if [[ $s =~ artifact-ids:[[:space:]]+\$\{\{\ needs\.(build|build-honeygain|build-packetstream)\.outputs\.([A-Za-z0-9_-]+)\ \}\} ]]; then
 			job=${BASH_REMATCH[1]} key=${BASH_REMATCH[2]}
 		fi
 		[[ $job != build ]] || { want=images; ((d_own++)); }
 		[[ $job != build-honeygain ]] || { want=images-honeygain; ((d_hg++)); }
+		[[ $job != build-packetstream ]] || want=images-packetstream
 		if [[ -z $job || $s == *pattern:* || $s == *merge-multiple:* ]] || any_line '^          name:' "$s"; then
 			add "$name" hg-download "every download in publish takes artifact-ids from a build job output, never a name or pattern"
 			continue
 		fi
 		js=$b
-		[[ $job == build ]] || js=$h
+		[[ $job != build-honeygain ]] || js=$h
+		[[ $job != build-packetstream ]] || js=$k
 		id=""
 		[[ $js =~ $'\n'"      $key: \${{ steps."([A-Za-z0-9_-]+)".outputs.artifact-id }}" ]] && id=${BASH_REMATCH[1]}
 		local ub up=0
@@ -421,9 +486,9 @@ image_honeygain_rules() {
 		unwrap_expr "$cond"
 		[[ $REPLY == *"needs.$job.outputs.passed != ''"* && $REPLY == *"needs.$job.outputs.passed != '0'"* ]] ||
 			add "$name" hg-download-if "the download of $want runs only when job $job passed something"
-		if [[ $job == build-honeygain ]]; then
+		if [[ $job != build ]]; then
 			any_line '^[[:space:]]+continue-on-error:[[:space:]]+true[[:space:]]*$' "$s" ||
-				add "$name" hg-download-continue "the Honeygain download needs continue-on-error: true"
+				add "$name" hg-download-continue "the download of $want needs continue-on-error: true"
 		else
 			[[ $s != *continue-on-error* ]] || add "$name" hg-download-continue "the images download must fail the job"
 		fi
@@ -454,12 +519,17 @@ constitution_rules() {
 		'tests/golden/opi-tailscale.yml'; do
 		[[ $text == *"$f"* ]] || msgs+=("FAIL $name: [constitution] the 2.4.0 amendment must mention: $f (021 FR-013, FR-014; 022 S3, S5, S6)")
 	done
-	for f in '**Version**: 2.7.0' 'scripts/opi/earn-net.sh' 'tests/golden/earn-net.sh' 'build-honeygain' 'setup-qemu-action' 'binfmt' 'opi-honeygain.yml' 'tests/golden/opi-honeygain.yml' \
+	for f in '**Version**: 2.8.0' 'scripts/opi/earn-net.sh' 'tests/golden/earn-net.sh' 'build-honeygain' 'setup-qemu-action' 'binfmt' 'opi-honeygain.yml' 'tests/golden/opi-honeygain.yml' \
 		'scripts/opi/honeygain.sh' 'tests/golden/honeygain.sh' 'honeygain-versions.yml' 'honeygain-apply'; do
-		[[ $text == *"$f"* ]] || msgs+=("FAIL $name: [constitution] the 2.7.0 constitution must mention: $f (023 FR-020)")
+		[[ $text == *"$f"* ]] || msgs+=("FAIL $name: [constitution] the constitution must mention: $f (023 FR-020)")
 	done
 	two=${text#*'### II. '}
 	two=${two%%'### III. '*}
+	for f in 'build-packetstream' 'opi-packetstream.yml' 'tests/golden/opi-packetstream.yml' 'scripts/opi/packetstream.sh' \
+		'packetstream-versions.yml' 'packetstream-apply'; do
+		[[ $text == *"$f"* ]] || msgs+=("FAIL $name: [constitution] the 2.8.0 constitution must mention: $f (024 P1)")
+	done
+	[[ $two == *PacketStream* ]] || msgs+=("FAIL $name: [constitution] Principle II needs the sentence about the PacketStream CID (024 P1)")
 	[[ $two == *Honeygain* ]] || msgs+=("FAIL $name: [constitution] Principle II needs the sentence about the Honeygain password (023 FR-020)")
 }
 
@@ -470,7 +540,7 @@ image_publish_rules() {
 	local name=$1 text="" s l needle rest ind env_ind in_env n_tok=0 login_ok=0 lo=-1 lg
 	for s in "${PUB_STEPS[@]}"; do text+=$s; done
 	[[ $2 == docker-hub ]] || add "$name" image-publish-env "publish needs environment: docker-hub"
-	[[ $3 == "[build, build-honeygain]" ]] || add "$name" image-publish-needs "publish needs: [build, build-honeygain]"
+	[[ $3 == "[build, build-honeygain, build-packetstream]" ]] || add "$name" image-publish-needs "publish needs: [build, build-honeygain, build-packetstream]"
 	unwrap_expr "$4"
 	[[ $REPLY == "$want_publish_if" ]] || add "$name" publish-guard "publish needs exactly: if: $want_publish_if"
 	[[ $REPLY == *"github.ref == 'refs/heads/main'"* ]] || add "$name" publish-guard "publish must run only from refs/heads/main"
@@ -1159,7 +1229,7 @@ scan_workflow() {
 		# text rules, inside block scalars too
 		# 023: QEMU runs only where the closed Honeygain binary is built
 		[[ $line == *setup-qemu-action* ]] && ((!is_img)) &&
-			add "$name:$n" qemu-job "only job build-honeygain of $image_workflow may set up QEMU"
+			add "$name:$n" qemu-job "only jobs build-honeygain and build-packetstream of $image_workflow may set up QEMU"
 		# the deploy script runs as root on the Pi: only the deploy workflow and its CI test may name it
 		if [[ $line == *scripts/opi/tailscale.sh* && $name != "$ots_wf_path" ]] && ! { ((is_ci)) && [[ $job == opi-apply ]]; }; then
 			add "$name:$n" ots-script "only $ots_wf_path and the opi-apply job may name scripts/opi/tailscale.sh"
@@ -1488,12 +1558,12 @@ scan_workflow() {
 			elif ((is_tv)) && [[ $j == check ]]; then
 				# 022 and 023 amendments: job check of a daily image check has no container (it needs docker, gh, jq)
 				:
-			elif ((is_img)) && [[ $j == build || $j == build-honeygain || $j == publish ]]; then
-				# 023 constitution amendment: build-honeygain is the third image job
+			elif ((is_img)) && [[ $j == build || $j == build-honeygain || $j == build-packetstream || $j == publish ]]; then
+				# 023 and 024 constitution amendments: one image job per closed binary
 				img_job=1
 			elif ((is_img)); then
-				add "$name" image-job-name "job $j has no container; only build, build-honeygain and publish may lack one"
-			elif [[ $j == build || $j == build-honeygain || $j == publish ]]; then
+				add "$name" image-job-name "job $j has no container; only build, build-honeygain, build-packetstream and publish may lack one"
+			elif [[ $j == build || $j == build-honeygain || $j == build-packetstream || $j == publish ]]; then
 				add "$name" image-job-file "a job without a container is allowed only in $image_workflow"
 			else
 				add "$name" pin "job $j has no pinned dilu-runner image"
@@ -1532,9 +1602,9 @@ scan_workflow() {
 			for ((k = 0; k <= ${f_steps[$j]:-0}; k++)); do jt+=${f_stext[$j:$k]:-}; done
 			if [[ $j == build ]]; then
 				image_build_rules "$name" "$jt" "${f_env[$j]:-}" "${f_if[$j]:-}"
-			elif [[ $j == build-honeygain ]]; then
-				[[ -z ${f_env[$j]:-} ]] || add "$name" image-build-env "build-honeygain must use no environment:"
-				[[ -z ${f_if[$j]:-} ]] || add "$name" image-build-if "build-honeygain takes no job-level if:"
+			elif [[ $j == @(build-honeygain|build-packetstream) ]]; then
+				[[ -z ${f_env[$j]:-} ]] || add "$name" image-build-env "$j must use no environment:"
+				[[ -z ${f_if[$j]:-} ]] || add "$name" image-build-if "$j takes no job-level if:"
 			else
 				PUB_STEPS=()
 				for ((k = 1; k <= ${f_steps[$j]:-0}; k++)); do PUB_STEPS+=("${f_stext[$j:$k]:-}"); done
@@ -1642,6 +1712,7 @@ cross_check
 [[ -f $image_workflow ]] || msgs+=("FAIL $image_workflow: [image-workflow] the image workflow does not exist yet (spec 006 T008)")
 [[ ! -f $image_workflow ]] || image_multiarch_rules "$image_workflow" "$(<"$image_workflow")"
 [[ ! -f $image_workflow ]] || image_honeygain_rules "$image_workflow" "$(<"$image_workflow")"
+[[ ! -f $image_workflow ]] || image_packetstream_rules "$image_workflow" "$(<"$image_workflow")"
 if [[ -f $login_script ]]; then
 	check_login_script "$login_script" "$(<"$login_script")"
 else
@@ -1720,6 +1791,7 @@ constitution=.specify/memory/constitution.md
 for f in README.md CLAUDE.md; do
 	[[ -f $f && $(<"$f") == *feiyi* ]] || msgs+=("FAIL $f: [docs] must describe the feiyi image and its checker (007 T018)")
 	[[ -f $f && $(<"$f") == *build-honeygain* ]] || msgs+=("FAIL $f: [docs] must describe the honeygain image and job build-honeygain (023 FR-020)")
+	[[ -f $f && $(<"$f") == *build-packetstream* ]] || msgs+=("FAIL $f: [docs] must describe the packetstream image and job build-packetstream (024 P1)")
 done
 [[ $(<CLAUDE.md) == *scripts/opi/* ]] || msgs+=("FAIL CLAUDE.md: [docs] must name scripts/opi/ (021 step 1)")
 for f in README.md CLAUDE.md .specify/templates/plan-template.md; do
@@ -2207,8 +2279,8 @@ jobs:
           overwrite: true
 
   publish:
-    needs: [build, build-honeygain]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0')) }}
+    needs: [build, build-honeygain, build-packetstream]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0') || (needs.build-packetstream.outputs.passed != '' && needs.build-packetstream.outputs.passed != '0')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: docker-hub
@@ -2340,7 +2412,7 @@ publish_part=${img_base#*$'\n'"  publish:"}
 
 img_pass "good image workflow" "$img_base"
 img_pass "good image workflow, CRLF" "${img_base//$'\n'/$'\r\n'}"
-guard="!cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0'))"
+guard="!cancelled() && github.ref == 'refs/heads/main' && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0') || (needs.build-packetstream.outputs.passed != '' && needs.build-packetstream.outputs.passed != '0'))"
 img_pass "publish if guard without the expression wrapper, in double quotes, with a comment" "${img_base/"if: \${{ $guard }}"/"if: ${guard//\'/\"} # main only"}"
 img_pass "push branches as a block list" "${img_base/'    branches: [main]'/$'    branches:\n      - main'}"
 
@@ -2468,17 +2540,17 @@ imutate "build with a job-level if" image-build-if "    runs-on: ubuntu-24.04
     timeout-minutes: 30"
 
 # rule 3 (AC-011): publish runs from main, in docker-hub, after build, and runs no repository code but the login
-imutate "publish without needs" image-publish-needs "    needs: [build, build-honeygain]
+imutate "publish without needs" image-publish-needs "    needs: [build, build-honeygain, build-packetstream]
 " ""
-imutate "publish needs another job" image-publish-needs "needs: [build, build-honeygain]" "needs: [lint, build-honeygain]"
-imutate "publish needs only build" image-publish-needs "needs: [build, build-honeygain]" "needs: build"
+imutate "publish needs another job" image-publish-needs "needs: [build, build-honeygain, build-packetstream]" "needs: [lint, build-honeygain, build-packetstream]"
+imutate "publish needs only build" image-publish-needs "needs: [build, build-honeygain, build-packetstream]" "needs: build"
 idrop "publish without environment" image-publish-env "    environment: docker-hub"
 imutate "publish in the vm environment" image-publish-env "environment: docker-hub" "environment: vm"
 idrop "publish without the if guard" publish-guard "    if: \${{ $guard }}"
 imutate "publish guard on another branch" publish-guard "github.ref == 'refs/heads/main' && ((needs" "github.ref == 'refs/heads/dev' && ((needs"
 imutate "publish guard without the ref test" publish-guard " && github.ref == 'refs/heads/main'" ""
-imutate "publish guard weakened with || true" publish-guard "needs.build-honeygain.outputs.passed != '0')) }}" "needs.build-honeygain.outputs.passed != '0')) || true }}"
-imutate "publish guard without the passed test" publish-guard " && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0'))" ""
+imutate "publish guard weakened with || true" publish-guard "needs.build-packetstream.outputs.passed != '0')) }}" "needs.build-packetstream.outputs.passed != '0')) || true }}"
+imutate "publish guard without the passed test" publish-guard " && ((needs.build.outputs.passed != '' && needs.build.outputs.passed != '0') || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0') || (needs.build-packetstream.outputs.passed != '' && needs.build-packetstream.outputs.passed != '0'))" ""
 imutate "publish guard that forgets build-honeygain" publish-guard " || (needs.build-honeygain.outputs.passed != '' && needs.build-honeygain.outputs.passed != '0')" ""
 imutate "publish guard without !cancelled()" publish-guard "!cancelled() && " ""
 imutate "publish runs smoke.sh" image-publish-code "      - name: Log in to Docker Hub" '      - name: Log in to Docker Hub
@@ -2942,12 +3014,15 @@ mm "honeygain record kept one day" hg-record "          path: \${{ runner.temp }
 # 023 FR-020: the constitution text rules
 con_good='### II. CI Secrets Come From Bitwarden Only
 The Honeygain password.
+The PacketStream CID.
 ### III. Next
 opi-apply tailscale-versions.yml feiyi-versions.yml scope FR-021 bot/feiyi-versions Loki .github/workflows/opi-health.yml
 tests/golden/opi-health.yml .github/workflows/opi-tailscale.yml tests/golden/opi-tailscale.yml build-honeygain
 setup-qemu-action binfmt opi-honeygain.yml tests/golden/opi-honeygain.yml scripts/opi/honeygain.sh
 tests/golden/honeygain.sh scripts/opi/earn-net.sh tests/golden/earn-net.sh honeygain-versions.yml honeygain-apply
-**Version**: 2.7.0'
+build-packetstream opi-packetstream.yml tests/golden/opi-packetstream.yml scripts/opi/packetstream.sh
+packetstream-versions.yml packetstream-apply
+**Version**: 2.8.0'
 con_bad() { # old new
 	local t=${con_good/"$1"/"$2"}
 	clear_state
@@ -2957,10 +3032,85 @@ con_bad() { # old new
 clear_state
 constitution_rules fixture "$con_good"
 ((${#msgs[@]} == 0)) || { echo "FAIL self-test: the good constitution should pass: ${msgs[*]}"; st_fail=1; }
-for w in 2.7.0 scripts/opi/earn-net.sh tests/golden/earn-net.sh build-honeygain setup-qemu-action binfmt tests/golden/opi-honeygain.yml scripts/opi/honeygain.sh tests/golden/honeygain.sh \
+for w in 2.8.0 build-packetstream packetstream-versions.yml "The PacketStream CID." scripts/opi/earn-net.sh tests/golden/earn-net.sh build-honeygain setup-qemu-action binfmt tests/golden/opi-honeygain.yml scripts/opi/honeygain.sh tests/golden/honeygain.sh \
 	honeygain-versions.yml honeygain-apply "The Honeygain password."; do
 	con_bad "$w" x
 done
+
+# 024 P1: the PacketStream job rules, one mutation each
+ps_good='jobs:
+  build:
+    steps:
+      - run: |
+          while read -r name; do
+            [[ $name == packetstream ]] && continue
+            docker buildx build --load "docker-images/$name"
+          done
+  build-packetstream:
+    steps:
+      - uses: docker/setup-qemu-action@@SHA@ # v4
+        with:
+          image: docker.io/tonistiigi/binfmt@sha256:@D@
+          platforms: arm64
+          cache-image: false
+      - run: |
+          bash docker-images/packetstream/test.sh
+          bash docker-images/packetstream/upstream.sh
+          bash docker-images/packetstream/fetch.sh
+          docker buildx build --load docker-images/packetstream
+  publish:
+    needs: [build, build-honeygain, build-packetstream]
+    steps:
+      - uses: actions/download-artifact@@SHA@ # v8
+        with:
+          artifact-ids: ${{ needs.build-packetstream.outputs.artifact }}
+          path: ${{ runner.temp }}/images-packetstream
+      - run: bash docker-images/packetstream/upstream.sh
+      - run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"
+      - uses: actions/upload-artifact@@SHA@ # v7
+        with:
+          name: packetstream-digest
+          retention-days: 30
+'
+printf -v t '%040d' 0
+ps_good=${ps_good//@SHA@/$t}
+printf -v t '%064d' 0
+ps_good=${ps_good//@D@/$t}
+clear_state
+image_packetstream_rules fixture "$ps_good"
+((${#msgs[@]} == 0)) || { echo "FAIL self-test: the good packetstream workflow should pass: ${msgs[*]}"; st_fail=1; }
+psm() { # tag old new
+	local t=${ps_good/"$2"/"$3"}
+	clear_state
+	image_packetstream_rules fixture "$t"
+	[[ $t != "$ps_good" && "$(joined)" == *"[$1]"* ]] || { echo "FAIL self-test: replacing '$2' should fail with [$1], got: ${msgs[*]:-nothing}"; st_fail=1; }
+}
+psm ps-job '  build-packetstream:' '  build-other:'
+psm ps-test '          bash docker-images/packetstream/test.sh
+' ''
+psm ps-test 'bash docker-images/packetstream/test.sh
+          bash docker-images/packetstream/upstream.sh' 'bash docker-images/packetstream/upstream.sh
+          bash docker-images/packetstream/test.sh'
+psm ps-fetch '          bash docker-images/packetstream/fetch.sh
+' ''
+psm ps-skip '[[ $name == packetstream ]] && continue' 'true'
+psm ps-skip '          done
+' '          done
+          bash docker-images/packetstream/smoke.sh x
+'
+psm ps-secrets 'bash docker-images/packetstream/test.sh' 'echo ${{ secrets.X }}; bash docker-images/packetstream/test.sh'
+psm ps-publish 'bash docker-images/packetstream/fetch.sh' 'bash docker-images/packetstream/fetch.sh; docker push x'
+psm ps-qemu 'binfmt@sha256:' 'binfmt:'
+psm ps-qemu 'platforms: arm64' 'platforms: all'
+psm ps-qemu 'cache-image: false' 'cache-image: true'
+psm ps-needs 'needs: [build, build-honeygain, build-packetstream]' 'needs: [build, build-honeygain]'
+psm ps-download 'needs.build-packetstream.outputs.artifact' 'needs.build.outputs.artifact'
+psm ps-resolve '      - run: bash docker-images/packetstream/upstream.sh
+      - run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"
+' '      - run: scripts/ci/dockerhub-login.sh "$DILU_RUNNER"
+      - run: bash docker-images/packetstream/upstream.sh
+'
+psm ps-record 'retention-days: 30' 'retention-days: 1'
 
 # the login script's text (AC-003, 006, 007, 027, 028)
 read -r -d '' login_base <<'EOF'
