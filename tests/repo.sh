@@ -31,7 +31,8 @@ re_yaml_escape='\\[xuU]|\\[[:space:]]*$'
 opi_wf_path=.github/workflows/opi-health.yml
 opi_golden=tests/golden/opi-health.yml
 ots_wf_path=.github/workflows/opi-tailscale.yml
-# dilu-runner releases without the OAuth pass-through that opi-tailscale.yml needs
+ohg_wf_path=.github/workflows/opi-honeygain.yml
+# dilu-runner releases without the OAuth pass-through that opi-tailscale.yml and opi-honeygain.yml need
 re_ots_old='(cd825a668a96|71ed007517a8)'
 tsu_path=.github/workflows/gcp-vm-tailscale-update.yml
 re_token_line='^[[:space:]]+BWS_ACCESS_TOKEN:[[:space:]]+\$\{\{[[:space:]]*secrets\.BWS_ACCESS_TOKEN[[:space:]]*\}\}[[:space:]]*(#.*)?$'
@@ -996,14 +997,19 @@ opi_apply_rules() {
 }
 
 # --- 022 S6: the dispatch-only workflow opi-tailscale.yml, which deploys to the Orange Pi ---------------------
-# ots_rules NAME TEXT: who can start it, and what the step that reaches the Pi is launched with (AC-017, AC-023,
-# AC-030). What its run: blocks do is tested in tests/opi-tailscale.sh.
+# ots_rules NAME TEXT: who can start it, and what the step that reaches the Pi is launched with (022 AC-017,
+# AC-023, AC-030; 023 AC-028). opi-honeygain.yml is held to the same rules under the tag ohg, with its own keys and
+# time limit. What the run: blocks do is tested in tests/opi-tailscale.sh and tests/opi-honeygain.sh.
 ots_rules() {
 	local name=$1 text=$2 l on="" first="" v want_on want_if keys
-	local in_on=0 in_steps=0 items=0 jobs_seen=0 in_jobs=0
+	local in_on=0 in_steps=0 items=0 jobs_seen=0 in_jobs=0 p=ots minutes=45
 	want_on=$'on:\n  workflow_dispatch:\n    inputs:\n      mode:\n        type: choice\n        default: check\n        options:\n          - check\n          - apply\n'
 	want_if="    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner"
 	keys='          DILU_KEYS: "TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP? OPI_TS_ROUTES? OPI_TS_HOSTNAME? OPI_TS_TAILSCALED_EXTRA_ARGS? OPI_TS_EXIT_NODE? OPI_TS_PORT? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?"'
+	if [[ $name == "$ohg_wf_path" ]]; then
+		p=ohg minutes=20
+		keys='          DILU_KEYS: "HONEYGAIN_EMAIL HONEYGAIN_PASSWORD HONEYGAIN_DEVICE? TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_HOSTNAME? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_PORT? OPI_SSH_HOST_KEY?"'
+	fi
 	while IFS= read -r l; do
 		[[ ! $l =~ ^[[:space:]]*(#.*)?$ ]] || continue
 		if [[ $l != ' '* ]]; then
@@ -1021,37 +1027,46 @@ ots_rules() {
 		((in_steps && items == 1)) && first+=$l$'\n'
 	done <<<"$text"
 	[[ $on == "$want_on" ]] ||
-		add "$name" ots-trigger "the only trigger is workflow_dispatch with the one choice input mode: check (default), apply"
-	((jobs_seen == 1)) || add "$name" ots-job "one job only"
+		add "$name" "$p-trigger" "the only trigger is workflow_dispatch with the one choice input mode: check (default), apply"
+	((jobs_seen == 1)) || add "$name" "$p-job" "one job only"
 	[[ $'\n'$text == *$'\n'"$want_if"$'\n'* ]] ||
-		add "$name" ots-if "the job needs exactly: ${want_if#    }"
+		add "$name" "$p-if" "the job needs exactly: ${want_if#    }"
 	v=$'\n'$text
 	v=${v/$'\n'"$want_if"$'\n'/$'\n'}
-	[[ $v != *$'\n    if:'* ]] || add "$name" ots-if "one job-level if: only"
+	[[ $v != *$'\n    if:'* ]] || add "$name" "$p-if" "one job-level if: only"
 	for v in github.ref github.event_name github.actor github.triggering_actor github.repository_owner; do
-		[[ $first == *": \${{ $v }}"$'\n'* ]] || add "$name" ots-guard "the first step tests $v from its env:"
+		[[ $first == *": \${{ $v }}"$'\n'* ]] || add "$name" "$p-guard" "the first step tests $v from its env:"
 	done
 	[[ $first == *'refs/heads/main'* && $first == *'workflow_dispatch'* && $first == *'run: '* && $first == *'shell: bash '* &&
 		$first != *'uses:'* ]] ||
-		add "$name" ots-guard "the first step is a bash run: that tests the ref and the event (the image has no sh)"
+		add "$name" "$p-guard" "the first step is a bash run: that tests the ref and the event (the image has no sh)"
 	[[ $'\n'$first != *$'\n      - if:'* && $'\n'$first != *$'\n        if:'* && $first != *continue-on-error* ]] ||
-		add "$name" ots-guard "the first step has no if: and no continue-on-error:"
-	[[ $text != *continue-on-error* ]] || add "$name" ots-continue "no step may fail and go on"
-	for v in '    timeout-minutes: 45' '      group: opi-health' '      cancel-in-progress: false' \
+		add "$name" "$p-guard" "the first step has no if: and no continue-on-error:"
+	[[ $text != *continue-on-error* ]] || add "$name" "$p-continue" "no step may fail and go on"
+	for v in "    timeout-minutes: $minutes" '      group: opi-health' '      cancel-in-progress: false' \
 		'      options: --user 0 --cap-add=NET_ADMIN --device=/dev/net/tun' \
 		'        shell: dilu-env bash --noprofile --norc -euo pipefail {0}' '          DILU_TAILNET: "1"' \
 		'          DILU_TAILNET_PASS_KEY: "1"' "$keys" '          OPI_MODE: ${{ inputs.mode }}' '        if: always()'; do
-		[[ $'\n'$text == *$'\n'"$v"$'\n'* ]] || add "$name" ots-launch "missing the line: $v"
+		[[ $'\n'$text == *$'\n'"$v"$'\n'* ]] || add "$name" "$p-launch" "missing the line: $v"
 	done
+}
+
+# ohg_resolve_rules NAME TEXT: the image is what current names at run time, so no version or digest of it is
+# written into the workflow (023 AC-034, S2a).
+ohg_resolve_rules() {
+	[[ $2 == *sudtanj/honeygain* && $2 == */manifests/current* ]] ||
+		add "$1" ohg-resolve "the step must read the manifest of sudtanj/honeygain:current"
+	[[ ! $2 =~ sudtanj/honeygain(:[0-9]|@sha256:[0-9a-f]) && $2 != *honeygain.image* ]] ||
+		add "$1" ohg-resolve "no pinned Honeygain version, digest or pin file in the workflow"
 }
 
 # --- spec 021: only the reviewed opi-health workflow may join the tailnet ------------------------------------
 # check_tailnet_name PATH TEXT: no other file may name the tailnet switch or its token, in any case.
 check_tailnet_name() {
-	[[ $1 == "$opi_wf_path" || $1 == "$ots_wf_path" ]] && return
+	[[ $1 == "$opi_wf_path" || $1 == "$ots_wf_path" || $1 == "$ohg_wf_path" ]] && return
 	local text=${2,,} w
 	for w in dilu_tailnet tailnet_bws_access_token; do
-		[[ $text == *"$w"* ]] && add "$1" tailnet-name "only $opi_wf_path and $ots_wf_path may name ${w^^}"
+		[[ $text == *"$w"* ]] && add "$1" tailnet-name "only $opi_wf_path, $ots_wf_path and $ohg_wf_path may name ${w^^}"
 	done
 }
 # check_yaml_escapes PATH TEXT: on every line, no \x, \u or \U escape and no trailing \ continuation,
@@ -1183,7 +1198,7 @@ scan_workflow() {
 		fi
 		[[ $name == "$opi_wf_path" && $line == *cd825a668a96* ]] &&
 			add "$name:$n" old-image "this dilu-runner digest predates the tailnet join"
-		[[ $name == "$ots_wf_path" && $line =~ $re_ots_old ]] &&
+		[[ $name == @("$ots_wf_path"|"$ohg_wf_path") && $line =~ $re_ots_old ]] &&
 			add "$name:$n" old-image "this dilu-runner digest predates the OAuth pass-through"
 		# a # line is content inside a block scalar, and may be the tail of a multi-line quoted string
 		skip=0
@@ -1212,11 +1227,14 @@ scan_workflow() {
 		if [[ $line == *scripts/opi/tailscale.sh* && $name != "$ots_wf_path" ]] && ! { ((is_ci)) && [[ $job == opi-apply ]]; }; then
 			add "$name:$n" ots-script "only $ots_wf_path and the opi-apply job may name scripts/opi/tailscale.sh"
 		fi
-		if [[ $line == *scripts/opi/@(honeygain|earn-net).sh* && $name != .github/workflows/opi-honeygain.yml ]] && ! { ((is_ci)) && [[ $job == honeygain-apply ]]; }; then
-			add "$name:$n" ohg-script "only opi-honeygain.yml and the honeygain-apply job may name scripts/opi/honeygain.sh and earn-net.sh"
+		if [[ $line == *scripts/opi/@(honeygain|earn-net).sh* && $name != "$ohg_wf_path" ]] && ! { ((is_ci)) && [[ $job == honeygain-apply ]]; }; then
+			add "$name:$n" ohg-script "only $ohg_wf_path and the honeygain-apply job may name scripts/opi/honeygain.sh and earn-net.sh"
 		fi
 		if [[ $name == "$ots_wf_path" ]] && { ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; }; then
 			[[ $line == *'${{'* ]] && add "$name:$n" ots-run-expr "no \${{ }} inside a run: block; inputs.mode comes through env:"
+		fi
+		if [[ $name == "$ohg_wf_path" ]] && { ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; }; then
+			[[ $line == *'${{'* ]] && add "$name:$n" ohg-run-expr "no \${{ }} inside a run: block; inputs.mode comes through env:"
 		fi
 		[[ $line == *id-token* ]] && add "$name:$n" id-token "no id-token permission is allowed"
 		# 007 amendment: the checker workflow, and only it, reads the one repository variable FEIYI_AUTOMERGE
@@ -1653,6 +1671,10 @@ scan_workflow() {
 	if [[ $name == "$ots_wf_path" ]]; then
 		ots_rules "$name" "$fulltext"
 	fi
+	if [[ $name == "$ohg_wf_path" ]]; then
+		ots_rules "$name" "$fulltext"
+		ohg_resolve_rules "$name" "$fulltext"
+	fi
 }
 
 # cross_check: rules that span files.
@@ -1767,6 +1789,7 @@ done
 [[ $(<CLAUDE.md) == *scripts/opi/* ]] || msgs+=("FAIL CLAUDE.md: [docs] must name scripts/opi/ (021 step 1)")
 for f in README.md CLAUDE.md .specify/templates/plan-template.md; do
 	[[ $(<"$f") == *opi-tailscale.yml* ]] || msgs+=("FAIL $f: [docs] must name the second joined workflow, opi-tailscale.yml (022 S6)")
+	[[ $(<"$f") == *opi-honeygain.yml* ]] || msgs+=("FAIL $f: [docs] must name the third joined workflow, opi-honeygain.yml (023 S4)")
 done
 [[ $(<"$ci_workflow") == */usr/local/libexec/dilu/curl* ]] ||
 	msgs+=("FAIL $ci_workflow: [ots-curl] the test job must check that the image holds /usr/local/libexec/dilu/curl (022 S6)")
@@ -1795,6 +1818,10 @@ check_golden_script scripts/opi/tailscale.sh tests/golden/tailscale.sh
 # 023 S3: the Honeygain script and the shared network script sent ahead of it
 check_golden_script scripts/opi/honeygain.sh tests/golden/honeygain.sh
 check_golden_script scripts/opi/earn-net.sh tests/golden/earn-net.sh
+# 023 S4: the workflow that deploys them
+[[ -f $ohg_wf_path ]] || msgs+=("FAIL $ohg_wf_path: [ohg-workflow] the deploy workflow does not exist yet (023 S4)")
+check_golden_files .github/workflows/opi-honeygain.yml tests/golden/opi-honeygain.yml
+[[ ! -e scripts/opi/honeygain.image ]] || msgs+=("FAIL scripts/opi/honeygain.image: [ohg-pin] no pin file: the workflow deploys current by digest (023 S4)")
 [[ ! -e scripts/opi/tailscale.image ]] || msgs+=("FAIL scripts/opi/tailscale.image: [ots-pin] no pin file: the workflow deploys current by digest (023 S2a)")
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
@@ -5266,7 +5293,8 @@ for l in 'walk_tailnet .github scripts actions' 'check_golden_files .github/work
 	'check_golden_files .github/workflows/opi-tailscale.yml tests/golden/opi-tailscale.yml' \
 	'check_golden_script scripts/opi/tailscale.sh tests/golden/tailscale.sh' \
 	'check_golden_script scripts/opi/honeygain.sh tests/golden/honeygain.sh' \
-	'check_golden_script scripts/opi/earn-net.sh tests/golden/earn-net.sh'; do
+	'check_golden_script scripts/opi/earn-net.sh tests/golden/earn-net.sh' \
+	'check_golden_files .github/workflows/opi-honeygain.yml tests/golden/opi-honeygain.yml'; do
 	[[ $opi_real == *$'\n'"$l"$'\n'* ]] || opi_fail "[guard] the real run is missing the line: $l"
 done
 
@@ -5426,7 +5454,73 @@ scan_as "the honeygain script named in another workflow" .github/workflows/other
 scan_as "the network script named in another job of ci.yml" "$ci_workflow" ohg-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/earn-net.sh; for t in tests/*.sh; do'}"
 scan_as "the network script named in another workflow" .github/workflows/other.yml ohg-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/earn-net.sh; for t in tests/*.sh; do'}"
 
-# only the two reviewed workflows may name the tailnet switch
+# --- 023 S4: opi-honeygain.yml (AC-028, AC-029, AC-034) -------------------------------------------------------
+ohg_wf=${ots_wf//opi-tailscale/opi-honeygain}
+ohg_wf=${ohg_wf/'timeout-minutes: 45'/'timeout-minutes: 20'}
+ohg_wf=${ohg_wf/'Deploy Tailscale to'/'Deploy Honeygain to'}
+ohg_wf=${ohg_wf/'TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP? OPI_TS_ROUTES? OPI_TS_HOSTNAME? OPI_TS_TAILSCALED_EXTRA_ARGS? OPI_TS_EXIT_NODE? OPI_TS_PORT? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?'/'HONEYGAIN_EMAIL HONEYGAIN_PASSWORD HONEYGAIN_DEVICE? TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_HOSTNAME? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_PORT? OPI_SSH_HOST_KEY?'}
+ohg_wf=${ohg_wf/'          dilu-ssh < scripts/opi/tailscale.sh'/'          api https://registry-1.docker.io/v2/sudtanj/honeygain/manifests/current
+          dilu-ssh < <(printf %s "$(<scripts/opi/earn-net.sh)$(<scripts/opi/honeygain.sh)")'}
+scan_as "the honeygain deploy workflow" "$ohg_wf_path" "" "$ohg_wf"
+# ohgm NAME TAG OLD NEW
+ohgm() { swap "honeygain: $1" "$ohg_wf_path" "$2" "$ohg_wf" "$3" "$4"; }
+
+for v in 'push:' 'schedule:' 'pull_request:' 'workflow_call:' 'repository_dispatch:' 'issue_comment:'; do
+	ohgm "a second trigger $v" ohg-trigger "  workflow_dispatch:" "  $v"$'\n'"  workflow_dispatch:"
+done
+ohgm "another trigger instead" ohg-trigger "  workflow_dispatch:" "  push:"
+ohgm "another default mode" ohg-trigger "default: check" "default: apply"
+ohgm "a free text mode" ohg-trigger "type: choice" "type: string"
+ohgm "a third mode" ohg-trigger "          - apply" $'          - apply\n          - rollback'
+ohgm "a second input" ohg-trigger "      mode:" $'      image:\n        type: string\n      mode:'
+ohgm "if: without the ref" ohg-if "$four" "${four#*&& }"
+ohgm "if: without the event" ohg-if "github.event_name == 'workflow_dispatch' && " ""
+ohgm "if: without the actor" ohg-if "github.actor == github.repository_owner && " ""
+ohgm "if: without the triggering actor" ohg-if " && github.triggering_actor == github.repository_owner" ""
+ohgm "if: with an or" ohg-if "$four" "$four || always()"
+ohgm "a second if:" ohg-if "    timeout-minutes: 20" $'    if: always()\n    timeout-minutes: 20'
+ohgm "a second job" ohg-job $'jobs:\n' $'jobs:\n  other:\n    runs-on: ubuntu-24.04\n'
+for v in ref event_name actor triggering_actor repository_owner; do
+	ohgm "guard without github.$v" ohg-guard ": \${{ github.$v }}"$'\n' ": x"$'\n'
+done
+ohgm "guard with an if:" ohg-guard "      - name: Only the owner may start this, from main" $'      - name: Only the owner may start this, from main\n        if: false'
+ohgm "guard that may fail" ohg-guard "      - name: Only the owner may start this, from main" $'      - name: Only the owner may start this, from main\n        continue-on-error: true'
+ohgm "guard without a ref test" ohg-guard "\$REF == refs/heads/main && " ""
+ohgm "a step before the guard" ohg-guard "    steps:" $'    steps:\n      - uses: actions/checkout@'"$sha"$' # v7.0.1\n        with:\n          persist-credentials: false'
+ohgm "inputs in a run block" ohg-run-expr "api https" 'echo ${{ inputs.mode }}; api https'
+ohgm "inputs in an inline run" ohg-run-expr $'        run: |\n          true' '        run: echo ${{inputs.mode}}'
+ohgm "no key pass-through" ohg-launch $'          DILU_TAILNET_PASS_KEY: "1"\n' ""
+ohgm "no tailnet join" ohg-launch $'          DILU_TAILNET: "1"\n' ""
+ohgm "a key added to DILU_KEYS" ohg-launch 'OPI_SSH_HOST_KEY?"' 'OPI_SSH_HOST_KEY? HONEYGAIN_TOKEN?"'
+ohgm "another secret name" ohg-launch "HONEYGAIN_EMAIL " "HONEYGAIN_USER "
+ohgm "the email made optional" ohg-launch "HONEYGAIN_EMAIL " "HONEYGAIN_EMAIL? "
+ohgm "the device name made required" ohg-launch "HONEYGAIN_DEVICE?" "HONEYGAIN_DEVICE"
+ohgm "another concurrency group" ohg-launch "group: opi-health" "group: opi-honeygain"
+ohgm "a running deploy gets cancelled" ohg-launch "cancel-in-progress: false" "cancel-in-progress: true"
+ohgm "no tun device" ohg-launch " --device=/dev/net/tun" ""
+ohgm "the tailscale time limit" ohg-launch "timeout-minutes: 20" "timeout-minutes: 45"
+ohgm "no dilu-env" ohg-launch "dilu-env bash" "bash"
+ohgm "mode not from the input" ohg-launch 'OPI_MODE: ${{ inputs.mode }}' 'OPI_MODE: apply'
+ohgm "cleanup only on success" ohg-launch $'        if: always()\n' ""
+ohgm "another image" ohg-resolve "v2/sudtanj/honeygain/" "v2/sudtanj/tailscale/"
+ohgm "a tag other than current" ohg-resolve "/manifests/current" "/manifests/latest"
+ohgm "a pinned digest" ohg-resolve "api https" "x=sudtanj/honeygain@sha256:$d1; api https"
+ohgm "a pinned version" ohg-resolve "api https" "x=sudtanj/honeygain:0.9.0; api https"
+ohgm "a pin file" ohg-resolve "api https" "x=\$(<scripts/opi/honeygain.image); api https"
+for v in cd825a668a96 71ed007517a8; do
+	o=$v$(printf 'a%.0s' {1..52})
+	scan_as "old digest $v in the honeygain deploy workflow" "$ohg_wf_path" old-image "${ohg_wf/"$d1"/"$o"}"
+done
+clear_state
+check_tailnet_name "$ohg_wf_path" "$ohg_wf"
+opi_expect "the honeygain deploy workflow may name the switch" ""
+for f in .github/workflows/opi-honeygain.yaml .github/workflows/x-opi-honeygain.yml scripts/opi/honeygain.sh; do
+	clear_state
+	check_tailnet_name "$f" "DILU_TAILNET_PASS_KEY=1"
+	opi_expect "the switch in $f" tailnet-name
+done
+
+# only the three reviewed workflows may name the tailnet switch
 clear_state
 check_tailnet_name "$ots_wf_path" "$ots_wf"
 opi_expect "the deploy workflow may name the switch" ""
