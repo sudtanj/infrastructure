@@ -28,6 +28,19 @@
 #   - image-inputs.sh and upstream.sh read ${IMAGES_DIR:-docker-images}; the test points IMAGES_DIR at a copy.
 #   - jobs build and build-honeygain expose "failed"; each maps one output to steps.<upload step id>.outputs.artifact-id
 #     and publish downloads with artifact-ids: ${{ needs.<job>.outputs.<that> }}.
+#   023 S2b (ACs 005, 033; security L2 of S2a)
+#   - job build-honeygain runs "bash docker-images/honeygain/upstream.sh" before its first build, only when
+#     honeygain is selected. A failure (exit 1 or 3) leaves passed=0 failed=1 and nothing is built. GH_TOKEN, if
+#     given at all, stays on that step.
+#   - the resolved version reaches publish through a job output of build-honeygain (any name, one line, read by
+#     publish as ${{ needs.build-honeygain.outputs.<name> }} in an env:). The checkout holds no honeygain tags file
+#     and the artifact is not trusted: publish tags x.y.z and current only for a value of that shape, and with any
+#     other value moves neither and ends red.
+#   - before it moves <name>:current, publish reads it with "docker buildx imagetools inspect --raw" (or
+#     --format "{{json .Manifest}}", or "skopeo inspect --raw") and keeps it when its
+#     org.opencontainers.image.version annotation is numerically newer. "not found" or no annotation: move it. Any
+#     other read error: do not move it, end red. Builtins only, no jq, compared inline: tests/repo.sh
+#     (image-publish-code) lets publish run no repository script besides the login and image-inputs.sh.
 # Run: bash tests/image-workflow.sh
 set -uo pipefail
 shopt -s nullglob
@@ -64,6 +77,11 @@ up_env=(TAILSCALE_VERSION=$ver GO_VERSION=1.27.9)
 hex f; up_env+=(GOLANG_SHA256=${REPLY#sha256:})
 hex 9; up_env+=(DISTROLESS_SHA256=${REPLY#sha256:})
 up_label="${up_env[*]}"
+hgver=1.2.3
+hg_env=(HONEYGAIN_VERSION=$hgver)
+hex 7; hg_env+=(HONEYGAIN_SHA256=${REPLY#sha256:})
+hex 8; hg_env+=(CC_SHA256=${REPLY#sha256:})
+hex 0; hg_env+=(STATIC_SHA256=${REPLY#sha256:})
 
 # the images folders as the jobs read them, without the files the resolver writes; an emptied file parses as absent
 images_dir=$W/src
@@ -72,7 +90,7 @@ copy_images() {
 	for n in tailscale honeygain gh-runner feiyi; do
 		for f in versions.env tags platforms max-unpacked; do
 			[[ ! -f $images_dir/$n/$f ]] || : >"$images_dir/$n/$f"
-			[[ $n != tailscale || ($f != versions.env && $f != tags) ]] || continue
+			[[ ($n != tailscale && $n != honeygain) || ($f != versions.env && $f != tags) ]] || continue
 			[[ -f docker-images/$n/$f ]] || continue
 			while IFS= read -r l || [[ -n $l ]]; do printf '%s\n' "$l"; done <"docker-images/$n/$f" >"$images_dir/$n/$f"
 		done
@@ -80,8 +98,13 @@ copy_images() {
 }
 fake_upstream() { # name
 	log "upstream $1"
-	[[ ${GH_TOKEN-} == tok-sim ]] || log "upstream-without-token $1"
+	[[ $1 != tailscale || ${GH_TOKEN-} == tok-sim ]] || log "upstream-without-token $1"
 	[[ $SIM_UPSTREAM_FAIL != "$1" ]] || { echo "upstream: cannot resolve" >&2; return "$SIM_UPSTREAM_RC"; }
+	if [[ $1 == honeygain ]]; then
+		printf '%s\n' "${hg_env[@]}" >"${IMAGES_DIR:-docker-images}/honeygain/versions.env"
+		printf '%s\ncurrent\n' "$hgver" >"${IMAGES_DIR:-docker-images}/honeygain/tags"
+		return 0
+	fi
 	[[ $1 == tailscale ]] || return 0
 	printf '%s\n' "${up_env[@]}" >"${IMAGES_DIR:-docker-images}/tailscale/versions.env"
 	printf '%s\ncurrent\n' "$ver" >"${IMAGES_DIR:-docker-images}/tailscale/tags"
@@ -118,6 +141,22 @@ raw_manifest() {
 	done
 	printf '\n  ]\n}\n'
 }
+# current_raw REF: the index of the current tag as the registry holds it
+current_raw() {
+	local name=${1%:current}
+	name=${name##*/}
+	[[ $SIM_CUR_FAIL != "$name" ]] || { echo "ERROR: $1: unexpected status 500 Internal Server Error" >&2; return 1; }
+	case $name:$SIM_CUR_TS:$SIM_CUR_HG in
+	tailscale::*) echo "ERROR: $1: not found" >&2; return 1 ;;
+	honeygain:*:) echo "ERROR: $1: not found" >&2; return 1 ;;
+	esac
+	local v=$SIM_CUR_TS
+	[[ $name != honeygain ]] || v=$SIM_CUR_HG
+	local ann=$',\n  "annotations": {\n    "org.opencontainers.image.version": "'$v$'"\n  }'
+	[[ $v != none ]] || ann=""
+	printf '{\n  "schemaVersion": 2,\n  "mediaType": "application/vnd.oci.image.index.v1+json",\n  "manifests": []%s\n}\n' "$ann"
+}
+is_current_ref() { [[ $1 == *sudtanj/tailscale:current || $1 == *sudtanj/honeygain:current ]]; }
 docker() {
 	log "docker $*"
 	[[ -z ${GH_TOKEN-} ]] || log "token-visible docker $1"
@@ -160,6 +199,11 @@ docker() {
 			return 0
 		fi
 		ref=${srcs[0]-}
+		if is_current_ref "$ref" && { ((raw)) || [[ $format == *json* ]]; }; then
+			log "read-current $ref"
+			current_raw "$ref"
+			return
+		fi
 		# a private repository: nothing can be read once logged out
 		calls '^docker logout '  # not count: the workflow has its own function of that name
 		((SIM_PRIVATE && ${#CALLS[@]})) && { echo "ERROR: $ref: unauthorized" >&2; return 1; }
@@ -246,6 +290,13 @@ docker() {
 # the manifest rewrite leaves the fake registry's digests alone: --digestfile gets the digest of the source
 skopeo() {
 	log "skopeo $*"
+	if [[ $1 == inspect ]]; then
+		local r=${!#}
+		is_current_ref "${r#docker://}" || return 1
+		log "read-current ${r#docker://}"
+		current_raw "${r#docker://}"
+		return
+	fi
 	[[ -z $SIM_OCI_FAIL || ${!#} != $SIM_OCI_FAIL ]] || return 1
 	local src=${@: -2:1} file=""
 	while (($#)); do
@@ -335,6 +386,10 @@ steps_of() {
 				v=${v//'${{ needs.build.outputs.passed }}'/$NP_BUILD}
 				v=${v//'${{ needs.build-honeygain.outputs.passed }}'/$NP_HG}
 				v=${v//'${{ github.token }}'/tok-sim}
+				while [[ $v =~ \$\{\{\ needs\.build-honeygain\.outputs\.([A-Za-z0-9_-]+)\ \}\} ]]; do
+					local m=${BASH_REMATCH[0]} k2=${BASH_REMATCH[1]}
+					v=${v//"$m"/${HG_OUT[$k2]-}}
+				done
 				while [[ $v =~ \$\{\{\ steps\.[A-Za-z0-9_-]+\.outputs\.([A-Za-z0-9_-]+)\ \}\} ]]; do
 					local m=${BASH_REMATCH[0]}
 					out_value "${BASH_REMATCH[1]}"
@@ -397,8 +452,12 @@ reset() {
 	SIM_HG_BYTES=1000000 SIM_DETECT_FAIL=0 NP_BUILD="" NP_HG="" UPLOADED=" " RUNNER_TEMP=$W
 	SIM_IMAGES=tailscale SIM_ARM_BYTES=20000000 SIM_BUILD_FAIL="" SIM_SMOKE_FAIL="" SIM_WRONG_ID="" SIM_PUSH_FAIL=""
 	SIM_RAW=two SIM_HEAD="" SIM_PHASE=build SIM_CREATE_FAIL="" SIM_PRIVATE=0
+	SIM_CUR_TS="" SIM_CUR_HG="" SIM_CUR_FAIL=""
+	HG_OUT=()
 }
 NP_BUILD="" NP_HG=""
+# HG_OUT: the outputs job build-honeygain handed to publish; HG_MAP: output name -> the step output it copies
+declare -A HG_OUT=() HG_MAP=()
 export RUNNER_TEMP=$W GITHUB_SHA=$sha GITHUB_REPOSITORY=sudtanj/infrastructure GITHUB_OUTPUT=$W/output \
 	GITHUB_STEP_SUMMARY=$W/summary GITHUB_ENV=$W/docker-env DOCKER_CONFIG=$W/docker-cfg EVENT=push BASE="" INPUT_IMAGE="" IMAGES_DIR=$images_dir
 
@@ -682,15 +741,7 @@ else
 fi
 
 # --- 023 S1: build, build-honeygain and publish as three runners ---------------------------------------------
-hgver="" cap=0
-if [[ -f docker-images/honeygain/versions.env && -f docker-images/honeygain/max-unpacked ]]; then
-	while IFS== read -r k v; do [[ $k != HONEYGAIN_VERSION ]] || hgver=$v; done <docker-images/honeygain/versions.env
-	cap=$(<docker-images/honeygain/max-unpacked)
-else
-	case_name="023-AC-005"
-	bad "docker-images/honeygain does not exist yet"
-	hgver=0.0.0 cap=28000000
-fi
+cap=$(<docker-images/honeygain/max-unpacked)
 
 # workflow_meta: the artifact steps (A_*), each job's passed output mapping, publish's job-level if:
 declare -a A_JOB=() A_KIND=() A_NAME=() A_PATH=() A_IF=()
@@ -716,6 +767,8 @@ workflow_meta() {
 		fi
 		((ind != 4)) || { flush_art; in_out=0; [[ $t != outputs: ]] || in_out=1; }
 		((ind == 4)) && [[ $job == publish && $t == 'if: '* ]] && PUB_IF=${t#if: }
+		((in_out && ind == 6)) && [[ $job == build-honeygain && $t =~ ^([A-Za-z0-9_-]+):[[:space:]]+\$\{\{\ steps\.[A-Za-z0-9_-]+\.outputs\.([A-Za-z0-9_-]+)\ \}\}$ ]] &&
+			[[ ${BASH_REMATCH[1]} != @(passed|failed) && ${BASH_REMATCH[2]} != artifact-id ]] && HG_MAP[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
 		((in_out && ind == 6)) && [[ $t =~ ^passed:[[:space:]]+\$\{\{\ steps\.[A-Za-z0-9_-]+\.outputs\.passed\ \}\}$ ]] && OUT_MAP[$job]=1
 		((in_out && ind == 6)) && [[ $t =~ ^failed:[[:space:]]+\$\{\{\ steps\.[A-Za-z0-9_-]+\.outputs\.failed\ \}\}$ ]] && OUT_FAILED[$job]=1
 		((in_out && ind == 6)) && [[ $t =~ ^([A-Za-z0-9_-]+):[[:space:]]+\$\{\{\ steps\.([A-Za-z0-9_-]+)\.outputs\.artifact-id\ \}\}$ ]] &&
@@ -784,6 +837,7 @@ copy_dir() { # from to
 run_job() {
 	local job=$1 i dir f some crashed=0
 	RUNNER_TEMP=$W/$2
+	copy_images
 	: >"$W/output"
 	SIM_PHASE=build
 	JOB_RC=0
@@ -800,7 +854,16 @@ run_job() {
 	REPLY=""
 	[[ -n ${OUT_FAILED[$job]-} ]] || bad "job $job must expose the output failed (reviewer NIT 3)"
 	[[ -z ${OUT_MAP[$job]-} ]] || out_value passed
-	if [[ $job == build ]]; then NP_BUILD=$REPLY; else NP_HG=$REPLY; fi
+	if [[ $job == build ]]; then
+		NP_BUILD=$REPLY
+	else
+		NP_HG=$REPLY
+		local k
+		for k in "${!HG_MAP[@]}"; do
+			out_value "${HG_MAP[$k]}"
+			HG_OUT[$k]=$REPLY
+		done
+	fi
 	((!crashed)) || return 0
 	for i in "${!A_JOB[@]}"; do
 		[[ ${A_JOB[i]} == "$job" && ${A_KIND[i]} == up ]] || continue
@@ -851,6 +914,7 @@ run_publish() {
 	[[ $UPLOADED == *" images "* ]] || sub=pub-hg
 	[[ $UPLOADED == *" images-honeygain "* ]] || sub=pub-ts
 	RUNNER_TEMP=$W/$sub
+	copy_images
 	local name
 	for i in "${!A_JOB[@]}"; do
 		[[ ${A_JOB[i]} == publish && ${A_KIND[i]} == down ]] || continue
@@ -1229,15 +1293,147 @@ want_count 0 "imagetools create .*$hg[:@]" "a manifest after docker tag failed"
 published "$repo" "$ver" "$d_list"
 
 reset
-case_name="security L5: honeygain's tags come from the checkout, not from its artifact"
+case_name="security L5: honeygain's tags come from the resolved job output, not from its artifact"
 SIM_IMAGES=honeygain
 build_jobs
 printf 'honeygain=evil\nhoneygain=latest\n' >"$W/art/images-honeygain/tags.txt"
 run_publish
 ((PUB_RAN && pub_rc == 0)) || bad "publish did not succeed: $(<"$W/log")"
 want_count 0 "$hg:(evil|latest)( |@|\$)" "a tag only the artifact names"
-want_count 1 "imagetools create .*-t $hg:$hgver " "the version tag from the checkout"
+want_count 1 "imagetools create .*-t $hg:$hgver " "the version tag from the job output"
 records "" "$hg_rec"
+
+# --- 023 S2b: Honeygain resolves at build time ---------------------------------------------------------------
+reset
+case_name="023-AC-005 build-honeygain resolves before its first build and builds what was resolved"
+SIM_IMAGES=honeygain
+run_job build-honeygain hg
+((JOB_RC == 0)) || bad "build-honeygain failed: $(<"$W/log")"
+want_count 1 '^upstream honeygain$' "one resolve"
+want_count 0 '^token-visible' "GH_TOKEN reaches a build or smoke step"
+first=""
+while IFS= read -r l; do
+	[[ $l != "upstream honeygain" && $l != "docker buildx build "* ]] || { first=$l; break; }
+done <"$W/calls"
+[[ $first == "upstream honeygain" ]] || bad "the resolver must run before the first build, first was: $first"
+for a in "${hg_env[@]}"; do
+	want_count 2 "^docker buildx build .*--build-arg $a " "builds with $a"
+done
+[[ " ${HG_OUT[*]-} " == *"$hgver"* ]] || bad "no job output of build-honeygain holds the version $hgver: ${HG_OUT[*]-none}"
+
+reset
+case_name="023-AC-005 job build never resolves or builds honeygain"
+SIM_IMAGES="honeygain tailscale"
+run_job build .
+want_count 0 'honeygain' "job build touches honeygain"
+
+reset
+case_name="023-AC-005 honeygain not selected: no resolve"
+SIM_IMAGES=tailscale
+run_job build-honeygain hg
+want_count 0 '^upstream ' "a resolve for an unselected image"
+
+for rc in 1 3; do
+	reset
+	case_name="023-AC-035 the honeygain resolver exits $rc: nothing of it is built or published, tailscale goes on"
+	SIM_IMAGES="honeygain tailscale" SIM_UPSTREAM_FAIL=honeygain SIM_UPSTREAM_RC=$rc
+	build_jobs
+	((HG_RC == 1 && BUILD_RC == 0)) || bad "only build-honeygain must turn red (build=$BUILD_RC honeygain=$HG_RC)"
+	[[ $NP_HG == 0 ]] || bad "build-honeygain passed=$NP_HG, want 0"
+	want_count 1 '^upstream honeygain$' "the resolve"
+	want_count 0 '^docker buildx build .*honeygain' "a build of the unresolved image"
+	run_publish
+	((PUB_RAN && pub_rc == 0)) || bad "publish did not succeed (ran=$PUB_RAN): $(<"$W/log")"
+	untouched "$hg" "unresolved"
+	published "$repo" "$ver" "$d_list"
+	records "$ts_rec" ""
+done
+
+reset
+case_name="023-AC-005 publish tags the version and current from the job output, on a checkout without a tags file"
+SIM_IMAGES=honeygain
+build_jobs
+run_publish
+((PUB_RAN && pub_rc == 0)) || bad "publish did not succeed (ran=$PUB_RAN): $(<"$W/log")"
+want_count 1 "imagetools create .*-t $hg:$hgver .*$hg@$d_hg" "the version tag"
+moved_current "$hg" "$d_hg"
+count "imagetools create .*-t $hg:sha-$short "
+[[ " ${CALLS[0]-} " == *" --annotation index:org.opencontainers.image.version=$hgver "* ]] ||
+	bad "the honeygain manifest lacks the version annotation: ${CALLS[0]-}"
+records "" "$hg_rec"
+
+for row in "empty:" "latest:latest" "two words:$hgver latest" "a shell word:$hgver;id" "an expansion:\$(id)" "a tag:evil"; do
+	reset
+	case_name="023-AC-005 the job output of build-honeygain is ${row%%:*}: no version tag, no current, red"
+	SIM_IMAGES="honeygain tailscale"
+	build_jobs
+	((${#HG_OUT[@]})) || bad "build-honeygain hands no output to publish"
+	for k in "${!HG_OUT[@]}"; do HG_OUT[$k]=${row#*:}; done
+	run_publish
+	((pub_rc != 0)) || bad "publish must end red"
+	want_count 0 "imagetools create .*-t $hg:(latest|current|evil|$hgver)( |;|\\$|\$)" "a honeygain tag"
+	want_count 0 "^docker push .*$hg:(latest|current|evil|$hgver)\$" "a pushed honeygain tag"
+	[[ -z $REC_HG ]] || bad "a honeygain record was written: $REC_HG"
+	moved_current "$repo" "$d_list"
+done
+
+# --- 023 S2b: current never goes backwards (security L2 of S2a) ----------------------------------------------
+# name | version of current before | moves (y or n); tailscale builds 1.108.3, honeygain 1.2.3
+while IFS='|' read -r name have moves; do
+	reset
+	case_name="023-L2 $name:current holds $have: $([[ $moves == y ]] && echo moves || echo stays)"
+	SIM_IMAGES=$name
+	if [[ $name == tailscale ]]; then SIM_CUR_TS=$have r=$repo v=$ver d=$d_list; else SIM_CUR_HG=$have r=$hg v=$hgver d=$d_hg; fi
+	build_jobs
+	run_publish
+	((PUB_RAN && pub_rc == 0)) || bad "publish did not succeed (ran=$PUB_RAN): $(<"$W/log")"
+	want_count 1 "imagetools create .*-t $r:$v " "the version tag goes out either way"
+	if [[ $moves == y ]]; then
+		moved_current "$r" "$d"
+		[[ -z $have ]] || { count "^read-current .*sudtanj/$name:current"; ((REPLY > 0)) || bad "current was moved without being read"; }
+	else
+		want_count 0 "imagetools create .*-t $r:current " "current over a newer version"
+		[[ $(<"$W/summary")$(<"$W/log") == *current*skipped* ]] || bad "nothing says current was skipped"
+	fi
+done <<'EOF2'
+tailscale||y
+tailscale|1.108.3|y
+tailscale|1.108.2|y
+tailscale|1.99.9|y
+tailscale|1.9.0|y
+tailscale|0.999.999|y
+tailscale|none|y
+tailscale|1.108.4|n
+tailscale|1.108.10|n
+tailscale|1.110.0|n
+tailscale|2.0.0|n
+honeygain||y
+honeygain|1.2.3|y
+honeygain|0.9.0|y
+honeygain|none|y
+honeygain|1.2.4|n
+honeygain|1.10.0|n
+honeygain|2.0.0|n
+EOF2
+
+reset
+case_name="023-L2 a newer current of tailscale does not hold back honeygain"
+SIM_IMAGES="honeygain tailscale" SIM_CUR_TS=9.0.0
+build_jobs
+run_publish
+((pub_rc == 0)) || bad "publish failed: $(<"$W/log")"
+want_count 0 "imagetools create .*-t $repo:current " "tailscale current"
+moved_current "$hg" "$d_hg"
+
+for name in tailscale honeygain; do
+	reset
+	case_name="023-L2 $name:current cannot be read: it stays, publish ends red"
+	SIM_IMAGES=$name SIM_CUR_FAIL=$name
+	build_jobs
+	run_publish
+	((pub_rc != 0)) || bad "publish must end red"
+	want_count 0 "imagetools create .*sudtanj/$name:current " "current after a failed read"
+done
 
 # --- static: what the harness cannot execute -----------------------------------------------------------------
 text=$(<"$wf")

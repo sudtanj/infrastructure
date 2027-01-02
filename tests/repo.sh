@@ -48,6 +48,7 @@ ci_workflow=.github/workflows/ci.yml
 feiyi_workflow=.github/workflows/feiyi-versions.yml
 feiyi_dir=docker-images/feiyi
 tailscale_workflow=.github/workflows/tailscale-versions.yml
+honeygain_versions_workflow=.github/workflows/honeygain-versions.yml
 login_script=scripts/ci/dockerhub-login.sh
 api_script=scripts/ci/gh-runner-api.sh
 re_dr='^[[:space:]]*DILU_RUNNER:[[:space:]]+(.*)$'
@@ -428,8 +429,15 @@ image_honeygain_rules() {
 	done
 	[[ -n $push_id && $tag_step == *"if: \${{ !cancelled() && steps.$push_id.outcome != 'skipped' }}"* ]] ||
 		add "$name" hg-tag-if "the extra-tags step needs if: \${{ !cancelled() && steps.<push step id>.outcome != 'skipped' }}"
-	[[ $p == *'scripts/ci/image-inputs.sh honeygain'* ]] ||
-		add "$name" hg-tags "publish takes the tags of honeygain from the checkout: scripts/ci/image-inputs.sh honeygain"
+	# 023 S2b: no tags file is committed, so the version reaches publish as a job output, never from the artifact
+	local rest_p=$p out_ok=0
+	local re_out='needs\.build-honeygain\.outputs\.([A-Za-z0-9_-]+)'
+	while [[ $rest_p =~ $re_out ]]; do
+		key=${BASH_REMATCH[1]}
+		rest_p=${rest_p#*"${BASH_REMATCH[0]}"}
+		[[ $key != @(passed|failed) && $h == *$'\n'"      $key: \${{ steps."* && $h != *$'\n'"      $key: \${{ steps."+([A-Za-z0-9_-])".outputs.artifact-id }}"* ]] && out_ok=1
+	done
+	((out_ok)) || add "$name" hg-tags "publish takes the version of honeygain from a job output of build-honeygain"
 	((d_own == 1 && d_hg == 1)) || add "$name" hg-download "publish downloads images and images-honeygain once each"
 	((record)) || add "$name" hg-record "publish uploads the artifact honeygain-digest, kept 30 days"
 	[[ $p == *'$RUNNER_TEMP/honeygain-digest'* ]] || add "$name" hg-record "publish writes the record to \$RUNNER_TEMP/honeygain-digest"
@@ -704,9 +712,12 @@ feiyi_wf_rules() {
 	((pos_b >= 0 && pos_r > pos_b && pos_p > pos_r)) || add "$name" fv-steps "the steps run feiyi-backstop.sh, then feiyi-resolve.sh, then feiyi-propose.sh, in that order"
 }
 
-# tv_wf_rules NAME TEXT: the daily tailscale bump workflow (022 S3). TEXT is the whole file.
+# tv_wf_rules NAME TEXT: a daily update check, <image>-versions.yml (022 S3, 023 S2b). TEXT is the whole file.
 tv_wf_rules() {
 	local name=$1 l code="" on="" in_on=0 in_perm=0 perms="" p n n_perm_key=0 n_top=0 n_jobs=0 in_jobs=0 jif="" jto=""
+	local img=${1##*/} at="43 4 * * *"
+	img=${img%-versions.yml}
+	[[ $img != honeygain ]] || at="29 5 * * *"
 	while IFS= read -r l; do
 		l=${l%$'\r'}
 		[[ $l =~ ^[[:space:]]*(#.*)?$ ]] && continue
@@ -730,8 +741,8 @@ tv_wf_rules() {
 		[[ $l =~ ^[[:space:]]*(container|services): ]] && add "$name" tv-container "job check runs on the bare hosted runner"
 		[[ $l == *continue-on-error* ]] && add "$name" tv-continue "a failed bump must turn the run red"
 	done <<<"$2"
-	local cron="  schedule:"$'\n'"    - cron: '43 4 * * *'"$'\n' disp="  workflow_dispatch:"$'\n'
-	[[ $on == "$cron$disp" || $on == "$disp$cron" ]] || add "$name" tv-trigger "on: is exactly the cron '43 4 * * *' and workflow_dispatch"
+	local cron="  schedule:"$'\n'"    - cron: '$at'"$'\n' disp="  workflow_dispatch:"$'\n'
+	[[ $on == "$cron$disp" || $on == "$disp$cron" ]] || add "$name" tv-trigger "on: is exactly the cron '$at' and workflow_dispatch"
 	((n_top == 1 && n_perm_key == 2)) || add "$name" tv-perms "permissions: {} on the workflow and one permissions: block on the job"
 	n=0
 	while IFS= read -r p; do
@@ -748,8 +759,8 @@ tv_wf_rules() {
 	[[ $REPLY == "github.ref == 'refs/heads/main'" ]] || add "$name" tv-if "job check needs exactly: if: github.ref == 'refs/heads/main'"
 	[[ $jto == 20 ]] || add "$name" tv-timeout "job check needs timeout-minutes: 20"
 	[[ $code == *$'\n    runs-on: ubuntu-24.04\n'* ]] || add "$name" tv-runner "job check needs runs-on: ubuntu-24.04"
-	[[ $code == *'group: tailscale-versions'$'\n'* && $code == *'cancel-in-progress: false'* ]] ||
-		add "$name" tv-concurrency "concurrency group tailscale-versions with cancel-in-progress: false"
+	[[ $code == *"group: $img-versions"$'\n'* && $code == *'cancel-in-progress: false'* ]] ||
+		add "$name" tv-concurrency "concurrency group $img-versions with cancel-in-progress: false"
 	[[ $code == *secrets* ]] && add "$name" tv-secrets "the workflow holds no secret; the token is github.token"
 	# what the script gets in production
 	[[ $code == *'GH_TOKEN: ${{ github.token }}'* ]] || add "$name" tv-env-vars "the script step needs GH_TOKEN: \${{ github.token }}"
@@ -757,7 +768,7 @@ tv_wf_rules() {
 	for p in 'git push' 'git commit' 'pr create' 'auth setup-git' tailscale-bump; do
 		[[ $code != *"$p"* ]] || add "$name" tv-git-write "the daily check writes nothing to git: $p"
 	done
-	[[ $code == *'scripts/ci/image-update.sh tailscale'* ]] || add "$name" tv-script "the job must run scripts/ci/image-update.sh tailscale"
+	[[ $code == *"scripts/ci/image-update.sh $img"$'\n'* ]] || add "$name" tv-script "the job must run scripts/ci/image-update.sh $img"
 	for p in 'pr merge' '--auto' '/merge' mergePullRequest enablePullRequestAutoMerge io_gh_pr_merge_auto 'git merge'; do
 		[[ $2 != *"$p"* ]] || add "$name" tv-merge "the bump workflow never merges: $p"
 	done
@@ -1090,7 +1101,7 @@ scan_workflow() {
 	local is_tv=0 is_fv=0 is_ci=0 pr_paths=0 push_paths=0 push_inputs=0 vline fulltext=""
 	[[ $name == "$image_workflow" ]] && is_img=1
 	[[ $name == "$feiyi_workflow" ]] && is_fv=1
-	[[ $name == "$tailscale_workflow" ]] && is_tv=1
+	[[ $name == "$tailscale_workflow" || $name == "$honeygain_versions_workflow" ]] && is_tv=1
 	[[ $name == "$ci_workflow" ]] && is_ci=1
 	# ck_flush: closes the checkout step being read; one without persist-credentials: false is bad.
 	ck_flush() {
@@ -1456,7 +1467,7 @@ scan_workflow() {
 				# 007 constitution amendment: job check of feiyi-versions.yml has no container (it needs curl, gh, git, gpg)
 				:
 			elif ((is_tv)) && [[ $j == check ]]; then
-				# 022 constitution amendment: job check of tailscale-versions.yml has no container (it needs docker, gh, git, jq)
+				# 022 and 023 amendments: job check of a daily image check has no container (it needs docker, gh, jq)
 				:
 			elif ((is_img)) && [[ $j == build || $j == build-honeygain || $j == publish ]]; then
 				# 023 constitution amendment: build-honeygain is the third image job
@@ -1666,6 +1677,17 @@ for f in scripts/ci/image-update.sh docker-images/tailscale/upstream.sh; do
 done
 [[ -f scripts/ci/upstream-lib.sh ]] || msgs+=("FAIL scripts/ci/upstream-lib.sh: [tailscale-script] the script does not exist yet (023 S2a)")
 [[ ! -e scripts/ci/tailscale-bump.sh ]] || msgs+=("FAIL scripts/ci/tailscale-bump.sh: [tailscale-script] the bump script is deleted (023 S2a)")
+# --- 023 S2b: the daily Honeygain check ---------------------------------------------------------------------
+[[ -f $honeygain_versions_workflow ]] || msgs+=("FAIL $honeygain_versions_workflow: [hv-workflow] the daily Honeygain check does not exist yet (023 S2b)")
+f=docker-images/honeygain/upstream.sh
+if [[ ! -f $f ]]; then
+	msgs+=("FAIL $f: [honeygain-script] the script does not exist yet (023 S2b)")
+elif [[ ! -x $f ]]; then
+	msgs+=("FAIL $f: [exec-bit] the script must have mode 755")
+fi
+for f in docker-images/honeygain/versions.env docker-images/honeygain/tags; do
+	[[ ! -e $f ]] || msgs+=("FAIL $f: [honeygain-pins] resolved at build time, never committed (023 S2b)")
+done
 # FR-012 and spec 021 FR-013, FR-014, FR-017: the constitution and the docs carry the amendments
 constitution=.specify/memory/constitution.md
 [[ ! -f $constitution ]] || constitution_rules "$constitution" "$(<"$constitution")"
@@ -2728,6 +2750,7 @@ ma_add '      failed: ${{ steps.loop.outputs.failed }}
           persist-credentials: false
           fetch-depth: 2
       - uses: docker/setup-qemu' '      failed: ${{ steps.loop.outputs.failed }}
+      version: ${{ steps.loop.outputs.version }}
       artifact: ${{ steps.upload-hg.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@'"$sha"' # v7.0.1
@@ -2765,8 +2788,10 @@ ma_add '      - name: Push and verify
         run: |
 ' '      - name: Push and verify
         id: push
+        env:
+          HG_VERSION: ${{ needs.build-honeygain.outputs.version }}
         run: |
-          bash scripts/ci/image-inputs.sh honeygain >>"$RUNNER_TEMP/hg-inputs.txt"
+          echo "honeygain=$HG_VERSION" >>"$RUNNER_TEMP/hg-tags.txt"
 '
 ma_add '      - name: Push the extra tags
         run: |' '      - name: Push the extra tags
@@ -2874,12 +2899,14 @@ mm "buildkit by tag" buildkit-pin "moby/buildkit:v0.1.0@sha256:$d1" "moby/buildk
 mm "tag step skipped after a failed push" hg-tag-if "        if: \${{ !cancelled() && steps.push.outcome != 'skipped' }}
 " ""
 mm "tag step runs without a push" hg-tag-if "steps.push.outcome != 'skipped'" "steps.push.outcome != 'x'"
-mm "honeygain tags from the artifact" hg-tags "bash scripts/ci/image-inputs.sh honeygain >>" "true >>"
+mm "honeygain version not from a job output" hg-tags "needs.build-honeygain.outputs.version" "needs.build-honeygain.outputs.passed"
+mm "honeygain version from the artifact id" hg-tags "needs.build-honeygain.outputs.version" "needs.build-honeygain.outputs.artifact"
+mm "honeygain version output not declared" hg-tags "      version: \${{ steps.loop.outputs.version }}
+" ""
 mm "no honeygain record" hg-record "name: honeygain-digest" "name: other-digest"
 mm "honeygain record kept one day" hg-record "          path: \${{ runner.temp }}/honeygain-digest
           retention-days: 30" "          path: \${{ runner.temp }}/honeygain-digest
           retention-days: 1"
-
 # 023 FR-020: the constitution text rules
 con_good='### II. CI Secrets Come From Bitwarden Only
 The Honeygain password.
@@ -3297,6 +3324,38 @@ tvm "continue-on-error" tv-continue "        run: |" "        continue-on-error:
         run: |"
 tvm "a merge step" tv-merge "          scripts/ci/image-update.sh tailscale" "          scripts/ci/image-update.sh tailscale
           gh pr merge 1 --auto"
+
+# 023 S2b: the same rules on honeygain-versions.yml, with its own cron, group and script
+hv_base=${tv_base//tailscale/honeygain}
+hv_base=${hv_base/"43 4 * * *"/"29 5 * * *"}
+hvm() { # name tag old new
+	local t=${hv_base/"$3"/"$4"}
+	clear_state
+	scan_workflow "$honeygain_versions_workflow" <<<"$t"
+	cross_check
+	if [[ -z $2 ]]; then
+		((${#msgs[@]} == 0)) || { echo "FAIL self-test: $1 should pass but got: ${msgs[*]}"; st_fail=1; }
+	elif [[ $t == "$hv_base" || "$(joined)" != *"[$2]"* ]]; then
+		echo "FAIL self-test: $1 should fail with [$2], got: ${msgs[*]:-nothing}"
+		st_fail=1
+	fi
+}
+hvm "good honeygain check" "" x x
+hvm "honeygain: the tailscale cron" tv-trigger "29 5 * * *" "43 4 * * *"
+hvm "honeygain: a push trigger" tv-trigger "  workflow_dispatch:" "  workflow_dispatch:
+  push:"
+hvm "honeygain: contents write" tv-perms "contents: read" "contents: write"
+hvm "honeygain: pull requests" tv-perms "      actions: write" "      actions: write
+      pull-requests: write"
+hvm "honeygain: a secret" tv-secrets "          REPO: \${{ github.repository }}" "          REPO: \${{ github.repository }}
+          T: \${{ secrets.BWS_ACCESS_TOKEN }}"
+hvm "honeygain: no main guard" tv-if "    if: github.ref == 'refs/heads/main'
+" ""
+hvm "honeygain: the tailscale group" tv-concurrency "group: honeygain-versions" "group: tailscale-versions"
+hvm "honeygain: checks tailscale" tv-script "image-update.sh honeygain" "image-update.sh tailscale"
+hvm "honeygain: an unpinned action" sha-pin "actions/checkout@$sha # v7.0.1" "actions/checkout@v7"
+hvm "honeygain: a git push" tv-git-write "          scripts/ci/image-update.sh honeygain" "          scripts/ci/image-update.sh honeygain
+          git push"
 
 # --- the checker workflow (FR-006, D1) -------------------------------------------------------------------------
 read -r -d '' fv_base <<EOF
