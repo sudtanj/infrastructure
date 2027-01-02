@@ -216,12 +216,13 @@ read_inputs() {
 }
 # the old network holds nothing but Honeygain; the shared one nothing but known apps
 networks_ok() {
-	local n v
+	local n v names
 	[[ $(io_route_dev 94.140.14.15) != tailscale0 ]] || return 1
 	v=$(io_net_list "$OLD_NET") || return 1
 	if [[ -n $v ]]; then
 		earn_net_ok "$OLD_NET" || return 1
-		for n in $(io_net_members "$OLD_NET"); do
+		names=$(io_net_members "$OLD_NET") || return 1
+		for n in $names; do
 			[[ $n == "$CTR" ]] || return 1
 		done
 	fi
@@ -465,8 +466,8 @@ prev_setup() {
 	*) had=old ;;
 	esac
 	[[ $had != own ]] || ! is_old || had=old
-	old_id=$(io_ctr_id "$CTR")
-	old_dns=$(io_ctr_dns "$CTR")
+	old_id=$(io_ctr_id "$CTR") || return 1
+	old_dns=$(io_ctr_dns "$CTR") || return 1
 	! io_systemctl is-enabled --quiet "$UNIT.service" || enabled=1
 }
 arm() { # KIND ID
