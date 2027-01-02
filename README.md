@@ -8,7 +8,7 @@ defaults, names and limits chosen for one owner, and no promise of support or st
 ## How it runs
 
 Every CI job runs inside [`docker.io/sudtanj/dilu-runner`](https://hub.docker.com/r/sudtanj/dilu-runner)
-([source](https://github.com/sudtanj/dilu)), pinned by digest. The three jobs in
+([source](https://github.com/sudtanj/dilu)), pinned by digest. The four jobs in
 `docker-images.yml` are an exception: they build Docker images and need a Docker daemon. Job `check` of
 `feiyi-versions.yml`, `tailscale-versions.yml` and `honeygain-versions.yml`, and job `scope` of `ci.yml`, are the others (they need
 `git` and `gh`), and so is job `opi-apply` of `ci.yml` (it needs systemd and Docker). The image has static bash 5.3,
@@ -149,7 +149,7 @@ result differs from the label on `current`, or there is no `current`. It writes 
 
 `docker-images/honeygain/` repackages the official Honeygain client on distroless as `sudtanj/honeygain`, for
 `linux/amd64` and `linux/arm64`, tagged with the client version, `current` and `sha-<commit>`, with no `latest`.
-`docker-images.yml` handles it in three jobs:
+`docker-images.yml` handles it this way:
 
 - `build` builds and tests the other images and skips `honeygain`.
 - `build-honeygain` builds and starts the closed binary, with QEMU for arm64. It holds no secret and uploads its
@@ -171,6 +171,16 @@ its containers away from the Pi, the home network, the tailnet and each other. T
 runs the pair on the Pi. CI runs it for real in job `honeygain-apply` of `ci.yml`, against a stand-in image.
 Each script has a golden copy in
 `tests/golden/`, and a change needs both.
+
+### The PacketStream image (feature `024-opi-packetstream`)
+
+`docker-images/packetstream/` puts the client that PacketStream's signed catalog lists on distroless as
+`sudtanj/packetstream`, for `linux/amd64` and `linux/arm64`, with the same tags as the Honeygain image.
+`build-packetstream` runs `test.sh`, resolves, downloads, builds and starts the closed binary with no network. It
+holds no secret and uploads its own artifact. `build` skips `packetstream`. `publish` runs the resolver again,
+compares the client and configuration of both images with its result without running them, and writes the
+`packetstream-digest` record. `current` stays where it is when it has a higher catalog `sequence`. Details in
+`docker-images/packetstream/README.md`.
 
 ### Run VM scripts by hand (features `008-vm-run` and `009-gcp-vm-init`)
 

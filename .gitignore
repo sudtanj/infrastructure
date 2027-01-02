@@ -5,3 +5,7 @@ docker-images/tailscale/go.mod
 docker-images/tailscale/go.sum
 docker-images/honeygain/versions.env
 docker-images/honeygain/tags
+docker-images/packetstream/versions.env
+docker-images/packetstream/tags
+docker-images/packetstream/client-amd64
+docker-images/packetstream/client-arm64
