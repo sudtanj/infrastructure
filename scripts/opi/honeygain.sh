@@ -348,7 +348,7 @@ create_container() {
 		--read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=8m \
 		--cpus 0.25 --cpu-shares 256 \
 		--memory 64m --memory-swap 64m --oom-score-adj 500 \
-		--pids-limit 64 \
+		--pids-limit 64 --user 65532:65532 \
 		--cap-drop ALL --security-opt no-new-privileges \
 		--log-driver json-file --log-opt max-size=1m --log-opt max-file=1 \
 		"$image" -tou-accept -email "$email" -pass "$password" -device "$2"

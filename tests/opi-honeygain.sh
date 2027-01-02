@@ -1145,7 +1145,7 @@ dev=${BASH_REMATCH[1]-none}
 for pair in "--name|honeygain-next" "--restart|no" "--hostname|$dev" "--network|$net_name" "--dns|$dns1" \
 	"--dns|$dns2" "--sysctl|net.ipv6.conf.all.disable_ipv6=1" "-v|honeygain-data:/home/nonroot" \
 	"--tmpfs|/tmp:rw,noexec,nosuid,nodev,size=8m" "--cpus|0.25" "--cpu-shares|256" "--memory|64m" \
-	"--memory-swap|64m" "--oom-score-adj|500" "--pids-limit|64" "--cap-drop|ALL" \
+	"--memory-swap|64m" "--oom-score-adj|500" "--pids-limit|64" "--user|65532:65532" "--cap-drop|ALL" \
 	"--security-opt|no-new-privileges" "--log-driver|json-file" "--log-opt|max-size=1m" "--log-opt|max-file=1"; do
 	[[ $create == *"|$pair|"* ]] || bad "docker create lacks ${pair/|/ }"
 done
