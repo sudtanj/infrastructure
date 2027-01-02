@@ -61,30 +61,30 @@ Rules for every task: no contact with the Orange Pi, no dispatch of an `opi-*` w
 **Goal**: `check` reports preflight, change, versions, usage and health, and writes nothing.
 **Independent test**: a stubbed run that records every command and finds no write.
 
-- [ ] T028 [US2] Write the harness and `check` cases in `tests/opi-packetstream.sh`: inputs, every refusal with `legacy-psclient` and `lock-outdated`, boundaries (192 MiB), each classification, the `peak-mib` and `credentials-not-compared` lines (AC-011 to AC-018, AC-030, invariants 1, 5, 6)
-- [ ] T029 [US2] Create `scripts/opi/packetstream.sh`: variables, `app_env`, `read_inputs`, `is_old`, `args_match`, `app_preflight`, `app_usage`; create `tests/golden/packetstream.sh`
+- [x] T028 [US2] Write the harness and `check` cases in `tests/opi-packetstream.sh`: inputs, every refusal with `legacy-psclient` and `lock-outdated`, boundaries (192 MiB), each classification, the `peak-mib` and `credentials-not-compared` lines (AC-011 to AC-018, AC-030, invariants 1, 5, 6)
+- [x] T029 [US2] Create `scripts/opi/packetstream.sh`: variables, `app_env`, `read_inputs`, `is_old`, `args_match`, `app_preflight`, `app_usage`; create `tests/golden/packetstream.sh`
 
 ## Phase 7: P4, User Story 3 - Change the Pi and keep the way back (P1)
 
 **Goal**: `apply` keeps a confirmed change and restores everything else.
 **Independent test**: a stubbed failure at each step and a missed confirmation, then the real run in CI.
 
-- [ ] T030 [US3] Add `apply`, confirm, rollback, boot and supervisor cases to `tests/opi-packetstream.sh`: create arguments, the takeover and its rollback, and a sentinel CID absent from `run.sh`, records, units, lock files and command lines (AC-007, AC-008, AC-019 to AC-029, AC-034, AC-038, AC-048, invariants 2 to 4, 7, 9)
-- [ ] T031 [US3] Add `create_container` and `settle_secs=60` to `scripts/opi/packetstream.sh`; refresh `tests/golden/packetstream.sh`
-- [ ] T032 [US3] Create `tests/integration/packetstream-apply.sh` with the cases in the P4 brief and an overridden `confirm_secs` (AC-025, AC-026, AC-031 to AC-035, AC-043)
-- [ ] T033 [US3] Add job `packetstream-apply` to `.github/workflows/ci.yml` and its rules and name restrictions to `tests/repo.sh`
-- [ ] T034 [US3] Push and read CI until green; record the `test` and `packetstream-apply` durations
+- [x] T030 [US3] Add `apply`, confirm, rollback, boot and supervisor cases to `tests/opi-packetstream.sh`: create arguments, the takeover and its rollback, and a sentinel CID absent from `run.sh`, records, units, lock files and command lines (AC-007, AC-008, AC-019 to AC-029, AC-034, AC-038, AC-048, invariants 2 to 4, 7, 9)
+- [x] T031 [US3] Add `create_container` and `settle_secs=60` to `scripts/opi/packetstream.sh`; refresh `tests/golden/packetstream.sh`
+- [x] T032 [US3] Create `tests/integration/packetstream-apply.sh` with the cases in the P4 brief and an overridden `confirm_secs` (AC-025, AC-026, AC-031 to AC-035, AC-043)
+- [x] T033 [US3] Add job `packetstream-apply` to `.github/workflows/ci.yml` and its rules and name restrictions to `tests/repo.sh`
+- [x] T034 [US3] Push and read CI until green; record the `test` and `packetstream-apply` durations
 
 ## Phase 8: P5, User Story 4 - Deploy from the Actions tab (P2)
 
 **Goal**: owner-only dispatch with `check` (default) and `apply`, and an optional `digest`.
 **Independent test**: `tests/repo.sh` compares the golden copy and rejects altered fixtures.
 
-- [ ] T035 [US4] Confirm 023 S4 is on `origin/main` and add workflow `run:` block and resolve cases to `tests/opi-packetstream.sh`, the `digest` input and unset-before-first-program included (AC-014, AC-038, AC-039)
-- [ ] T036 [US4] Create `.github/workflows/opi-packetstream.yml` with inputs `mode` and `digest`, sending `OPI_IN_APP=packetstream` and the three scripts, and its byte copy `tests/golden/opi-packetstream.yml`
-- [ ] T037 [US4] Add the fourth joined workflow's shape, golden and script rules with mutations to `tests/repo.sh` (AC-036, AC-037)
-- [ ] T038 [P] [US4] Update `README.md` (owner actions, `check` on days 1 and 7, Loki lines by run ID, `psclient` removal, rollback by digest, full removal, manual legacy restart, leftover cleanup), `CLAUDE.md` and `.specify/templates/plan-template.md`
-- [ ] T039 [US4] Push and read CI until green; do not dispatch the workflow
+- [x] T035 [US4] Confirm 023 S4 is on `origin/main` and add workflow `run:` block and resolve cases to `tests/opi-packetstream.sh`, the `digest` input and unset-before-first-program included (AC-014, AC-038, AC-039)
+- [x] T036 [US4] Create `.github/workflows/opi-packetstream.yml` with inputs `mode` and `digest`, sending `OPI_IN_APP=packetstream` and the three scripts, and its byte copy `tests/golden/opi-packetstream.yml`
+- [x] T037 [US4] Add the fourth joined workflow's shape, golden and script rules with mutations to `tests/repo.sh` (AC-036, AC-037)
+- [x] T038 [P] [US4] Update `README.md` (owner actions, `check` on days 1 and 7, Loki lines by run ID, `psclient` removal, rollback by digest, full removal, manual legacy restart, leftover cleanup), `CLAUDE.md` and `.specify/templates/plan-template.md`
+- [x] T039 [US4] Push and read CI until green; do not dispatch the workflow
 
 ## Phase 9: Polish and live checks
 

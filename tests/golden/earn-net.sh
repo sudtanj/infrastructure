@@ -6,6 +6,8 @@
 
 EARN_DIR=/var/lib/opi-earn
 EARN_LIST=/run/opi-earn.list
+# held while the table is loaded and its copy saved
+EARN_LOAD_LOCK=/run/opi-earn.load.lock
 UNIT_DIR=/etc/systemd/system
 EARN_NET=earn-net
 EARN_BRIDGE=br-earn
@@ -27,7 +29,7 @@ EARN_DOH='1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2, 1.1.1.3, 1.0.0.3, 8.8.8.8, 8.8.4.4
 185.228.168.168, 185.228.169.168, 45.90.28.0/24, 45.90.30.0/24, 194.242.2.0/24, 76.76.2.0/24, 76.76.10.0/24,
 185.222.222.222, 45.11.45.11, 223.5.5.5, 223.6.6.6, 1.12.12.12, 120.53.53.53, 77.88.8.8, 77.88.8.1'
 # every variable above, for the run.sh of an app's units
-EARN_VARS=(EARN_DIR EARN_LIST UNIT_DIR EARN_NET EARN_BRIDGE EARN_SUBNET HG_OLD_NET HG_OLD_BRIDGE HG_OLD_SUBNET
+EARN_VARS=(EARN_DIR EARN_LIST EARN_LOAD_LOCK UNIT_DIR EARN_NET EARN_BRIDGE EARN_SUBNET HG_OLD_NET HG_OLD_BRIDGE HG_OLD_SUBNET
 	PS_OLD_NET PS_OLD_BRIDGE PS_OLD_SUBNET EARN_DNS EARN_APPS EARN_PRIVATE EARN_DOH)
 
 # --- device commands ----------------------------------------------------------------------------------------
@@ -70,6 +72,8 @@ io_nft_list() {
 	return 1
 }
 io_nft_delete() { timeout 20 "$(command -v nft || echo /usr/sbin/nft)" delete table inet opi_earn >/dev/null 2>&1; }
+# on fd 8, as 9 holds the change lock
+io_earn_flock() { exec 8>"$EARN_LOAD_LOCK" && timeout 70 flock -w 60 8; }
 # interfaces that hold an IPv4 default route in the main table
 io_uplinks() {
 	local iface dest mask _
@@ -169,15 +173,17 @@ table inet opi_earn {
 }"
 }
 earn_load() {
-	local rules i list
+	local rules i list rc=0
 	# without br_netfilter the forward chain never sees traffic between two containers
 	io_br_netfilter load || return 1
 	rules=$(io_read "$EARN_DIR/lock.nft") || return 1
 	for i in $(io_uplinks); do
 		[[ ! $i =~ ^[A-Za-z0-9._-]{1,15}$ ]] || rules+=$'\n'"add element inet opi_earn uplinks { \"$i\" }"
 	done
-	io_nft_load <<<"$rules" || return 1
-	list=$(io_nft_list) && put_file "$EARN_LIST" 600 "$list"
+	# two supervisors may reload at once: the table and its saved copy must come from one load
+	io_earn_flock && io_nft_load <<<"$rules" && list=$(io_nft_list) && put_file "$EARN_LIST" 600 "$list" || rc=1
+	exec 8>&-
+	return "$rc"
 }
 # earn_member_ok NAME: the container is shaped as every app on the network must be
 earn_member_ok() {
@@ -205,8 +211,8 @@ earn_lock() {
 # --- install, check and remove ----------------------------------------------------------------------------------
 earn_lock_script() {
 	printf '#!/bin/bash\n'
-	declare -p EARN_DIR EARN_LIST EARN_NET EARN_DNS EARN_APPS
-	declare -f io_br_netfilter io_nft_load io_nft_list io_uplinks io_net_members io_ctr_networks io_ctr_dns \
+	declare -p EARN_DIR EARN_LIST EARN_LOAD_LOCK EARN_NET EARN_DNS EARN_APPS
+	declare -f io_br_netfilter io_earn_flock io_nft_load io_nft_list io_uplinks io_net_members io_ctr_networks io_ctr_dns \
 		io_ctr_ports io_ctr_caps io_ctr_privileged io_read io_write io_mv put_file earn_load earn_member_ok \
 		earn_members earn_lock
 	printf '[[ ${BASH_SOURCE[0]} != "$0" ]] || earn_lock "$@"\n'

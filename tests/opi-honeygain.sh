@@ -127,7 +127,8 @@ done_step() {
 	if [[ -n ${W[dieafter]-} ]]; then
 		unset 'W[dieafter]'
 		save
-		kill -9 $$
+		# the process and, when the call sits in a subshell of it, that subshell: power loss stops both
+		kill -9 $$ $BASHPID
 	fi
 	if [[ -n ${W[failafter]-} ]]; then
 		unset 'W[failafter]'
@@ -430,6 +431,8 @@ run_lock() {
 	return "$rc"
 }
 io_earn_lock() { rec io_earn_lock "$@"; run_lock "$1"; }
+# the lock of earn_load itself; the real one is tried in tests/opi-packetstream.sh and in packetstream-apply
+io_earn_flock() { rec io_earn_flock; [[ -z ${W[flockfail]-} ]]; }
 io_nft_check() {
 	local r
 	r=$(</dev/stdin)
@@ -2455,6 +2458,7 @@ never_touches() { # APP
 t "the three scripts on one stdin run exactly one main"
 while IFS=' ' read -r sel want; do
 	t "OPI_IN_APP=$sel on bash -s with all three scripts"
+	[[ $sel != empty ]] || sel=
 	if [[ $sel == unset ]]; then
 		got=$(PATH='' "$BASH" -s -- status <"$ps_script" 2>&1)
 	else
@@ -2466,6 +2470,7 @@ while IFS=' ' read -r sel want; do
 done <<'EOF'
 unset opi-honeygain
 honeygain opi-honeygain
+empty opi-honeygain
 packetstream opi-packetstream
 other
 EOF
