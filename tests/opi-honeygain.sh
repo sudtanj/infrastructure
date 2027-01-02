@@ -3852,7 +3852,7 @@ dilu-ssh() {
 	head=${in%%$'\nOPI_BEGIN\n'*}
 	printf '%s' "${in#*$'\nOPI_BEGIN\n'}" >"$JIO.sent"
 	# systemd runs the change unit between the apply connection and the first status one
-	[[ $mode != status ]] || pi change >/dev/null
+	[[ $mode != status ]] || pi change >/dev/null || true
 	out=$(
 		while IFS= builtin read -r l; do
 			[[ $l != OPI_IN_*=* ]] || export "$l"
