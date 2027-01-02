@@ -4,7 +4,8 @@
 # <image>-arm64 must be on the daemon too. Both run with no network: the closed client never gets one in CI.
 # Needs sudo, for /proc of the running client. Sourcing defines size_ok and max_compressed only
 # (tests/packetstream-image.sh).
-max_compressed=25000000
+# The measured size plus 5% (amd64, the larger one: 9821479 bytes here, 19981824 for max-unpacked).
+max_compressed=10312552
 
 # size_ok BYTES LIMIT: BYTES is a number no larger than LIMIT.
 size_ok() { [[ $1 =~ ^[0-9]+$ ]] && (($1 <= $2)); }
