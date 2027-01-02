@@ -32,7 +32,8 @@ opi_wf_path=.github/workflows/opi-health.yml
 opi_golden=tests/golden/opi-health.yml
 ots_wf_path=.github/workflows/opi-tailscale.yml
 ohg_wf_path=.github/workflows/opi-honeygain.yml
-# dilu-runner releases without the OAuth pass-through that opi-tailscale.yml and opi-honeygain.yml need
+ops_wf_path=.github/workflows/opi-packetstream.yml
+# dilu-runner releases without the OAuth pass-through that opi-tailscale.yml, opi-honeygain.yml and opi-packetstream.yml need
 re_ots_old='(cd825a668a96|71ed007517a8)'
 tsu_path=.github/workflows/gcp-vm-tailscale-update.yml
 re_token_line='^[[:space:]]+BWS_ACCESS_TOKEN:[[:space:]]+\$\{\{[[:space:]]*secrets\.BWS_ACCESS_TOKEN[[:space:]]*\}\}[[:space:]]*(#.*)?$'
@@ -1015,7 +1016,8 @@ opi_apply_rules() {
 # --- 022 S6: the dispatch-only workflow opi-tailscale.yml, which deploys to the Orange Pi ---------------------
 # ots_rules NAME TEXT: who can start it, and what the step that reaches the Pi is launched with (022 AC-017,
 # AC-023, AC-030; 023 AC-028). opi-honeygain.yml is held to the same rules under the tag ohg, with its own keys and
-# time limit. What the run: blocks do is tested in tests/opi-tailscale.sh and tests/opi-honeygain.sh.
+# time limit, and opi-packetstream.yml under ops, which also takes the digest input. What the run: blocks do is
+# tested in tests/opi-tailscale.sh, tests/opi-honeygain.sh and tests/opi-packetstream.sh.
 ots_rules() {
 	local name=$1 text=$2 l on="" first="" v want_on want_if keys
 	local in_on=0 in_steps=0 items=0 jobs_seen=0 in_jobs=0 p=ots minutes=45
@@ -1026,6 +1028,13 @@ ots_rules() {
 		p=ohg minutes=20
 		want_on+=$'          - rollback\n'
 		keys='          DILU_KEYS: "HONEYGAIN_EMAIL HONEYGAIN_PASSWORD HONEYGAIN_DEVICE? TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_HOSTNAME? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_PORT? OPI_SSH_HOST_KEY?"'
+	fi
+	if [[ $name == "$ops_wf_path" ]]; then
+		p=ops minutes=20
+		want_on+=$'      digest:\n        type: string\n'
+		keys='          DILU_KEYS: "PACKETSTREAM_CID PACKETSTREAM_DEVICE? TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_HOSTNAME? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_PORT? OPI_SSH_HOST_KEY?"'
+		[[ $'\n'$text == *$'\n          OPI_DIGEST: ${{ inputs.digest }}\n'* ]] ||
+			add "$name" ops-launch "the digest input reaches the script as OPI_DIGEST, through env:"
 	fi
 	while IFS= read -r l; do
 		[[ ! $l =~ ^[[:space:]]*(#.*)?$ ]] || continue
@@ -1077,13 +1086,22 @@ ohg_resolve_rules() {
 		add "$1" ohg-resolve "no pinned Honeygain version, digest or pin file in the workflow"
 }
 
+# ops_resolve_rules NAME TEXT: current or the digest input, read at run time from sudtanj/packetstream only.
+ops_resolve_rules() {
+	[[ $2 == *sudtanj/packetstream* && $2 == */manifests/* && $2 == *current* ]] ||
+		add "$1" ops-resolve "the step must read a manifest of sudtanj/packetstream, current by default"
+	[[ ! $2 =~ sudtanj/packetstream(:[0-9]|@sha256:[0-9a-f]) && $2 != *packetstream.image* &&
+		! $2 =~ sudtanj/(honeygain|tailscale) ]] ||
+		add "$1" ops-resolve "no pinned version, digest, pin file or other image in the workflow"
+}
+
 # --- spec 021: only the reviewed opi-health workflow may join the tailnet ------------------------------------
 # check_tailnet_name PATH TEXT: no other file may name the tailnet switch or its token, in any case.
 check_tailnet_name() {
-	[[ $1 == "$opi_wf_path" || $1 == "$ots_wf_path" || $1 == "$ohg_wf_path" ]] && return
+	[[ $1 == "$opi_wf_path" || $1 == "$ots_wf_path" || $1 == "$ohg_wf_path" || $1 == "$ops_wf_path" ]] && return
 	local text=${2,,} w
 	for w in dilu_tailnet tailnet_bws_access_token; do
-		[[ $text == *"$w"* ]] && add "$1" tailnet-name "only $opi_wf_path, $ots_wf_path and $ohg_wf_path may name ${w^^}"
+		[[ $text == *"$w"* ]] && add "$1" tailnet-name "only $opi_wf_path, $ots_wf_path, $ohg_wf_path and $ops_wf_path may name ${w^^}"
 	done
 }
 # check_yaml_escapes PATH TEXT: on every line, no \x, \u or \U escape and no trailing \ continuation,
@@ -1215,7 +1233,7 @@ scan_workflow() {
 		fi
 		[[ $name == "$opi_wf_path" && $line == *cd825a668a96* ]] &&
 			add "$name:$n" old-image "this dilu-runner digest predates the tailnet join"
-		[[ $name == @("$ots_wf_path"|"$ohg_wf_path") && $line =~ $re_ots_old ]] &&
+		[[ $name == @("$ots_wf_path"|"$ohg_wf_path"|"$ops_wf_path") && $line =~ $re_ots_old ]] &&
 			add "$name:$n" old-image "this dilu-runner digest predates the OAuth pass-through"
 		# a # line is content inside a block scalar, and may be the tail of a multi-line quoted string
 		skip=0
@@ -1244,8 +1262,12 @@ scan_workflow() {
 		if [[ $line == *scripts/opi/tailscale.sh* && $name != "$ots_wf_path" ]] && ! { ((is_ci)) && [[ $job == opi-apply ]]; }; then
 			add "$name:$n" ots-script "only $ots_wf_path and the opi-apply job may name scripts/opi/tailscale.sh"
 		fi
-		if [[ $line == *scripts/opi/@(honeygain|earn-net).sh* && $name != "$ohg_wf_path" ]] && ! { ((is_ci)) && [[ $job == honeygain-apply ]]; }; then
-			add "$name:$n" ohg-script "only $ohg_wf_path and the honeygain-apply job may name scripts/opi/honeygain.sh and earn-net.sh"
+		if [[ $line == *scripts/opi/@(honeygain|earn-net).sh* && $name != "$ohg_wf_path" && $name != "$ops_wf_path" ]] &&
+			! { ((is_ci)) && [[ $job == @(honeygain-apply|packetstream-apply) ]]; }; then
+			add "$name:$n" ohg-script "only the two earn-app workflows and apply jobs may name scripts/opi/honeygain.sh and earn-net.sh"
+		fi
+		if [[ $line == *scripts/opi/packetstream.sh* && $name != "$ops_wf_path" ]] && ! { ((is_ci)) && [[ $job == packetstream-apply ]]; }; then
+			add "$name:$n" ops-script "only $ops_wf_path and the packetstream-apply job may name scripts/opi/packetstream.sh"
 		fi
 		if [[ $name == "$ots_wf_path" ]] && { ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; }; then
 			[[ $line == *'${{'* ]] && add "$name:$n" ots-run-expr "no \${{ }} inside a run: block; inputs.mode comes through env:"
@@ -1265,7 +1287,10 @@ scan_workflow() {
 			[[ $line == *secrets.* ]] && add "$name:$n" scope-secrets "the scope job reads no secrets. context"
 			[[ $line == *GH_TOKEN* ]] && add "$name:$n" scope-token "the scope job has no GH_TOKEN"
 		fi
-		if ((is_ci)) && [[ $job == @(opi-apply|honeygain-apply) ]]; then
+		if [[ $name == "$ops_wf_path" ]] && { ((in_blk && blk_run)) || [[ $line =~ $re_run_inline ]]; }; then
+			[[ $line == *'${{'* ]] && add "$name:$n" ops-run-expr "no \${{ }} inside a run: block; the inputs come through env:"
+		fi
+		if ((is_ci)) && [[ $job == @(opi-apply|honeygain-apply|packetstream-apply) ]]; then
 			[[ ${line,,} =~ $re_secrets_word ]] && add "$name:$n" opi-secrets "the $job job reads no secret"
 		fi
 		[[ $line == *pull_request_target* ]] && add "$name:$n" pull-request-target "pull_request_target is not allowed"
@@ -1559,7 +1584,7 @@ scan_workflow() {
 			if ((is_ci)) && [[ $j == scope ]]; then
 				# 007 amendment D10: the job scope of ci.yml, and only it, runs on a bare hosted runner
 				:
-			elif ((is_ci)) && [[ $j == @(opi-apply|honeygain-apply) ]]; then
+			elif ((is_ci)) && [[ $j == @(opi-apply|honeygain-apply|packetstream-apply) ]]; then
 				# constitution amendments of 022 and 023: the apply jobs of ci.yml need systemd and Docker
 				:
 			elif ((is_fv)) && [[ $j == check ]]; then
@@ -1589,7 +1614,7 @@ scan_workflow() {
 			for ((k = 0; k <= ${f_steps[$j]:-0}; k++)); do jt+=${f_stext[$j:$k]:-}; done
 			scope_rules "$name" "$jt" "${f_env[$j]:-}" "${f_perm_read[$j]:-}" "${f_perm_other[$j]:-}" "$v" "${f_if[$j]:-}"
 		fi
-		if ((is_ci)) && [[ $j == @(opi-apply|honeygain-apply) ]]; then
+		if ((is_ci)) && [[ $j == @(opi-apply|honeygain-apply|packetstream-apply) ]]; then
 			jt=""
 			for ((k = 0; k <= ${f_steps[$j]:-0}; k++)); do jt+=${f_stext[$j:$k]:-}; done
 			opi_apply_rules "$name" "$jt" "${f_perm_read[$j]:-}" "${f_perm_other[$j]:-}" "$v" "${f_if[$j]:-}" "${f_timeout[$j]:-}" "$j"
@@ -1677,6 +1702,7 @@ scan_workflow() {
 		[[ -n ${seen[scope]:-} ]] || add "$name" scope-job "ci.yml needs a job named scope (FR-009)"
 		[[ -n ${seen[opi-apply]:-} ]] || add "$name" opi-job "ci.yml needs a job named opi-apply (022 FR-027)"
 		[[ -n ${seen[honeygain-apply]:-} ]] || add "$name" opi-job "ci.yml needs a job named honeygain-apply (023 AC-036)"
+		[[ -n ${seen[packetstream-apply]:-} ]] || add "$name" opi-job "ci.yml needs a job named packetstream-apply (024 AC-043)"
 		((wf_dispatch)) || add "$name" ci-dispatch "ci.yml needs a workflow_dispatch trigger (FR-009, AC-022)"
 	fi
 	if ((is_fv)); then
@@ -1691,6 +1717,10 @@ scan_workflow() {
 	if [[ $name == "$ohg_wf_path" ]]; then
 		ots_rules "$name" "$fulltext"
 		ohg_resolve_rules "$name" "$fulltext"
+	fi
+	if [[ $name == "$ops_wf_path" ]]; then
+		ots_rules "$name" "$fulltext"
+		ops_resolve_rules "$name" "$fulltext"
 	fi
 }
 
@@ -1812,6 +1842,7 @@ done
 for f in README.md CLAUDE.md .specify/templates/plan-template.md; do
 	[[ $(<"$f") == *opi-tailscale.yml* ]] || msgs+=("FAIL $f: [docs] must name the second joined workflow, opi-tailscale.yml (022 S6)")
 	[[ $(<"$f") == *opi-honeygain.yml* ]] || msgs+=("FAIL $f: [docs] must name the third joined workflow, opi-honeygain.yml (023 S4)")
+	[[ $(<"$f") == *opi-packetstream.yml* ]] || msgs+=("FAIL $f: [docs] must name the fourth joined workflow, opi-packetstream.yml (024 P5)")
 done
 [[ $(<"$ci_workflow") == */usr/local/libexec/dilu/curl* ]] ||
 	msgs+=("FAIL $ci_workflow: [ots-curl] the test job must check that the image holds /usr/local/libexec/dilu/curl (022 S6)")
@@ -1844,6 +1875,13 @@ check_golden_script scripts/opi/earn-net.sh tests/golden/earn-net.sh
 [[ -f $ohg_wf_path ]] || msgs+=("FAIL $ohg_wf_path: [ohg-workflow] the deploy workflow does not exist yet (023 S4)")
 check_golden_files .github/workflows/opi-honeygain.yml tests/golden/opi-honeygain.yml
 [[ ! -e scripts/opi/honeygain.image ]] || msgs+=("FAIL scripts/opi/honeygain.image: [ohg-pin] no pin file: the workflow deploys current by digest (023 S4)")
+# 024 P4 and P5: the PacketStream script and its workflow
+check_golden_script scripts/opi/packetstream.sh tests/golden/packetstream.sh
+[[ -f scripts/opi/packetstream.sh ]] || msgs+=("FAIL scripts/opi/packetstream.sh: [ops-file] the PacketStream script does not exist yet (024 P4)")
+[[ -f tests/integration/packetstream-apply.sh ]] || msgs+=("FAIL tests/integration/packetstream-apply.sh: [ops-file] the real apply test is gone (024 AC-043)")
+[[ -f $ops_wf_path ]] || msgs+=("FAIL $ops_wf_path: [ops-workflow] the deploy workflow does not exist yet (024 P5)")
+check_golden_files .github/workflows/opi-packetstream.yml tests/golden/opi-packetstream.yml
+[[ ! -e scripts/opi/packetstream.image ]] || msgs+=("FAIL scripts/opi/packetstream.image: [ops-pin] no pin file: the workflow deploys current by digest (024 P5)")
 [[ ! -e scripts/opi/tailscale.image ]] || msgs+=("FAIL scripts/opi/tailscale.image: [ots-pin] no pin file: the workflow deploys current by digest (023 S2a)")
 if ((${#msgs[@]})); then
 	printf '%s\n' "${msgs[@]}"
@@ -3234,8 +3272,9 @@ EOF
 opi_job+=$'\n'
 # 023 S3: the same job for the Honeygain script
 hg_job=${opi_job//opi-apply/honeygain-apply}
+ps_job=${opi_job//opi-apply/packetstream-apply}
 ci_base=${base/"  schedule:"/"  workflow_dispatch:
-  schedule:"}$scope_job$opi_job$hg_job
+  schedule:"}$scope_job$opi_job$hg_job$ps_job
 ci_run() {
 	clear_state
 	scan_workflow "$ci_workflow" <<<"$1"
@@ -5355,7 +5394,9 @@ for l in 'walk_tailnet .github scripts actions' 'check_golden_files .github/work
 	'check_golden_script scripts/opi/tailscale.sh tests/golden/tailscale.sh' \
 	'check_golden_script scripts/opi/honeygain.sh tests/golden/honeygain.sh' \
 	'check_golden_script scripts/opi/earn-net.sh tests/golden/earn-net.sh' \
-	'check_golden_files .github/workflows/opi-honeygain.yml tests/golden/opi-honeygain.yml'; do
+	'check_golden_files .github/workflows/opi-honeygain.yml tests/golden/opi-honeygain.yml' \
+	'check_golden_script scripts/opi/packetstream.sh tests/golden/packetstream.sh' \
+	'check_golden_files .github/workflows/opi-packetstream.yml tests/golden/opi-packetstream.yml'; do
 	[[ $opi_real == *$'\n'"$l"$'\n'* ]] || opi_fail "[guard] the real run is missing the line: $l"
 done
 
@@ -5515,6 +5556,36 @@ scan_as "the honeygain script named in another workflow" .github/workflows/other
 scan_as "the network script named in another job of ci.yml" "$ci_workflow" ohg-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/earn-net.sh; for t in tests/*.sh; do'}"
 scan_as "the network script named in another workflow" .github/workflows/other.yml ohg-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/earn-net.sh; for t in tests/*.sh; do'}"
 
+# the packetstream-apply job is held to the same rules (024 P4)
+psjm() { # name tag old new
+	local t=${ps_job/"$3"/"$4"}
+	if [[ $t == "$ps_job" ]]; then
+		echo "FAIL self-test: $1 mutation did not change the fixture (bad test)"
+		st_fail=1
+		return
+	fi
+	ci_fail "$1" "$2" "${ci_base/"$ps_job"/"$t"}"
+}
+ci_fail "ci.yml without a packetstream-apply job" opi-job "${ci_base/"$ps_job"/}"
+ci_fail "another name for the packetstream-apply job" pin "${ci_base/  packetstream-apply:/  packetstream-apply2:}"
+must_fail "packetstream-apply without a container in another workflow file" pin "$no_vm$ps_job"
+psjm "packetstream-apply on ubuntu-latest" opi-runner "runs-on: ubuntu-24.04" "runs-on: ubuntu-latest"
+psjm "packetstream-apply with contents: write" opi-perms "contents: read" "contents: write"
+psjm "packetstream-apply reads the Bitwarden token" opi-secrets "    steps:" $'    env:\n      T: ${{ secrets.BWS_ACCESS_TOKEN }}\n    steps:'
+psjm "packetstream-apply with the workflow token" opi-token "    steps:" $'    env:\n      GH_TOKEN: ${{ github.token }}\n    steps:'
+psjm "packetstream-apply without a timeout" opi-timeout $'    timeout-minutes: 20\n' ""
+psjm "packetstream-apply with a job-level if:" opi-if "    steps:" $'    if: github.event_name == \'push\'\n    steps:'
+psjm "packetstream-apply runs the other harness" opi-run "tests/integration/packetstream-apply.sh" "tests/integration/honeygain-apply.sh"
+psjm "packetstream-apply ignores the harness result" opi-run "tests/integration/packetstream-apply.sh" "tests/integration/packetstream-apply.sh || true"
+for v in packetstream earn-net honeygain; do
+	t=${ci_base/"$ps_job"/"${ps_job/"bash tests/integration"/"bash -n scripts/opi/$v.sh; sudo bash tests/integration"}"}
+	ci_run "$t"
+	[[ "$(joined)" != *-script\]* ]] || opi_fail "the packetstream-apply job may name scripts/opi/$v.sh: ${msgs[*]}"
+done
+for v in "$ci_workflow" .github/workflows/other.yml "$ohg_wf_path"; do
+	scan_as "the PacketStream script named in $v" "$v" ops-script "${base/'for t in tests/*.sh; do'/'bash scripts/opi/packetstream.sh; for t in tests/*.sh; do'}"
+done
+
 # --- 023 S4: opi-honeygain.yml (AC-028, AC-029, AC-034) -------------------------------------------------------
 ohg_wf=${ots_wf//opi-tailscale/opi-honeygain}
 ohg_wf=${ohg_wf/'timeout-minutes: 45'/'timeout-minutes: 20'}
@@ -5583,7 +5654,55 @@ for f in .github/workflows/opi-honeygain.yaml .github/workflows/x-opi-honeygain.
 	opi_expect "the switch in $f" tailnet-name
 done
 
-# only the three reviewed workflows may name the tailnet switch
+# --- 024 P5: opi-packetstream.yml (AC-036, AC-037, AC-039) ----------------------------------------------------
+ops_wf=${ots_wf//opi-tailscale/opi-packetstream}
+ops_wf=${ops_wf/'timeout-minutes: 45'/'timeout-minutes: 20'}
+ops_wf=${ops_wf/'          - apply'/$'          - apply\n      digest:\n        description: an earlier image\n        type: string'}
+ops_wf=${ops_wf/'TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_IP? OPI_TS_ROUTES? OPI_TS_HOSTNAME? OPI_TS_TAILSCALED_EXTRA_ARGS? OPI_TS_EXIT_NODE? OPI_TS_PORT? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_HOST_KEY? OPI_SSH_PORT?'/'PACKETSTREAM_CID PACKETSTREAM_DEVICE? TAILSCALE_OAUTH_CLIENT_SECRET OPI_TS_TAGS OPI_TS_HOSTNAME? OPI_SSH_USER OPI_SSH_PASSWORD OPI_SSH_PORT? OPI_SSH_HOST_KEY?'}
+ops_wf=${ops_wf/'          OPI_MODE: ${{ inputs.mode }}'/$'          OPI_MODE: ${{ inputs.mode }}\n          OPI_DIGEST: ${{ inputs.digest }}'}
+ops_wf=${ops_wf/'          dilu-ssh < scripts/opi/tailscale.sh'/'          api "https://registry-1.docker.io/v2/sudtanj/packetstream/manifests/${OPI_DIGEST:-current}"
+          dilu-ssh < <(printf %s "$(<scripts/opi/earn-net.sh)$(<scripts/opi/honeygain.sh)$(<scripts/opi/packetstream.sh)")'}
+scan_as "the packetstream deploy workflow" "$ops_wf_path" "" "$ops_wf"
+opsm() { swap "packetstream: $1" "$ops_wf_path" "$2" "$ops_wf" "$3" "$4"; }
+for v in 'push:' 'schedule:' 'pull_request:' 'workflow_call:'; do
+	opsm "a second trigger $v" ops-trigger "  workflow_dispatch:" "  $v"$'\n'"  workflow_dispatch:"
+done
+opsm "another default mode" ops-trigger "default: check" "default: apply"
+opsm "no digest input" ops-trigger $'      digest:\n        description: an earlier image\n        type: string\n' ""
+opsm "a default digest" ops-trigger "        type: string" $'        type: string\n        default: current'
+opsm "a third input" ops-trigger "      digest:" $'      image:\n        type: string\n      digest:'
+opsm "digest not through env:" ops-launch $'          OPI_DIGEST: ${{ inputs.digest }}\n' ""
+opsm "inputs in a run block" ops-run-expr "api \"https" 'echo ${{ inputs.digest }}; api "https'
+opsm "if: without the actor" ops-if "github.actor == github.repository_owner && " ""
+opsm "if: without the triggering actor" ops-if " && github.triggering_actor == github.repository_owner" ""
+opsm "if: with an or" ops-if "github.ref == 'refs/heads/main'" "always() || github.ref == 'refs/heads/main'"
+opsm "a second job" ops-job $'jobs:\n' $'jobs:\n  other:\n    runs-on: ubuntu-24.04\n'
+opsm "guard without github.actor" ops-guard ': ${{ github.actor }}'$'\n' ": x"$'\n'
+opsm "no key pass-through" ops-launch $'          DILU_TAILNET_PASS_KEY: "1"\n' ""
+opsm "a key added to DILU_KEYS" ops-launch 'OPI_SSH_HOST_KEY?"' 'OPI_SSH_HOST_KEY? PACKETSTREAM_TOKEN?"'
+opsm "the CID made optional" ops-launch "PACKETSTREAM_CID " "PACKETSTREAM_CID? "
+opsm "another concurrency group" ops-launch "group: opi-health" "group: opi-packetstream"
+opsm "a running deploy gets cancelled" ops-launch "cancel-in-progress: false" "cancel-in-progress: true"
+opsm "no tun device" ops-launch " --device=/dev/net/tun" ""
+opsm "a longer timeout" ops-launch "timeout-minutes: 20" "timeout-minutes: 45"
+opsm "cleanup only on success" ops-launch $'        if: always()\n' ""
+opsm "another image" ops-resolve "v2/sudtanj/packetstream/" "v2/sudtanj/honeygain/"
+opsm "a pinned digest" ops-resolve 'api "https' "x=sudtanj/packetstream@sha256:$d1; api \"https"
+opsm "a pinned version" ops-resolve 'api "https' 'x=sudtanj/packetstream:2.5.2; api "https'
+for v in cd825a668a96 71ed007517a8; do
+	o=$v$(printf 'a%.0s' {1..52})
+	scan_as "old digest $v in the packetstream deploy workflow" "$ops_wf_path" old-image "${ops_wf/"$d1"/"$o"}"
+done
+clear_state
+check_tailnet_name "$ops_wf_path" "$ops_wf"
+opi_expect "the packetstream deploy workflow may name the switch" ""
+for f in .github/workflows/opi-packetstream.yaml .github/workflows/x-opi-packetstream.yml scripts/opi/packetstream.sh; do
+	clear_state
+	check_tailnet_name "$f" "DILU_TAILNET_PASS_KEY=1"
+	opi_expect "the switch in $f" tailnet-name
+done
+
+# only the four reviewed workflows may name the tailnet switch
 clear_state
 check_tailnet_name "$ots_wf_path" "$ots_wf"
 opi_expect "the deploy workflow may name the switch" ""
