@@ -3,3 +3,5 @@ docker-images/tailscale/versions.env
 docker-images/tailscale/tags
 docker-images/tailscale/go.mod
 docker-images/tailscale/go.sum
+docker-images/honeygain/versions.env
+docker-images/honeygain/tags

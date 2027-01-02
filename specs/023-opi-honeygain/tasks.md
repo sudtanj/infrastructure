@@ -49,8 +49,8 @@ Rules for every task: no contact with the Orange Pi, no workflow dispatch, no `g
 
 ## Phase 4b: S2b, User Story 5 - Honeygain updates (P2)
 
-- [ ] T044 [US5] Add Honeygain cases to `tests/image-update.sh`, `tests/honeygain-image.sh` and `tests/image-workflow.sh` (AC-005, AC-033, AC-035)
-- [ ] T045 [US5] Create `docker-images/honeygain/upstream.sh` and `.github/workflows/honeygain-versions.yml`; delete the committed `versions.env` and `tags`; resolve in `build-honeygain`; `tests/repo.sh` and `README.md`
+- [x] T044 [US5] Add Honeygain cases to `tests/image-update.sh`, `tests/honeygain-image.sh` and `tests/image-workflow.sh` (AC-005, AC-033, AC-035)
+- [x] T045 [US5] Create `docker-images/honeygain/upstream.sh` and `.github/workflows/honeygain-versions.yml`; delete the committed `versions.env` and `tags`; resolve in `build-honeygain`; `tests/repo.sh` and `README.md`
 
 ## Phase 5: S3, User Story 2 - Check the Pi without changing it (P1)
 

@@ -18,7 +18,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # the suite took 9m06s on main, and 023 S2b adds cases
+    timeout-minutes: 15
     container:
       image: docker.io/sudtanj/dilu-runner@sha256:e742e08e8baf4bdfe90301ea0175866d787128ca4b8e326ba1e78e3c3e4ced5f
       # actions/checkout writes the workspace as the host runner user.

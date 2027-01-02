@@ -55,13 +55,14 @@ up_note() {
 	printf '::notice::upstream: %s%s\n' "$1" "$q"
 }
 
-# index_digest REF: sets REPLY to the index digest of REF, which must list linux/amd64 and linux/arm64.
+# index_digest REF: sets REPLY to the index digest of REF. 1 when it cannot be read, 3 when it lacks linux/amd64 or
+# linux/arm64.
 index_digest() {
 	local out
 	out=$(io_index "$1") && [[ $out =~ ^(sha256:[0-9a-f]{64})($'\n'|$) ]] || { up_err "no index digest for" "$1"; return 1; }
 	REPLY=${BASH_REMATCH[1]}
 	[[ $out$'\n' == *$'\nlinux/amd64\n'* && $out$'\n' == *$'\nlinux/arm64\n'* ]] ||
-		{ up_err "the index lacks amd64 or arm64:" "$1"; return 1; }
+		{ up_err "the index lacks amd64 or arm64:" "$1"; return 3; }
 }
 
 # current_floor NAME: sets REPLY to the version of current, empty when there is no current tag.

@@ -1,6 +1,7 @@
 #!/usr/bin/bash
 # The Honeygain image folder and the size gate of its smoke test (specs/023-opi-honeygain, step S1; ACs 001 to
-# 004). Text and function checks only: no docker. The image itself is built and inspected by the image workflow.
+# 004; step S2b: no committed versions.env or tags). Text and function checks only: no docker. The image itself is
+# built and inspected by the image workflow.
 #
 # INTERFACE the engineer must provide in docker-images/honeygain/smoke.sh
 #   - sourcing it defines size_ok and max_compressed and does nothing else (guard with
@@ -18,27 +19,17 @@ bad() { # AC what
 	fail=1
 }
 
-for f in Dockerfile versions.env tags platforms max-unpacked smoke.sh README.md; do
+for f in Dockerfile platforms max-unpacked smoke.sh README.md; do
 	[[ -f $dir/$f ]] || bad AC-005 "$dir/$f does not exist"
 done
 ((fail)) && exit 1
 
 read_file() { IFS= read -r -d '' REPLY <"$1"; }
 
-# --- the pins ------------------------------------------------------------------------------------------------
-declare -A pin=()
-keys=""
-while IFS== read -r k v; do
-	keys+="$k "
-	pin[$k]=$v
-done <"$dir/versions.env"
-[[ $keys == "HONEYGAIN_VERSION HONEYGAIN_SHA256 CC_SHA256 STATIC_SHA256 " ]] || bad AC-005 "versions.env keys are: $keys"
-[[ ${pin[HONEYGAIN_VERSION]-} =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || bad AC-005 "HONEYGAIN_VERSION is not x.y.z"
-for k in HONEYGAIN_SHA256 CC_SHA256 STATIC_SHA256; do
-	[[ ${pin[$k]-} =~ ^[0-9a-f]{64}$ ]] || bad AC-005 "$k is not 64 lowercase hex digits"
+# --- the pins (023 S2b: resolved at build time, never committed) ----------------------------------------------
+for f in versions.env tags; do
+	[[ ! -e $dir/$f ]] || bad AC-005 "$dir/$f is committed or left over; upstream.sh writes it at build time"
 done
-read_file "$dir/tags"
-[[ $REPLY == "${pin[HONEYGAIN_VERSION]-}"$'\n' ]] || bad AC-005 "tags must be the one line HONEYGAIN_VERSION, never latest"
 read_file "$dir/platforms"
 [[ $REPLY == $'linux/arm64\n' ]] || bad AC-005 "platforms must be linux/arm64"
 read_file "$dir/max-unpacked"
@@ -65,7 +56,7 @@ has() { # AC regex what: some instruction matches
 }
 
 [[ $text =~ [0-9a-f]{64} ]] && bad AC-005 "Dockerfile holds a literal digest; pins live in versions.env"
-[[ -n ${pin[HONEYGAIN_VERSION]-} && $text == *"${pin[HONEYGAIN_VERSION]}"* ]] && bad AC-005 "Dockerfile holds the literal version"
+[[ $text =~ [^0-9.][0-9]+\.[0-9]+\.[0-9]+[^0-9.] ]] && bad AC-005 "Dockerfile holds a literal version: ${BASH_REMATCH[0]}"
 before_from=${text%%FROM *}
 for k in HONEYGAIN_VERSION HONEYGAIN_SHA256 CC_SHA256 STATIC_SHA256; do
 	[[ $before_from =~ ARG[[:space:]]+$k([[:space:]]|$) ]] || bad AC-005 "Dockerfile: ARG $k before the first FROM, without a default"
@@ -116,8 +107,12 @@ done
 if [[ $smoke != *'BASH_SOURCE[0]} == "$0"'* ]]; then
 	bad AC-001 "smoke.sh has no source guard, so its size gate cannot be tested"
 else
+	work=tests/fixtures/honeygain-image/work
+	printf '%s\n' "$smoke" >"$work/smoke.sh"
+	printf 'HONEYGAIN_VERSION=1.2.3\n' >"$work/versions.env"
+	printf '%s\n' "$(<"$dir/max-unpacked")" >"$work/max-unpacked"
 	# shellcheck source=/dev/null
-	source "$dir/smoke.sh"
+	source "$work/smoke.sh"
 	set +eu
 	if ! declare -F size_ok >/dev/null; then
 		bad AC-001 "smoke.sh does not define size_ok"
@@ -142,7 +137,7 @@ if declare -F main >/dev/null; then
 			docker() {
 				case "$1 ${2-}" in
 				"image inspect")
-					if [[ $* == *Config.User* ]]; then echo 65532:65532; else echo "${pin[HONEYGAIN_VERSION]}"; fi
+					if [[ $* == *Config.User* ]]; then echo 65532:65532; else echo 1.2.3; fi
 					;;
 				create\ *) echo cid ;;
 				run\ *)

@@ -18,11 +18,25 @@ this account alone uses. This command does not filter DNS or keep the container 
 Honeygain's terms of use forbid republishing its application. This repository publishes it anyway, and
 Honeygain may suspend the account or ask Docker Hub to take the image down.
 
-## Change the version
+## Versions
 
-Set `HONEYGAIN_VERSION` in `versions.env` and the same line in `tags`, and `HONEYGAIN_SHA256` to the index
-digest of that upstream tag. `CC_SHA256` and `STATIC_SHA256` pin the two distroless images. Running a new
-version in CI (`-tou-get`, no account, no network) means you accept Honeygain's terms for it.
+No version is committed. Before each build `upstream.sh` takes the highest `x.y.z` tag of
+`honeygain/honeygain`, never below the version of `sudtanj/honeygain:current`, and the index digests of that
+tag and of the two distroless images. It writes `versions.env` and `tags`, both ignored by git. The publish job
+tags the image with the version and `current`.
+
+The `honeygain-versions` workflow runs the same resolver once a day and starts the image build from `main` when
+the result differs from what `current` was built from. Each new upstream version is built without review and
+can be deployed without review. The build starts the client (`-tou-get`, no account, no network), so running
+the daily job means you accept Honeygain's terms for each new version. To stop new versions, disable the
+workflow and do not merge changes under `docker-images/`, which also start a build.
+
+If a new upstream version grows past `max-unpacked` or `max_compressed`, the build fails every day and
+`current` stays on the old version. Check the new size and raise both caps in one PR.
+
+`current` never moves to a lower version. If upstream publishes a wrong high tag such as `999.0.0` and
+`current` follows it, wait until upstream removes that tag, then delete the `current` tag on Docker Hub;
+the next daily run rebuilds from the real highest tag.
 
 ## Checks
 
