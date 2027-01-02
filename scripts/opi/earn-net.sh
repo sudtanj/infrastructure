@@ -1,7 +1,7 @@
 #!/usr/bin/bash
 # The network shared by the bandwidth-sharing apps on the Orange Pi, and its nftables lock
 # (specs/023-opi-honeygain, "Shared network" and "Network lock"). It only defines things: the CI job sends it on
-# stdin of bash -s ahead of an app's script. An app adds its name to EARN_APPS.
+# stdin of bash -s ahead of an app's script. An app adds its name to EARN_APPS and the old network it replaces.
 # $EARN_DIR/lock.sh is generated from this file: lock.sh load|members.
 
 EARN_DIR=/var/lib/opi-earn
@@ -10,12 +10,15 @@ UNIT_DIR=/etc/systemd/system
 EARN_NET=earn-net
 EARN_BRIDGE=br-earn
 EARN_SUBNET=10.213.54.0/27
-# the network of infrastructure-tools, which a takeover rollback returns to
-OLD_NET=honeygain-net
-OLD_BRIDGE=br-honeygain
-OLD_SUBNET=10.213.53.0/29
+# the networks of infrastructure-tools, which a takeover rollback returns to; an app script takes its own as OLD_*
+HG_OLD_NET=honeygain-net
+HG_OLD_BRIDGE=br-honeygain
+HG_OLD_SUBNET=10.213.53.0/29
+PS_OLD_NET=packetstream-net
+PS_OLD_BRIDGE=br-pstream
+PS_OLD_SUBNET=10.213.53.40/29
 EARN_DNS='94.140.14.15 94.140.15.16'
-EARN_APPS=(honeygain)
+EARN_APPS=(honeygain packetstream)
 EARN_PRIVATE='0.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
 192.0.0.0/24, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4'
 EARN_DOH='1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2, 1.1.1.3, 1.0.0.3, 8.8.8.8, 8.8.4.4, 9.9.9.9, 149.112.112.112,
@@ -23,10 +26,21 @@ EARN_DOH='1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2, 1.1.1.3, 1.0.0.3, 8.8.8.8, 8.8.4.4
 208.67.220.123, 94.140.14.14, 94.140.15.15, 94.140.14.140, 94.140.14.141, 185.228.168.9, 185.228.169.9,
 185.228.168.168, 185.228.169.168, 45.90.28.0/24, 45.90.30.0/24, 194.242.2.0/24, 76.76.2.0/24, 76.76.10.0/24,
 185.222.222.222, 45.11.45.11, 223.5.5.5, 223.6.6.6, 1.12.12.12, 120.53.53.53, 77.88.8.8, 77.88.8.1'
+# every variable above, for the run.sh of an app's units
+EARN_VARS=(EARN_DIR EARN_LIST UNIT_DIR EARN_NET EARN_BRIDGE EARN_SUBNET HG_OLD_NET HG_OLD_BRIDGE HG_OLD_SUBNET
+	PS_OLD_NET PS_OLD_BRIDGE PS_OLD_SUBNET EARN_DNS EARN_APPS EARN_PRIVATE EARN_DOH)
 
 # --- device commands ----------------------------------------------------------------------------------------
 io_br_netfilter() {
 	local f v modprobe
+	if [[ $1 == live ]]; then
+		for f in iptables ip6tables; do
+			v=
+			{ read -r v <"/proc/sys/net/bridge/bridge-nf-call-$f"; } 2>/dev/null
+			[[ $v == 1 ]] || return 1
+		done
+		return 0
+	fi
 	modprobe=$(command -v modprobe || echo /usr/sbin/modprobe)
 	if [[ $1 == check ]]; then
 		{ read -r v </proc/sys/net/bridge/bridge-nf-call-iptables; } 2>/dev/null
@@ -112,7 +126,7 @@ delete table inet opi_earn
 table inet opi_earn {
 	set bridges {
 		type ifname
-		elements = { \"$EARN_BRIDGE\", \"$OLD_BRIDGE\" }
+		elements = { \"$EARN_BRIDGE\", \"$HG_OLD_BRIDGE\", \"$PS_OLD_BRIDGE\" }
 	}
 	set uplinks {
 		type ifname
@@ -146,7 +160,8 @@ table inet opi_earn {
 		type filter hook forward priority filter; policy accept;
 		iifname != @bridges return
 		iifname \"$EARN_BRIDGE\" oifname \"$EARN_BRIDGE\" drop
-		iifname \"$OLD_BRIDGE\" oifname \"$OLD_BRIDGE\" drop
+		iifname \"$HG_OLD_BRIDGE\" oifname \"$HG_OLD_BRIDGE\" drop
+		iifname \"$PS_OLD_BRIDGE\" oifname \"$PS_OLD_BRIDGE\" drop
 		oifname \"tailscale0\" drop
 		oifname != @uplinks drop
 		jump destinations
@@ -225,7 +240,7 @@ earn_installed() {
 		$(io_read "$UNIT_DIR/opi-earn-lock.service") == "$(earn_unit_text)" ]] &&
 		io_systemctl is-enabled --quiet opi-earn-lock.service
 }
-# earn_net_ok NAME: an existing earn-net or honeygain-net is as it was created
+# earn_net_ok NAME: an existing earn-net or the app's old network is as it was created
 earn_net_ok() {
 	local want
 	if [[ $1 == "$EARN_NET" ]]; then

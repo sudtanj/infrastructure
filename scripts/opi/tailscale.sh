@@ -16,8 +16,9 @@ CTR=tailscale
 CTR_PREV=tailscale-previous
 API=https://api.tailscale.com/api/v2
 control_url=
-# Honeygain changes share the lock: one change on the device at a time
+# Honeygain and PacketStream changes share the lock: one change on the device at a time
 HG_STATE=/var/lib/honeygain-deploy/change/state
+PS_STATE=/var/lib/packetstream-deploy/change/state
 image_re='^docker\.io/sudtanj/tailscale:[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}@sha256:[0-9a-f]{64}$'
 confirm_secs=300
 
@@ -1002,7 +1003,9 @@ status() {
 }
 # pending: true while a change waits for its unit or its confirmation
 pending() { [[ $(current_state) == @(changing|awaiting-confirm) ]]; }
-honeygain_pending() { [[ $(io_read "$HG_STATE") == @(changing|awaiting-confirm) ]]; }
+earn_pending() {
+	[[ $(io_read "$HG_STATE") == @(changing|awaiting-confirm) || $(io_read "$PS_STATE") == @(changing|awaiting-confirm) ]]
+}
 check() {
 	local kind v
 	read_inputs && preflight || return
@@ -1026,7 +1029,7 @@ apply() {
 	local kind v
 	read_inputs || return
 	io_lock || { say_state; return 13; }
-	! pending && ! honeygain_pending || { say_state; return 13; }
+	! pending && ! earn_pending || { say_state; return 13; }
 	preflight || return
 	kind=$(image_change)
 	if [[ $kind != none ]]; then
@@ -1057,7 +1060,7 @@ api_phase() { # settings|ip
 	local kind node old_tags= old_routes= old_ip= leftover= do_tags=0 do_routes=0 holder id name online held
 	read_inputs || return
 	io_lock || { say_state; return 13; }
-	! pending && ! honeygain_pending || { say_state; return 13; }
+	! pending && ! earn_pending || { say_state; return 13; }
 	preflight || return
 	say 'preflight pass'
 	kind=$(image_change)

@@ -32,7 +32,7 @@ allow_blocks=("10"".0.0.0/8" "172"".16.0.0/12" "192"".168.0.0/16")
 # The shared network of specs/023-opi-honeygain: the same three blocks plus the networks it names, only in the two
 # Pi scripts and their golden copies.
 allow_net_files=(scripts/opi/earn-net.sh scripts/opi/honeygain.sh tests/golden/earn-net.sh tests/golden/honeygain.sh)
-allow_nets=("${allow_blocks[@]}" "10"".213.53.0/29" "10"".213.54.0/27")
+allow_nets=("${allow_blocks[@]}" "10"".213.53.0/29" "10"".213.54.0/27" "10"".213.53.40/29")
 re_mapping="^[[:space:]]*(-[[:space:]]+)?$uuid[[:space:]]*>[[:space:]]*(GCP_SA_KEY|GCP_PROJECT_ID|GCP_ZONE|GCP_VM_NAME)[[:space:]]*(#.*)?\$"
 
 # strip_blocks TEXT LITERAL...: sets REPLY to TEXT without the allowed literals. A literal counts only
@@ -302,13 +302,14 @@ for ((i = 0; i < 40; i++)); do
 	expect "padded host refused in runner.sh (iteration $i)" "$pre${hosts[i % 3]}$suf" scripts/gcp-vm/runner.sh private-ip
 done
 
-# 023 allow-list: the shared network's literals pass in the two Pi scripts and their golden copies only.
-net29=${allow_nets[3]} net27=${allow_nets[4]}
+# 023 and 024 allow-list: the shared network's literals pass in the two Pi scripts and their golden copies only.
+net29=${allow_nets[3]} net27=${allow_nets[4]} ps29=${allow_nets[5]}
 for nf in "${allow_net_files[@]}"; do
 	for b in "${allow_nets[@]}"; do
 		expect "$b allowed in $nf" "x=$b" "$nf" ""
 	done
 	expect "two literals on a line in $nf" "$net29 $net27" "$nf" ""
+	expect "a host of the old PacketStream network fails in $nf" "-d ${ps29%.40/29}.41" "$nf" private-ip
 	expect "a host of the shared network fails in $nf" "-d ${net27%.0/27}.5" "$nf" private-ip
 	expect "a literal plus a host fails in $nf" "$net27 and $p10" "$nf" private-ip
 	expect "another mask fails in $nf" "-d ${net29%/29}/24" "$nf" private-ip
@@ -317,6 +318,7 @@ done
 for of in README.md tests/opi-honeygain.sh scripts/opi/tailscale.sh scripts/gcp-vm/runner.sh; do
 	expect "block of the old network fails in $of" "x=$net29" "$of" private-ip
 	expect "block of the shared network fails in $of" "x=$net27" "$of" private-ip
+	expect "block of the old PacketStream network fails in $of" "x=$ps29" "$of" private-ip
 done
 
 if ((st_fail)); then
