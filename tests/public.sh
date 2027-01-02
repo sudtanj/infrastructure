@@ -29,13 +29,18 @@ allow_file='.github/workflows/ci.yml'
 # dotted form, only in the two VM scripts. A host address in those ranges still fails there.
 allow_block_files=(scripts/gcp-vm/runner.sh scripts/gcp-vm/boot.sh)
 allow_blocks=("10"".0.0.0/8" "172"".16.0.0/12" "192"".168.0.0/16")
+# The shared network of specs/023-opi-honeygain: the same three blocks plus the networks it names, only in the two
+# Pi scripts and their golden copies.
+allow_net_files=(scripts/opi/earn-net.sh scripts/opi/honeygain.sh tests/golden/earn-net.sh tests/golden/honeygain.sh)
+allow_nets=("${allow_blocks[@]}" "10"".213.53.0/29" "10"".213.54.0/27")
 re_mapping="^[[:space:]]*(-[[:space:]]+)?$uuid[[:space:]]*>[[:space:]]*(GCP_SA_KEY|GCP_PROJECT_ID|GCP_ZONE|GCP_VM_NAME)[[:space:]]*(#.*)?\$"
 
-# strip_blocks TEXT: sets REPLY to TEXT without the allowed block literals. A literal counts only
+# strip_blocks TEXT LITERAL...: sets REPLY to TEXT without the allowed literals. A literal counts only
 # when no digit or dot touches it on the left and no digit on the right.
 strip_blocks() {
 	local s=$1 lit re m
-	for lit in "${allow_blocks[@]}"; do
+	shift
+	for lit; do
 		re="(^|[^0-9.])${lit//./\\.}([^0-9]|\$)"
 		while [[ $s =~ $re ]]; do
 			m=${BASH_REMATCH[0]}
@@ -65,7 +70,13 @@ check_line() {
 		ipline=$line
 		for m in "${allow_block_files[@]}"; do
 			if [[ $file == "$m" ]]; then
-				strip_blocks "$line"
+				strip_blocks "$ipline" "${allow_blocks[@]}"
+				ipline=$REPLY
+			fi
+		done
+		for m in "${allow_net_files[@]}"; do
+			if [[ $file == "$m" ]]; then
+				strip_blocks "$ipline" "${allow_nets[@]}"
 				ipline=$REPLY
 			fi
 		done
@@ -289,6 +300,23 @@ for ((i = 0; i < 40; i++)); do
 	expect "padded block allowed (iteration $i)" "$pre$b$suf" scripts/gcp-vm/boot.sh ""
 	expect "padded block refused elsewhere (iteration $i)" "$pre$b$suf" README.md private-ip
 	expect "padded host refused in runner.sh (iteration $i)" "$pre${hosts[i % 3]}$suf" scripts/gcp-vm/runner.sh private-ip
+done
+
+# 023 allow-list: the shared network's literals pass in the two Pi scripts and their golden copies only.
+net29=${allow_nets[3]} net27=${allow_nets[4]}
+for nf in "${allow_net_files[@]}"; do
+	for b in "${allow_nets[@]}"; do
+		expect "$b allowed in $nf" "x=$b" "$nf" ""
+	done
+	expect "two literals on a line in $nf" "$net29 $net27" "$nf" ""
+	expect "a host of the shared network fails in $nf" "-d ${net27%.0/27}.5" "$nf" private-ip
+	expect "a literal plus a host fails in $nf" "$net27 and $p10" "$nf" private-ip
+	expect "another mask fails in $nf" "-d ${net29%/29}/24" "$nf" private-ip
+	expect "host 192.168 still fails in $nf" "-d $p192" "$nf" private-ip
+done
+for of in README.md tests/opi-honeygain.sh scripts/opi/tailscale.sh scripts/gcp-vm/runner.sh; do
+	expect "block of the old network fails in $of" "x=$net29" "$of" private-ip
+	expect "block of the shared network fails in $of" "x=$net27" "$of" private-ip
 done
 
 if ((st_fail)); then

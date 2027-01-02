@@ -165,6 +165,12 @@ image digests before each build, and `honeygain-versions.yml` runs it once a day
 version is built without review. For both images `publish` leaves `current` alone when it already names a newer
 version. Details in `docker-images/honeygain/README.md`.
 
+`scripts/opi/honeygain.sh` deploys that image on the Orange Pi and rolls itself back unless confirmed within five
+minutes. `scripts/opi/earn-net.sh`, sent ahead of it, holds the `earn-net` network and the nftables lock that keeps
+its containers away from the Pi, the home network, the tailnet and each other. No workflow runs the pair yet. CI
+runs it for real in job `honeygain-apply` of `ci.yml`, against a stand-in image. Each script has a golden copy in
+`tests/golden/`, and a change needs both.
+
 ### Run VM scripts by hand (features `008-vm-run` and `009-gcp-vm-init`)
 
 The `gcp-vm-run` workflow runs chosen scripts from `scripts/gcp-vm/` without a push. It does not run `setup.sh`.
@@ -456,6 +462,8 @@ To change the workflow or the script, change the file and its golden copy (`test
 - `scripts/opi/health.sh`: a read-only health check for an Orange Pi, run on the device with its own tools.
   It prints one line each for kernel, uptime, root disk, memory, containers and Tailscale state.
   `tests/opi-health.sh` runs it, and the job block of `opi-health`, against stubs. A change to it needs the same change in `tests/golden/health.sh`.
+- `scripts/opi/honeygain.sh` and `scripts/opi/earn-net.sh`: the Honeygain apply script and the shared network and
+  lock for bandwidth-sharing apps, with their golden copies in `tests/golden/`.
 - `scripts/opi/tailscale.sh`: the Tailscale apply script for the Pi, with its golden copy in
   `tests/golden/tailscale.sh`.
 - `scripts/gcp-vm/setup.sh`: the idempotent presetup the `vm-setup` job streams to the VM over IAP SSH.
