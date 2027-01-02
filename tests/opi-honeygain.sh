@@ -3178,8 +3178,130 @@ EOF
 	cleanup 'bash /usr/local/bin/dilu-env bash'
 	[[ $jrc == 0 && -z $jlog ]] || bad "exit $jrc: ${jlog//$'\n'/ | }"
 }
+# --- the job against the real scripts on the fake Pi (AC-007, 017, 031, 034) ----------------------------------
+# The cases above answer each connection with canned lines. Here the bytes the job sends run on the fake Pi, so
+# the job and the script have to agree on input names, output lines and exit codes.
+#   F_PI_LOST=MODE   MODE runs on the Pi and its answer is lost (exit 206)
+#   F_PI_DEAD=MODE   the connection for MODE never reaches the Pi (exit 203)
+pi_cases() {
+	local pimg got l
+	local -x PI_WORLD=$world PI_LOG=$log PI_STUBS=$stubs
+	IFS= read -r -d '' got <<'EOF'
+eval "canned_$(declare -f dilu-ssh)"
+dilu-ssh() {
+	local cmd= a prev= in= l n=0 head mode cid= rc=0 out
+	for a; do
+		[[ $prev != --command ]] || cmd=$a
+		prev=$a
+	done
+	IFS= builtin read -r -d '' in || true
+	printf '%s' "$in" | canned_dilu-ssh "$@" >/dev/null
+	[[ $cmd =~ bash\ -s\ --\ ([a-z]+)(\ ([0-9a-f]{16}))? ]] || return 0
+	mode=${BASH_REMATCH[1]} cid=${BASH_REMATCH[3]}
+	[[ ${F_PI_DEAD-} != "$mode" ]] || return 203
+	head=${in%%$'\nOPI_BEGIN\n'*}
+	printf '%s' "${in#*$'\nOPI_BEGIN\n'}" >"$JIO.sent"
+	# systemd runs the change unit between the apply connection and the first status one
+	[[ $mode != status ]] || pi change >/dev/null
+	out=$(
+		while IFS= builtin read -r l; do
+			[[ $l != OPI_IN_*=* ]] || export "$l"
+		done <<<"$head"
+		pi "$mode" ${cid:+"$cid"}
+	) || rc=$?
+	[[ ${F_PI_LOST-} != "$mode" ]] || return 206
+	printf '%s\n' "$out"
+	return "$rc"
+}
+pi() {
+	BASH_ENV= PASSWORD_SENTINEL=hgpw-''sentinel EMAIL_SENTINEL=mail-''sentinel WORLD=$PI_WORLD LOG=$PI_LOG SCRIPT=$JIO.sent STUBS=$PI_STUBS MODE=$1 PATH='' \
+		"$BASH" -c 'source "$1"; source "$2"; shift 2; main "$@" </dev/null' _ "$JIO.sent" "$PI_STUBS" "$@" 2>/dev/null
+}
+EOF
+	printf '%s\n%s' "$jbody" "$got" >"$jstubs"
+	pimg=docker.io/sudtanj/honeygain:0.9.0@$rdig
+	# pi_job SETUP MODE [VAR=VALUE]
+	pi_job() {
+		jreset
+		"$1"
+		[[ -z ${3-} ]] || printf -v "${3%%=*}" '%s' "${3#*=}"
+		: >"$log"
+		jrun "$2"
+		load
+		calls=$(<"$log")
+		check_invariants job ""
+		[[ -z $(cid) || $jout != *"$(cid)"* ]] || bad "the Pi's change ID reached the log"
+	}
+	# on_pi STATE IMAGE: the change record and the image of the container named honeygain
+	on_pi() {
+		[[ $(state) == "$1" ]] || bad "the Pi's state is '$(state)', expected '$1'"
+		[[ $(get c.honeygain.image) == "$2" ]] || bad "honeygain runs '$(get c.honeygain.image)', expected '$2'"
+	}
+
+	t "job on the fake Pi: check of an old deployment changes nothing"
+	pi_job old_pi check
+	green
+	jsays 'preflight pass'
+	jsays 'change takeover'
+	jsays 'version deployed 0.8.0'
+	jsays 'version target 0.9.0'
+	on_pi '' "$img_legacy"
+	while IFS= read -r l; do [[ ! $l =~ $mutating ]] || bad "check wrote: $l"; done <<<"$calls"
+
+	t "job on the fake Pi: apply takes over and confirms"
+	pi_job old_pi apply
+	green
+	modes apply status confirm
+	jsays 'change takeover'
+	jsays 'state confirmed'
+	on_pi confirmed "$pimg"
+
+	t "job on the fake Pi: a second apply changes nothing"
+	jreset
+	jrun apply
+	green
+	modes apply
+	jsays 'change none'
+
+	t "job on the fake Pi: a first install is confirmed"
+	pi_job empty_pi apply
+	green
+	jsays 'change install'
+	on_pi confirmed "$pimg"
+
+	t "job on the fake Pi: a confirm that arrived but whose answer was lost ends green"
+	pi_job old_pi apply F_PI_LOST=confirm
+	green
+	modes apply status confirm status
+	on_pi confirmed "$pimg"
+
+	t "job on the fake Pi: a confirm that never arrives ends red and the Pi rolls back"
+	pi_job old_pi apply F_PI_DEAD=confirm
+	red
+	on_pi awaiting-confirm "$pimg"
+	tick 301
+	on_pi rolled-back "$img_legacy"
+
+	t "job on the fake Pi: an apply whose answer is lost ends red and the Pi rolls back"
+	pi_job old_pi apply F_PI_LOST=apply
+	red
+	modes apply
+	tick 301
+	on_pi rolled-back "$img_legacy"
+
+	t "job on the fake Pi: a status that never connects ends red and the Pi rolls back"
+	pi_job old_pi apply F_PI_DEAD=status
+	red
+	[[ $seq != *confirm* ]] || bad "confirmed: $seq"
+	tick 301
+	on_pi rolled-back "$img_legacy"
+
+	printf '%s\n' "$jbody" >"$jstubs"
+}
+
 if [[ -f $golden ]]; then
 	job_cases
+	pi_cases
 else
 	t "job"
 	bad "tests/golden/opi-honeygain.yml does not exist yet (023 S4): no job case ran"
