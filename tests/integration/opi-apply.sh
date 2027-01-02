@@ -47,9 +47,13 @@ headscale() { docker exec hs headscale "$@" </dev/null; }
 # the generated files, as the image job writes them
 (
 	source docker-images/tailscale/upstream.sh
+	# the /releases/latest redirect instead of the API: runner addresses share the 60/h anonymous API limit, and
+	# "latest" never points at a draft or prerelease
 	io_ts_release() {
-		curl -fsS --proto =https --max-time 30 https://api.github.com/repos/tailscale/tailscale/releases/latest |
-			jq -r '"\(if .draft then 1 else 0 end) \(if .prerelease then 1 else 0 end) \(.tag_name)"'
+		local url
+		url=$(curl -fsS --proto =https --max-time 30 -o /dev/null -w '%{redirect_url}' \
+			https://github.com/tailscale/tailscale/releases/latest) && [[ $url == */releases/tag/v* ]] || return 1
+		printf '0 0 %s\n' "${url##*/}"
 	}
 	upstream_main
 ) || fail "upstream.sh did not resolve the image inputs"
