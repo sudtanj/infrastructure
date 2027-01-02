@@ -31,6 +31,13 @@ can be deployed without review. The build starts the client (`-tou-get`, no acco
 the daily job means you accept Honeygain's terms for each new version. To stop new versions, disable the
 workflow and do not merge changes under `docker-images/`, which also start a build.
 
+If a new upstream version grows past `max-unpacked` or `max_compressed`, the build fails every day and
+`current` stays on the old version. Check the new size and raise both caps in one PR.
+
+`current` never moves to a lower version. If upstream publishes a wrong high tag such as `999.0.0` and
+`current` follows it, wait until upstream removes that tag, then delete the `current` tag on Docker Hub;
+the next daily run rebuilds from the real highest tag.
+
 ## Checks
 
 The Dockerfile starts the client on both platforms, so a missing library fails the build. `smoke.sh` checks the

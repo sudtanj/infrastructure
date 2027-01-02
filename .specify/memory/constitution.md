@@ -66,7 +66,7 @@ promise of support or stable interfaces.
   runs only from `main` on a schedule or a manual start, and has no pull request trigger. It opens no pull
   request and writes nothing to git; it only starts the image build from `main`.
 - Exception: job `check` of `.github/workflows/honeygain-versions.yml` runs without a job container, because
-  it needs `docker` and `gh`. It holds no secret but `github.token` with `contents: read` and `actions: write`,
+  it needs `docker`, `gh`, `jq` and `skopeo`. It holds no secret but `github.token` with `contents: read` and `actions: write`,
   runs only from `main` on a schedule or a manual start, and has no pull request trigger. It opens no pull
   request and writes nothing to git.
 - Exception: job `honeygain-apply` of `.github/workflows/ci.yml` runs without a job container, because it
