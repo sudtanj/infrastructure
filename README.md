@@ -167,8 +167,9 @@ version. Details in `docker-images/honeygain/README.md`.
 
 `scripts/opi/honeygain.sh` deploys that image on the Orange Pi and rolls itself back unless confirmed within five
 minutes. `scripts/opi/earn-net.sh`, sent ahead of it, holds the `earn-net` network and the nftables lock that keeps
-its containers away from the Pi, the home network, the tailnet and each other. No workflow runs the pair yet. CI
-runs it for real in job `honeygain-apply` of `ci.yml`, against a stand-in image. Each script has a golden copy in
+its containers away from the Pi, the home network, the tailnet and each other. The `opi-honeygain` workflow, below,
+runs the pair on the Pi. CI runs it for real in job `honeygain-apply` of `ci.yml`, against a stand-in image.
+Each script has a golden copy in
 `tests/golden/`, and a change needs both.
 
 ### Run VM scripts by hand (features `008-vm-run` and `009-gcp-vm-init`)
@@ -269,7 +270,7 @@ before the merge; merge; dispatch `tailscale`, then `feiyi`, then all three.
 The owner sets these in the repository settings; the tests cannot read them:
 
 - Environment `vm`: deployment branches limited to exactly `main`, with `BWS_ACCESS_TOKEN` as its only secret.
-- One repository-level Actions secret, `BWS_ACCESS_TOKEN`, which `opi-health` and `opi-tailscale` read.
+- One repository-level Actions secret, `BWS_ACCESS_TOKEN`, which `opi-health`, `opi-tailscale` and `opi-honeygain` read.
 - Ruleset on `main`: pull request required, `test` check required, no bypass, no force push or deletion.
 - `GH_TOKEN` has Administration read and write on the `GH_RUNNER_REPO` repository. The service account has IAP SSH rights only.
 
@@ -438,6 +439,89 @@ The script accepts an older version only when it is the digest confirmed before 
 To change the workflow or the script, change the file and its golden copy (`tests/golden/opi-tailscale.yml`,
 `tests/golden/tailscale.sh`) in one pull request.
 
+### Orange Pi Honeygain deploy (feature `023-opi-honeygain`)
+
+The `opi-honeygain` workflow sends `scripts/opi/earn-net.sh` and `scripts/opi/honeygain.sh` to the Pi. It deploys
+the image that `docker.io/sudtanj/honeygain:current` names: the job resolves it to a version and digest once,
+before it contacts the Pi, and prints both. Nobody reviews an upstream release before your next `apply` runs it.
+**Do not dispatch it, in either mode, until the owner says so.**
+
+Only the repository owner can start it, from `main`, with one input:
+
+- `check` (default) changes nothing and sends no Honeygain value. It prints whether `apply` would pass, what it
+  would change, both versions, memory and CPU use, and a `health` line. It does not compare the account or device
+  name with what runs.
+- `apply` installs, replaces or repairs the container, or takes over the one from `infrastructure-tools`. The job
+  confirms over a new SSH connection. A change nobody confirms within five minutes rolls back on the Pi. **After a
+  confirmed takeover there is no automatic way back to the `infrastructure-tools` deployment.**
+
+The job finds the Pi the way `opi-tailscale` does, from `OPI_TS_TAGS` and `OPI_TS_HOSTNAME`, and
+shares its concurrency group with the other Pi workflows.
+
+**Before the first run:**
+
+1. Bitwarden keys: `HONEYGAIN_EMAIL`, `HONEYGAIN_PASSWORD` and, if you want a name other than the Pi's host name,
+   `HONEYGAIN_DEVICE` (up to 56 letters, digits, `.`, `_` or `-`; each new container adds a random suffix). The
+   keys for the Pi are the ones `opi-tailscale` uses. Set `OPI_SSH_HOST_KEY`: `apply` carries your Honeygain
+   password. Use a password that only this account has, because any local user on the Pi can read it in the
+   process list.
+2. Confirm that agent tokens cannot dispatch workflows or push branches that change them.
+3. In `infrastructure-tools`, stop the weekly rebuild of `sudtanj/honeygain`, and remove or exclude
+   `init-honeygain` from its Orange Pi script runner, which defaults to it. If it runs after an `apply`, it
+   replaces the container and puts back weaker network rules.
+4. Turn off router WAN administration and NAT hairpin, and review your port forwards.
+5. Have console or LAN access to the Pi ready.
+
+**After a run.** Run `check` 10 minutes, one day and seven days after the first `apply`, and again after each later
+`apply`. Read the `health` line and open the Honeygain dashboard: the first `apply` should show one new active
+device within 30 minutes. No job logs in to Honeygain, so the dashboard is your only proof that a new version
+connects. No scheduled job contacts the Pi.
+
+**Restore by console or LAN**, when a run ends with `state rollback-failed` or the Pi is off the tailnet:
+
+1. Try the rollback again: `sudo bash /var/lib/honeygain-deploy/change/run.sh rollback`.
+2. If it fails, stop the traffic with `sudo systemctl stop opi-honeygain` and `sudo docker stop honeygain`, then
+   read `/var/lib/honeygain-deploy/change/prev`. `had` says what ran before: `none`, `own` (this script),
+   `restored` or `old` (`infrastructure-tools`, the last two after a takeover).
+3. For `none`, follow the removal steps below.
+4. Otherwise, if `honeygain-previous` exists, run `sudo docker rm honeygain` and
+   `sudo docker rename honeygain-previous honeygain`.
+5. Load the network lock: `sudo bash /var/lib/opi-earn/lock.sh load`. If it fails, leave the container stopped.
+6. For `own` and `restored`, copy the saved files in `/var/lib/honeygain-deploy/change` back: `run.sh.prev` and
+   `mode.prev` to `/var/lib/honeygain-deploy`, `lock.sh.prev` and `lock.nft.prev` to `/var/lib/opi-earn`, and
+   `unit.prev` to `/etc/systemd/system/opi-honeygain.service`, each without `.prev`. Write the `old_id` value to
+   `/var/lib/honeygain-deploy/container.id`, load the lock again, then run `sudo systemctl daemon-reload` and
+   `sudo systemctl enable --now opi-honeygain`.
+7. For `old`, run `sudo /usr/local/sbin/honeygain-dns-lock` if that file exists, then
+   `sudo docker start honeygain`.
+8. Remove `/var/lib/honeygain-deploy/change`.
+
+**Remove it**, by hand on the Pi:
+
+1. `sudo systemctl disable --now opi-honeygain opi-honeygain-rollback.timer opi-honeygain-boot`, then
+   `sudo systemctl stop opi-honeygain-change opi-honeygain-rollback`.
+2. `sudo docker rm -f honeygain honeygain-previous honeygain-next`.
+3. Only if no other app uses the shared network: `sudo systemctl disable --now opi-earn-lock`,
+   `sudo nft delete table inet opi_earn`, `sudo docker network rm earn-net honeygain-net`, then delete
+   `/var/lib/opi-earn` and `/etc/systemd/system/opi-earn-lock.service`.
+4. Delete `/etc/systemd/system/opi-honeygain*` and `/var/lib/honeygain-deploy`, then run
+   `sudo systemctl daemon-reload`.
+
+In the repository, revert the feature's pull requests in reverse order.
+
+**Roll back a bad release.** Disable the `honeygain-versions` workflow, move the tag back with your own Docker Hub
+login, with the old digest from an earlier run log, and run `apply`:
+
+```bash
+docker buildx imagetools create -t docker.io/sudtanj/honeygain:current docker.io/sudtanj/honeygain@<old digest>
+```
+
+**Who else can reach the Pi** under `opi-tailscale` above applies here too: anyone who can push a
+branch can read `BWS_ACCESS_TOKEN`, which now also reaches your Honeygain password.
+
+To change the workflow or a script, change the file and its golden copy (`tests/golden/opi-honeygain.yml`,
+`tests/golden/honeygain.sh`, `tests/golden/earn-net.sh`) in one pull request.
+
 ## Layout
 
 - `.github/workflows/ci.yml`: syntax-checks every `*.sh`, runs `tests/*.sh` inside dilu-runner and,
@@ -448,9 +532,11 @@ To change the workflow or the script, change the file and its golden copy (`test
   `tests/golden/opi-health.yml` must match it.
 - `.github/workflows/opi-tailscale.yml`: owner-only Tailscale deploy to the Orange Pi, `main` only. Its copy in
   `tests/golden/opi-tailscale.yml` must match it.
+- `.github/workflows/opi-honeygain.yml`: owner-only Honeygain deploy to the Orange Pi, `main` only. Its copy in
+  `tests/golden/opi-honeygain.yml` must match it.
 - `tests/repo.sh`: fails if a workflow job is not pinned to the same dilu-runner digest, if a
   workflow reads a secret the constitution does not name, if any other workflow, script or action names
-  the switch or token reserved for `opi-health.yml` and `opi-tailscale.yml`, if a script under `scripts/opi/`
+  the switch or token reserved for `opi-health.yml`, `opi-tailscale.yml` and `opi-honeygain.yml`, if a script under `scripts/opi/`
   differs from its golden copy, or if `vm-setup` drops its guards (environment, `main` only, `needs: test`,
   read-only permissions, 20 minute limit). These rules catch mistakes in the merged file, not a pull
   request that edits the tests.
